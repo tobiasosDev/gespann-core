@@ -2,10 +2,12 @@ import { once } from "node:events";
 import { createServer, request } from "node:http";
 import { closeSync, existsSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { startRedisDocker } from "./fixture-redis-docker.mjs";
 
 const transport = resolve(process.env.GESPANN_WORK, "transport");
 // Use relative socket paths so deeply nested sandbox roots fit the Unix socket limit.
 process.chdir(transport);
+if (process.env.ACCEPTANCE_REDIS === "1") await startRedisDocker(process.env.GESPANN_RUN);
 const rustOnly = process.env.ACCEPTANCE_RUST_ONLY === "1";
 const profiles = [{ name: "Default fixture", dir: "." }];
 if (process.env.ACCEPTANCE_CAPTURE_PROFILES === "1") {
@@ -156,12 +158,16 @@ function route(incoming, outgoing, fixedProfile) {
 const server = createServer((incoming, outgoing) => route(incoming, outgoing));
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
-copyUrl = `http://127.0.0.1:${server.address().port}`;
+const address = server.address();
+if (!address || typeof address === "string") throw new Error("The ingress has no TCP port.");
+copyUrl = `http://127.0.0.1:${address.port}`;
 if (liteSupported) {
   const direct = createServer((incoming, outgoing) => route(incoming, outgoing, lite));
   direct.listen(0, "127.0.0.1");
   await once(direct, "listening");
-  liteUrl = `http://127.0.0.1:${direct.address().port}`;
+  const address = direct.address();
+  if (!address || typeof address === "string") throw new Error("Lite ingress has no TCP port.");
+  liteUrl = `http://127.0.0.1:${address.port}`;
   writeFileSync("lite-url", liteUrl + "\n");
 }
 writeFileSync("url.tmp", copyUrl + "\n");

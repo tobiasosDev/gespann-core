@@ -1,13 +1,22 @@
 //! gespann's orchestrator: the job queue, sandboxes and every job step, apart from the UI.
 //! See docs/orchestrator.md.
 
+mod authority;
 pub mod agent_auth;
 pub mod codex;
+pub mod codex_refresh;
 pub mod config;
+pub mod credential_note;
 pub mod db;
+pub mod delivery;
 pub mod jobs;
+mod output;
 pub mod journal;
+pub mod model_relay;
+pub mod runner;
 pub mod sandbox;
+mod sandbox_creates;
+mod timing;
 pub mod ui;
 pub mod verify;
 pub mod worker;
@@ -31,8 +40,7 @@ pub struct Ctx {
 impl Ctx {
     /// The sandboxes of this user's projects on `platform`; None when no provider serves them.
     pub fn provider_for(&self, user_id: i64, platform: sandbox::Platform) -> anyhow::Result<Option<&sandbox::pool::Provider>> {
-        let login = self.db.user_login(user_id)?;
-        Ok(self.pool.for_login(login.as_deref(), platform))
+        Ok(self.pool.index_for_owner(&self.cfg, &self.db, user_id, platform)?.and_then(|index| self.pool.get(index)))
     }
 
     /// The sandboxes of this project (its owner's provider for its platform), as an error when none serves it.
@@ -44,14 +52,23 @@ impl Ctx {
         })
     }
 
-    /// Where a Codex, Copilot or Grok sign-in runs: the user's Linux provider, else the macOS one, as an
-    /// error when the instance serves the user with neither.
+    fn sign_in_route(&self, user_id: i64) -> anyhow::Result<Option<usize>> {
+        match self.pool.index_for_owner(&self.cfg, &self.db, user_id, sandbox::Platform::Linux)? {
+            Some(index) => Ok(Some(index)),
+            None => self.pool.index_for_owner(&self.cfg, &self.db, user_id, sandbox::Platform::Macos),
+        }
+    }
+
+    // A temporarily unavailable provider keeps pending sign-ins queued. A missing route still
+    // follows the regular sign-in error path.
+    pub(crate) fn sign_in_waiting_for_provider(&self, user_id: i64) -> bool {
+        self.sign_in_route(user_id).map_or(true, |route| route.is_some_and(|i| self.pool.get(i).is_none()))
+    }
+
+    /// Where a Codex, Copilot or Grok sign-in runs, using the same provider as the user's projects.
     pub fn sign_in_sandboxes(&self, user_id: i64) -> anyhow::Result<Arc<dyn sandbox::Sandboxes>> {
-        let login = self.db.user_login(user_id)?;
-        let l = login.as_deref();
-        self.pool
-            .for_login(l, sandbox::Platform::Linux)
-            .or_else(|| self.pool.for_login(l, sandbox::Platform::Macos))
+        self.sign_in_route(user_id)?
+            .and_then(|i| self.pool.get(i))
             .map(|p| p.sb.clone())
             .ok_or_else(|| anyhow::anyhow!("no sandbox provider serves this user on this instance (SANDBOX_PROVIDER, SANDBOX_PROVIDER_BY_USER)"))
     }

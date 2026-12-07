@@ -1,8 +1,10 @@
 export type VerdictKind = "PASS" | "FAIL" | "BLOCKED" | "SKIP";
-export type CheckResult = "pass" | "fail" | "blocked";
+export type CheckResult = "pass" | "fail" | "blocked" | "not_applicable";
 export type GoalResult = "met" | "missed" | "blocked";
 
 export interface Check {
+  /** A stable ID from this attempt's progress.json. */
+  id?: string;
   expect: string;
   observed: string;
   result: CheckResult;
@@ -43,9 +45,50 @@ export interface FlagVerdict {
   tested: boolean;
   /** How the tester switched it (admin page, recipe command). */
   how?: string;
-  /** Why it was not tested: not a feature flag, removed by the PR, never reaches a user. */
+  /**
+   * Why a candidate needs no off/on comparison. Kept only when valid (`exceptionHolds`): a named kind whose
+   * `why` quotes, in backticks, a line of the PR's diff. Without one, a flag that was not tested keeps the
+   * run from passing (`untestedFlags`).
+   */
+  exception?: FlagException;
+  /** Why it was not tested; for an exception, what in the diff makes it apply. */
   why?: string;
 }
+
+export type FlagException = "operator_setting" | "removed" | "no_user_impact" | "not_a_flag";
+const EXCEPTIONS = new Set<string>(["operator_setting", "removed", "no_user_impact", "not_a_flag"]);
+
+const squash = (text: string) => text.replace(/\s+/g, " ").trim();
+/** A key as letters and digits only: `new-checkout`, `NEW_CHECKOUT_ENABLED` and `newCheckout` all contain `newcheckout`. */
+const bare = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+/**
+ * An exception holds when it is one of the named kinds and its reason quotes, in backticks, one whole added or
+ * deleted line of the PR's diff (`changedLines` in flags.ts; a removed flag is quoted from its deleted line) that
+ * names the flag. Spacing may differ; a part of a line, a path or plain words never hold. Without the diff (git
+ * could not read it) no exception holds. Whether the quoted line means what the reason says is the tester's
+ * judgement: gespann checks only that the line is real and about this flag.
+ */
+export function exceptionHolds(f: { flag?: unknown; tested?: unknown; exception?: unknown; why?: unknown }, diff: string[] | undefined): boolean {
+  const key = bare(string(f.flag));
+  if (f.tested !== false || !EXCEPTIONS.has(string(f.exception)) || !key || !diff?.length) return false;
+  const lines = new Set(diff.map(squash));
+  return [...string(f.why).matchAll(/`([^`\n]+)`/g)].some((m) => {
+    // The line as the diff shows it may keep its `+` or `-`.
+    const quote = squash(m[1] ?? "");
+    return [quote, squash(quote.replace(/^[+-]/, ""))].some((q) => lines.has(q) && bare(q).includes(key));
+  });
+}
+
+/**
+ * The flags that keep a run from passing: named (found in the diff or by the tester), not tested, and
+ * without a valid exception. `judge` derives them from the final entries; `merge_settled` in
+ * orchestrator/src/verify.rs derives them again from the merged ones the same way.
+ */
+export const untestedFlags = (flags: FlagVerdict[]): string[] => flags.filter((f) => f.flag && !f.tested && !f.exception).map((f) => f.flag);
+
+/** What the copy needs for an untested flag, as the PR comment, the run page and MCP say it. */
+export const untestedFlagFix = (flag: string) => `add a flags.switch command to the recipe that switches ${flag} on the copy`;
 
 /** A failed check whose behaviour is the same on the base branch: shown, but not the PR's fault. */
 export const preExisting = (c: Check) => c.result === "fail" && !!c.pre_existing;
@@ -89,6 +132,8 @@ export interface Reference {
 export interface Verdict {
   verdict: VerdictKind;
   summary: string;
+  /** What a user can observe that the diff changes, 2 to 4 short lines; absent in older verdicts. Data for plan evals (src/server/ratings.ts). */
+  changes?: string[];
   checks: Check[];
   /** One per issue the PR resolves; absent when it links none. */
   goals?: Goal[];
@@ -96,6 +141,12 @@ export interface Verdict {
   references?: Reference[];
   /** One per feature flag the PR touches; absent when it touches none. */
   flags?: FlagVerdict[];
+  /**
+   * Derived, never written by the tester: the flags of `flags` that were not tested and have no valid
+   * exception (`untestedFlags`). Not empty: the outcome is BLOCKED, unless it is FAIL. Present (empty or not)
+   * whenever this runner judged the verdict, so the orchestrator knows to apply the rule after a merge.
+   */
+  untestedFlags?: string[];
   proof: string[];
 }
 
@@ -110,6 +161,8 @@ export interface AccessUse {
   real: boolean;
   /** Not real and not a fake: answers recorded from the real service, replayed by gespann's recording proxy. */
   recorded?: boolean;
+  /** The PR changes its code and a key is stored, but the key was withheld by the approved policy. */
+  withheld?: boolean;
   /** Why, in a few words: the files the PR changes, or why the fake ran. */
   why: string;
 }
@@ -126,12 +179,32 @@ export interface DataState {
   source: string;
 }
 
+export interface Decision {
+  v: 2;
+  row: string;
+  outcome: VerdictKind;
+  headline: string;
+  fix: string | null;
+  lines: string[];
+  changed: unknown[];
+  proof: unknown[];
+  attempts: { n: number; tester: string; finish: string; doc: string; counts: boolean; partial: (Check | Goal | Reference)[] }[];
+}
+
 export interface Judged {
+  decision?: Decision;
   /** The verdict as written, when it was readable at all. */
   verdict: Verdict | null;
   /** What the run counts: the written verdict, or FAIL when the file is missing or rejected. */
   outcome: VerdictKind;
   problems: string[];
+  /** Progress diagnostics that do not change the outcome. */
+  notes?: string[];
+  /**
+   * Notes about the run's feature flags for whoever reads the result; they change no outcome. A failed diff scan,
+   * a flag switch that stopped or restarted services gespann started (`finish` in run.ts).
+   */
+  flagNotes?: string[];
   /** The recipe's outside services as this run used them; absent when the recipe lists none. */
   access?: AccessUse[];
   /** Data the repair set up for this run; absent when it set up none. */
@@ -140,13 +213,172 @@ export interface Judged {
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 const KINDS = new Set(["PASS", "FAIL", "BLOCKED", "SKIP"]);
-const RESULTS = new Set(["pass", "fail", "blocked"]);
+const RESULTS = new Set(["pass", "fail", "blocked", "not_applicable"]);
 const GOALS = new Set(["met", "missed", "blocked"]);
 const STATES = new Set(["off", "on"]);
 const GAPS = new Set(["setup", "data"]);
 const sameRef = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 /** A check's text as progress.json and verdict.json may both write it: without a leading `[size]`, case or extra spaces. */
 export const sameCheck = (text: string) => text.replace(/^\s*\[[^\]]*\]\s*/, "").replace(/\s+/g, " ").trim().toLowerCase();
+
+type Entry = Record<string, unknown>;
+const object = (v: unknown): v is Entry => typeof v === "object" && v !== null && !Array.isArray(v);
+const string = (v: unknown): string => typeof v === "string" ? v : "";
+const nonempty = (v: unknown): v is string => string(v).trim().length > 0;
+const checkId = (v: unknown): string => typeof v === "number" && Number.isFinite(v) ? String(v) : string(v).trim();
+const listOf = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
+const proofFiles = (v: unknown): string[] => listOf(v).filter(nonempty);
+
+function validateEntries(v: Entry, problems: string[]): void {
+  const requiredText = (e: Entry, name: string, fields: string[]) => {
+    for (const field of fields) if (!nonempty(e[field])) problems.push(`${name} needs nonempty text for ${field}`);
+  };
+  const proof = (e: Entry, name: string) => {
+    if (e.proof !== undefined && (!Array.isArray(e.proof) || !e.proof.every(nonempty))) problems.push(`${name} proof must be an array of nonempty file names`);
+  };
+  requiredText(v, "verdict", ["summary"]);
+  proof(v, "verdict");
+  const ids = new Set<string>();
+  for (const key of ["checks", "goals", "flags", "references"] as const) {
+    if (v[key] !== undefined && !Array.isArray(v[key])) problems.push(`verdict ${key} must be an array`);
+    for (const [i, e] of listOf(v[key]).entries()) {
+      const name = `${key} entry ${i + 1}`;
+      if (!object(e)) {
+        problems.push(`${name} must be an object`);
+        continue;
+      }
+      proof(e, name);
+      if (key === "checks") {
+        requiredText(e, name, ["expect", "observed"]);
+        if (!RESULTS.has(string(e.result))) problems.push(`${name} needs a result of pass, fail, blocked or not_applicable`);
+        if (e.id != null) {
+          const id = checkId(e.id);
+          if (!id) problems.push(`${name} needs an ID as nonempty text or a finite number`);
+          else if (ids.has(id)) problems.push(`check ID ${id} has more than one final result`);
+          else ids.add(id);
+        }
+        for (const field of ["fix", "gap", "pre_existing"]) {
+          if (e[field] !== undefined) requiredText(e, name, [field]);
+        }
+        for (const field of ["flag", "state"]) {
+          if (e[field] != null) requiredText(e, name, [field]);
+        }
+        for (const field of ["focus", "same"]) {
+          if (e[field] !== undefined && typeof e[field] !== "boolean") problems.push(`${name} ${field} must be true or false`);
+        }
+      } else if (key === "goals") {
+        requiredText(e, name, ["issue", "observed"]);
+        if (!nonempty(e.goal)) problems.push("goal without the issue's goal");
+        if (!GOALS.has(string(e.result))) problems.push(`${name} needs a result of met, missed or blocked`);
+      } else if (key === "flags") {
+        requiredText(e, name, ["flag"]);
+        if (typeof e.tested !== "boolean") problems.push(`${name} tested must be true or false`);
+        for (const field of ["how", "why"]) if (e[field] !== undefined) requiredText(e, name, [field]);
+        if (e.exception != null && !EXCEPTIONS.has(string(e.exception))) problems.push(`${name} exception must be operator_setting, removed, no_user_impact or not_a_flag`);
+      } else {
+        requiredText(e, name, ["image"]);
+        if (!nonempty(e.why)) problems.push(`image ${string(e.image)} without what it shows`);
+        if (typeof e.target !== "boolean") problems.push(`image ${string(e.image)} without "target": true or false`);
+        if (e.target === true) requiredText(e, name, ["observed"]);
+        if ((e.target === true || e.result !== undefined) && !GOALS.has(string(e.result))) problems.push(`${name} needs a result of met, missed or blocked`);
+        if (e.observed !== undefined && typeof e.observed !== "string") problems.push(`${name} observed must be text`);
+      }
+    }
+  }
+}
+
+function readProgress(raw: string | undefined): unknown {
+  if (raw === undefined) return undefined;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+const isPlan = (v: unknown): v is { checks: unknown[] } => object(v) && Array.isArray(v.checks);
+
+function validatePlan(attempt: { progress?: string; observedProgress?: string }, verdict: Entry, problems: string[], notes: string[]): void {
+  const observed = readProgress(attempt.observedProgress);
+  const snapshots = listOf(observed).filter(isPlan);
+  if (attempt.observedProgress !== undefined && (!Array.isArray(observed) || snapshots.length !== observed.length)) {
+    notes.push("Ignored unreadable plans in progress-observed.json.");
+  }
+  const final = readProgress(attempt.progress);
+  if (isPlan(final)) snapshots.push(final);
+  else notes.push(snapshots.length
+    ? "progress.json is missing or unreadable. Using the last observed plan."
+    : "progress.json is missing or unreadable. No plan is available to check.");
+
+  const planned = new Map<string, { expect: string; status: string; focus: boolean; lastSeen: number }>();
+  const planProblems: string[] = [];
+  for (const [index, snapshot] of snapshots.entries()) {
+    const ids = new Set<string>();
+    for (const [i, check] of snapshot.checks.entries()) {
+      if (!object(check) || check.id == null) continue; // Legacy plans have no stable identity to reconcile.
+      const id = checkId(check.id);
+      if (!id || !nonempty(check.expect)) {
+        planProblems.push(`planned check ${i + 1} needs nonempty expect text and a nonempty ID if given`);
+        continue;
+      }
+      if (ids.has(id)) planProblems.push(`planned check ID ${id} is repeated. Give each planned check its own ID.`);
+      ids.add(id);
+      const previous = planned.get(id);
+      const result = string(check.result);
+      // A retry clears the previous result. A plan edit alone cannot erase work already started.
+      const status = result === "running" || RESULTS.has(result) ? result : previous?.status ?? "";
+      planned.set(id, { expect: check.expect, status, focus: check.focus === true || previous?.focus === true, lastSeen: index });
+    }
+  }
+  problems.push(...new Set(planProblems));
+  const answers = new Map<string, Entry>();
+  const anonymous: string[] = [];
+  for (const check of entriesOf(verdict, "checks")) {
+    const result = string(check.result);
+    if (!RESULTS.has(result) || !nonempty(check.expect) || !nonempty(check.observed)) continue;
+    const id = checkId(check.id);
+    if (id) answers.set(id, check);
+    else anonymous.push(result);
+  }
+  const legacy = !answers.size && anonymous.length > 0;
+  const open: string[] = [];
+  for (const [id, { expect, status, focus, lastSeen }] of planned) {
+    const completed = RESULTS.has(status);
+    if ((!status && lastSeen !== snapshots.length - 1) || (legacy && !completed)) continue;
+    const answer = answers.get(id);
+    if (!answer) {
+      const missing = `planned check ${id} (${expect}) has no final result. Use its ID in verdict.json.`;
+      if (!completed) open.push(missing);
+      else {
+        const match = anonymous.indexOf(status);
+        if (match < 0) problems.push(missing);
+        else anonymous.splice(match, 1);
+      }
+      continue;
+    }
+    if (focus) answer.focus = true;
+    if (completed && answer.result !== status) {
+      problems.push(`planned check ${id} (${expect}) ended with ${status} in progress.json. Report that result in verdict.json.`);
+    }
+  }
+  // Only answers left over after matching recorded results can cover open checks.
+  problems.push(...open.slice(anonymous.length));
+}
+
+function validateSkip(v: Entry, problems: string[]): void {
+  if (v.verdict !== "SKIP") return;
+  const checks = entriesOf(v, "checks");
+  if (checks.some((c) => c.result === "fail")) problems.push("SKIP with a failed check. Report the check with its failure.");
+  if (checks.some((c) => c.result === "blocked")) problems.push("SKIP with a blocked check. Report BLOCKED if no check failed.");
+}
+
+/** Discount only failures already on the base when interpreting the tester's verdict word. */
+export function adjustedKind(written: string, checks: Check[], missed: boolean, blockedGoal: boolean): string {
+  if (written === "FAIL" && !missed && !checks.some(failed) && checks.some(preExisting)) {
+    return checks.some((c) => c.result === "blocked") || blockedGoal ? "BLOCKED" : "PASS";
+  }
+  return written;
+}
 
 /**
  * Validates `verdict.json`. A verdict that breaks its own rules (PASS without proof,
@@ -158,44 +390,47 @@ export const sameCheck = (text: string) => text.replace(/^\s*\[[^\]]*\]\s*/, "")
  * the feature flags found in the diff: each needs an entry, and a tested flag needs checks with it
  * off and on, with a screenshot in each state the copy could reach. `references` are the images of the
  * PR text and the issues the tester was given: each needs an entry, and a target the copy does not
- * match fails the PR like a missed goal.
+ * match fails the PR like a missed goal. Progress checks are reconciled with this attempt's verdict
+ * by ID before a repair merges results from the previous attempt.
  */
-export function judge(raw: string | null, proofExists: (file: string) => boolean, issues: string[] = [], flags: string[] = [], references: string[] = [], focus: string[] = []): Judged {
+export function judge(raw: string | null, proofExists: (file: string) => boolean, issues: string[] = [], flags: string[] = [], references: string[] = [], focus: string[] = [], attempt: { progress?: string; observedProgress?: string; settled?: Entry; diff?: string[] } = {}): Judged {
   const focused = new Set(focus.map(sameCheck));
   if (raw === null) return { verdict: null, outcome: "FAIL", problems: ["the tester wrote no verdict.json"] };
-  let v: Record<string, unknown>;
+  let v: unknown;
   try {
-    v = JSON.parse(raw) as Record<string, unknown>;
+    v = JSON.parse(raw);
   } catch {
     return { verdict: null, outcome: "FAIL", problems: ["verdict.json is not JSON"] };
   }
-  if (typeof v !== "object" || v === null || Array.isArray(v)) return { verdict: null, outcome: "FAIL", problems: ["verdict.json is not an object"] };
+  if (!object(v)) return { verdict: null, outcome: "FAIL", problems: ["verdict.json is not an object"] };
   const problems: string[] = [];
-  const written = String(v.verdict ?? "");
-  if (!KINDS.has(written)) problems.push(`unknown verdict ${JSON.stringify(written)}`);
-  const entries = Array.isArray(v.checks) ? (v.checks as unknown[]) : [];
+  const notes: string[] = [];
+  validateEntries(v, problems);
+  validateSkip(v, problems);
+  if (!KINDS.has(string(v.verdict))) problems.push("verdict must be PASS, FAIL, BLOCKED or SKIP");
+  validatePlan(attempt, v, problems, notes);
+  // The repair merge can substitute a result from the first test or discard an entry from the second.
+  const entries = problems.length || !attempt.settled ? v : mergeSettled(attempt.settled, v);
+  const written = string(entries.verdict);
   const checks: Check[] = [];
-  for (const e of entries) {
-    if (typeof e !== "object" || e === null) {
-      problems.push("a check entry is not an object");
-      continue;
-    }
-    const c = e as Record<string, unknown>;
-    const result = String(c.result ?? "");
-    if (!RESULTS.has(result)) problems.push(`check result ${JSON.stringify(result)} is not pass, fail or blocked`);
-    const proof = Array.isArray(c.proof) ? c.proof.map(String) : undefined;
+  for (const c of entriesOf(entries, "checks")) {
+    const result = string(c.result);
+    if (!RESULTS.has(result)) continue;
+    const proof = c.proof === undefined ? undefined : proofFiles(c.proof);
+    const id = checkId(c.id);
     const fix = result === "blocked" && typeof c.fix === "string" && c.fix.trim() ? c.fix.trim() : undefined;
-    const gap = fix && c.gap !== undefined && c.gap !== null ? String(c.gap) : undefined;
+    const gap = fix && c.gap !== undefined && c.gap !== null ? string(c.gap) : undefined;
     if (gap !== undefined && !GAPS.has(gap)) problems.push(`check gap ${JSON.stringify(gap)} is not setup or data`);
-    const isFocus = c.focus === true || focused.has(sameCheck(String(c.expect ?? "")));
+    const isFocus = c.focus === true || focused.has(sameCheck(string(c.expect)));
     const base = result === "fail" && !isFocus && typeof c.pre_existing === "string" && c.pre_existing.trim() ? c.pre_existing.trim() : undefined;
     const flag = typeof c.flag === "string" && c.flag.trim() ? c.flag.trim() : undefined;
-    const state = c.state === undefined || c.state === null ? undefined : String(c.state);
+    const state = c.state === undefined || c.state === null ? undefined : string(c.state);
     if (state !== undefined && !STATES.has(state)) problems.push(`check state ${JSON.stringify(state)} is not off or on`);
     if (!!flag !== (state !== undefined)) problems.push("a flag check needs both flag and state");
     checks.push({
-      expect: String(c.expect ?? ""),
-      observed: String(c.observed ?? ""),
+      ...(id ? { id } : {}),
+      expect: string(c.expect),
+      observed: string(c.observed),
       result: result as CheckResult,
       ...(proof ? { proof } : {}),
       ...(fix ? { fix } : {}),
@@ -207,15 +442,12 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     });
   }
   const flagged: FlagVerdict[] = [];
-  for (const e of Array.isArray(v.flags) ? (v.flags as unknown[]) : []) {
-    if (typeof e !== "object" || e === null) {
-      problems.push("a flag entry is not an object");
-      continue;
-    }
-    const f = e as Record<string, unknown>;
+  for (const f of entriesOf(entries, "flags")) {
     const how = typeof f.how === "string" && f.how.trim() ? f.how.trim() : undefined;
     const why = typeof f.why === "string" && f.why.trim() ? f.why.trim() : undefined;
-    flagged.push({ flag: String(f.flag ?? "").trim(), tested: f.tested === true, ...(how ? { how } : {}), ...(why ? { why } : {}) });
+    // Only a valid exception is kept: one that quotes a line of the PR's diff.
+    const exception = exceptionHolds(f, attempt.diff) ? (string(f.exception) as FlagException) : undefined;
+    flagged.push({ flag: string(f.flag).trim(), tested: f.tested === true, ...(how ? { how } : {}), ...(why ? { why } : {}), ...(exception ? { exception } : {}) });
   }
   for (const key of flags) {
     const n = flagged.filter((f) => f.flag === key).length;
@@ -225,25 +457,20 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     if (!f.flag) problems.push("flag entry without the flag's key");
     else if (f.tested) {
       for (const st of ["off", "on"] as const) {
-        const own = checks.filter((c) => c.flag === f.flag && c.state === st);
+        const own = checks.filter((c) => c.flag === f.flag && c.state === st && c.result !== "not_applicable");
         if (!own.length) problems.push(`flag ${f.flag} tested without a check with it ${st}`);
         // The run page and PR comment put the two states side by side: a state the copy reached needs a picture.
         else if (own.some((c) => c.result !== "blocked") && !own.some((c) => c.proof?.some((x) => IMAGE.test(x)))) problems.push(`flag ${f.flag} tested ${st} without a screenshot`);
       }
     } else if (!f.why) problems.push(`flag ${f.flag} not tested without saying why`);
   }
-  for (const key of new Set(checks.flatMap((c) => (c.flag ? [c.flag] : [])))) if (!flagged.some((f) => f.flag === key && f.tested)) problems.push(`checks for the flag ${key}, which the verdict does not list as tested`);
+  for (const key of new Set(checks.flatMap((c) => (c.flag && c.result !== "not_applicable" ? [c.flag] : [])))) if (!flagged.some((f) => f.flag === key && f.tested)) problems.push(`checks for the flag ${key}, which the verdict does not list as tested`);
   const goals: Goal[] = [];
-  for (const e of Array.isArray(v.goals) ? (v.goals as unknown[]) : []) {
-    if (typeof e !== "object" || e === null) {
-      problems.push("a goal entry is not an object");
-      continue;
-    }
-    const g = e as Record<string, unknown>;
-    const result = String(g.result ?? "");
-    if (!GOALS.has(result)) problems.push(`goal result ${JSON.stringify(result)} is not met, missed or blocked`);
-    const proof = Array.isArray(g.proof) ? g.proof.map(String) : undefined;
-    goals.push({ issue: String(g.issue ?? ""), goal: String(g.goal ?? ""), observed: String(g.observed ?? ""), result: result as GoalResult, ...(proof ? { proof } : {}) });
+  for (const g of entriesOf(entries, "goals")) {
+    const proof = g.proof === undefined ? undefined : proofFiles(g.proof);
+    const result = string(g.result);
+    if (!GOALS.has(result)) continue;
+    goals.push({ issue: string(g.issue), goal: string(g.goal), observed: string(g.observed), result: result as GoalResult, ...(proof ? { proof } : {}) });
   }
   for (const ref of issues) {
     const n = goals.filter((g) => sameRef(g.issue, ref)).length;
@@ -251,18 +478,11 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   }
   for (const g of goals) if (!issues.some((ref) => sameRef(g.issue, ref))) problems.push(`goal for ${JSON.stringify(g.issue)}, which is no issue this PR resolves`);
   const refs: Reference[] = [];
-  for (const e of Array.isArray(v.references) ? (v.references as unknown[]) : []) {
-    if (typeof e !== "object" || e === null) {
-      problems.push("a reference entry is not an object");
-      continue;
-    }
-    const r = e as Record<string, unknown>;
-    if (typeof r.target !== "boolean") problems.push(`image ${String(r.image ?? "")} without "target": true or false`);
+  for (const r of entriesOf(entries, "references")) {
     const target = r.target === true;
-    const result = target ? String(r.result ?? "") : undefined;
-    if (result !== undefined && !GOALS.has(result)) problems.push(`reference result ${JSON.stringify(result)} is not met, missed or blocked`);
-    const proof = Array.isArray(r.proof) ? r.proof.map(String) : undefined;
-    refs.push({ image: String(r.image ?? "").trim(), target, why: String(r.why ?? ""), observed: String(r.observed ?? ""), ...(result ? { result: result as GoalResult } : {}), ...(proof ? { proof } : {}) });
+    const result = target ? string(r.result) : undefined;
+    const proof = r.proof === undefined ? undefined : proofFiles(r.proof);
+    refs.push({ image: string(r.image).trim(), target, why: string(r.why), observed: string(r.observed), ...(result && GOALS.has(result) ? { result: result as GoalResult } : {}), ...(proof ? { proof } : {}) });
   }
   for (const file of references) {
     const n = refs.filter((r) => r.image === file).length;
@@ -270,23 +490,22 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   }
   for (const r of refs) {
     if (!references.includes(r.image)) problems.push(`reference ${JSON.stringify(r.image)}, which is no image the tester was given`);
-    if (!r.why.trim()) problems.push(`image ${r.image} without what it shows`);
-    if (r.target && r.result !== "met" && !r.observed.trim()) problems.push(`image ${r.image} not matched without an observation`);
     // The run page and PR comment show the target next to the copy: a comparison needs the picture it was made with.
     if (r.target && (r.result === "met" || r.result === "missed") && !r.proof?.some((x) => IMAGE.test(x))) problems.push(`image ${r.image} compared without a screenshot of the copy`);
   }
   const targets = refs.filter((r) => r.target);
-  const proof = Array.isArray(v.proof) ? v.proof.map(String) : [];
+  const proof = proofFiles(entries.proof);
   const missed = goals.some((g) => g.result === "missed") || targets.some((r) => r.result === "missed");
   const blockedGoal = goals.some((g) => g.result === "blocked") || targets.some((r) => r.result === "blocked");
   // A FAIL whose only failures are already on the base branch is what the other checks make it; the verdict keeps what the tester wrote.
-  let kind = written;
-  if (written === "FAIL" && !missed && !checks.some(failed) && checks.some(preExisting)) kind = checks.some((c) => c.result === "blocked") || blockedGoal ? "BLOCKED" : "PASS";
-  const verdict: Verdict = { verdict: written as VerdictKind, summary: String(v.summary ?? ""), checks, ...(goals.length ? { goals } : {}), ...(refs.length ? { references: refs } : {}), ...(flagged.length ? { flags: flagged } : {}), proof };
+  const kind = adjustedKind(written, checks, missed, blockedGoal);
+  const untested = untestedFlags(flagged);
+  const changes = listOf(entries.changes).map((c) => string(c).trim()).filter(Boolean);
+  const verdict: Verdict = { verdict: written as VerdictKind, summary: string(entries.summary), ...(changes.length ? { changes } : {}), checks, ...(goals.length ? { goals } : {}), ...(refs.length ? { references: refs } : {}), ...(flagged.length ? { flags: flagged } : {}), untestedFlags: untested, proof };
 
   if (kind === "PASS") {
-    if (!checks.length) problems.push("PASS without checks");
-    if (checks.some((c) => c.result !== "pass" && !preExisting(c))) problems.push("PASS with a check that did not pass");
+    if (!checks.some((c) => c.result !== "not_applicable")) problems.push("PASS without checks that ran. Use SKIP when there is nothing to test.");
+    if (checks.some((c) => c.result !== "pass" && c.result !== "not_applicable" && !preExisting(c))) problems.push("PASS with a check that did not pass");
     if (goals.some((g) => g.result !== "met")) problems.push("PASS with an issue goal that was not met");
     if (targets.some((r) => r.result !== "met")) problems.push("PASS with a target image the copy does not match");
     if (!proof.some((f) => IMAGE.test(f))) problems.push("PASS without a screenshot in proof");
@@ -295,7 +514,6 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     if (checks.some(failed)) problems.push("BLOCKED with a failed check");
     if (goals.some((g) => g.result === "missed")) problems.push("BLOCKED with a missed issue goal");
     if (targets.some((r) => r.result === "missed")) problems.push("BLOCKED with a target image the copy does not match");
-    if (checks.some((c) => c.result === "blocked" && !c.observed.trim())) problems.push("blocked check without an observation");
   } else if (kind === "FAIL") {
     if (!checks.some(failed) && !missed) problems.push("FAIL without a failed check");
   } else if (kind === "SKIP") {
@@ -303,19 +521,20 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     if (issues.length && (!goals.length || goals.some((g) => g.result !== "met"))) problems.push("SKIP although the PR resolves an issue whose goal was not met");
     if (targets.some((r) => r.result !== "met")) problems.push("SKIP although a target image was not matched");
   }
-  if (goals.some((g) => !g.goal.trim())) problems.push("goal without the issue's goal");
-  if (goals.some((g) => g.result !== "met" && !g.observed.trim())) problems.push("goal without an observation");
   const all = [...proof, ...checks.flatMap((c) => c.proof ?? []), ...goals.flatMap((g) => g.proof ?? []), ...refs.flatMap((r) => r.proof ?? [])];
   const missing = [...new Set(all.filter((f) => f.includes("/") || f.startsWith(".") || !proofExists(f)))];
   if (missing.length) problems.push(`proof files missing: ${missing.join(", ")}`);
-  return { verdict, outcome: problems.length ? "FAIL" : (kind as VerdictKind), problems };
+  // A flag the PR touches that nobody switched on, without a valid exception: the change behind it was never
+  // exercised. A real failure stays FAIL; otherwise the run is BLOCKED (never PASS, never SKIP): the copy, not
+  // the PR, could not reach the state. Derived from the final entries only, so nothing has to be replaced later.
+  const outcome: VerdictKind = problems.length ? "FAIL" : untested.length && kind !== "FAIL" ? "BLOCKED" : (kind as VerdictKind);
+  return { verdict, outcome, problems, ...(notes.length ? { notes } : {}) };
 }
 
 /** Where the orchestrator leaves what the first test settled, in the second test's work dir. */
 export const SETTLED = "settled.json";
 
-type Entry = Record<string, unknown>;
-const entriesOf = (v: Entry, key: string): Entry[] => (Array.isArray(v[key]) ? (v[key] as unknown[]).filter((e): e is Entry => typeof e === "object" && e !== null) : []);
+const entriesOf = (v: Entry, key: string): Entry[] => listOf(v[key]).filter(object);
 
 /** How a blocked entry reads that the second test left out: it stays blocked (`NOT_AGAIN` in orchestrator/src/verify.rs). */
 const NOT_AGAIN = "The second test did not test this again after the copy was fixed. Before: ";
@@ -416,5 +635,7 @@ export function mergeSettled(settled: Entry, second: Entry): Entry {
   const verdict = all.some((e) => e.result === "fail" || e.result === "missed") ? "FAIL" : all.some(blocked) ? "BLOCKED" : "PASS";
   const s2 = String(second.summary ?? "").trim();
   const summary = s2.includes(AFTER_FIX) ? s2 : [String(settled.summary ?? "").trim(), s2 ? `${AFTER_FIX}: ${s2}` : `${AFTER_FIX}.`].filter(Boolean).join(" ");
-  return { verdict, summary, checks, ...(goals ? { goals } : {}), ...(references ? { references } : {}), ...(flags ? { flags } : {}), proof };
+  // Both attempts read the same diff; the first one's list stands unless it wrote none.
+  const changes = listOf(settled.changes).length ? settled.changes : second.changes;
+  return { verdict, summary, ...(changes === undefined ? {} : { changes }), checks, ...(goals ? { goals } : {}), ...(references ? { references } : {}), ...(flags ? { flags } : {}), proof };
 }

@@ -1,3 +1,4 @@
+import { seal } from "../src/server/openrouter.ts";
 import assert from "node:assert/strict";
 import { createHmac, generateKeyPairSync, createVerify } from "node:crypto";
 import { test } from "node:test";
@@ -53,7 +54,7 @@ test("a newer push supersedes the PR's queued and running runs; its job keeps th
   assert.equal(db.run_(other)?.status, "running", "another PR's run goes on");
 });
 
-test("API: anonymous me, setup hidden without the admin token, auth needed, CSRF header, webhook signature, SPA fallback", async () => {
+test("API: anonymous me, setup requires sign-in, auth needed, CSRF header, webhook signature, SPA fallback", async () => {
   const config = loadConfig({ DATA_DIR: "/tmp/gespann-test-data", ADMIN_TOKEN: "adm" });
   const db = new Db(":memory:");
   const app = { appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "cid", clientSecret: "cs" };
@@ -61,7 +62,7 @@ test("API: anonymous me, setup hidden without the admin token, auth needed, CSRF
   const server = createApp({ config, db, github: () => new Github(app), githubReady: () => true });
   const me = await (await server.request("/api/me")).json();
   assert.deepEqual(me, { user: null, githubReady: true, installUrl: "https://github.com/apps/gespann-test/installations/new", links: [], askEmail: false, signIn: [] });
-  assert.equal((await server.request("/setup")).status, 404);
+  assert.match(await (await server.request("/setup")).text(), /Administrator token/);
   assert.equal((await server.request("/setup/github/created?state=x&code=y")).status, 409, "an instance with an app never replaces it");
   assert.equal((await server.request("/api/projects", { headers: { "x-gespann": "1" } })).status, 401);
   const auth = await server.request("/auth/github");
@@ -74,12 +75,57 @@ test("API: anonymous me, setup hidden without the admin token, auth needed, CSRF
   assert.match(spa.headers.get("content-security-policy") ?? "", /script-src 'self'/);
 });
 
+test("a CI webhook invalidates readiness and wakes only completed checks for its repository and head", async () => {
+  const db = new Db(":memory:");
+  const config = loadConfig({});
+  const app = { appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "cid", clientSecret: "cs" };
+  db.setSetting("github_app", JSON.stringify(app));
+  const server = createApp({ config, db, github: () => { throw new Error("unexpected GitHub request"); }, githubReady: () => true });
+  const owner = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
+  const waiting = "2999-01-01T00:00:00.000Z";
+  const a = db.createProject({ owner_id: owner.id, installation_id: 9, repo: "o/a", repo_id: 1, default_branch: "main" });
+  const b = db.createProject({ owner_id: owner.id, installation_id: 9, repo: "o/b", repo_id: 2, default_branch: "main" });
+  const job = (project: number, pr: number, head: string, reason: string | null = null) => {
+    const run = db.createRun({ project_id: project, pr, title: "t", head, base: "b", base_ref: "main", token: String(pr).padStart(32, "0") });
+    const id = db.enqueue(project, "run", run);
+    db.sql.prepare("update jobs set not_before = ?, waiting = ? where id = ?").run(waiting, reason, id);
+    return id;
+  };
+  const target = job(a, 1, "head");
+  const otherRepo = job(b, 2, "head");
+  const otherHead = job(a, 3, "other");
+  const moduleWait = job(a, 4, "head", "sandbox wait");
+  const hook = async (event: string, data: object) => {
+    const body = JSON.stringify({ repository: { id: 1 }, ...data });
+    const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
+    assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-hub-signature-256": sig, "x-github-event": event } })).status, 202);
+  };
+  for (const name of ["gespann/verify", "own-check"]) {
+    await hook("check_run", { action: "completed", check_run: { name, head_sha: "head", app: { slug: "gespann-test" } } });
+  }
+  assert.equal(db.ciRevision(1, "head"), 0, "own checks do not invalidate readiness");
+  await hook("status", { context: "build", state: "pending", sha: "head" });
+  assert.equal(db.ciRevision(1, "head"), 1);
+  await hook("check_run", { action: "created", check_run: { name: "build", head_sha: "head", app: { slug: "ci" } } });
+  assert.equal(db.ciRevision(1, "head"), 2);
+  assert.equal(db.job(target)?.not_before, waiting);
+  await hook("check_run", { action: "completed", check_run: { name: "build", head_sha: "head", app: { slug: "ci" } } });
+  assert.equal(db.ciRevision(1, "head"), 3);
+  assert.equal(db.ciRevision(1, "other"), 0);
+  assert.equal(db.ciRevision(2, "head"), 0);
+  assert.ok(Date.parse(db.job(target)?.not_before ?? "") <= Date.now());
+  for (const id of [otherRepo, otherHead, moduleWait]) assert.equal(db.job(id)?.not_before, waiting);
+  const statusTarget = job(a, 5, "head");
+  await hook("status", { context: "build", state: "success", sha: "head" });
+  assert.ok(Date.parse(db.job(statusTarget)?.not_before ?? "") <= Date.now());
+});
+
 test("API: a signed-in user sees own projects through every step, not others'", async () => {
   const config = loadConfig({ DATA_DIR: "/tmp/gespann-test-data" });
   const db = new Db(":memory:");
   const server = createApp({ config, db, github: () => { throw new Error("no github in this test"); }, githubReady: () => false });
   const u = db.upsertUser({ github_id: 1, login: "tobi", name: "T", avatar: null });
-  db.setRepos(u.id, [{ repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  db.setRepos(u.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
   db.createSession("s".repeat(64), u.id);
   const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
   const h = { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1" };
@@ -93,7 +139,7 @@ test("API: a signed-in user sees own projects through every step, not others'", 
   assert.equal(db.codex(u.id)?.codex_state, "pending", "the orchestrator runs the sign-in");
   db.setCodex(u.id, { codex_state: "pending", codex_login: JSON.stringify({ url: "https://auth.openai.com/codex/device", code: "ABCD-12345", lines: "" }) });
   assert.equal((await (await get("/settings")).json()).codex.login.code, "ABCD-12345");
-  db.setCodex(u.id, { codex_state: "connected", codex_account: "tobi@example.test", codex_login: null, codex_auth: "sealed" });
+  db.setCodex(u.id, { codex_state: "connected", codex_account: "tobi@example.test", codex_login: null, codex_auth: seal(config.sessionSecret, JSON.stringify({ tokens: { access_token: "synthetic-test-value" } })) });
   const detail = await (await get(`/projects/${p}`)).json();
   assert.equal(detail.codex, "connected");
   assert.equal(detail.codex_model, null);
@@ -139,7 +185,7 @@ test("API: a signed-in user sees own projects through every step, not others'", 
 
   const other = db.upsertUser({ github_id: 2, login: "eve", name: null, avatar: null });
   // Eve is in the same installation but has access to a different repository only.
-  db.setRepos(other.id, [{ repo_id: 2, installation_id: 9, account: "acme", full_name: "acme/blog", private: true, default_branch: "main" }]);
+  db.setRepos(other.id, [{ role: "read", repo_id: 2, installation_id: 9, account: "acme", full_name: "acme/blog", private: true, default_branch: "main" }]);
   db.createSession("e".repeat(64), other.id);
   const eve = { Cookie: `gs=${"e".repeat(64)}`, "x-gespann": "1" };
   assert.equal((await get(`/runs/${run}`, eve)).status, 404, "no access to a repository of the same installation without a grant for it");
@@ -153,7 +199,7 @@ test("the GitHub App setup accepts only the server-side nonce", async () => {
   const config = loadConfig({ DATA_DIR: "/tmp/gespann-test-data", ADMIN_TOKEN: "adm" });
   const db = new Db(":memory:");
   const server = createApp({ config, db, github: () => { throw new Error("no app"); }, githubReady: () => false });
-  const page = await (await server.request("/setup?token=adm")).text();
+  const page = await (await server.request("/setup", { headers: { Authorization: "Bearer adm" } })).text();
   const state = /state=([0-9a-f]{32})/.exec(page)?.[1];
   assert.ok(state);
   assert.equal((await server.request("/setup/github/created?state=forged&code=x", { headers: { Cookie: "gs_setup=forged" } })).status, 400);
@@ -164,6 +210,7 @@ test("setup starts by itself once the owner's Codex is connected", () => {
   const db = new Db(":memory:");
   const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
   const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/a", repo_id: 1, default_branch: "main" });
+  db.setRepos(u.id, [{ role: "manage", repo_id: 1, installation_id: 9, full_name: "o/a", account: "o", private: true, default_branch: "main" }]);
   db.autoSetup(u.id);
   assert.equal(db.project(p)?.setup, "none", "no Codex, no setup");
   db.setCodex(u.id, { codex_state: "connected" });

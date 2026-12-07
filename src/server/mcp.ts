@@ -1,12 +1,18 @@
+import { filterArtifact, filterEvidence } from "../verify/output.ts";
+import { managesAccess } from "./access-policy.ts";
+import { runSpans } from "./timings.ts";
+import { retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
+import { GrantCheckError, permits, roleNeeded } from "./roles.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { sizeOfFile } from "../verify/sizes.ts";
 import { parseRecipe } from "../verify/recipe.ts";
-import { preExisting, type Judged } from "../verify/verdict.ts";
+import { preExisting, untestedFlagFix, type Judged } from "../verify/verdict.ts";
 import { CLIP, conflictNote, FORK_FAKES } from "./comment.ts";
 import { type AgentProvider, type Db, type Project, type Run, SIGN_IN_AGENTS } from "./db.ts";
 import { runComment, withPrLock } from "./gate.ts";
 import type { PullRequest } from "./github.ts";
+import { exportRatings } from "./ratings.ts";
 import { SKILL_ENTRY, SKILL_MD, SKILL_RESOURCE, SKILL_URI } from "./skill.ts";
 import { LiteError, liteProject, queueLite, readTarget, rereadTarget } from "./local.ts";
 
@@ -21,9 +27,11 @@ import { LiteError, liteProject, queueLite, readTarget, rereadTarget } from "./l
 
 /** Who asks: a user sees the projects of repositories they can access; the operator sees all. */
 /** `setup`: the person agreed that this sign-in or token sets gespann up; older ones only read and rerun. */
-export type Viewer = { userId: number; setup?: boolean } | { operator: true };
+export type Viewer = { userId: number; setup?: boolean; write?: boolean } | { operator: true };
 
 export interface McpDeps {
+  beforeWrite?: () => Promise<boolean>;
+  resolveGrant: (userId: number, repoId: number) => Promise<void>;
   db: Db;
   dataDir: string;
   baseUrl: string;
@@ -49,7 +57,7 @@ export interface LiteDeps {
   codexReady: (userId: number) => boolean;
 }
 
-const VERSION = "0.3.1";
+const VERSION = "0.3.2";
 /** From 2025-06-18 on: tool results use resource_link for the recording. */
 const PROTOCOLS = ["2025-11-25", "2025-06-18"];
 const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
@@ -63,7 +71,7 @@ const INSTRUCTIONS =
   "gespann tests pull requests in a production-near copy of the app and writes a verdict (PASS, FAIL, BLOCKED, SKIP) with checks, screenshots and a recording. " +
   `After you open or push to a pull request in a repository gespann tests, read the skill ${SKILL_URI} (resources/read) and follow it: wait for the result, fix what the tester found, then show the user the result with screenshots. ` +
   "Start with get_run (repo + pr gives the newest run of a PR); its `issues` list what failed or blocked. An issue of kind pre_existing failed the same way on the base branch: it did not fail the run and is no fault of the PR, so fix it only when the PR is meant to. An issue of kind merge_conflict means the PR was not tested because its branch conflicts with the base: update the branch and resolve the conflicts yourself, then push. Otherwise do not rebase or merge the base just to catch up: every run merges the PR into its base branch as it is when the run starts. When the base got changes after a PASS that may affect the PR, use rerun. get_review returns the PR comment, get_run_file a screenshot (as an image) or the recording (as a link), get_run_log the job log. rerun tests the PR's current head again, e.g. after a run failed on something outside the PR or after you pushed a fix that did not start a run; it does nothing while a run of the PR is queued or running, and stops after " +
-  `${MAX_RUNS_PER_HEAD} runs of the same head. A pull request from a fork by someone without access to the repository is tested only after a maintainer comments \`/gespann test <full commit SHA of its head>\` on it, once per pushed head (the gespann/verify check names the exact command); rerun cannot start it, so tell the user instead. No tool cancels or approves anything. ` +
+  `${MAX_RUNS_PER_HEAD} runs of the same head. A pull request from a fork is tested only after a maintainer comments \`/gespann test <full commit SHA of its head>\` on it, once per pushed head (the gespann/verify check names the exact command); rerun cannot start it, so tell the user instead. No tool cancels or approves anything. ` +
   "To set gespann up for a person or a repository it does not test yet, call setup_status and follow its `next` one step at a time (list_repos, add_project, connect_tester, prepare_project, start_pr_testing). connect_tester returns a link and a code: show both to the person. Never ask the person for a key or token in the chat; keys are pasted only in gespann's Settings or on the project page.";
 
 const LITE_INSTRUCTIONS =
@@ -99,6 +107,7 @@ interface ToolResult {
   structuredContent?: Record<string, unknown>;
   isError?: boolean;
 }
+
 
 const json = (data: Record<string, unknown>): ToolResult => ({ content: [{ type: "text", text: JSON.stringify(data, null, 2) }], structuredContent: data });
 
@@ -137,7 +146,7 @@ const filesOf = (run: Run): string[] => JSON.parse(run.files) as string[];
 const kindOf = (file: string) => (IMAGE_TYPES[extname(file).toLowerCase()] ? "image" : VIDEO_TYPES[extname(file).toLowerCase()] ? "video" : "data");
 
 function runRow(d: McpDeps, run: Run) {
-  return { run_id: run.id, pr: run.pr, ...(run.branch ? { branch: run.branch } : {}), title: run.title, head: run.head, base_ref: run.base_ref, status: run.status, outcome: run.outcome, created: run.created, finished: run.finished, error: run.error, conflict: conflictOf(run), url: runUrl(d, run) };
+  return filterEvidence({ run_id: run.id, pr: run.pr, ...(run.branch ? { branch: run.branch } : {}), title: run.title, head: run.head, base_ref: run.base_ref, status: run.status, outcome: run.outcome, created: run.created, finished: run.finished, error: run.error, conflict: conflictOf(run), url: runUrl(d, run) }, d.db.evidence(run.id));
 }
 
 const conflictOf = (run: Run): string[] | null => (run.conflict ? (JSON.parse(run.conflict) as string[]) : null);
@@ -156,9 +165,14 @@ function issuesOf(run: Run, judged: Judged | null) {
   if (run.error) issues.push({ kind: judged?.verdict ? "run_note" : "run_error", text: run.error });
   for (const p of judged?.problems ?? []) issues.push({ kind: "verdict_rejected", text: p });
   for (const c of judged?.verdict?.checks ?? []) {
-    if (c.result === "pass") continue;
+    if (c.result === "pass" || c.result === "not_applicable") continue;
     const kind = preExisting(c) ? "pre_existing" : c.result === "fail" ? "check_failed" : "check_blocked";
     issues.push({ kind, text: c.expect, observed: c.observed, ...(c.pre_existing ? { base: c.pre_existing } : {}), ...(c.fix ? { fix: c.fix } : {}), ...(c.proof?.length ? { proof: c.proof } : {}) });
+  }
+  // A flag never switched on, without a valid exception: what keeps the run BLOCKED (`untestedFlags` in verdict.ts).
+  for (const flag of judged?.verdict?.untestedFlags ?? []) {
+    const why = judged?.verdict?.flags?.find((f) => f.flag === flag)?.why;
+    issues.push({ kind: "flag_untested", text: `Feature flag ${flag} was never switched on in the test copy, and no exception quoting the diff applies`, ...(why ? { observed: why } : {}), fix: untestedFlagFix(flag) });
   }
   for (const g of judged?.verdict?.goals ?? []) {
     if (g.result === "met") continue;
@@ -182,7 +196,7 @@ function showUser(d: McpDeps, run: Run, judged: Judged | null) {
   const files = filesOf(run);
   const v = judged?.verdict;
   const items = [
-    ...(v?.checks ?? []).filter((c) => c.result !== "pass" && !preExisting(c)).map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof })),
+    ...(v?.checks ?? []).filter((c) => (c.result === "fail" || c.result === "blocked") && !preExisting(c)).map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof })),
     ...(v?.goals ?? []).map((g) => ({ check: `${g.issue}: ${g.goal}`, result: g.result as string, observed: g.observed, proof: g.proof })),
     ...(v?.references ?? []).filter((r) => r.target).map((r) => ({ check: `Looks like the target image from ${r.from || "the PR"}`, result: (r.result ?? "blocked") as string, observed: r.observed, proof: r.proof })),
     ...(v?.checks ?? []).filter((c) => c.result === "pass").map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof })),
@@ -218,7 +232,7 @@ function mergeGate(d: McpDeps, p: Project, run: Run) {
 const SIGN_IN_TESTERS = ["codex", ...SIGN_IN_AGENTS] as const;
 type SignInTester = (typeof SIGN_IN_TESTERS)[number];
 const TESTER_NAMES: Record<AgentProvider, string> = { codex: "Codex (ChatGPT plan)", openrouter: "Codex on OpenRouter", claude: "Claude Code", copilot: "GitHub Copilot", grok: "Grok" };
-const REPOS_NOTE = "After the app is installed on more repositories, GitHub sends the person back to gespann, whose sign-in reads the repository list again; until then this list is from the last sign-in.";
+const REPOS_NOTE = "After the app is installed on more repositories, GitHub sends the person back to gespann, whose sign-in reads the repository list again; repository access is also checked at least every five minutes while in use.";
 const SETUP_LOG_LINES = 60;
 
 /** The setup tools that change something need a sign-in or token the person allowed to do so. */
@@ -227,6 +241,12 @@ function mayChange(v: Viewer): void {
     throw new ToolError(
       "this sign-in was allowed before agents could set gespann up, so it only reads runs and reruns. Sign in to gespann again to allow it (Claude Code: /mcp → gespann → Authenticate; Codex: codex mcp login gespann), or use a new token from Settings → Agent access",
     );
+}
+
+async function requireRole(d: McpDeps, v: Viewer, p: Project, required: "run" | "manage"): Promise<void> {
+  if ("operator" in v) return;
+  if (!p.source) await d.resolveGrant(v.userId, p.repo_id);
+  if (!permits(d.db.projectRole(v.userId, p), required)) throw new ToolError(roleNeeded[required]);
 }
 
 function userOf(v: Viewer): number {
@@ -277,14 +297,15 @@ function nextFor(d: McpDeps, userId: number, only?: Project): string {
   const t = testerOf(d, userId);
   const projects = only ? [only] : d.db.projects(userId);
   // A teammate's project is prepared with its owner's tester; the person's own matters for their own projects and ones they may still add.
-  const ownNeeded = only ? only.owner_id === userId : projects.some((p) => p.owner_id === userId) || d.db.repos(userId).some((r) => !d.db.projectByRepoId(r.repo_id));
+  const ownNeeded = only ? only.owner_id === userId : projects.some((p) => p.owner_id === userId) || d.db.repos(userId).some((r) => r.role === "manage" && !d.db.projectByRepoId(r.repo_id));
   if (!t.ready && ownNeeded) {
     if (t.tester === "openrouter" || t.tester === "claude")
       return `the tester ${t.name} needs a key: the person pastes it in gespann's Settings (${t.settings_url}); never ask for it in the chat. Or call connect_tester to sign in Codex with a ChatGPT plan instead.`;
     if (t.sign_in?.state === "pending" && t.sign_in.code) return `the person still has to open ${t.sign_in.url} and enter the code ${t.sign_in.code}; then call setup_status again`;
     return "connect the tester agent that tests the PRs: call connect_tester and show the person the link and code it returns";
   }
-  if (!projects.length) return "add the repository: call add_project (list_repos shows the ones you can add)";
+  if (!projects.length && d.db.repos(userId).some((r) => r.role === null)) return "choose a repository with list_repos and call add_project to check your GitHub permission and add it";
+  if (!projects.length) return ownNeeded ? "add the repository: call add_project (list_repos shows the ones you can add)" : roleNeeded.add;
   const ownerless = projects.find((p) => (p.setup === "failed" || p.setup === "none") && !d.db.agentReady(p.owner_id));
   if (ownerless) return `${ownerless.repo} is prepared with the tester of its owner (${d.db.user(ownerless.owner_id)?.login ?? "unknown"}), who has none connected: ask them to connect one in gespann's Settings`;
   const failed = projects.find((p) => p.setup === "failed");
@@ -295,7 +316,7 @@ function nextFor(d: McpDeps, userId: number, only?: Project): string {
   if (busy) return `gespann is preparing the copy of ${busy.repo} (${busy.setup}; several minutes). Call setup_status with repo ${busy.repo} later to follow it`;
   const off = projects.find((p) => p.setup === "ready" && !p.active);
   if (off) return `the copy of ${off.repo} is ready: call start_pr_testing so every PR is tested`;
-  const more = !only && d.db.repos(userId).some((r) => !d.db.projectByRepoId(r.repo_id)) ? " To test another repository, call add_project (list_repos shows them)." : "";
+  const more = !only && d.db.repos(userId).some((r) => r.role === "manage" && !d.db.projectByRepoId(r.repo_id)) ? " To test another repository, call add_project (list_repos shows them)." : "";
   return `done: gespann tests every PR of ${projects.map((p) => p.repo).join(", ")}. After you open or push to a PR, follow the skill skill://gespann/SKILL.md.${more}`;
 }
 
@@ -392,14 +413,16 @@ const TOOLS: Tool[] = [
       const { run, project } = runOf(d, v, a);
       const judged = judgedOf(run);
       const files = filesOf(run);
-      return json({
+      const result = {
         ...runRow(d, run),
         repo: project.repo,
         started: run.started,
+        spans: runSpans(d.db, run.id),
         merge_gate: mergeGate(d, project, run),
         verdict_written: judged?.verdict?.verdict ?? null,
         summary: judged?.verdict?.summary ?? null,
         issues: issuesOf(run, judged),
+        ...(judged?.decision && { decision: judged.decision }),
         checks: (judged?.verdict?.checks ?? []).map((c, i) => ({ n: i + 1, ...c })),
         goals: judged?.verdict?.goals ?? [],
         references: judged?.verdict?.references ?? [],
@@ -411,8 +434,16 @@ const TOOLS: Tool[] = [
         proof: judged?.verdict?.proof ?? [],
         files: files.map((f) => ({ name: f, kind: kindOf(f), url: fileUrl(d, run, f) })),
         show_user: showUser(d, run, judged),
-        ...(run.media_cleared ? { media_deleted: `${run.media_cleared}: screenshots and recording were deleted after the PR closed` } : {}),
-      });
+        ...(run.media_cleared
+          ? {
+              media_deleted:
+                run.media_cleared_reason === "superseded"
+                  ? `${run.media_cleared}: screenshots and recording were deleted after a newer run reported for this PR`
+                  : `${run.media_cleared}: screenshots and recording were deleted after the PR closed`,
+            }
+          : {}),
+      };
+      return json(filterEvidence(result, d.db.evidence(run.id)));
     },
   },
   {
@@ -423,11 +454,11 @@ const TOOLS: Tool[] = [
     call: (a, v, d) => {
       const { run, project } = runOf(d, v, a);
       if (run.status === "queued" || run.status === "running") return { content: [{ type: "text", text: `Run ${run.id} is ${run.status}; the review is written when it ends.` }] };
-      if (run.status === "cancelled") return { content: [{ type: "text", text: `Run ${run.id} was cancelled (${run.error ?? "superseded"}); it has no review.` }] };
-      const review = runComment(d.baseUrl, run, judgedOf(run), filesOf(run), "");
+      if (run.status === "cancelled") return { content: [{ type: "text", text: `Run ${run.id} was cancelled (${d.db.evidence(run.id)(run.error ?? "superseded")}); it has no review.` }] };
+      const review = runComment(d.baseUrl, run, judgedOf(run), filesOf(run), "", d.db.jobOfRun(run.id)?.log);
       // gespann comments only when there is something to read (not for an ungated SKIP), and a post can fail.
       const note = run.comment_id || project.source ? "" : `Not posted on the pull request: gespann wrote no comment for run ${run.id} (outcome ${run.outcome ?? "none"}). This is the review as gespann renders it.\n\n`;
-      return { content: [{ type: "text", text: note + review }] };
+      return { content: [{ type: "text", text: d.db.evidence(run.id)(note + review) }] };
     },
   },
   {
@@ -443,8 +474,10 @@ const TOOLS: Tool[] = [
     call: (a, v, d) => {
       const { run } = runOf(d, v, { run_id: a.run_id });
       const file = String(a.file ?? "");
-      if (!filesOf(run).includes(file)) throw new ToolError(`run ${run.id} has no file ${JSON.stringify(file)}; get_run lists its files`);
-      const path = join(d.dataDir, "runs", String(run.id), file);
+      const filter = d.db.evidence(run.id);
+      const original = filesOf(run).find((name) => filter(name) === file);
+      if (!original || !/^[a-zA-Z0-9._-]+$/.test(original) || original === "." || original === "..") throw new ToolError(`run ${run.id} has no such file; get_run lists its files`);
+      const path = join(d.dataDir, "runs", String(run.id), original);
       let size: number;
       try {
         size = statSync(path).size;
@@ -464,7 +497,7 @@ const TOOLS: Tool[] = [
             link,
           ],
         };
-      return { content: [{ type: "text", text: readFileSync(path, "utf8").slice(0, 200_000) }] };
+      return { content: [{ type: "text", text: filterArtifact(file, readFileSync(path, "utf8"), filter).slice(0, 200_000) }] };
     },
   },
   {
@@ -479,7 +512,7 @@ const TOOLS: Tool[] = [
     },
     call: (a, v, d) => {
       const { run } = runOf(d, v, { run_id: a.run_id });
-      const log = d.db.jobOfRun(run.id)?.log ?? "";
+      const log = d.db.evidence(run.id)(d.db.jobOfRun(run.id)?.log ?? "");
       const tail = Math.min(5000, Math.max(1, Number(a.tail_lines ?? 300) || 300));
       const lines = log.split("\n");
       const shown = lines.slice(-tail - 1).join("\n");
@@ -487,19 +520,28 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "list_ratings",
+    title: "List ratings",
+    description:
+      "How people rated the tester's checks on the Rate page, for evals of the test plan: per check good (had to be tested), bad (not needed or wrong) or neutral, with the check, its result and what the diff changed; item missing holds a note on what the tester should have checked. Yours, or everyone's with the admin token.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    call: (_a, v, d) => json({ ratings: exportRatings(d.db, "operator" in v ? undefined : v.userId) }),
+  },
+  {
     name: "rerun",
     title: "Rerun",
-    description: `Tests the pull request of a run again, at the PR's current head (not the run's old head) merged into its base branch as it is now, like Rerun on the run page. Use it when a run failed or was blocked by something outside the PR, when you pushed and no run started, or when the base branch changed since a PASS (instead of a rebase). Does nothing while a run of the PR is queued or running (returns that run), refuses closed PRs and stops after ${MAX_RUNS_PER_HEAD} runs of the same head. A PR from a fork by someone without access to the repository is refused until a maintainer comments \`/gespann test <full commit SHA of its head>\` on it (again after each push). Give run_id, or repo and pr. Follow the new run with get_run.`,
+    description: `Tests the pull request of a run again, at the PR's current head (not the run's old head) merged into its base branch as it is now, like Rerun on the run page. Use it when a run failed or was blocked by something outside the PR, when you pushed and no run started, or when the base branch changed since a PASS (instead of a rebase). Does nothing while a run of the PR is queued or running (returns that run), refuses closed PRs and stops after ${MAX_RUNS_PER_HEAD} runs of the same head. A PR from a fork is refused until a maintainer comments \`/gespann test <full commit SHA of its head>\` on it (again after each push). Give run_id, or repo and pr. Follow the new run with get_run.`,
     inputSchema: { type: "object", properties: { run_id: { type: "integer" }, repo: { type: "string", description: "owner/repo or project id" }, pr: { type: "integer", minimum: 1 } }, additionalProperties: false },
     writes: true,
     call: async (a, v, d) => {
       const { run, project } = runOf(d, v, a);
+      await requireRole(d, v, project, "run");
       if (project.source) return rerunLite(d, project, run);
       const { pull, queueRun } = d;
       if (!pull || !queueRun) throw new ToolError("this gespann instance cannot start runs: it has no GitHub App");
       if (project.setup !== "ready") throw new ToolError(`${project.repo} has no prepared environment yet (setup: ${project.setup}); prepare it on the project page first`);
       // Under the PR's lock, so two calls at once (or a push arriving) cannot start two runs.
-      return withPrLock(project, run.pr, async () => {
+      return withPrLock(project, run.pr, () => retryRunSnapshot(async () => {
         const inFlight = () => {
           const live = d.db.runsOfPr(project.id, run.pr, 1)[0];
           return live && (live.status === "queued" || live.status === "running") ? json({ started: false, reason: `run ${live.id} of this PR is already ${live.status}; follow it with get_run`, run: runRow(d, live) }) : null;
@@ -510,6 +552,7 @@ const TOOLS: Tool[] = [
         try {
           pr = await pull(project, run.pr);
         } catch (err) {
+          if (err instanceof StaleRunSnapshot) throw err;
           throw new ToolError(`GitHub did not return ${project.repo}#${run.pr}: ${(err as Error).message}`);
         }
         if (pr.state !== "open") throw new ToolError(`${project.repo}#${pr.number} is ${pr.state}; gespann tests open pull requests only`);
@@ -523,11 +566,12 @@ const TOOLS: Tool[] = [
         try {
           id = await queueRun(project, pr);
         } catch (err) {
+          if (err instanceof StaleRunSnapshot) throw err;
           throw new ToolError(`gespann could not start a run: ${(err as Error).message}`);
         }
         const started = d.db.run_(id);
         return json({ started: true, run: started ? runRow(d, started) : { run_id: id, url: `${d.baseUrl}/runs/${id}` } });
-      });
+      }));
     },
   },
   {
@@ -543,7 +587,7 @@ const TOOLS: Tool[] = [
     name: "list_repos",
     title: "List repositories",
     github: true,
-    description: "The repositories you can add, as the gespann GitHub App sees them, with the project each already is, and the link that installs the app on more.",
+    description: "The repositories you can add, as the gespann GitHub App sees them, with the project each already is, and the link that installs the app on more. When can_add is null, add_project checks your permission with GitHub.",
     inputSchema: { type: "object", properties: { filter: { type: "string", description: "part of owner/repo" } }, additionalProperties: false },
     call: (a, v, d) => {
       const user = userOf(v);
@@ -553,7 +597,7 @@ const TOOLS: Tool[] = [
         .filter((r) => r.full_name.toLowerCase().includes(filter))
         .map((r) => {
           const p = d.db.projectByRepoId(r.repo_id);
-          return { repo: r.full_name, private: !!r.private, project: p ? { project_id: p.id, setup: p.setup, testing_prs: !!p.active, url: projectUrl(d, p) } : null };
+          return { repo: r.full_name, private: !!r.private, can_add: r.role === null ? null : r.role === "manage", project: p ? { project_id: p.id, setup: p.setup, testing_prs: !!p.active, url: projectUrl(d, p) } : null };
         });
       return json({ repos, install_url: installOf(d), note: REPOS_NOTE });
     },
@@ -566,15 +610,23 @@ const TOOLS: Tool[] = [
       "Adds a repository to gespann. When your tester agent is connected, gespann starts preparing the copy of the app at once (several minutes); follow it with setup_status and repo. A repository that already is a project is returned as it is.",
     inputSchema: { type: "object", properties: { repo: { type: "string", description: "owner/repo, from list_repos" } }, required: ["repo"], additionalProperties: false },
     writes: true,
-    call: (a, v, d) => {
+    call: async (a, v, d) => {
       mayChange(v);
       const user = userOf(v);
       const name = String(a.repo ?? "").trim().toLowerCase();
-      const repo = d.db.repos(user).find((r) => r.full_name.toLowerCase() === name);
+      const findRepo = () => d.db.repos(user).find((r) => r.full_name.toLowerCase() === name);
+      const candidate = findRepo();
+      if (candidate?.role === null) await d.resolveGrant(user, candidate.repo_id);
+      const repo = findRepo();
       if (!repo) throw new ToolError(`the gespann GitHub App cannot reach ${JSON.stringify(String(a.repo ?? ""))} for you. ${installOf(d) ? `Install it on the repository: ${installOf(d)}. ` : ""}${REPOS_NOTE}`);
       const existing = d.db.projectByRepoId(repo.repo_id);
-      const id = existing?.id ?? d.db.createProject({ owner_id: user, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch });
-      if (!existing) d.db.autoSetup(user);
+      if (!existing && repo.role !== "manage") throw new ToolError(roleNeeded.add);
+      const id = existing?.id ?? d.db.createProject({ owner_id: user, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private });
+      // Adding the project asks for its first setup: recorded, so its list counts as the owner's approval (docs/access.md).
+      if (!existing) {
+        d.db.updateProject(id, { setup_request_by: user });
+        d.db.autoSetup(user);
+      }
       const p = d.db.project(id) as Project;
       return json({ added: !existing, project_id: p.id, repo: p.repo, setup: p.setup, url: projectUrl(d, p), next: nextFor(d, user, p) });
     },
@@ -638,22 +690,21 @@ const TOOLS: Tool[] = [
     title: "Prepare project",
     github: true,
     description:
-      "Prepares a project's copy of the app: the tester agent reads the repository, writes the recipe (.gespann/verify.yml) and checks the copy starts. For a project that was never prepared, or whose setup failed (once its cause is fixed). Takes several minutes; does nothing while one runs. A prepared project is set up again only by a person, on the project page.",
+      "Prepares a project's copy of the app: validates a recipe committed in .gespann/verify.yml or asks the agent to write one and check that the copy starts. For a project that was never prepared, or whose setup failed (once its cause is fixed). Takes several minutes; does nothing while one runs. A prepared project is set up again only by a person, on the project page.",
     inputSchema: { type: "object", properties: { project: { type: "string", description: "project id or owner/repo" } }, required: ["project"], additionalProperties: false },
     writes: true,
-    call: (a, v, d) => {
+    call: async (a, v, d) => {
       mayChange(v);
       const p = projectOf(d, v, a.project);
+      await requireRole(d, v, p, "manage");
       if (!d.db.agentReady(p.owner_id)) {
         const own = !("operator" in v) && v.userId === p.owner_id;
         throw new ToolError(own ? "connect your tester agent first: call connect_tester" : `the project's owner (${d.db.user(p.owner_id)?.login ?? "unknown"}) has no tester agent connected; their tester prepares the project`);
       }
       if (p.setup === "ready") throw new ToolError(`${p.repo} is already prepared; a person starts a new setup on the project page (${projectUrl(d, p)})`);
       const busy = p.setup === "running" || p.setup === "queued";
-      if (!busy) {
-        d.db.updateProject(p.id, { setup: "queued", setup_error: null });
-        d.db.enqueue(p.id, "setup");
-      }
+      // A manager's setup approves its access list while none is approved (docs/access.md#who-approves-the-list).
+      if (!busy) d.db.startSetup(p.id, !("operator" in v) && managesAccess(d.db, p, v.userId) ? v.userId : null);
       return json({ started: !busy, repo: p.repo, setup: busy ? p.setup : "queued", next: `the setup takes several minutes; follow it with setup_status and repo ${p.repo}` });
     },
   },
@@ -665,9 +716,10 @@ const TOOLS: Tool[] = [
       "Turns on testing of the project's pull requests; needs a prepared environment (setup ready). From then on every new PR and every push gets the check gespann/verify. Turning it off stays with a person, on the project page: the agent whose PRs are tested does not switch the test off.",
     inputSchema: { type: "object", properties: { project: { type: "string", description: "project id or owner/repo" } }, required: ["project"], additionalProperties: false },
     writes: true,
-    call: (a, v, d) => {
+    call: async (a, v, d) => {
       mayChange(v);
       const p = projectOf(d, v, a.project);
+      await requireRole(d, v, p, "manage");
       if (p.setup !== "ready") throw new ToolError(`${p.repo} has no prepared environment yet (setup: ${p.setup}); setup_status with repo says what is missing`);
       d.db.updateProject(p.id, { active: 1 });
       return json({ repo: p.repo, testing_prs: true, next: "done: open or push to a pull request and gespann tests it; read the skill skill://gespann/SKILL.md for what to do with the result" });
@@ -736,7 +788,7 @@ function uncommittedNote(t: { uncommitted: number; checkedOut: string | null; br
 }
 
 function nextSteps(d: McpDeps, p: Project, run: Run): string {
-  const first = p.setup !== "ready" ? " This is the first run of the repository: it prepares the environment first, which can take an hour." : "";
+  const first = p.setup !== "ready" ? " On a first run, gespann uses the committed recipe if present. Generating a missing recipe can take up to two hours." : "";
   const waiting = d.orchestratorUp && !d.orchestratorUp() ? " The orchestrator is not running right now: the run waits in the queue until it is (gespann lite status)." : "";
   return `Call get_run with run_id ${run.id} every few minutes until status is done or failed, then act on its issues.${first}${waiting} Run page: ${runUrl(d, run)}`;
 }
@@ -780,6 +832,7 @@ async function handle(msg: RpcRequest, v: Viewer, d: McpDeps): Promise<unknown> 
   if (typeof msg !== "object" || msg === null || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") return fail(msg?.id, -32600, "invalid request");
   // Notifications (no id) get no answer.
   if (msg.id === undefined) return undefined;
+  const canWrite = "operator" in v || v.write !== false;
   switch (msg.method) {
     case "initialize": {
       const asked = String(msg.params?.protocolVersion ?? "");
@@ -787,14 +840,14 @@ async function handle(msg: RpcRequest, v: Viewer, d: McpDeps): Promise<unknown> 
         protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
         capabilities: { tools: { listChanged: false }, resources: { listChanged: false }, extensions: { "io.modelcontextprotocol/skills": {} } },
         serverInfo: { name: "gespann", title: "gespann", version: VERSION },
-        instructions: d.lite ? LITE_INSTRUCTIONS : INSTRUCTIONS,
+        instructions: d.lite ? LITE_INSTRUCTIONS : canWrite ? INSTRUCTIONS : "Read pull request test results with get_run, get_review, get_run_file and get_run_log. This sign-in only has read access.",
       });
     }
     case "ping":
       return reply(msg.id, {});
     case "tools/list":
       return reply(msg.id, {
-        tools: offered(d).map((t) => ({ name: t.name, title: t.title, description: t.description, inputSchema: t.inputSchema, annotations: { title: t.title, readOnlyHint: !t.writes, destructiveHint: false, idempotentHint: !t.writes, openWorldHint: !!t.writes } })),
+        tools: offered(d).filter((t) => canWrite || !t.writes).map((t) => ({ name: t.name, title: t.title, description: t.description, inputSchema: t.inputSchema, annotations: { title: t.title, readOnlyHint: !t.writes, destructiveHint: false, idempotentHint: !t.writes, openWorldHint: !!t.writes } })),
       });
     // The agent skill, as the MCP skills extension serves it and as a plain resource for other clients.
     case "resources/list":
@@ -815,9 +868,11 @@ async function handle(msg: RpcRequest, v: Viewer, d: McpDeps): Promise<unknown> 
       if (!tool) return fail(msg.id, -32602, `unknown tool ${JSON.stringify(msg.params?.name)}`);
       const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
       try {
+        if (tool.writes && !canWrite) throw new ToolError("This tool requires the write scope. Reconnect your agent and approve write access.");
+        if (tool.writes && d.beforeWrite && !(await d.beforeWrite())) throw new GrantCheckError();
         return reply(msg.id, await tool.call(typeof args === "object" && args !== null ? args : {}, v, d));
       } catch (err) {
-        if (err instanceof ToolError) return reply(msg.id, { content: [{ type: "text", text: err.message }], isError: true });
+        if (err instanceof ToolError || err instanceof GrantCheckError) return reply(msg.id, { content: [{ type: "text", text: err.message }], isError: true });
         throw err;
       }
     }

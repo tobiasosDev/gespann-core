@@ -1,6 +1,5 @@
-//! A Linux machine you already run, e.g. a CI server, reached over SSH. Each sandbox is a directory
-//! under `root` that serves as `HOME` for everything gespann runs there, so projects keep their checkout, recipe and Codex sign-in apart. They share the
-//! machine's user, tools and Docker engine.
+//! A host you already run, reached over SSH. Each sandbox uses its own directory as `HOME`.
+//! All sandboxes run as the same OS user and share the host's processes, network and devices.
 
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
@@ -8,9 +7,17 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 
-use super::scripts::{prelude, q, safe_path, screen_script, stop_screen_script};
+use super::scripts::{prelude, q, safe_path, screen_script};
 use super::shell::{head, sandbox_name, spawn_collect, Ran, ShellSandboxes};
-use super::{CommandResult, CreateOpts, ProcessStatus, Sandboxes};
+use super::{CommandResult, CreateOpts, ProcessStatus, Sandboxes, SharedCleanup};
+
+pub(crate) fn ssh_target(host: &str, port: &str) -> String {
+    if port.is_empty() || port == "22" {
+        host.into()
+    } else {
+        format!("{host} (port {port})")
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct SshOptions {
@@ -30,12 +37,13 @@ pub struct SshOptions {
 
 pub struct Ssh {
     o: SshOptions,
+    bin: String,
     seq: AtomicU64,
 }
 
 impl Ssh {
     pub fn new(o: SshOptions) -> Ssh {
-        Ssh { o, seq: AtomicU64::new(0) }
+        Ssh { o, bin: "ssh".into(), seq: AtomicU64::new(0) }
     }
 
     fn args(&self) -> Vec<String> {
@@ -68,12 +76,28 @@ impl Ssh {
     async fn raw(&self, script: &str, input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
         let mut a = self.args();
         a.push(format!("bash -c {}", q(script)));
-        let r = spawn_collect("ssh", &a, input, timeout).await?;
+        let r = spawn_collect(&self.bin, &a, input, timeout).await?;
         // 255 is ssh's own failure (connection, key, host key); the command never ran.
         if r.code == Some(255) {
             bail!("ssh {}: {}", self.o.host, head(r.err().trim(), 300));
         }
         Ok(r)
+    }
+
+    async fn create_directory(&self, name: &str, create: bool) -> Result<Option<String>> {
+        let prepare = if create { r#"mkdir -p "$d""# } else { r#"[ -d "$d" ] || exit 0"# };
+        let r = self.raw(&format!(r#"set -e; d={}/{}; {prepare}; cd "$d"; pwd -P"#, self.root_expr(), q(name)), None, Duration::from_secs(60)).await?;
+        let dir = r.out().trim().to_owned();
+        if r.code == Some(0) && !create && dir.is_empty() {
+            return Ok(None);
+        }
+        if r.code != Some(0) || !dir.starts_with('/') {
+            bail!("could not read the sandbox directory on {}: {}", self.o.host, head(&r.err(), 300));
+        }
+        if !safe_path(&dir) {
+            bail!("sandbox directory {dir} has characters gespann does not quote; use a SANDBOX_ROOT of letters, digits, . _ - and /");
+        }
+        Ok(Some(dir))
     }
 
     fn root_expr(&self) -> String {
@@ -99,16 +123,94 @@ impl Ssh {
     }
 }
 
-/// Only directories this provider made: absolute, named gespann-… (`/^\/.+\/gespann-[A-Za-z0-9_.-]+$/`).
+/// Reserve a marker before launching. The child publishes its PID (also the PGID) before
+/// running the payload, so losing the SSH wrapper cannot hide a live command.
+/// Keep the host-side timeout inside the wrapper so the wrapper can reap it on timeout.
+fn tracked_exec(command: &str, handle: u64, timeout_secs: u64) -> String {
+    format!(
+        r#"dir="$HOME/.gespann-foreground"; marker="$dir/{handle}"; mkdir -p "$dir" && : > "$marker" || exit 1
+set -m
+bash -c '
+    tmp="${{1%/*}}/.${{1##*/}}"
+    printf "%s\n" "$$" > "$tmp" && mv -f "$tmp" "$1" || exit 1
+    if limit=$(command -v timeout || command -v gtimeout); then
+        exec "$limit" -k 5 "$2" bash -c "$3"
+    fi
+    exec bash -c "$3"
+' _ "$marker" {} {} </dev/null &
+p=$!
+wait "$p"; status=$?
+if ! kill -0 -- "-$p" 2>/dev/null; then rm -f "$marker" || exit 1; fi
+exit "$status""#,
+        timeout_secs.saturating_add(5),
+        q(command)
+    )
+}
+
+fn checked_stop(id: &str) -> String {
+    format!(
+        r#"home={}
+processes="$(ps -A -o pid=,pgid=,stat=)" || exit 1
+running() {{
+    awk -v p="$1" '($1 == p || $2 == p) && $3 !~ /^Z/ {{ found = 1 }} END {{ exit !found }}' <<< "$processes"
+}}
+for f in "$home"/.gespann-foreground/*; do
+    [ -e "$f" ] || continue
+    p="$(cat "$f")" || {{ [ ! -e "$f" ] && continue; exit 1; }}
+    case "$p" in
+        ''|0*|*[!0-9]*) echo "foreground command ${{f##*/}} has no recorded process group" >&2; exit 1 ;;
+    esac
+    if running "$p"; then
+        echo "foreground command ${{f##*/}} is still running" >&2; exit 1
+    fi
+    rm -f "$f" || exit 1
+done
+for f in "$home"/.gespann-proc/*.pid; do
+    [ -s "$f" ] && [ ! -e "${{f%.pid}}.exit" ] || continue
+    p="$(cat "$f")" || exit 1
+    case "$p" in ''|*[!0-9]*) exit 1;; esac
+    if running "$p"; then
+        echo "a background command is still running" >&2; exit 1
+    fi
+done
+f="$home/.gespann-display"
+if [ -e "$f.pid" ]; then
+    p="$(cat "$f.pid")" || exit 1
+    case "$p" in ''|0|*[!0-9]*) exit 1;; esac
+    if kill -0 "$p" 2>/dev/null; then
+        kill "$p" || exit 1
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "$p" 2>/dev/null || break
+            sleep 0.1
+        done
+        if kill -0 "$p" 2>/dev/null; then echo "Xvfb did not stop" >&2; exit 1; fi
+    fi
+fi
+rm -f "$f" "$f.pid" "$f.size" "$home/.gespann-screen""#,
+        q(id)
+    )
+}
+
+fn cleanup_script(id: &str, run: Option<&str>, phase: SharedCleanup) -> String {
+    let action = match phase {
+        SharedCleanup::Record => "record",
+        SharedCleanup::Terminate => "terminate",
+        SharedCleanup::Verify => "verify",
+    };
+    format!("node -e {} -- {} {} {action}", q(include_str!("ssh_cleanup.cjs")), q(id), q(run.unwrap_or_default()))
+}
+
+/// Only directories this provider made: absolute, with a legacy name or a durable allocation key.
 fn removable(id: &str) -> bool {
     let Some(i) = id.rfind('/') else { return false };
     let (parent, last) = (&id[..i], &id[i + 1..]);
-    let Some(name) = last.strip_prefix("gespann-") else { return false };
+    let legacy_name = last.strip_prefix("gespann-").is_some_and(|name| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+    });
     parent.len() >= 2
         && parent.starts_with('/')
         && !parent[1..].contains(['\n', '\r', '\u{2028}', '\u{2029}'])
-        && !name.is_empty()
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+        && (legacy_name || super::check_create_key(last).is_ok())
 }
 
 #[async_trait]
@@ -128,6 +230,10 @@ impl ShellSandboxes for Ssh {
 
 #[async_trait]
 impl Sandboxes for Ssh {
+    fn ssh_target(&self) -> Option<String> {
+        Some(ssh_target(&self.o.host, &self.o.port))
+    }
+
     fn public(&self, text: &str) -> String {
         public_text(&self.o.host, text)
     }
@@ -137,16 +243,21 @@ impl Sandboxes for Ssh {
     }
 
     async fn create(&self, opts: CreateOpts) -> Result<String> {
-        let name = sandbox_name(&opts.name);
-        let r = self.raw(&format!(r#"set -e; d={}/{}; mkdir -p "$d"; cd "$d"; pwd -P"#, self.root_expr(), q(&name)), None, Duration::from_secs(60)).await?;
-        let dir = r.out().trim().to_string();
-        if r.code != Some(0) || !dir.starts_with('/') {
-            bail!("could not create the sandbox directory on {}: {}", self.o.host, head(&r.err(), 300));
-        }
-        if !safe_path(&dir) {
-            bail!("sandbox directory {dir} has characters gespann does not quote; use a SANDBOX_ROOT of letters, digits, . _ - and /");
-        }
-        Ok(dir)
+        self.create_directory(&sandbox_name(&opts.name), true).await?.ok_or_else(|| anyhow::anyhow!("sandbox directory was not created"))
+    }
+
+    fn recoverable_creates(&self) -> bool {
+        true
+    }
+
+    async fn create_as(&self, key: &str, _opts: CreateOpts) -> Result<String> {
+        super::check_create_key(key)?;
+        self.create_directory(key, true).await?.ok_or_else(|| anyhow::anyhow!("sandbox directory was not created"))
+    }
+
+    async fn find_create(&self, key: &str) -> Result<Option<String>> {
+        super::check_create_key(key)?;
+        self.create_directory(key, false).await
     }
 
     async fn exists(&self, id: &str) -> Result<bool> {
@@ -178,7 +289,19 @@ impl Sandboxes for Ssh {
 
     /// The machine keeps running; the copy is already down when a job ends. The sandbox's screen goes.
     async fn stop(&self, id: &str) -> Result<()> {
-        self.raw(&stop_screen_script(id), None, Duration::from_secs(60)).await?;
+        let r = self.raw(&checked_stop(id), None, Duration::from_secs(60)).await?;
+        if r.timed_out || r.code != Some(0) {
+            bail!("could not confirm SSH sandbox stop: {}", head(r.err().trim(), 300));
+        }
+        Ok(())
+    }
+
+    async fn reconcile_shared_host(&self, id: &str, run: Option<&str>, phase: SharedCleanup) -> Result<()> {
+        let script = cleanup_script(id, run, phase);
+        let r = self.raw(&script, None, Duration::from_secs(30)).await?;
+        if r.code != Some(0) {
+            bail!("could not verify SSH cleanup: {}", head(r.err().trim(), 300));
+        }
         Ok(())
     }
 
@@ -186,7 +309,7 @@ impl Sandboxes for Ssh {
         if !removable(id) {
             bail!("refusing to delete {id}: not a gespann sandbox directory");
         }
-        let _ = self.stop(id).await;
+        self.stop(id).await?;
         let r = self.raw(&format!("chmod -R u+w {p} 2>/dev/null; rm -rf -- {p}", p = q(id)), None, Duration::from_secs(10 * 60)).await?;
         if r.code != Some(0) {
             bail!("could not delete {id}: {}", head(&r.err(), 300));
@@ -195,11 +318,17 @@ impl Sandboxes for Ssh {
     }
 
     async fn exec(&self, id: &str, command: &str, timeout_secs: u64) -> Result<CommandResult> {
-        ShellSandboxes::exec(self, id, command, timeout_secs).await
+        let script = tracked_exec(command, super::new_handle(), timeout_secs);
+        let r = self.shell(id, &script, None, Duration::from_secs(timeout_secs)).await?;
+        Ok(CommandResult { exit_code: if r.timed_out { None } else { r.code }, stdout: r.out(), stderr: r.err(), timed_out: r.timed_out })
     }
 
     async fn start(&self, id: &str, command: &str) -> Result<u64> {
         ShellSandboxes::start(self, id, command).await
+    }
+
+    fn recoverable_process_starts(&self) -> bool {
+        true
     }
 
     async fn start_as(&self, id: &str, handle: u64, command: &str) -> Result<u64> {
@@ -226,8 +355,16 @@ impl Sandboxes for Ssh {
         ShellSandboxes::download(self, id, path).await
     }
 
+    async fn check_connection(&self) -> Result<()> {
+        let r = self.raw("true", None, Duration::from_secs(60)).await?;
+        if r.code != Some(0) {
+            bail!("ssh {}: connection probe did not finish successfully", self.o.host);
+        }
+        Ok(())
+    }
+
     async fn capacity(&self) -> Result<Option<(u32, f64)>> {
-        let r = self.raw("nproc; awk '/^MemTotal:/ { print $2 }' /proc/meminfo", None, Duration::from_secs(60)).await?;
+        let r = self.raw("case $(uname -s) in Darwin) sysctl -n hw.ncpu; echo $(( $(sysctl -n hw.memsize) / 1024 ));; Linux) getconf _NPROCESSORS_ONLN; awk '/^MemTotal:/ { print $2 }' /proc/meminfo;; esac", None, Duration::from_secs(60)).await?;
         if r.code != Some(0) {
             bail!("ssh {}: {}", self.o.host, head(r.err().trim(), 200));
         }
@@ -260,6 +397,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn ssh_finds_and_removes_keyed_and_legacy_sandboxes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let bin = root.join("ssh");
+        std::fs::write(&bin, "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\nexec /bin/sh -c \"$last\"\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut ssh = Ssh::new(SshOptions {
+            host: "fixture".into(),
+            port: String::new(),
+            key_file: String::new(),
+            known_hosts_file: String::new(),
+            strict_host_keys: true,
+            root: root.display().to_string(),
+            control_dir: root.display().to_string(),
+        });
+        ssh.bin = bin.display().to_string();
+        let opts = CreateOpts { name: "gespann-fixture".into(), purpose: super::super::Purpose::Project, labels: vec![], ttl_seconds: None };
+        let key = format!("gsp-{}", hex::encode(rand::random::<[u8; 16]>()));
+        let keyed = ssh.create_as(&key, opts.clone()).await.unwrap();
+        let legacy = ssh.create(opts).await.unwrap();
+        assert_eq!(ssh.find_create(&key).await.unwrap().as_deref(), Some(keyed.as_str()));
+        assert!(ssh.exists(&legacy).await.unwrap());
+        for id in [&keyed, &legacy] {
+            ssh.remove(id).await.unwrap();
+            assert!(!ssh.exists(id).await.unwrap());
+        }
+        assert_eq!(ssh.public(&format!("created sandbox {keyed}")), format!("created sandbox {key}"));
+        let unrelated = root.join("gsp-not-a-sandbox");
+        std::fs::create_dir(&unrelated).unwrap();
+        assert!(ssh.remove(unrelated.to_str().unwrap()).await.is_err());
+        assert!(unrelated.is_dir());
+    }
+
     #[test]
     fn args_follow_options() {
         let s = Ssh::new(SshOptions { host: "ci@h".into(), port: "2222".into(), key_file: "/k".into(), known_hosts_file: "/kh".into(), strict_host_keys: true, root: "~/r".into(), control_dir: "/tmp/gsp-x".into() });
@@ -272,13 +445,13 @@ mod tests {
 
 /// `Ssh::public`: the host becomes "the sandbox host" where it stands as a whole name (`user@host`
 /// always; the bare host only when it is an address or a domain, so an alias like `ci` never touches
-/// `npm ci`), and every sandbox directory only its name: gespann names each one `gespann-…`, under any
+/// `npm ci`), and every sandbox directory only its name (`gespann-…` or `gsp-…`), under any
 /// `SANDBOX_ROOT` (`/home/ci/gespann-sandboxes/gespann-acme-shop-x1` → `gespann-acme-shop-x1`).
 pub fn public_text(host: &str, text: &str) -> String {
     static DIR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    // A path that starts a word (not the `//github.com/…` of a URL), up to its last `gespann-…` part:
+    // A path that starts a word (not the `//github.com/…` of a URL), up to its last sandbox name:
     // the sandbox (a root named `gespann-sandboxes` comes before it).
-    let dir = DIR.get_or_init(|| regex::Regex::new(r#"(^|[\s'"(=:])~?(?:/[A-Za-z0-9._-]+)*/(gespann-[A-Za-z0-9._-]+)"#).expect("regex"));
+    let dir = DIR.get_or_init(|| regex::Regex::new(r#"(^|[\s'"(=:])~?(?:/[A-Za-z0-9._-]+)*/(gespann-[A-Za-z0-9._-]+|gsp-[A-Fa-f0-9]{32})"#).expect("regex"));
     // Directories first: a host name inside a path must not split it before it is shortened.
     let mut out = dir.replace_all(text, "${1}${2}").into_owned();
     let bare = host.rsplit_once('@').map_or(host, |(_, h)| h);
@@ -357,4 +530,113 @@ mod public_tests {
         assert_eq!(d("sandbox directory /mnt/ci.example.com/sbx/gespann-login-7 is gone"), "sandbox directory gespann-login-7 is gone");
         assert_eq!(p("PATH=/usr/bin:/mnt/disk2/sbx/gespann-login-7/bin"), "PATH=/usr/bin:gespann-login-7/bin");
     }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::{checked_stop, tracked_exec};
+    use std::{fs, process::Command, time::Duration};
+
+    #[test]
+    fn ssh_cleanup_terminates_a_service_group_and_checks_the_copy_port() {
+        use super::{cleanup_script, SharedCleanup};
+        use std::net::TcpListener;
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let home = canonical.to_str().unwrap();
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let run = "123456789abc";
+        let work = dir.path().join("gespann/runs").join(run).join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("state.json"), serde_json::json!({
+            "url": format!("http://{}", held.local_addr().unwrap()),
+        }).to_string()).unwrap();
+
+        let mut service = Command::new("node")
+            .args(["-e", r#"const fs = require('node:fs');
+                const server = require('node:net').createServer();
+                process.on('SIGTERM', () => {});
+                server.listen(0, '127.0.0.1', () => fs.writeFileSync('service-port', String(server.address().port)));"#])
+            .current_dir(home).env("HOME", home).process_group(0)
+            .stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let ready = dir.path().join("service-port");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let port = loop {
+            if let Some(port) = fs::read_to_string(&ready).ok().and_then(|s| s.parse::<u16>().ok()) {
+                break Some(port);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let cleanup = |phase| Command::new("bash").args(["-c", &cleanup_script(home, Some(run), phase)]).output().unwrap();
+        let terminated = cleanup(SharedCleanup::Terminate);
+        let stopped = service.try_wait().unwrap().is_some();
+        if !stopped {
+            service.kill().unwrap();
+            service.wait().unwrap();
+        }
+        assert!(terminated.status.success(), "{}", String::from_utf8_lossy(&terminated.stderr));
+        assert!(stopped, "the orphan ignored TERM and the cleanup stopped its process group");
+        assert!(fs::read_to_string(dir.path().join(".gespann-cleanup-ports")).unwrap().contains(&format!("tcp:{}", port.unwrap())));
+        let occupied = cleanup(SharedCleanup::Verify);
+        assert!(!occupied.status.success());
+        assert!(String::from_utf8_lossy(&occupied.stderr).contains("is not free"));
+        drop(held);
+        let released = cleanup(SharedCleanup::Verify);
+        assert!(released.status.success(), "{}", String::from_utf8_lossy(&released.stderr));
+    }
+
+    #[test]
+    fn ssh_stop_requires_confirmation_of_foreground_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().unwrap();
+        let run = |script: &str| Command::new("bash").env("HOME", home).args(["-c", script]).output().unwrap();
+        assert_eq!(run(&tracked_exec("exit 42", 1, 30)).status.code(), Some(42));
+        assert!(run(&checked_stop(home)).status.success());
+        let marker = dir.path().join(".gespann-foreground/2");
+        fs::write(&marker, "").unwrap();
+        assert!(!run(&checked_stop(home)).status.success());
+        assert!(marker.is_file(), "an unknown exit stays recorded for cleanup");
+        fs::remove_file(marker).unwrap();
+        assert!(run(&checked_stop(home)).status.success());
+    }
+
+    #[test]
+    fn interrupted_ssh_exec_recovers_after_its_process_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().unwrap();
+        let run = |script: &str| Command::new("bash").env("HOME", home).args(["-c", script]).output().unwrap();
+        let marker = dir.path().join(".gespann-foreground/7");
+        let mut wrapper = Command::new("bash").env("HOME", home).args(["-c", &tracked_exec(
+            r#"touch "$HOME/ready"; for i in {1..100}; do [ ! -e "$HOME/finish" ] || exit 0; sleep 0.05; done"#, 7, 30,
+        )]).spawn().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !dir.path().join("ready").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(dir.path().join("ready").exists());
+        wrapper.kill().unwrap();
+        wrapper.wait().unwrap();
+        let while_running = run(&checked_stop(home));
+        fs::write(dir.path().join("finish"), "").unwrap();
+        assert!(!while_running.status.success());
+        assert!(marker.is_file(), "the lost wrapper left its marker");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let stop = run(&checked_stop(home));
+            if stop.status.success() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{}", String::from_utf8_lossy(&stop.stderr));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!marker.exists());
+        assert_eq!(run(&tracked_exec("exit 42", 8, 30)).status.code(), Some(42));
+    }
+
 }

@@ -1,26 +1,24 @@
 # Steps of the Buildkite pipeline `gespann-core` on our self-hosted agents
-# (queue `gespann`), not GitHub-hosted runners. The pipeline settings hold one
-# step, `.buildkite/jobs/upload.sh`, which uploads this file. The agents run
+# (queue `gespann`), not GitHub-hosted runners. The configured bootstrap
+# pipeline (.buildkite/bootstrap.yml) uploads this file. The agents run
 # with no-command-eval, so every command is a script in this repository.
 agents:
   queue: gespann
 
-# Report the whole build as the commit status `ci/core` too, the check name the
-# GitHub Actions workflow for fork PRs reports (.github/workflows/fork-ci.yml),
-# so one required check covers branch and fork PRs. Not for fork builds: the
-# agents refuse those, and their failure must not land next to the fork CI's.
+# During rollout, keep reporting on builds started with the old bootstrap.
 notify:
   - github_commit_status:
       context: "ci/core"
-    if: build.pull_request.repository.fork != true
+    if: build.pull_request.repository.fork != true && build.env("GESPANN_CI_STATUS_IN_BOOTSTRAP") != "1"
 
 steps:
   - key: check
-    label: Audit, lint, typecheck, tests, build
+    label: Audit, lint, typecheck, tests, build, browser
     command: .buildkite/jobs/check.sh
+    artifact_paths: "test-results/browser/**/*.png"
     timeout_in_minutes: 15
 
   - key: orchestrator
     label: Orchestrator (Rust)
     command: .buildkite/jobs/orchestrator.sh
-    timeout_in_minutes: 20
+    timeout_in_minutes: 35

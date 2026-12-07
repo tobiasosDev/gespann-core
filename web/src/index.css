@@ -1,16 +1,48 @@
 @import "tailwindcss";
-@import "@fontsource-variable/geist";
-@import "@fontsource-variable/geist-mono";
+/* Self-hosted fonts, bundled by Vite: no request leaves the instance. Archivo for text, Geist Pixel for
+   page titles and verdict words, Fragment Mono for what users copy. The same three as gespann.app. */
+@import "@fontsource-variable/archivo";
+@import "@fontsource-variable/geist-pixel";
+@import "@fontsource/fragment-mono";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Until a font has loaded, text sits in a local fallback resized to the font's metrics, so nothing
+   moves when it swaps in (measured in Chromium against Arial and Courier New; see web/DESIGN.md). */
+@font-face {
+  font-family: "Archivo Fallback";
+  src: local("Arial"), local("Helvetica Neue"), local("Helvetica"), local("Liberation Sans");
+  size-adjust: 99.26%;
+  ascent-override: 88.65%;
+  descent-override: 21.16%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: "Fragment Mono Fallback";
+  src: local("Courier New"), local("Courier"), local("Liberation Mono");
+  size-adjust: 102.98%;
+  ascent-override: 92.25%;
+  descent-override: 24.28%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: "Geist Pixel Fallback";
+  src: local("Courier New"), local("Courier"), local("Liberation Mono");
+  size-adjust: 84.58%;
+  ascent-override: 119.41%;
+  descent-override: 34.29%;
+  line-gap-override: 0%;
+}
+
 @theme {
-  /* From here the sidebar shows project names; below it (down to md) it folds into a rail of icons. */
-  --breakpoint-sidebar: 90rem;
   /* From here the Runs page shows the side panel with the running run and the recent results. */
   --breakpoint-panel: 112.5rem;
   /* The type scale. Most of the app is text-body; secondary text, column headers and code are text-small;
-     only status badges and chart ticks use text-label; page titles use text-title. */
+     only status badges and chart ticks use text-label. A page named by gespann ("Projects", "Settings")
+     has its title in text-display and font-display (Geist Pixel); a page about the user's thing (a PR,
+     a repository) and every part of a page use text-title in font-sans. */
+  --text-display: 2rem;
+  --text-display--line-height: 1.15;
   --text-title: 1.375rem;
   --text-title--line-height: 1.3;
   --text-body: 1rem;
@@ -19,8 +51,14 @@
   --text-small--line-height: 1.45;
   --text-label: 0.8125rem;
   --text-label--line-height: 1.2;
-  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "Geist Mono Variable", ui-monospace, monospace;
+  --font-sans: "Archivo Variable", "Archivo Fallback", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Fragment Mono", "Fragment Mono Fallback", ui-monospace, monospace;
+  --font-display: "Geist Pixel Variable", "Geist Pixel Fallback", ui-monospace, monospace;
+}
+
+/* Colours are inline: a utility reads the token where it is used, so a scope such as .night (the
+   sidebar) can give its subtree other values under the same names. */
+@theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -35,39 +73,106 @@
   --color-bad: var(--bad);
   --color-warn: var(--warn);
   --color-info: var(--info);
+  --color-ok-soft: var(--ok-soft);
+  --color-bad-soft: var(--bad-soft);
+  --color-warn-soft: var(--warn-soft);
+  --color-info-soft: var(--info-soft);
+  --color-mat: var(--mat);
+  --color-stage: var(--stage);
+  --color-stage-foreground: var(--stage-foreground);
+  --color-scrim: var(--scrim);
+  /* The landing page's dithered art (sign-in): its two colours, the same in both themes. */
+  --color-art: #3a27e8;
+  --color-art-ink: #f4f4f0;
 }
 
+/*
+ * Two themes from the landing page's world (gespann.app): cool paper by day, indigo night after dark.
+ * Status colours have a -soft fill each; text in the status colour reads at 4.5:1 or more on its fill,
+ * on background and on card, in both themes. Values come from the landing's tokens (cloud docs/DESIGN.md).
+ */
 :root {
-  --background: #fafafa;
-  --foreground: #0a0a0a;
-  --card: #ffffff;
-  --muted: #f4f4f5;
-  --muted-foreground: #71717a;
-  --border: #e4e4e7;
-  --input: #e4e4e7;
-  --primary: #0a0a0a;
-  --primary-foreground: #fafafa;
-  --accent: #f4f4f5;
-  --ok: #16a34a;
-  --bad: #dc2626;
-  --warn: #d97706;
-  --info: #2563eb;
+  color-scheme: light;
+  --background: #eeefe9;
+  --foreground: #17162b;
+  --card: #f8f8f4;
+  --muted: #e4e5dd;
+  --muted-foreground: #4c4b61;
+  --border: #d2d3c9;
+  --input: #85867b;
+  --primary: #3a27e8;
+  --primary-foreground: #ffffff;
+  --accent: #e3e2ec;
+  --ok: #1b6e45;
+  --bad: #b3204a;
+  --warn: #7f5300;
+  --info: #3a27e8;
+  --ok-soft: #d9ecdf;
+  --bad-soft: #f6dde3;
+  --warn-soft: #f5e8c8;
+  --info-soft: #e0ddf9;
+  /* Customer screenshots and videos sit on a neutral mat, never straight on the tinted paper. */
+  --mat: #ffffff;
+  /* Where media plays full size (the screenshot viewer, a video before it loads): dark in both themes. */
+  --stage: #0c0b1c;
+  --stage-foreground: #ecebf5;
+  --scrim: #0c0b1c;
 }
 .dark {
-  --background: #0a0a0a;
-  --foreground: #ededed;
-  --card: #111111;
-  --muted: #1a1a1a;
-  --muted-foreground: #8f8f8f;
-  --border: #262626;
-  --input: #2e2e2e;
-  --primary: #ededed;
-  --primary-foreground: #0a0a0a;
-  --accent: #1f1f1f;
-  --ok: #3fb950;
-  --bad: #f85149;
-  --warn: #d29922;
-  --info: #58a6ff;
+  color-scheme: dark;
+  --background: #121126;
+  --foreground: #ecebf5;
+  --card: #1b1a33;
+  --muted: #0c0b1c;
+  --muted-foreground: #a9a8c3;
+  --border: #2d2b4d;
+  --input: #6e6c9a;
+  --primary: #a597ff;
+  --primary-foreground: #0c0b1c;
+  --accent: #26244a;
+  --ok: #7bd8a8;
+  --bad: #ff8fab;
+  --warn: #f2c46b;
+  --info: #a597ff;
+  --ok-soft: #14322a;
+  --bad-soft: #3a1830;
+  --warn-soft: #362a10;
+  --info-soft: #2a2561;
+  --mat: #222222;
+  --stage: #08070f;
+  --stage-foreground: #ecebf5;
+  --scrim: #000000;
+}
+/* The sidebar: night indigo in both themes. Its subtree reads the same token names. */
+.night {
+  --background: #1f1880;
+  --foreground: #ecebf5;
+  --card: #1f1880;
+  --muted: #2e2895;
+  --muted-foreground: #b9b8d6;
+  --border: color-mix(in srgb, #ecebf5 14%, transparent);
+  --input: #8a86c4;
+  --primary: #3a27e8;
+  --primary-foreground: #ffffff;
+  --accent: color-mix(in srgb, #ecebf5 10%, transparent);
+  --ok: #7bd8a8;
+  --bad: #ff8fab;
+  --warn: #f2c46b;
+  --info: #c3baff;
+  color-scheme: dark;
+  background: var(--background);
+  color: var(--foreground);
+}
+.dark .night {
+  --background: #0c0b1c;
+  --card: #0c0b1c;
+  --muted: #1b1a33;
+  --muted-foreground: #a9a8c3;
+  --border: #2d2b4d;
+  --primary: #2a2561;
+  --primary-foreground: #ecebf5;
+  --accent: #1b1a33;
+  --info: #a597ff;
 }
 
 html,
@@ -90,6 +195,11 @@ body {
 .focus-inset label:has(> input:focus-visible) {
   outline: 2px solid var(--info);
   outline-offset: -2px;
+}
+
+/* Dithered art keeps its square dots at any zoom. */
+.pixel-art {
+  image-rendering: pixelated;
 }
 
 /* What runs right now on the run page: a ring that breathes around a dot. Nothing else moves. */
@@ -148,4 +258,21 @@ body {
   .live-ring::before {
     animation: none;
   }
+}
+
+/* The skip link: off screen until a keyboard user tabs onto it. */
+.skip-link {
+  position: fixed;
+  top: 0.5rem;
+  left: 0.5rem;
+  z-index: 50;
+  transform: translateY(-200%);
+}
+.skip-link:focus {
+  transform: none;
+}
+/* Where focus lands after a move to another page (live.ts focusPage): a start point for the keyboard, not a control. */
+#main:focus,
+#main h1[tabindex="-1"]:focus {
+  outline: none;
 }

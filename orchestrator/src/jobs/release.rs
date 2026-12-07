@@ -8,10 +8,9 @@ use anyhow::{bail, Result};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Map, Value};
 
-use super::boxes::{agent_exec, agent_for, ensure_sandbox, js_code, long, stop_sandbox, write_prompt, Sbx};
+use super::boxes::{agent_step, agent_for, ensure_sandbox, js_code, stop_sandbox, write_prompt, Sbx};
 use super::suggest::checkout_default;
 use super::{cut, never, tail, Cx};
-use crate::codex::with_agent;
 use crate::db::{now, Project};
 
 /// The notes this job writes: the release whose newest job it is.
@@ -67,8 +66,18 @@ async fn write_release(cx: &Cx<'_>, p: &Project, b: &Sbx, r: &Release) -> Result
     let agent = agent_for(cx, p).await?;
     let name = agent.provider.agent_name();
     cx.note("release.log.agent", &format!("{name} writes the release notes")).await;
-    let command = agent_exec(b, &prompt_file, &format!("{}/release-last.txt", b.gespann), &format!("{}/release.jsonl", b.gespann), &agent, "medium", cx.ctx.cfg.codex_api.as_ref());
-    let res = with_agent(cx.ctx, &cx.jr, "release.signin", p.owner_id, cx.sb(), &b.id, &agent, || long(cx, b, "release.agent", &command, Duration::from_secs(15 * 60), &never)).await?;
+    let res = agent_step(
+        cx,
+        b,
+        p.owner_id,
+        &agent,
+        "release.signin",
+        "release.agent",
+        [&prompt_file, &format!("{}/release-last.txt", b.gespann), &format!("{}/release.jsonl", b.gespann)],
+        "medium",
+        crate::journal::Long { timeout: Duration::from_secs(15 * 60), cancelled: &never, on_tick: None, done: None },
+    )
+    .await?;
     let Some(written) = sb.read_file(&b.id, &out).await? else {
         bail!("{}", if res.timed_out { format!("{name} took longer than 15 minutes") } else { format!("{name} wrote no release notes (exit {}): {}", js_code(res.exit_code), tail(&res.tail, 500)) });
     };
@@ -77,7 +86,8 @@ async fn write_release(cx: &Cx<'_>, p: &Project, b: &Sbx, r: &Release) -> Result
         cx.log("the release notes were deleted while the agent wrote them");
         return Ok(());
     };
-    let merged = merge(&serde_json::from_str(&now_r.content)?, &written)?;
+    let mut merged = merge(&serde_json::from_str(&now_r.content)?, &written)?;
+    cx.jr.json(&mut merged, "metadata");
     cx.ctx.db.with(|c| c.execute("update releases set content = ?, updated = ? where id = ? and job_id = ?", rusqlite::params![merged.to_string(), now(), now_r.id, cx.job.id]))?;
     cx.log("release notes written");
     Ok(())

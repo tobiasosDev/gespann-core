@@ -12,11 +12,11 @@ const db = new Db(config.dbPath);
 const user = db.liteUser();
 const auth = process.env.CODEX_AUTH_JSON || JSON.stringify({
   fixture: true,
-  last_refresh: "2000-01-01T00:00:00Z",
-  tokens: { access_token: "fixture.eyJleHAiOjF9.fixture", refresh_token: "fixture-refresh-token", account_id: "fixture-account" },
+  last_refresh: new Date().toISOString(),
+  tokens: { access_token: `fixture.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 86400 })).toString("base64url")}.fixture`, refresh_token: "fixture-refresh-token", account_id: "fixture-account" },
 });
 db.setCodex(user.id, { codex_state: "connected", codex_auth: seal(config.sessionSecret, auth) });
-db.sql.close();
+await db.close();
 
 const env = { ...process.env };
 delete env.CODEX_AUTH_JSON;

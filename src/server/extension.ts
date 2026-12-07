@@ -30,6 +30,12 @@ export interface ModuleJobEnd extends ModuleJob {
   finished: string;
   /** From the job's start to its end, the same span Settings → Sandboxes counts as sandbox time. */
   seconds: number;
+  /** The server has already checked for legacy sandbox starts when the interval list is empty. */
+  sandboxIntervalsKnown?: boolean;
+  /** Provider-confirmed ready times (Unix milliseconds) and monotonic time until work stopped.
+   * For a legacy worker the interval spans the first journaled process to job end.
+   * Null duration waives interrupted work. */
+  sandboxIntervals: { readyMs: number; elapsedMs: number | null }[];
 }
 
 /** A button in a summary or a table: it POSTs to `action` (a path under /api/) or opens `href` (https: or mailto: only). */
@@ -121,6 +127,8 @@ export interface ServerModule {
    * puts the job back into the queue for `ms` (no sandbox time); it is asked again when it comes up next.
    */
   admit?(job: ModuleJob): Promise<string | AdmitWait | null> | string | AdmitWait | null;
+  /** First provider-confirmed start, delivered at least once and possibly after jobEnded. */
+  sandboxReady?(jobId: number, readyMs: number): Promise<void> | void;
   /** After a job ended and gave its sandbox back. Errors are logged, never fail the job. */
   jobEnded?(end: ModuleJobEnd): Promise<void> | void;
   /**

@@ -1,3 +1,14 @@
+import type { RunResult } from "./runs.ts";
+
+/** The worker's one decision about a run (`decision` in `runs.verdict`); absent on runs saved before it. */
+export interface Decision {
+  outcome: Outcome;
+  headline: string;
+  lines: string[];
+  fix: string | null;
+  attempts: { n: number; counts: boolean; tester: string; finish: string; doc: string; partial: { observed: string }[] }[];
+}
+
 export type Outcome = "PASS" | "FAIL" | "BLOCKED" | "SKIP";
 
 export interface Me {
@@ -30,6 +41,7 @@ export type Cause = "real_bug" | "environment_gap" | "false_alarm" | "other" | "
 
 /** A project's weekly report (src/server/report.ts). */
 export interface WeeklyReport {
+  timing: { samples:number; median_ms:number | null; p90_ms:number | null; slowest:{ phase:string; ms:number }[] };
   project: { id: number; repo: string };
   week: string;
   end: string;
@@ -76,6 +88,8 @@ export interface RunRow {
   conflict: string | null;
   /** 1 when the PR comes from a fork: every outside service ran as a fake. */
   fork?: number;
+  /** "legacy-worker": an older worker ran it, so the PR's own recipe decided its keys. */
+  access_mode?: string | null;
   /** The run has a video of just the change; set in a project's run list. */
   clip?: boolean;
   /** Lite: the local branch this run tests; its `pr` is only a number per branch. */
@@ -119,6 +133,17 @@ export interface KeyAgent {
   label: string | null;
   model: string | null;
   login: { state: "pending" | "connected" | "failed" | string; url: string | null; code: string | null; lines: string } | null;
+  /** Where the account is during a test, by the installation's configuration. Missing from older servers. */
+  sandbox?: SandboxPlacement;
+}
+
+/** Where a tester account is during a test, by the installation's configuration (server `sandboxPlacement`). */
+export type SandboxPlace = "out" | "in" | "keyless" | "unknown";
+export interface SandboxPlacement {
+  place: SandboxPlace | "mixed";
+  platforms: { platform: "linux" | "macos"; place: SandboxPlace }[];
+  /** Milliseconds from the answer until the heartbeat this rests on is too old; then nothing is promised. */
+  expiresIn?: number;
 }
 
 /** A model the OpenRouter picker offers; the field takes any other OpenRouter id too. */
@@ -133,7 +158,7 @@ export interface OpenRouterModel {
 
 export interface Settings {
   agent: AgentProvider;
-  openrouter: { connected: boolean; label: string | null; model: string | null };
+  openrouter: { connected: boolean; label: string | null; model: string | null; sandbox?: SandboxPlacement };
   keyAgents: KeyAgent[];
   linear: { workspace: { name: string; urlKey: string } | null };
   jira: { site: { url: string; title: string; deployment: "Cloud" | "Server"; user: string } | null };
@@ -143,6 +168,7 @@ export interface Settings {
     /** Codex runs against CODEX_BASE_URL: no ChatGPT sign-in. */
     endpoint?: boolean;
     model: string | null;
+    sandbox?: SandboxPlacement;
     models: CodexModel[];
     login: { url: string | null; code: string | null; lines: string } | null;
   };
@@ -232,6 +258,30 @@ export interface ProjectRow {
   last?: RunRow;
 }
 
+/** What wants a person now, across the user's projects: the sidebar's "Needs a look" (src/server/attention.ts). */
+export type AttentionKind = "fail" | "blocked" | "error" | "approval" | "setup";
+
+export interface AttentionItem {
+  kind: AttentionKind;
+  project: number;
+  repo: string;
+  run?: number;
+  pr?: number;
+  branch?: string | null;
+  title?: string | null;
+  at: string;
+}
+
+export interface Attention {
+  /** Newest first, at most 50. */
+  items: AttentionItem[];
+  total: number;
+  /** Per project id: how many items, and the heaviest kind. */
+  projects: Record<string, { count: number; worst: AttentionKind }>;
+  /** Something runs, so the list may change soon. */
+  busy: boolean;
+}
+
 export interface JobRow {
   id: number;
   kind: "login" | "setup" | "run" | "suggest" | "release";
@@ -260,7 +310,37 @@ export interface AccessEntry {
   listed: boolean;
   key: { hint: string; updated: string } | null;
   /** Behind gespann's recording proxy: recorded answers first; with a key, a call without one may reach the real service. */
-  proxy?: { live: "miss" | "never"; budget: number };
+  proxy?: { live: "miss" | "never"; budget: number; upstream?: string };
+}
+
+/** One entry of an approved or proposed access list: where its key may go. */
+export interface AccessPolicyEntry {
+  name: string;
+  about: string;
+  paths: string[];
+  /** The hosts the key is sent to (a proxied service's upstream); empty when the app uses the key itself. */
+  hosts: string[];
+  proxy?: { upstream: string; url: string; auth: string; live: "miss" | "never"; budget: number; ready: string | null };
+}
+
+/** The approved access list (docs/access.md#who-approves-the-list). */
+export interface AccessPolicyInfo {
+  /** How it came about; null while none is approved. "carried…": carried over at the upgrade, not reviewed. */
+  origin: "manager" | "first-setup" | "carried" | "carried-setup" | "carried-repair" | null;
+  /** The manager who approved it or started the first setup. */
+  by: string | null;
+  at: string | null;
+  /** Carried over, and a repair on a pull request (not setup) last wrote the saved recipe. */
+  repair: boolean;
+  entries: AccessPolicyEntry[] | null;
+  /** A manager confirms a carried-over list with this token. */
+  confirm: { token: string } | null;
+  /** Setup or a repair proposes another list; a manager approves it with this token. */
+  proposed: { token: string; entries: AccessPolicyEntry[] } | null;
+  /** A manager's first setup is under way: its list will count as their approval. */
+  first_setup: boolean;
+  /** Set while a worker older than the server lets each pull request's recipe decide its keys. */
+  legacy_worker: string | null;
 }
 
 /** One building block of gespann's catalog (docs/kits.md). */
@@ -299,11 +379,19 @@ export interface AccessUse {
   why: string;
 }
 
+export type ProjectRole = "read" | "run" | "manage";
+
+export const canRun = (role: ProjectRole) => role === "run" || role === "manage";
+
 export interface ProjectDetail extends ProjectRow {
+  role: ProjectRole;
   /** Merge gate: a FAIL fails the check, and PRs with the label gespann stay drafts until they pass. */
   gate: number;
   /** Target images: images of the intended result in the PR or its issues are compared with the copy. */
   target_images: number;
+  trackerPolicy: { linearTeams: string[]; jiraProjects: string[]; confluenceSpaces: string[]; publishDetails: boolean } | null;
+  trackerNotice: string | null;
+  hasLegacyJiraProjects: boolean;
   /** Codex sign-in of the project's owner (Settings). */
   codex: CodexState;
   codex_account: string | null;
@@ -337,21 +425,39 @@ export interface ProjectDetail extends ProjectRow {
   proof: boolean;
   /** Outside services the copy fakes, and the keys stored for them. */
   access: AccessEntry[];
+  /** The approved access list, where it came from, and a proposal waiting for a manager (docs/access.md#who-approves-the-list). */
+  access_policy: AccessPolicyInfo;
   /** Building blocks: the catalog, the team's choices and what the recipe uses. */
   kits: Kits;
+  /** The newest 50 runs; older ones come from `/projects/:id/runs` (RunsPage). */
   runs: RunRow[];
+  /** All of the project's runs by how they ended (web/src/runs.ts `result`); results without runs are left out. */
+  run_counts: Partial<Record<RunResult, number>>;
   /** PRs with runs that are merged or closed. */
   closed: { pr: number; merged: boolean }[];
   jobs: JobRow[];
 }
 
+/** `/projects/:id/runs`: one page of runs, newest first, filtered by result and a search. */
+export interface RunsPage {
+  runs: RunRow[];
+  /** Older runs match too. */
+  more: boolean;
+  /** The runs that match the search, by result, whatever the result filter. */
+  counts: Partial<Record<RunResult, number>>;
+}
+
 export interface Check {
   expect: string;
   observed: string;
-  result: "pass" | "fail" | "blocked";
+  result: "pass" | "fail" | "blocked" | "not_applicable";
   proof?: string[];
   /** A failed check that fails the same way on the base branch: how the tester confirmed it. */
   pre_existing?: string;
+  /** For a blocked check: what the copy of the app lacked. */
+  fix?: string;
+  /** For a blocked check with a fix: whether the copy lacked part of its setup or data (newer runners). */
+  gap?: "setup" | "data";
   /** A check of a feature flag the PR touches: its key, and the state the copy ran it in. */
   flag?: string;
   state?: "off" | "on";
@@ -401,23 +507,115 @@ export interface Progress {
   now: { at: string; text: string }[];
 }
 
+export interface RunSpan {
+  id:number; attempt:number; phase:string; detail:string | null; started:number | null; ended:number | null;
+  elapsed_ms:number | null; outcome:string | null; cache:string | null;
+}
+/** Another run of the same PR, for the notes on the run page. */
+export interface RunBrief {
+  id: number;
+  head: string;
+  status: RunRow["status"];
+  outcome: Outcome | null;
+  conflict: boolean;
+  /** The base commit it was merged onto (newer servers). */
+  base?: string;
+}
+
+/** The PR's other runs, as far as the run page needs them (newer servers; absent before). */
+export interface RunHistory {
+  /** The PR's newest run when it is newer than this one. */
+  newest: RunBrief | null;
+  /** The PR's other runs of the same head commit, newest first. */
+  sameHead: RunBrief[];
+  /** A fork's newest head that waits for a maintainer's `/gespann test`. */
+  awaitingApproval: string | null;
+}
+
+/** A check the tester got through before it stopped, from a result that is not complete (newer runners). */
+export interface PartialCheck {
+  expect: string;
+  result: Check["result"] | null;
+  observed?: string;
+}
+
+/** A notice on a run that newer runners or servers may add: its kind decides where it goes; an unknown kind shows as a plain note. */
+export interface RunNotice {
+  kind: string;
+  text: string;
+}
+
+/** The run's result as gespann judged the tester's report. */
+export interface Judged {
+  /** The worker's one decision about the run; absent on runs saved before it. */
+  decision?: Decision;
+  verdict: { verdict: Outcome; summary: string; changes?: string[]; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; untestedFlags?: string[]; proof: string[] } | null;
+  problems: string[];
+  /** Screenshots that were valid in the sandbox but could not be shown later: the verdict stands. */
+  proofWarnings?: string[];
+  /** Plain notes on the result, such as a feature-flag scan that failed. */
+  notes?: string[];
+  notices?: RunNotice[];
+  /** false when the tester stopped before it finished; `partialChecks` holds what it got through. */
+  complete?: boolean;
+  partialChecks?: PartialCheck[];
+  access?: AccessUse[];
+  data?: DataState[];
+  /** Notes on feature flags that do not change the result (src/verify/verdict.ts). */
+  flagNotes?: string[];
+}
+
 export interface RunDetail extends RunRow {
+  history?: RunHistory;
+  /** JSON list of the PR's other checks that failed before gespann could start. */
+  ci_failed?: string | null;
+  /** 1 when the PR changed its target branch after this run: the result no longer counts. */
+  obsolete?: number;
+  sizeVideoNotices?: string[];
+  tracker_notice: string | null;
+  spans: RunSpan[];
+  timingPending: boolean;
+  role: ProjectRole;
+  publicationError?: string | null;
   /** Queued until the PR's other checks (CI) pass; it holds no sandbox meanwhile. */
   waitingForChecks: boolean;
   project: { id: number; repo: string; source?: string | null };
-  verdict: { verdict: { verdict: Outcome; summary: string; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; proof: string[] } | null; problems: string[]; access?: AccessUse[]; data?: DataState[] } | null;
+  verdict: Judged | null;
+  /** A long-lived tester credential was inside the sandbox during this run, in one sentence (newer servers). */
+  credential_note?: string | null;
   files: string[];
   token: string;
   progress: Progress | null;
-  /** When the screenshots and recording were deleted after the PR closed. */
+  /** When the screenshots and recording were deleted. */
   media_cleared: string | null;
+  /** Why media was cleared ("superseded" or "closed"). */
+  media_cleared_reason?: "superseded" | "closed" | null;
   log: string;
+}
+
+/** The next run to rate on the Rate page (src/server/ratings.ts). */
+export interface RateRun {
+  run_id: number;
+  repo: string;
+  pr: number;
+  title: string | null;
+  outcome: Outcome | null;
+  changes: string[];
+  summary: string;
+  token: string;
+  cards: { item: string; expect: string; observed: string; result: Check["result"]; proof: string | null }[];
+  missing: boolean;
+}
+
+export interface RateNext {
+  run: RateRun | null;
+  left: number;
 }
 
 export interface RepoGroup {
   account: string;
   installation: number;
-  repos: { id: number; full_name: string; private: boolean; project: number | null }[];
+  repos: { id: number; full_name: string; private: boolean; canAdd: boolean | null; project: number | null }[];
 }
 
 export class ApiError extends Error {
@@ -428,8 +626,9 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T>(path: string, body?: unknown): Promise<T> {
+export async function api<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`/api${path}`, {
+    signal,
     method: body === undefined ? "GET" : "POST",
     credentials: "same-origin",
     headers: { "x-gespann": "1", ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
@@ -513,6 +712,7 @@ export interface ReleaseContent {
 }
 
 export interface ReleaseDetail {
+  role: ProjectRole;
   id: number;
   project_id: number;
   start_day: string;

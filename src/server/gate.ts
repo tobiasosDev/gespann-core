@@ -1,6 +1,10 @@
+import { sizeVideoNotices } from "./size-video-notices.ts";
+import { logTimings, publishPhase } from "./timings.ts";
+import { readRunSnapshot, checkRunSnapshot, retryRunSnapshot } from "./observations.ts";
 import type { Judged } from "../verify/verdict.ts";
 import { recipeTrigger, targetBranches, targetsBase } from "./branches.ts";
 import { renderComment } from "./comment.ts";
+import { restrictedTrackerReport, type TrackerIssueTitle } from "./tracker-policy.ts";
 import type { Db, Project, Run } from "./db.ts";
 import { type Github, GithubError, type PullRequest } from "./github.ts";
 
@@ -12,10 +16,7 @@ import { type Github, GithubError, type PullRequest } from "./github.ts";
 export const GATE_LABEL = "gespann";
 
 /** A comment that releases the PR's current head without a passing test. */
-export const APPROVE = /^\s*\/gespann\s+approve\b/i;
-
-/** Comment authors who may release a PR: people with access to the repository. */
-export const MAY_APPROVE = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+export const APPROVE = /^\s*\/gespann[ \t]+approve[ \t]+([0-9a-f]{40})\s*$/i;
 
 export type GateState = "off" | "testing" | "failed" | "skipped" | "passed" | "approved";
 
@@ -30,6 +31,20 @@ export const offTarget = (p: Pick<Project, "branches" | "recipe">, pr: Pick<Pull
 
 /** The gate applies: switched on for the project, the PR carries the label and goes into a target branch. */
 export const gated = (p: Pick<Project, "gate" | "branches" | "recipe">, pr: Pick<PullRequest, "labels" | "base">) => p.gate === 1 && pr.labels.some((l) => l.name === GATE_LABEL) && !offTarget(p, pr);
+
+/** Test results belong to one head and target branch, even when GitHub keeps the SHA on a retarget. */
+export const matchesPull = (run: Pick<Run, "head" | "base_ref">, pr: Pick<PullRequest, "head" | "base">) => run.head === pr.head.sha && run.base_ref === pr.base.ref;
+
+/** A human can request an explicit test even while the PR is a draft or out of scope. */
+export const automaticTestAllowed = (db: Db, p: Project, pr: PullRequest) => !offTarget(p, pr) && (!pr.draft || db.hold(p.id, pr.number)?.held === 1);
+
+export async function neutralizeObsoleteCheck(d: Pick<GateDeps, "db" | "github">, p: Project, run: Run, reason: string): Promise<void> {
+  d.db.dropCheckWrite(run.id); // the neutral check replaces a CI skip's pending write
+  if (!run.check_run_id || approvedHead(d.db, p, run.pr, run.head)) return;
+  await d.github().updateCheck(p.installation_id, p.repo, run.check_run_id, {
+    status: "completed", conclusion: "neutral", title: "Test no longer applies", summary: `This test no longer applies because ${reason}.`,
+  });
+}
 
 export function gateState(db: Db, p: Project, pr: Pick<PullRequest, "number" | "labels" | "head" | "base">): GateState {
   if (!gated(p, pr)) return "off";
@@ -46,15 +61,13 @@ export function gateState(db: Db, p: Project, pr: Pick<PullRequest, "number" | "
  * A merged or closed PR needs no test: its queued runs are cancelled and their checks skipped, so the
  * queue moves on to PRs that are still open.
  */
-export async function skipClosedRuns(d: Pick<GateDeps, "db" | "github">, p: Project, pr: Pick<PullRequest, "number" | "merged">, only?: number): Promise<Run[]> {
+export async function publishClosedChecks(d: Pick<GateDeps, "db" | "github">, p: Project, pr: Pick<PullRequest, "merged">, runs: Run[]): Promise<Run[]> {
   const what = pr.merged ? "merged" : "closed";
-  const runs = d.db.cancelQueuedRuns(p.id, pr.number, `the PR was ${what} before its test started`, only);
   for (const r of runs) {
-    if (!r.check_run_id) continue;
-    await d
-      .github()
-      .updateCheck(p.installation_id, p.repo, r.check_run_id, { status: "completed", conclusion: "skipped", title: `Skipped: the PR was ${what}`, summary: `The PR was ${what} before gespann started its test.` })
+    const check = r.check_run_id;
+    if (check) await publishPhase(d.db, r.id, "Publish check", () => d.github().updateCheck(p.installation_id, p.repo, check, { status: "completed", conclusion: "skipped", title: `Skipped: the PR was ${what}`, summary: `The PR was ${what} before gespann started its test.` }))
       .catch((err: Error) => console.error(JSON.stringify({ level: "error", at: "skip-check", message: err.message })));
+    logTimings(d.db, r.id);
   }
   return runs;
 }
@@ -80,12 +93,19 @@ export function withPrLock<T>(p: Project, pr: number, fn: () => Promise<T>): Pro
  * Call inside withPrLock with the PR as GitHub has it now.
  */
 export async function applyGate(d: GateDeps, p: Project, pr: PullRequest): Promise<GateState> {
-  const state = gateState(d.db, p, pr);
-  const hold = state === "testing" || state === "failed" || state === "skipped";
-  const held = d.db.hold(p.id, pr.number)?.held === 1;
-  if (hold && !pr.draft) {
-    // Recorded first, so the webhook for our own change is known as ours.
-    d.db.setHold(p.id, pr.number, { held: 1 });
+  const currentState = () => {
+    const current = d.db.project(p.id);
+    return current ? gateState(d.db, current, pr) : "off";
+  };
+  const plan = d.db.writeRunChange(() => {
+    const state = currentState();
+    const hold = state === "testing" || state === "failed" || state === "skipped";
+    const held = d.db.hold(p.id, pr.number)?.held === 1;
+    if (hold && !pr.draft) d.db.setHold(p.id, pr.number, { held: 1 });
+    return { state, makeDraft: hold && !pr.draft, release: !hold && held };
+  });
+  let { state, release } = plan;
+  if (plan.makeDraft) {
     try {
       await d.github().setDraft(p.installation_id, pr.node_id, true);
       pr.draft = true; // the caller's PR stays current for later steps
@@ -93,7 +113,18 @@ export async function applyGate(d: GateDeps, p: Project, pr: PullRequest): Promi
       d.db.setHold(p.id, pr.number, { held: 0 });
       throw err;
     }
-  } else if (!hold && held) {
+    state = d.db.writeRunChange(() => {
+      const next = currentState();
+      if (next === "off") {
+        // Another process may have finished releasing this PR before the draft mutation landed.
+        d.db.setHold(p.id, pr.number, { held: 1 });
+        d.db.requestGateRelease(p.id);
+      }
+      return next;
+    });
+    release = state === "off";
+  }
+  if (release) {
     // The hold stays recorded until GitHub confirms, so a failed release can be retried.
     if (pr.draft) await d.github().setDraft(p.installation_id, pr.node_id, false);
     pr.draft = false;
@@ -123,17 +154,21 @@ export async function approve(d: GateDeps, p: Project, pr: PullRequest, login: s
   const run = d.db.runForHead(p.id, pr.number, pr.head.sha);
   if (!(run?.status === "done" && run.outcome === "PASS" && run.check_run_id)) {
     const gh = d.github();
-    const checkId = run?.check_run_id ?? (await gh.createCheck(p.installation_id, p.repo, pr.head.sha, run ? `${d.baseUrl}/runs/${run.id}` : d.baseUrl));
+    const checkId = run?.check_run_id ?? (await gh.createCheck(p.installation_id, p.repo, pr.head.sha, run ? `${d.baseUrl}/runs/${run.id}` : d.baseUrl, !!run));
+    if (run && !run.check_run_id) d.db.updateRun(run.id, { check_run_id: checkId });
     await gh.updateCheck(p.installation_id, p.repo, checkId, approvedCheck(login));
   }
   if (!gated(p, pr)) return;
-  await applyGate(d, p, pr);
-  await refreshComment(d, p, pr);
+  // A push can arrive while GitHub updates the check. Reconcile the draft against the current head.
+  const current = await d.github().pull(p.installation_id, p.repo, pr.number);
+  if (current.base.repo.id !== p.repo_id || current.state !== "open") return;
+  await applyGate(d, p, current);
+  await refreshComment(d, p, current);
 }
 
 /** The gate's line in the PR comment. */
-export function gateLine(state: GateState, approvedBy?: string | null): string {
-  const release = "To merge anyway, comment `/gespann approve`, click *Ready for review*, or remove the `gespann` label.";
+export function gateLine(state: GateState, approvedBy?: string | null, head = "<full commit SHA>"): string {
+  const release = `To merge anyway, comment \`/gespann approve ${head}\`, click *Ready for review*, or remove the \`gespann\` label.`;
   switch (state) {
     case "failed":
       return `**Held as draft** until the test passes. ${release}`;
@@ -150,13 +185,32 @@ export function gateLine(state: GateState, approvedBy?: string | null): string {
   }
 }
 
+export function acceptanceHistory(db: Db, baseUrl: string, run: Run): string {
+  const attempts = db.completedAttempts(run);
+  const first = attempts[0];
+  if (!first) return "";
+  const failures = attempts.filter(({ outcome }) => outcome === "FAIL" || outcome === "BLOCKED" || outcome === "SKIP");
+  const project = db.project(run.project_id);
+  const previous = db.run_(first.id);
+  const restricted = project && previous && trackerTitles(project, previous, previous.verdict ? JSON.parse(previous.verdict) as Judged : null);
+  const detail = (restricted ? "" : first.error ?? "").replaceAll(/\s+/g, " ").slice(0, 240);
+  const failureLinks = failures.slice(-5).map((attempt) => `[${attempt.outcome}](${baseUrl}/runs/${attempt.id})`).join(", ");
+  return `\n\nAcceptance attempts on this head. First [${first.outcome}](${baseUrl}/runs/${first.id})${detail ? ` (${detail})` : ""}. Current [${run.outcome ?? "FAIL"}](${baseUrl}/runs/${run.id}).${failures.length ? ` Earlier non-passing attempts (${failures.length}) ${failureLinks}.` : ""}`;
+}
+
 /** The result comment for a finished run, with the gate as it is now. */
-export function runComment(baseUrl: string, run: Run, judged: Judged | null, files: string[], gate: string): string {
-  return renderComment({
+export function trackerTitles(p: Project, run: Run, judged: Judged | null): TrackerIssueTitle[] | null {
+  const oldRunHasTrackerGoals = !!judged?.verdict?.goals?.some((g) => !/^#\d+$/.test(g.issue));
+  return restrictedTrackerReport(run.tracker_context, p.tracker_policy, p.private === 1, oldRunHasTrackerGoals);
+}
+
+export function runComment(baseUrl: string, run: Run, judged: Judged | null, files: string[], gate: string, log = "", titles?: TrackerIssueTitle[] | null, db?: Db): string {
+  const body = renderComment({
     outcome: run.outcome ?? "FAIL",
     judged,
     error: run.error,
     files,
+    sizeVideoNotices: run.media_cleared ? [] : sizeVideoNotices(log, files),
     fileUrl: (f) => `${baseUrl}/proof/${run.token}/${encodeURIComponent(f)}`,
     runUrl: `${baseUrl}/runs/${run.id}`,
     baseUrl,
@@ -165,11 +219,16 @@ export function runComment(baseUrl: string, run: Run, judged: Judged | null, fil
     gate,
     conflict: run.conflict ? (JSON.parse(run.conflict) as string[]) : null,
     fork: run.fork === 1,
+    trackerTitles: titles,
+    trackerNotice: run.tracker_notice,
   });
+  const seconds = run.finished && run.started ? Math.round((Date.parse(run.finished) - Date.parse(run.started)) / 1000) : NaN;
+  const history = db ? acceptanceHistory(db, baseUrl, run) : "";
+  return (!titles && !run.tracker_notice && seconds >= 0 ? body + "\n\nTest duration: " + seconds + " s." : body) + history;
 }
 
 /** Edits gespann's one comment on the PR, or writes it; remembers its id for the PR. */
-export async function upsertComment(d: GateDeps, p: Project, pr: number, body: string): Promise<number> {
+export async function upsertComment(d: GateDeps, p: Project, pr: number, body: string, recover = false): Promise<number> {
   const text = body.slice(0, 60_000);
   const previous = d.db.prComment(p.id, pr);
   if (previous) {
@@ -181,7 +240,7 @@ export async function upsertComment(d: GateDeps, p: Project, pr: number, body: s
       if (!(err instanceof GithubError && err.status === 404)) throw err;
     }
   }
-  const id = await d.github().comment(p.installation_id, p.repo, pr, text);
+  const id = await d.github().comment(p.installation_id, p.repo, pr, text, recover);
   d.db.setHold(p.id, pr, { comment_id: id });
   return id;
 }
@@ -191,35 +250,139 @@ export async function upsertComment(d: GateDeps, p: Project, pr: number, body: s
  * or changed target branches). Without a result yet, the comment is just the gate line; the result
  * replaces it later.
  */
-export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest): Promise<void> {
+export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest, { retargeted = false } = {}): Promise<void> {
   const state = gateState(d.db, p, pr);
   const off = !p.gate
     ? "The merge gate was switched off: the PR is no longer held."
     : offTarget(p, pr)
       ? `gespann does not test pull requests into \`${pr.base.ref}\`: the PR is no longer held.`
       : "The `gespann` label was removed: the PR is no longer held.";
-  const line = state === "off" ? off : gateLine(state, d.db.hold(p.id, pr.number)?.approved_by);
+  const line = state === "off" && !retargeted ? off : gateLine(state, d.db.hold(p.id, pr.number)?.approved_by, pr.head.sha);
   const commentId = d.db.prComment(p.id, pr.number);
   const run = commentId ? d.db.runWithComment(p.id, pr.number, commentId) : undefined;
-  if (run) {
-    await upsertComment(d, p, pr.number, runComment(d.baseUrl, run, run.verdict ? (JSON.parse(run.verdict) as Judged) : null, JSON.parse(run.files) as string[], line)).catch(() => undefined);
+  if (run && !run.obsolete && matchesPull(run, pr)) {
+    const judged = run.verdict ? (JSON.parse(run.verdict) as Judged) : null;
+    await upsertComment(d, p, pr.number, d.db.evidence(run.id)(runComment(d.baseUrl, run, judged, JSON.parse(run.files) as string[], line, d.db.jobOfRun(run.id)?.log, trackerTitles(d.db.project(p.id) ?? p, run, judged), d.db))).catch(() => undefined);
+  } else if (retargeted && commentId) {
+    const next = offTarget(p, pr) ? "Automatic testing does not cover this branch." : "Waiting for a test result for this target branch.";
+    await upsertComment(d, p, pr.number, [`The target branch changed to \`${pr.base.ref}\`. The earlier result no longer applies. ${next}`, line].filter(Boolean).join("\n\n")).catch(() => undefined);
   } else if (commentId || state === "approved") {
     await upsertComment(d, p, pr.number, line).catch(() => undefined);
   }
 }
 
+/** Only a tested FAIL follows the gate setting. Plan and acknowledge its exact check in SQLite,
+ * on either side of the network call. A PATCH that lands late leaves its own durable repair. */
+export const ciPageLimitBlocked = (run: Pick<Run, "outcome" | "error">): boolean =>
+  run.outcome === "BLOCKED" && !!run.error?.includes("100-page limit");
+
+export async function publishFailedCheck(d: GateDeps, p: Project, run: Run, checkId: number, output: { title?: string; summary?: string } = {}, observed?: PullRequest, publication?: { owns: () => boolean; rearm: () => void }, respectPublication = false): Promise<boolean> {
+  const desired = () => {
+    const hold = d.db.hold(p.id, run.pr);
+    const approved = hold?.approved_head === run.head && hold.approved_by;
+    if (approved) {
+      const fields = approvedCheck(approved);
+      return ciPageLimitBlocked(run) && output.summary ? { ...fields, summary: `${fields.summary}\n\n${output.summary}` } : fields;
+    }
+    const stored = d.db.run_(run.id);
+    const blocks = d.db.project(p.id)?.gate && !stored?.obsolete && stored?.status !== "cancelled";
+    return { ...output, status: "completed" as const, conclusion: blocks ? "failure" as const : "neutral" as const };
+  };
+  const write = d.db.writeRunChange(() => {
+    if (respectPublication && d.db.hasPendingRunPublication(run.id)) return;
+    if (publication && (!publication.owns() || d.db.run_(run.id)?.check_run_id !== checkId)) return;
+    if (observed) checkRunSnapshot(d.db, p.id, observed);
+    return { token: publication ? null : d.db.startGateCheckWrite(run.id, checkId), fields: desired() };
+  });
+  if (!write) return false;
+  const { token, fields } = write;
+  await d.github().updateCheck(p.installation_id, p.repo, checkId, fields);
+  d.db.writeRunChange(() => {
+    const current = desired();
+    const settled = current.conclusion === fields.conclusion && current.title === fields.title;
+    if (settled) {
+      if (token) d.db.finishGateCheckWrite(token);
+    }
+    else {
+      console.info(JSON.stringify({ at: "stale gate publication", run: run.id, checkId }));
+      if (publication?.owns()) publication.rearm();
+      else if (token) d.db.retryGateCheckWrite(token, run.id, checkId);
+    }
+  });
+  return true;
+}
+
 /**
  * Releases every held PR the gate no longer applies to: all of them when the gate is switched off,
- * the ones into other branches when the target branches change.
+ * the ones into other branches when the target branches change. With the gate off, also unblock
+ * completed tests on open PRs whose check could fail while the gate was on.
  */
-export async function releaseAll(d: GateDeps, p: Project): Promise<void> {
-  for (const n of d.db.heldPrs(p.id)) {
-    await withPrLock(p, n, async () => {
-      const pr = await d.github().pull(p.installation_id, p.repo, n);
-      if (gated(p, pr)) return;
-      await applyGate(d, p, pr);
-      await refreshComment(d, p, pr);
-    }).catch((err: Error) => console.error(JSON.stringify({ level: "error", at: "release", pr: n, message: err.message })));
+export async function releaseAll(d: GateDeps, p: Project): Promise<boolean> {
+  let complete = true;
+  const pulls = new Set(d.db.heldPrs(p.id));
+  if (!p.gate) for (const n of d.db.failedCheckPrs(p.id)) pulls.add(n);
+  for (const n of pulls) {
+    await withPrLock(p, n, () => retryRunSnapshot(async () => {
+      const pr = await readRunSnapshot(d, p, n);
+      const project = d.db.project(p.id);
+      if (!project || pr.base.repo.id !== project.repo_id || pr.merged || gated(project, pr)) return;
+      if (!project.gate) {
+        const run = d.db.runWithCheckForHead(p.id, n, pr.head.sha);
+        if (run?.check_run_id && run.status === "done" && ((run.outcome === "FAIL" && run.verdict && !run.conflict) || ciPageLimitBlocked(run))) {
+          await publishFailedCheck(d, project, run, run.check_run_id, {}, pr, undefined, true)
+            .then((written) => { if (!written) complete = false; })
+            .catch((err: Error) => {
+              complete = false;
+              console.error(JSON.stringify({ level: "error", at: "release-check", pr: n, message: err.message }));
+            });
+        }
+      }
+      if (pr.state !== "open" || !d.db.hold(p.id, n)?.held) return;
+      await applyGate(d, project, pr);
+      await refreshComment(d, project, pr);
+    })).catch((err: Error) => {
+      complete = false;
+      console.error(JSON.stringify({ level: "error", at: "release", pr: n, message: err.message }));
+    });
+  }
+  return complete;
+}
+
+export async function reconcileGateReleases(d: GateDeps, onlyProject?: number): Promise<void> {
+  for (const write of d.db.dueGateCheckWrites(onlyProject)) {
+    const run = d.db.run_(write.run_id);
+    const p = run && d.db.project(run.project_id);
+    if (p && run?.check_run_id === write.check_id) {
+      try {
+        await publishFailedCheck(d, p, run, write.check_id);
+      } catch {
+        // The new attempt has its own durable retry.
+      }
+    }
+    d.db.finishGateCheckWrite(write.token);
+  }
+  for (const request of d.db.gateReleaseRequests(onlyProject)) {
+    const p = d.db.project(request.project_id);
+    if (!p) continue;
+    // Reserve a project-level lock independently of the individual PR locks taken by releaseAll.
+    await withPrLock(p, 0, async () => {
+      if (d.db.gateReleaseRequests(p.id)[0]?.token !== request.token) return;
+      const current = d.db.project(p.id);
+      if (current && !await releaseAll(d, current)) return;
+      d.db.finishGateRelease(p.id, request.token);
+    });
   }
 }
 
+export function startGateReconciliation(d: GateDeps, githubReady: () => boolean): void {
+  const tick = async () => {
+    try {
+      if (githubReady()) await reconcileGateReleases(d);
+    } catch (err) {
+      console.error(JSON.stringify({ level: "error", at: "release gate", message: (err as Error).message }));
+    } finally {
+      setTimeout(() => void tick(), 60_000).unref();
+    }
+  };
+  void tick();
+}

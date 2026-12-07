@@ -21,6 +21,14 @@ export const gitEnv = {
   GIT_TERMINAL_PROMPT: "0",
 };
 
+// The network-isolated fixture deliberately replaces GitHub with its local bare repositories.
+export function fixtureCheckoutCommand(command) {
+  return command.replace(
+    "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https",
+    'GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$GESPANN_FIXTURE_GIT_CONFIG" GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=file',
+  );
+}
+
 export function fixtureCoreRevision() {
   return execFileSync("git", ["--git-dir", coreRemote, "rev-parse", "refs/heads/main"], {
     encoding: "utf8", env: gitEnv,
@@ -165,7 +173,7 @@ function seedScenarioPulls(base, dataHead) {
   if (setupRepairSupported) scenarios.push({
     ...setupRepairPr, files: { [setupReleaseFile]: JSON.stringify({ summary: releaseSummary }, null, 2) + "\n" },
   });
-  if (process.env.ACCEPTANCE_PR_GOAL === "1") scenarios.push(performancePr);
+  scenarios.push(performancePr);
   const root = git([...args, "ls-tree", base]);
   return Object.fromEntries(scenarios.map(({ number, title, files }) => {
     const ref = `refs/pull/${number}/head`;
@@ -259,7 +267,7 @@ export function release(work, file = "release-47.json") {
   const dataHead = git(["--git-dir", demo, "commit-tree", dataTree, "-p", base], "Show a stored release record\n");
   git(["--git-dir", demo, "update-ref", "refs/heads/demo-pr-47", dataHead]);
   git(["--git-dir", demo, "update-ref", "refs/pull/47/head", dataHead]);
-  for (const name of ["extra-demo", ...(process.env.ACCEPTANCE_QUEUE_PROJECT === "1" ? ["queue-demo", ...(process.env.ACCEPTANCE_MODULE_QUEUE === "1" ? ["guest-demo"] : [])] : [])]) {
+  for (const name of ["extra-demo", ...(process.env.ACCEPTANCE_REDIS === "1" ? ["redis-demo"] : []), ...(process.env.ACCEPTANCE_QUEUE_PROJECT === "1" ? ["queue-demo", ...(process.env.ACCEPTANCE_MODULE_QUEUE === "1" ? ["guest-demo"] : [])] : [])]) {
     const remote = join(remotes, `${name}.git`);
     if (!existsSync(remote)) symlinkSync(demo, remote);
   }

@@ -1,4 +1,4 @@
-import { Check, Minus, X } from "lucide-react";
+import { Check, Minus, OctagonMinus, X } from "lucide-react";
 import { duration, type Progress, type Stage, STAGES } from "../api.ts";
 import { cn } from "./ui.tsx";
 
@@ -18,6 +18,7 @@ export const RESULT_ICON = {
   pass: <Check className="size-4 text-ok" aria-label="passed" />,
   fail: <X className="size-4 text-bad" aria-label="failed" />,
   blocked: <Minus className="size-4 text-warn" aria-label="blocked" />,
+  not_applicable: <Minus className="size-4 text-muted-foreground" aria-label="not applicable" />,
 };
 
 const LABEL: Record<Stage, string> = { sandbox: "Sandbox", copy: "Copy up", read: "Read change", checks: "Checks", verdict: "Verdict" };
@@ -29,10 +30,16 @@ export function currentStage(p: Progress | null): Stage | null {
   return null;
 }
 
-/** Sandbox, copy up, read change, checks, verdict: done ones with their time, the current one counting. */
-export function StageStrip({ progress, queued, checks: ciWait = false }: { progress: Progress | null; queued: boolean; checks?: boolean }) {
-  const cur = queued ? null : currentStage(progress);
-  const curIndex = cur ? STAGES.indexOf(cur) : -1;
+/**
+ * Sandbox, copy up, read change, checks, verdict: done ones with their time, the current one counting.
+ * `stopped` (the time gespann gave up) shows where a run that could not test broke off: the last stage
+ * that started, in neutral grey, since a stop on gespann's side is no verdict on the PR.
+ */
+export function StageStrip({ progress, queued, checks: ciWait = false, stopped }: { progress: Progress | null; queued: boolean; checks?: boolean; stopped?: string | null }) {
+  const halted = stopped !== undefined;
+  const cur = queued ? null : (currentStage(progress) ?? (halted ? "sandbox" : null));
+  // A copy that never came up is where a stopped run broke off, even when gespann went on to write its result.
+  const curIndex = halted && progress?.at.copy && !progress.at.read ? STAGES.indexOf("copy") : cur ? STAGES.indexOf(cur) : -1;
   const checks = progress?.checks ?? [];
   const done = checks.filter((c) => c.result).length;
   // A second try starts over from the copy: the first one's time goes in a note below, so the stages add up to the duration.
@@ -44,11 +51,13 @@ export function StageStrip({ progress, queued, checks: ciWait = false }: { progr
           const ran = (n: number) => !!progress?.at[STAGES[n] as Stage];
           // A stage before the current one that never started was skipped, not done: after a copy that did not come up, or
           // the checks of a tester that shared no plan.
-          const state = i < curIndex ? (!ran(i) ? "skipped" : s === "copy" && !ran(i + 1) ? "failed" : "done") : i === curIndex ? "now" : "todo";
+          const state = i < curIndex ? (!ran(i) ? "skipped" : s === "copy" && !ran(i + 1) ? "failed" : "done") : i === curIndex ? (halted ? "stopped" : "now") : halted ? "unreached" : "todo";
           const next = STAGES.slice(i + 1).find((n) => progress?.at[n]);
           const end = s === "sandbox" && progress?.sandboxDone ? progress.sandboxDone : next ? (progress?.at[next] ?? null) : null;
           let detail: string;
           if (state === "done" || state === "failed") detail = duration(progress?.at[s] ?? null, end);
+          else if (state === "stopped") detail = progress?.at[s] ? `stopped after ${duration(progress.at[s] ?? null, end ?? stopped ?? null)}` : "stopped here";
+          else if (state === "unreached") detail = "not reached";
           else if (state === "skipped") detail = s === "checks" && progress?.at.read ? "no plan shared" : "skipped";
           else if (state === "now") {
             const took = duration(progress?.at[s] ?? null, null);
@@ -57,16 +66,18 @@ export function StageStrip({ progress, queued, checks: ciWait = false }: { progr
             else detail = took;
           } else detail = queued && i === 0 ? (ciWait ? "waiting for CI" : "waiting for a sandbox") : "";
           return (
-            <div key={s} className={cn("px-4 py-3", state === "now" && "bg-info/[0.08]")}>
-              <div className={cn("flex items-center gap-2 text-body font-medium whitespace-nowrap", (state === "todo" || state === "skipped") && "text-muted-foreground")}>
-                {state === "done" ? (
+            <div key={s} className={cn("px-4 py-3", state === "now" && "bg-info/[0.08]", state === "stopped" && "bg-muted")} aria-current={state === "stopped" || state === "now" ? "step" : undefined}>
+              <div className={cn("flex items-center gap-2 text-body font-medium whitespace-nowrap", (state === "todo" || state === "skipped" || state === "unreached") && "text-muted-foreground")}>
+                {state === "stopped" ? (
+                  <OctagonMinus className="size-4 shrink-0 text-foreground" aria-label="stopped here" />
+                ) : state === "done" ? (
                   <Check className="size-4 shrink-0 text-ok" aria-label="done" />
                 ) : state === "failed" ? (
                   <X className="size-4 shrink-0 text-bad" aria-label="failed" />
                 ) : state === "now" ? <LiveDot /> : <WaitDot />}
                 {LABEL[s]}
               </div>
-              <div className={cn("mt-1 pl-6 text-small text-muted-foreground lg:min-h-5", !detail && "hidden lg:block", state === "now" && "text-info")}>{detail}</div>
+              <div className={cn("mt-1 pl-6 text-small text-muted-foreground lg:min-h-5", !detail && "hidden lg:block", state === "now" && "text-info", state === "stopped" && "text-foreground")}>{detail}</div>
               {state === "now" && s === "checks" && checks.length > 0 && (
                 <div className="mt-2.5 ml-6 h-[3px] overflow-hidden rounded-full bg-border" role="progressbar" aria-valuemin={0} aria-valuemax={checks.length} aria-valuenow={done}>
                   <div className="h-full rounded-full bg-info transition-[width] duration-500 motion-reduce:transition-none" style={{ width: `${(done / checks.length) * 100}%` }} />

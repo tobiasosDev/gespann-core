@@ -3,15 +3,15 @@
 
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::boxes::{agent_for, agent_exec, js_code, long, recipe_check, save_bundle_if, write_prompt, Sbx};
+use super::boxes::{agent_for, agent_step, js_code, recipe_check, save_bundle_if, write_prompt, Sbx};
 use super::setup::{check_copy, tear_down};
 use super::{cut, tail, Cx};
-use crate::codex::with_agent_for;
 use crate::db::{opt_text, text, Project, Run};
+use crate::sandbox::scripts::q;
 use crate::sandbox::CommandResult;
 
 async fn checkout(cx: &Cx<'_>, b: &Sbx, sha: &str) -> Result<CommandResult> {
@@ -52,11 +52,23 @@ pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &
     let backup = format!("{}/project.before-repair", b.gespann);
     let backup = &backup;
     // Kept: after a takeover HEAD may be the base branch the fixed recipe was checked on.
-    let merged: String = cx.jr.step("repair.merged", || async move { Ok(sb.exec(&b.id, &format!("cd {} && git rev-parse HEAD", b.repo), 30).await?.stdout.trim().to_string()) }).await?;
-    if merged.len() != 40 || !merged.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
-        cx.log("✗ could not read the merged checkout; the result of the first test stands");
-        return Ok(None);
-    }
+    let merged: String = match cx
+        .jr
+        .step("repair.merged", || async move {
+            let r = sb.exec(&b.id, &format!("cd {} && git rev-parse HEAD", q(&b.repo)), 30).await?;
+            if r.timed_out || r.exit_code != Some(0) {
+                bail!("git could not read HEAD");
+            }
+            Ok(r.stdout.trim().to_string())
+        })
+        .await
+    {
+        Ok(sha) if sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) => sha,
+        _ => {
+            cx.log("✗ could not read the merged checkout. The result of the first test stands.");
+            return Ok(None);
+        }
+    };
     let mut saved = false;
     let fixed = fix(cx, p, run, b, gaps, backup, &mut saved).await;
     let ok = match fixed {
@@ -64,7 +76,7 @@ pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &
         Err(e) => {
             cx.log(&format!("✗ could not fix the copy: {e:#}. The result of the first test stands."));
             let _ = tear_down(cx, b, "repair.undo.teardown", None).await;
-            if saved {
+            if saved && !cx.ctx.db.slot_needs_teardown(b.slot.id, &b.id)? {
                 let _ = cx
                     .jr
                     .step("repair.restore", || async move {
@@ -73,18 +85,45 @@ pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &
                     })
                     .await;
             }
+            if cx.ctx.db.slot_needs_teardown(b.slot.id, &b.id)? {
+                // A teardown retry needs the checkout that ran the recipe.
+                return Ok(None);
+            }
             None
         }
     };
-    // The tester runs on the PR exactly as merged.
-    let merged = &merged;
-    let _ = cx
+    if ok.is_none() {
+        return Ok(None);
+    }
+    // Takeovers replay the recorded decision without altering a running retest's checkout.
+    let restored: std::result::Result<(), String> = cx
         .jr
-        .step("repair.checkout", || async move {
-            let _ = checkout(cx, b, merged).await;
-            Ok(())
+        .step("repair.checkout.verified", || async {
+            let result = async {
+                if cx.jr.step_done("a2.reset")? {
+                    bail!("the retest already started without a verified checkout");
+                }
+                let cmd = format!("cd {} && git checkout --quiet --force --detach {merged} && git clean -fdq && git rev-parse HEAD", q(&b.repo));
+                let r = sb.exec(&b.id, &cmd, 120).await.context("could not run git in the sandbox")?;
+                if r.timed_out {
+                    bail!("git timed out");
+                }
+                if r.exit_code != Some(0) {
+                    bail!("git failed (exit {}): {}", js_code(r.exit_code), tail(&format!("{} {}", r.stdout, r.stderr), 300));
+                }
+                if r.stdout.trim() != merged {
+                    bail!("HEAD did not match the tested merge");
+                }
+                Ok(())
+            }
+            .await;
+            Ok(result.map_err(|e: anyhow::Error| format!("{e:#}")))
         })
-        .await;
+        .await?;
+    if let Err(reason) = restored {
+        cx.log(&format!("✗ could not restore the merged checkout for the retest: {reason}. The result of the first test stands."));
+        return Ok(None);
+    }
     Ok(ok)
 }
 
@@ -150,14 +189,24 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
     let cancelled = || cx.stopped();
     // Medium effort and 20 minutes: a repair adds one missing part and proves it with prepare and an HTTP
     // or data check; the tester then walks through the fixed copy in the same run.
-    let command = agent_exec(b, prompt_file, last_file, &format!("{}/repair.jsonl", b.gespann), &agent, "medium", cx.ctx.cfg.codex_api.as_ref());
     let limit = REPAIR_LIMIT;
-    let r = with_agent_for(cx.ctx, &cx.jr, "repair.signin", p.owner_id, cx.sb(), &b.id, &agent, limit.as_millis() as i64, "repair.codex", || long(cx, b, "repair.codex", &command, limit, &cancelled)).await?;
+    let r = agent_step(
+        cx,
+        b,
+        p.owner_id,
+        &agent,
+        "repair.signin",
+        "repair.codex",
+        [prompt_file, last_file, &format!("{}/repair.jsonl", b.gespann)],
+        "medium",
+        crate::journal::Long { timeout: limit, cancelled: &cancelled, on_tick: None, done: None },
+    )
+    .await?;
     // Codex may have left its own copy up; it may also have touched the checkout.
     tear_down(cx, b, "repair.teardown", None).await?;
     let last = sb.read_file(&b.id, last_file).await?.unwrap_or_default().trim().to_string();
     if !last.is_empty() {
-        cx.log(&format!("{name}: {}", cut(&last, 2000)));
+        cx.log(&format!("{name}: {}", cut(&cx.public(&last), 2000)));
     }
     if cx.stopped() {
         bail!("cancelled");
@@ -281,13 +330,15 @@ pub(crate) async fn keep_fixed(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, bas
         Err(e) => {
             cx.log(&format!("✗ the fixed recipe is not kept for the project: {e:#}. This run's result stands."));
             let _ = tear_down(cx, b, "repair.undo.teardown", None).await;
-            let _ = cx
-                .jr
-                .step("repair.restore", || async move {
-                    let _ = sb.exec(&b.id, &format!("rm -rf {} && cp -a {backup} {}", b.project, b.project), 120).await;
-                    Ok(())
-                })
-                .await;
+            if !db.slot_needs_teardown(b.slot.id, &b.id)? {
+                let _ = cx
+                    .jr
+                    .step("repair.restore", || async move {
+                        let _ = sb.exec(&b.id, &format!("rm -rf {} && cp -a {backup} {}", b.project, b.project), 120).await;
+                        Ok(())
+                    })
+                    .await;
+            }
         }
     }
     Ok(())

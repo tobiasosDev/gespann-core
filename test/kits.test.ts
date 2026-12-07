@@ -8,6 +8,9 @@ import { plan } from "../src/verify/plan.ts";
 import { setupPrompt, testerPrompt } from "../src/verify/prompt.ts";
 import { parseRecipe, type RecipeError } from "../src/verify/recipe.ts";
 import { finish, prepare, type RunContext } from "../src/verify/run.ts";
+import { setupCopyHttp } from "./fixtures/copy-http.ts";
+
+setupCopyHttp();
 
 const recipe = (uses: string, extra = "") => `
 version: 1
@@ -18,7 +21,7 @@ ${extra}
 env:
   up: 'echo "up $DATABASE_URL" >> "$GESPANN_WORK/order"'
   down: 'echo down >> "$GESPANN_WORK/order"'
-  url: http://127.0.0.1:3000/
+  url: $TEST_COPY_URL
 `;
 
 function problems(text: string): string[] {
@@ -85,6 +88,8 @@ function fakeDocker(dir: string): { log: string; seed: string } {
     join(bin, "docker"),
     `#!/bin/sh
 echo "$*" >> ${JSON.stringify(log)}
+# A container that was never started is not ready: real docker fails port and exec before run.
+case "$1" in port|exec) grep -q '^run ' ${JSON.stringify(log)} || exit 1 ;; esac
 case "$1" in
   run) exec sleep 60 ;;
   port) echo "127.0.0.1:5555" ;;
@@ -146,6 +151,30 @@ test("a block that never answers fails the run with its name and is still remove
   }
 });
 
+test("a block that dies at once keeps its last words in its log, however slowly its log reader starts", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-kits-")));
+  writeFileSync(join(dir, "verify.yml"), "");
+  const c: RunContext = { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head: "a".repeat(40), base: "b".repeat(40), run: "0123456789ab", work: join(dir, "work"), out: join(dir, "out") };
+  fakeDocker(dir);
+  writeFileSync(join(dir, "bin", "docker"), readFileSync(join(dir, "bin", "docker"), "utf8").replace("run) exec sleep 60 ;;", 'run) echo "pull access denied" >&2; exit 125 ;;').replace('port) echo "127.0.0.1:5555" ;;', "port) exit 1 ;;"));
+  // The log reader is a Node process: on a loaded machine it starts well after the block has died.
+  const slow = join(dir, "slow-start.cjs");
+  writeFileSync(slow, "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800);\n");
+  const saved = { PATH: process.env.PATH, NODE_OPTIONS: process.env.NODE_OPTIONS };
+  process.env.PATH = `${join(dir, "bin")}:${saved.PATH}`;
+  process.env.NODE_OPTIONS = `--require ${JSON.stringify(slow)}`;
+  try {
+    const p = await prepare(c, parseRecipe(recipe("  - redis")));
+    assert.match(String(p.error), /^building block "kit redis" stopped before it was ready/);
+    assert.equal(readFileSync(join(c.work, "kit-redis.log"), "utf8"), "pull access denied\n");
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
+
 test("a container that docker cannot remove, or a Docker that does not answer, is a teardown error; one already gone is not", async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-kits-")));
   writeFileSync(join(dir, "verify.yml"), "");
@@ -192,7 +221,7 @@ test("API: the owner chooses blocks for the next setup, the project shows them n
   const server = createApp({ config: loadConfig({ DATA_DIR: "/tmp/gespann-test-data" }), db, github: () => { throw new Error("no github in this test"); }, githubReady: () => false });
   const owner = db.upsertUser({ github_id: 1, login: "tobi", name: "T", avatar: null });
   const mate = db.upsertUser({ github_id: 2, login: "mate", name: "M", avatar: null });
-  for (const u of [owner, mate]) db.setRepos(u.id, [{ repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  for (const u of [owner, mate]) db.setRepos(u.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
   db.createSession("o".repeat(64), owner.id);
   db.createSession("m".repeat(64), mate.id);
   const p = db.createProject({ owner_id: owner.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });

@@ -32,9 +32,15 @@ async fn docker_sandbox_round_trip() {
         .await
         .expect("create");
     let guard = Cleanup(id.clone());
+    let network_mode = std::process::Command::new(docker_bin())
+        .args(["inspect", "-f", "{{.HostConfig.NetworkMode}}", &id]).output().unwrap();
+    assert!(network_mode.status.success());
+    assert_eq!(String::from_utf8_lossy(&network_mode.stdout).trim(), id);
     round_trip(&sb, &id).await.unwrap();
     sb.remove(&id).await.expect("remove");
     assert!(!sb.exists(&id).await.unwrap(), "container is gone");
+    let network = std::process::Command::new(docker_bin()).args(["network", "inspect", &id]).output().unwrap();
+    assert!(!network.status.success(), "sandbox network was removed");
     drop(guard);
 }
 
@@ -44,6 +50,7 @@ struct Cleanup(String);
 impl Drop for Cleanup {
     fn drop(&mut self) {
         let _ = std::process::Command::new(docker_bin()).args(["rm", "-f", "-v", &self.0]).output();
+        let _ = std::process::Command::new(docker_bin()).args(["network", "rm", &self.0]).output();
     }
 }
 
@@ -106,4 +113,41 @@ async fn round_trip(sb: &Docker, id: &str) -> anyhow::Result<()> {
     sb.ensure_running(id).await?;
     assert_eq!(sb.read_file(id, &format!("{home}/a dir/it's.txt")).await?.as_deref(), Some("hello\nworld"), "a stopped container keeps its disk");
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs a Docker engine"]
+async fn keyed_allocation_recovers_only_its_own_container_and_bridge() {
+    let bin = docker_bin();
+    let sb = Docker::with_bin(
+        DockerConfig { image: "debian:bookworm-slim".into(), args: vec![], command: vec!["sleep".into(), "infinity".into()], user: String::new(), home: "/home/user".into() },
+        &bin,
+    );
+    let key = format!("gsp-{}", hex::encode(rand::random::<[u8; 16]>()));
+    let name = format!("gsp-isolated-v1-{key}");
+    let _guard = Cleanup(name.clone());
+    let opts = || CreateOpts { name: "recovery-test".into(), purpose: Purpose::Project, labels: vec![], ttl_seconds: None };
+    let docker = |args: &[&str]| {
+        let output = std::process::Command::new(&bin).args(args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+
+    docker(&["network", "create", "--driver", "bridge", "--label", "gespann=1", &name]);
+    assert!(sb.create_as(&key, opts()).await.is_err(), "a name and generic label do not prove ownership");
+    assert!(sb.remove(&name).await.is_err(), "cleanup must not delete a foreign bridge");
+    docker(&["network", "rm", &name]);
+
+    let expected = docker(&["network", "create", "--driver", "bridge", "--label", "gespann=1", "--label", &format!("gespann_create={key}"), &name]);
+    assert_eq!(sb.find_create(&key).await.unwrap().as_deref(), Some(name.as_str()), "cleanup can find a network-only allocation");
+    assert_eq!(sb.create_as(&key, opts()).await.unwrap(), name);
+    let container = docker(&["inspect", "--type", "container", "--format", "{{.Id}}", &name]);
+    assert_eq!(docker(&["network", "inspect", "--format", "{{.Id}}", &name]), expected);
+    sb.stop(&name).await.unwrap();
+    assert_eq!(sb.create_as(&key, opts()).await.unwrap(), name);
+    assert_eq!(docker(&["inspect", "--type", "container", "--format", "{{.Id}}", &name]), container);
+
+    docker(&["rm", "-f", "-v", &name]);
+    sb.remove(&name).await.unwrap();
+    assert_eq!(sb.find_create(&key).await.unwrap(), None);
 }

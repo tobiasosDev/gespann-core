@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { json } from "node:stream/consumers";
-import { gitEnv } from "./fixture-git.mjs";
+import { fixtureCheckoutCommand, gitEnv } from "./fixture-git.mjs";
 
 const home = "/fixture-home";
 const maxOutputBytes = 64 * 1024;
@@ -15,7 +15,7 @@ const maxOutputBytes = 64 * 1024;
 function startCommand(sandbox, command, kind) {
   const cwd = sandbox.directory;
   const prefix = join(cwd, ".npm-global");
-  const child = spawn("bash", ["-c", backingPaths(command, sandbox)], {
+  const child = spawn("bash", ["-c", backingPaths(process.env.ACCEPTANCE_REMOTE_KIND === "fixture-http" ? command : fixtureCheckoutCommand(command), sandbox)], {
     cwd,
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
@@ -27,6 +27,7 @@ function startCommand(sandbox, command, kind) {
       NPM_CONFIG_CACHE: "/opt/fixture/npm-cache",
       NPM_CONFIG_OFFLINE: "true",
       GIT_CONFIG_GLOBAL: gitEnv.GIT_CONFIG_GLOBAL,
+      GESPANN_FIXTURE_GIT_CONFIG: gitEnv.GIT_CONFIG_GLOBAL,
       GIT_CONFIG_NOSYSTEM: gitEnv.GIT_CONFIG_NOSYSTEM,
       GIT_ALLOW_PROTOCOL: gitEnv.GIT_ALLOW_PROTOCOL,
       GIT_TERMINAL_PROMPT: gitEnv.GIT_TERMINAL_PROMPT,
@@ -134,7 +135,7 @@ export async function startSandboxFixture() {
           return reply(200, {});
         case "POST exec":
         case "POST processes": {
-          const { command, timeoutSeconds } = await json(request);
+          const { command, timeoutSeconds } = /** @type {{command?: unknown, timeoutSeconds?: unknown}} */ (await json(request));
           if (typeof command !== "string" || !sandbox.running) return reply(400, { error: "Expected a command in a running fixture sandbox" });
           const task = startCommand(sandbox, command, kind);
           const handle = ++nextPid;
@@ -144,7 +145,7 @@ export async function startSandboxFixture() {
           const timer = setTimeout(() => {
             timedOut = true;
             kill(task);
-          }, (timeoutSeconds ?? 60) * 1000);
+          }, (typeof timeoutSeconds === "number" ? timeoutSeconds : 60) * 1000);
           try {
             await task.done;
           } finally {
@@ -174,9 +175,10 @@ export async function startSandboxFixture() {
           return response.writeHead(200, { "Content-Type": "application/octet-stream" }).end(contents);
         }
         case "PUT file": {
-          const { path, base64 } = await json(request);
+          const { path, base64 } = /** @type {{path?: unknown, base64?: unknown}} */ (await json(request));
+          if (typeof path !== "string" || typeof base64 !== "string") return reply(400, { error: "Invalid fixture file" });
           const file = sandboxFile(sandbox, path);
-          if (!file || typeof base64 !== "string") return reply(400, { error: "Invalid fixture file" });
+          if (!file) return reply(400, { error: "Invalid fixture file" });
           await mkdir(dirname(file), { recursive: true });
           const contents = Buffer.from(base64, "base64");
           // The production CLI also opens paths passed inside its prompt inputs.

@@ -4,7 +4,8 @@ import { api, type Boxes, duration, hours, type RunningBox } from "../api.ts";
 import { useResource, useTick } from "../live.ts";
 import { Link } from "../nav.tsx";
 import { Block, Rows, SettingsPane } from "../components/settings.tsx";
-import { Badge, Button, cn } from "../components/ui.tsx";
+import { PageState } from "../components/states.tsx";
+import { Badge, Button, cn, Notice } from "../components/ui.tsx";
 
 /** Up to this many jobs at once the limit is drawn as one tile per sandbox; above it, only the stepper. */
 const MAX_TILES = 12;
@@ -15,7 +16,7 @@ function RunningTile({ b, over }: { b: RunningBox; over: boolean }) {
   return (
     <Link
       to={`/projects/${b.project_id}/${b.kind === "setup" ? "setup" : "runs"}`}
-      className={cn("flex h-[5.5rem] min-w-0 flex-col justify-between rounded-md border bg-info/10 px-2.5 py-2 hover:bg-info/15", over ? "border-dashed border-warn/70" : "border-info/50")}
+      className={cn("flex h-22 min-w-0 flex-col justify-between rounded-md border bg-info-soft px-2.5 py-2 hover:bg-accent", over ? "border-dashed border-warn/70" : "border-info/50")}
     >
       <span className="flex items-center gap-1.5 text-small text-info">
         <span className="size-1.5 animate-pulse rounded-full bg-current motion-reduce:animate-none" aria-hidden="true" />
@@ -42,14 +43,16 @@ function Tiles({ data, busy, setLimit }: { data: Boxes & { host: number; limit: 
             {b ? (
               <RunningTile b={b} over={!on} />
             ) : (
-              <button
-                type="button"
+              <Button
+                variant={null}
+                size={null}
                 disabled={busy || (on && i === 0)}
                 onClick={() => setLimit(on ? i : i + 1)}
                 aria-label={on ? (i === 0 ? "Free sandbox" : `Allow ${i} at once`) : `Allow ${i + 1} at once`}
+                // A switched-off sandbox is a quiet filled tile with the word "off"; a free one a dashed outline.
                 className={cn(
-                  "group flex h-[5.5rem] w-full cursor-pointer flex-col justify-end rounded-md border px-2.5 py-2 text-left text-small transition-colors disabled:cursor-default",
-                  on ? "border-dashed border-border bg-card text-muted-foreground enabled:hover:border-bad/50" : "border-transparent bg-[repeating-linear-gradient(135deg,var(--muted)_0_6px,transparent_6px_12px)] text-muted-foreground/70 hover:border-border",
+                  "group h-22 w-full flex-col items-start justify-end border px-2.5 py-2 text-left text-small font-normal disabled:pointer-events-auto disabled:cursor-default disabled:opacity-100",
+                  on ? "border-dashed border-border bg-card text-muted-foreground enabled:hover:border-bad/50" : "border-transparent bg-muted text-muted-foreground hover:border-border",
                 )}
               >
                 {on ? (
@@ -63,7 +66,7 @@ function Tiles({ data, busy, setLimit }: { data: Boxes & { host: number; limit: 
                     <span className="hidden text-foreground group-hover:inline">switch on</span>
                   </>
                 )}
-              </button>
+              </Button>
             )}
           </li>
         );
@@ -84,25 +87,26 @@ function Days({ days }: { days: Boxes["time"]["days"] }) {
       <div className="mb-1 h-4 text-small text-muted-foreground" aria-live="polite">
         {shown ? `${label(shown.day)}: ${shown.seconds ? hours(shown.seconds) : "no sandbox time"}` : ""}
       </div>
-      <div className="flex h-20 items-end gap-[2px]" onMouseLeave={() => setHover(null)}>
+      <div className="flex h-20 items-end gap-0.5" onMouseLeave={() => setHover(null)}>
         {days.map((d, i) => {
           const future = d.day > today;
           const h = d.seconds ? Math.max(3, Math.round((d.seconds / top) * 80)) : 0;
           return (
-            <button
+            <Button
               key={d.day}
-              type="button"
-              className="flex h-full min-w-0 flex-1 cursor-default items-end focus-visible:outline-offset-0"
+              variant={null}
+              size={null}
+              className="flex h-full min-w-0 flex-1 cursor-default items-end rounded-none focus-visible:outline-offset-0"
               onMouseEnter={() => setHover(i)}
               onFocus={() => setHover(i)}
               onBlur={() => setHover(null)}
               aria-label={`${label(d.day)}: ${d.seconds ? hours(d.seconds) : "none"}`}
             >
               <span
-                className={cn("block w-full rounded-t-[4px]", d.seconds ? (hover === i ? "bg-foreground" : "bg-info") : future ? "h-px bg-border/60" : "h-px bg-border", d.day === today && !d.seconds && "h-0.5 bg-info/60")}
+                className={cn("block w-full rounded-t", d.seconds ? (hover === i ? "bg-foreground" : "bg-info") : future ? "h-px bg-border/60" : "h-px bg-border", d.day === today && !d.seconds && "h-0.5 bg-info/60")}
                 style={d.seconds ? { height: `${h}px` } : undefined}
               />
-            </button>
+            </Button>
           );
         })}
       </div>
@@ -118,12 +122,11 @@ function Days({ days }: { days: Boxes["time"]["days"] }) {
 export const boxesLive = () => true;
 
 export function Sandboxes() {
-  const { data, error, at: loadedAt, reload } = useResource<Boxes>("/boxes", boxesLive, 5000);
+  const { data, at: loadedAt, reload } = useResource<Boxes>("/boxes", boxesLive, 5000);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
   useTick(!!data?.running.length);
-  if (error) return <p className="text-bad">{error}</p>;
-  if (!data) return <p className="text-muted-foreground">Loading…</p>;
+  if (!data) return <PageState path="/boxes" what="the sandboxes" inline />;
   const setLimit = async (limit: number) => {
     setBusy(true);
     setFailed(null);
@@ -159,9 +162,9 @@ export function Sandboxes() {
     >
       <Block title="At the same time">
         {data.noProvider ? (
-          <p className="text-body text-warn">No sandboxes are set up for your account on this instance, so your jobs wait. They start once its operator gives your account sandboxes.</p>
+          <Notice tone="warn">No sandboxes are set up for your account on this instance, so your jobs wait. They start once its operator gives your account sandboxes.</Notice>
         ) : host === null || limit === null ? (
-          <p className="text-body text-warn">The service that runs jobs is not running right now, so your jobs wait. They start once it is back.</p>
+          <Notice tone="warn">The service that runs jobs is not running right now, so your jobs wait. They start once it is back.</Notice>
         ) : (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center gap-3">
@@ -178,7 +181,7 @@ export function Sandboxes() {
                 </Button>
               </div>
               <span className="text-small text-muted-foreground">{cap && cap.jobs <= (hostRoom ?? 0) ? capText : `${capText} The sandbox host has room for ${hostRoom}.`.trim()}</span>
-              {failed && <span className="text-body text-bad">{failed}</span>}
+              {failed && <Notice tone="bad" className="w-full">{failed}</Notice>}
             </div>
             {(queued > 0 || waitingForChecks > 0) && (
               <p className="text-small">
@@ -201,7 +204,7 @@ export function Sandboxes() {
                 </ul>
               )
             )}
-            {running.length > limit && <p className="text-small text-warn">{running.length - limit} more than your limit still run; they finish, and no new job starts until fewer than {limit} run.</p>}
+            {running.length > limit && <Notice tone="warn">{running.length - limit} more than your limit still run; they finish, and no new job starts until fewer than {limit} run.</Notice>}
           </div>
         )}
       </Block>
@@ -209,7 +212,7 @@ export function Sandboxes() {
         <Rows>
           <div className="grid gap-6 px-4 py-4 sm:grid-cols-[minmax(0,13rem)_1fr]">
             <div>
-              <p className="text-3xl font-semibold tracking-tight tabular-nums">{hours(time.monthSeconds + live)}</p>
+              <p className="text-display font-semibold tracking-tight tabular-nums">{hours(time.monthSeconds + live)}</p>
               <p className="mt-1 text-small text-muted-foreground">
                 {time.jobs} {time.jobs === 1 ? "job" : "jobs"} this month, {hours(time.totalSeconds + live)} in total. Counted from the start to the end of each job, by calendar month in UTC.
               </p>

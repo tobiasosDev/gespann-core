@@ -1,0 +1,17 @@
+# Install this YAML in the Buildkite pipeline settings. The notification must
+# be registered before the agent starts checkout or runs post-checkout.
+agents:
+  queue: gespann
+
+env:
+  GESPANN_CI_STATUS_IN_BOOTSTRAP: "1"
+
+notify:
+  - github_commit_status:
+      context: "ci/core"
+    if: build.pull_request.repository.fork != true
+
+steps:
+  - key: pipeline-upload
+    label: "Prepare CI: check out the PR, merge its base, and upload test steps"
+    command: .buildkite/jobs/upload.sh

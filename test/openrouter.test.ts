@@ -45,11 +45,11 @@ test("the model list keeps models that call tools and read images, with their pr
   const models = await listModels(fakeOpenRouter());
   assert.deepEqual(
     models.map((m) => m.id),
-    ["anthropic/claude-haiku-5.5", "anthropic/claude-x", "google/gemma-4-31b-it:free", "openai/gpt-6.1-terra", "openrouter/auto", "openrouter/free"],
+    ["anthropic/claude-haiku-5.5", "anthropic/claude-x", "google/gemma-4-31b-it:free", "openai/gpt-6.1-terra", "openrouter/free"],
   );
   assert.deepEqual(models[1], { id: "anthropic/claude-x", name: "Claude X", context: 200_000, price: { input: 3, cached: 3, output: 15 } }, "no cache price: cached input costs the full rate");
   assert.deepEqual(models[0]?.price, { input: 0.1, cached: 0.01, output: 0.5 });
-  assert.equal(models.find((m) => m.id === "openrouter/auto")?.price, null, "a router has no fixed price");
+
 });
 
 test("the picker offers only the listed picks: vision models, then free ones without routers", async () => {
@@ -80,7 +80,7 @@ test("API: OpenRouter key, model and provider; setup starts once the agent is re
   const seen: string[] = [];
   const server = createApp({ config, db, github: () => { throw new Error("no github in this test"); }, githubReady: () => false, fetch: fakeOpenRouter(seen) });
   const u = db.upsertUser({ github_id: 1, login: "tobi", name: "T", avatar: null });
-  db.setRepos(u.id, [{ repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  db.setRepos(u.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
   db.createSession("s".repeat(64), u.id);
   const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
   const h = { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1" };
@@ -110,7 +110,7 @@ test("API: OpenRouter key, model and provider; setup starts once the agent is re
 
   const s1 = await get("/settings");
   assert.equal(s1.agent, "openrouter");
-  assert.deepEqual(s1.openrouter, { connected: true, label: "sk-or-v1-goo...789", model: "anthropic/claude-x" });
+  assert.deepEqual(s1.openrouter, { connected: true, label: "sk-or-v1-goo...789", model: "anthropic/claude-x", sandbox: { place: "unknown", platforms: [] } }, "where the key is during a test: unknown until the orchestrator says");
   const detail = await get(`/projects/${p}`);
   assert.deepEqual([detail.agent, detail.agent_ready, detail.openrouter_model], ["openrouter", true, "anthropic/claude-x"]);
   for (const body of [s1, detail]) assert.equal(JSON.stringify(body).includes("good-key"), false, "the key never leaves the server");

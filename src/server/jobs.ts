@@ -1,14 +1,22 @@
+import { checkRunSnapshot, readRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
+import { logTimings, publishPhase, recordPush, waitPhase } from "./timings.ts";
+import { createHash } from "node:crypto";
 import { alertJobEnded } from "./alerts.ts";
-import { conflictNote } from "./comment.ts";
+import { checkTitle, conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
-import type { Db, Job, Project, Run } from "./db.ts";
+import { type Db, type Job, MAX_PUBLICATION_ATTEMPTS, type Project, type Run } from "./db.ts";
 import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
-import { applyGate, approvedHead, gated, gateLine, gateState, type GateState, runComment, upsertComment, withPrLock } from "./gate.ts";
-import type { Github, LinkedIssue, OtherChecks } from "./github.ts";
+import { acceptanceHistory, applyGate, approvedCheck, approvedHead, automaticTestAllowed, ciPageLimitBlocked, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, publishFailedCheck, runComment, trackerTitles, upsertComment, withPrLock } from "./gate.ts";
+import { GithubCiPageLimit, GithubError, GithubRateLimited, type CheckIdentity, type Github, isRateLimit, type LinkedIssue, type OtherChecks, rateLimitUntil } from "./github.ts";
 import type { Mailer } from "./mail.ts";
 import { type JiraAccess, jiraIssues, type JiraNet } from "./jira.ts";
 import { linearIssues } from "./linear.ts";
+import { isFork } from "./fork.ts";
+import { legacyJiraProjects, readTrackerPolicy, type TrackerIssueTitle } from "./tracker-policy.ts";
 import { type ImageLink, imagesInHtml, imagesInMarkdown } from "./references.ts";
+import { sweepSupersededMedia } from "./retention.ts";
+import { isRuntimeFile } from "../verify/plan.ts";
+import { parseRecipe } from "../verify/recipe.ts";
 import type { Judged } from "../verify/verdict.ts";
 
 /**
@@ -26,6 +34,8 @@ export interface JobDeps {
   mailer?: Mailer | null;
 }
 
+
+
 const CONCLUSION = { PASS: "success", SKIP: "neutral", BLOCKED: "neutral", FAIL: "failure" } as const;
 
 /** The project owner's issue trackers: each already opened, or why its stored credentials do not open. */
@@ -42,9 +52,12 @@ export interface Trackers {
  * `images` are the images of the issues' descriptions and the PR text, issues first: one may show the
  * intended result. GitHub's come from its rendered text, where private uploads are readable.
  */
-export async function prContext(gh: Github, p: Project, pr: number, trackers: Trackers = {}, net: JiraNet = {}): Promise<{ prText: string; issues: LinkedIssue[]; images: ImageLink[]; unread: string | null }> {
+export async function prContext(
+  gh: Github, p: Project, pr: number, trackers: Trackers = {}, net: JiraNet = {}, run?: Pick<Run, "fork" | "head">,
+): Promise<{ prText: string; issues: LinkedIssue[]; trackerIssues: TrackerIssueTitle[]; trackerNotice: string | null; images: ImageLink[]; unread: string | null }> {
   const pull = await gh.pull(p.installation_id, p.repo, pr);
   const unread: string[] = [];
+  let jiraProjectNotAllowed = false;
   const from = <T>(name: string, access: T | Error | null | undefined, read: (a: T) => Promise<LinkedIssue[]>): Promise<LinkedIssue[]> =>
     access
       ? (access instanceof Error ? Promise.reject(access) : read(access)).catch((err: Error) => {
@@ -52,13 +65,32 @@ export async function prContext(gh: Github, p: Project, pr: number, trackers: Tr
           return [];
         })
       : Promise.resolve([]);
+  const policy = readTrackerPolicy(p.tracker_policy);
+  const repoPath = `/${p.repo.toLowerCase()}`;
+  const pullPath = `${repoPath}/pull/${pr}`;
+  const runMatches = !run || run.head === pull.head.sha;
+  const repoMatches = p.repo.toLowerCase() === pull.base?.repo?.full_name?.toLowerCase()
+    && (!p.repo_id || pull.base.repo.id === p.repo_id);
+  const fork = run?.fork === 1 || !pull.base?.repo || isFork(pull);
+  if (fork && (run?.fork === 1 || trackers.linear || trackers.jira)) {
+    unread.push("Linear, Jira and Confluence issue goals not read because this pull request comes from a fork.");
+  } else if ((!runMatches || !repoMatches) && (trackers.linear || trackers.jira)) {
+    unread.push("Tracker issue goals not read because GitHub returned a different head or repository. Start a new run for the current pull request.");
+  }
+  const mayRead = !fork && repoMatches && runMatches;
   const lists = await Promise.all([
     gh.linkedIssues(p.installation_id, p.repo, pr, pull.body).catch((err: Error) => {
       unread.push(`Issue goals not checked: GitHub did not list the issues this PR resolves (${err.message.slice(0, 300)})`);
       return [];
     }),
-    from("Linear", trackers.linear, (key) => linearIssues(key, pull, net.fetchImpl ?? fetch)),
-    from("Jira", trackers.jira, (a) => jiraIssues(a, pull, net)),
+    from("Linear", mayRead ? trackers.linear : null, (key) =>
+      linearIssues(key, { ...pull, html_url: `https://github.com/${pull.base.repo.full_name}/pull/${pr}` }, net.fetchImpl ?? fetch, { teams: policy.linearTeams, repoUrl: `https://github.com/${pull.base.repo.full_name}`, unread })),
+    from("Jira", mayRead ? trackers.jira : null, (a) =>
+      jiraIssues(a, pull, net, {
+        projects: [...policy.jiraProjects, ...legacyJiraProjects(p.jira_legacy_scope, a.url)],
+        spaces: policy.confluenceSpaces, githubPaths: [repoPath, pullPath], unread,
+        onProjectNotAllowed: () => { jiraProjectNotAllowed = true; },
+      })),
   ]);
   const seen = new Set<string>();
   const issues = lists.flat().filter((i) => {
@@ -89,7 +121,11 @@ export async function prContext(gh: Github, p: Project, pr: number, trackers: Tr
     }),
     pictured(pull.body ?? "") ? html(pr, "PR") : Promise.resolve([]),
   ]);
-  return { prText: `# ${pull.title}\n\n${pull.body ?? ""}\n`, issues: issues.map(({ images: _, ...i }) => i), images: found.flat(), unread: unread.join("; ") || null };
+  const trackerIssues = issues.filter((i) => !github.has(i.ref)).map(({ ref, title }) => ({ ref, title }));
+  const trackerNotice = jiraProjectNotAllowed
+    ? "Jira issue goals were skipped. Ask the project owner to add the Jira project keys in Setup → Tracker access → Jira project keys, then rerun."
+    : null;
+  return { trackerIssues, trackerNotice, prText: `# ${pull.title}\n\n${pull.body ?? ""}\n`, issues: issues.map(({ images: _, ...i }) => i), images: found.flat(), unread: unread.join("; ") || null };
 }
 
 /** Title and description of each linked issue, for the tester. */
@@ -101,58 +137,216 @@ export function issuesText(issues: LinkedIssue[]): string {
 /** What reporting a run needs. */
 export type ReportDeps = Pick<JobDeps, "db" | "github" | "config">;
 
+async function earlierCiFailures(d: ReportDeps, p: Project, run: Run): Promise<string> {
+  try {
+    const history = await d.github().earlierCiFailures(p.installation_id, p.repo, run.head, d.db);
+    return history.length ? "\n\nEarlier CI results for this head\n\n" + history.join("\n") : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Apply the current run state to GitHub. Each attempt claims only this run's publication. */
+export async function publishRun(d: ReportDeps, id: number, locked = false, log: (message: string) => void = () => undefined): Promise<void> {
+  const run = d.db.run_(id);
+  const p = run && d.db.project(run.project_id);
+  if (!run || !p) return;
+  const publish = async () => {
+    const attempt = d.db.takeRunPublication(id);
+    if (!attempt) return;
+    try {
+      await publishOnce(d, p, d.db.run_(id) ?? run, attempt.tries, log);
+      d.db.finishRunPublication(id, attempt);
+    } catch (err) {
+      const permanent = permanentPublicationError(err);
+      const exhausted = attempt.tries >= MAX_PUBLICATION_ATTEMPTS;
+      const message = permanent ?? (exhausted
+        ? `GitHub publication stopped after ${MAX_PUBLICATION_ATTEMPTS} attempts. Last error: ${errText(err).slice(0, 220)}. Rerun the test to try again.`
+        : errText(err).slice(0, 400));
+      d.db.retryRunPublication(id, attempt.tries, message, !!permanent || exhausted);
+      log(message);
+    }
+  };
+  if (locked) await publish();
+  else await withPrLock(p, run.pr, publish);
+}
+
+function permanentPublicationError(err: unknown): string | null {
+  if (!(err instanceof GithubError)) return null;
+  if (err.status === 404 || err.status === 410) return `GitHub could not find the resource (${err.status}). Check that the repository and PR are accessible, then rerun the test.`;
+  if (err.status === 403 && /locked/i.test(err.message)) return "GitHub rejected the PR comment (403). Unlock the conversation, then rerun the test.";
+  if (err.status === 401 || err.status === 422 || (err.status === 403 && /permission|resource not accessible/i.test(err.message))) {
+    return `GitHub rejected the check or PR update (${err.status}). Check the GitHub App's access and permissions, then rerun the test.`;
+  }
+  return null;
+}
+
+async function publishOnce(d: ReportDeps, p: Project, run: Run, tries: number, log: (s: string) => void): Promise<void> {
+  const owns = () => d.db.ownsRunPublication(run.id, tries);
+  const retry = tries > 1;
+  const gh = d.github();
+  const detailsUrl = `${d.config.baseUrl}/runs/${run.id}`;
+  const externalId = createHash("sha256").update(run.token).digest("hex");
+  if (!run.check_run_id) {
+    const check = retry || !d.db.canCreateRunCheck(run) ? await gh.findCheck(p.installation_id, p.repo, run.head, detailsUrl, externalId) : null;
+    if (!owns()) return;
+    const checkId = check ?? (d.db.canCreateRunCheck(run) ? await gh.createCheck(p.installation_id, p.repo, run.head, detailsUrl, false, externalId) : null);
+    if (!checkId || !owns()) return;
+    d.db.setPublicationCheck(run.id, tries, null, checkId);
+  }
+  const latest = d.db.run_(run.id) ?? run;
+  if (latest.status === "done" || latest.status === "failed") {
+    const judged = JSON.parse(latest.verdict ?? "null") as Judged | null;
+    await reportLocked(d, p, latest, judged, JSON.parse(latest.files) as string[], log, { owns, rearm: () => d.db.rearmRunPublication(run.id, tries) }, retry);
+    if (judged?.verdict) {
+      sweepSupersededMedia(d.db, d.config.dataDir, p.id, latest.pr, latest.id);
+    }
+  } else if (latest.status === "cancelled") {
+    const reason = latest.error ?? "This run was cancelled.";
+    if (reason === "the pull request changed target branch" || reason === "the pull request became a draft") {
+      if (latest.check_run_id) await neutralizeObsoleteCheck({ db: d.db, github: d.github }, p, { ...latest, check_run_id: latest.check_run_id }, reason);
+      return;
+    }
+    const closed = /the PR was (closed|merged) before its test started/.exec(latest.error ?? "")?.[1];
+    await updateRunCheck(d, p, latest, closed
+      ? { status: "completed", conclusion: "skipped", title: `Skipped: the PR was ${closed}`, summary: `The PR was ${closed} before gespann started its test.` }
+      : { status: "completed", conclusion: "cancelled", title: "Test cancelled", summary: latest.error ?? "This run was cancelled." });
+  } else {
+    const hold = d.db.hold(p.id, run.pr);
+    if (hold?.approved_head === run.head && hold.approved_by) {
+      await updateRunCheck(d, p, latest, { ...approvedCheck(hold.approved_by), detailsUrl });
+    } else if (run.check_run_id && latest.status === "queued") {
+      await updateRunCheck(d, p, latest, { status: "queued", detailsUrl, title: "Queued", summary: `Follow the test at ${detailsUrl}.` });
+    }
+  }
+}
+
+async function updateRunCheck(d: ReportDeps, p: Project, run: Run, fields: Parameters<Github["updateCheck"]>[3]): Promise<void> {
+  if (!run.check_run_id) return;
+  await d.github().updateCheck(p.installation_id, p.repo, run.check_run_id, fields);
+}
+
+export async function drainRunPublications(d: ReportDeps): Promise<void> {
+  await Promise.all([...d.db.dueRunPublications().map((id) => publishRun(d, id)), ...d.db.dueCheckWrites().map((id) => drainCheckWrite(d, id))]);
+}
+
 /** Gate, check and PR comment for a finished run. */
-export async function report(d: ReportDeps, started: Project, run: Run, judged: Judged | null, files: string[], log: (s: string) => void): Promise<void> {
+export async function report(d: ReportDeps, p: Project, run: Run, judged: Judged | null, files: string[], log: (s: string) => void): Promise<void> {
+  await withPrLock(p, run.pr, () => reportLocked(d, p, run, judged, files, log));
+}
+
+async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: Judged | null, files: string[], log: (s: string) => void, publication?: { owns: () => boolean; rearm: () => void }, retry = false): Promise<void> {
+  const owns = publication?.owns;
   // A lite project has no pull request to report to.
   if (started.source) return;
   const gh = d.github();
+  const p = d.db.project(started.id) ?? started;
   const outcome = run.outcome ?? "FAIL";
   const gate = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
-  // Gate, check and comment together under the PR lock, so an approval cannot interleave.
-  await withPrLock(started, run.pr, async () => {
-    // The merge gate as it is now: a person may switch it while the test runs.
-    const p = d.db.project(started.id) ?? started;
-    // The gate follows the result only for the PR's current head; a newer push has its own run.
-    let state = "off" as GateState;
-    let gateText = "";
-    const pull = await gh.pull(p.installation_id, p.repo, run.pr).catch(() => null);
-    if (pull && pull.state === "open" && gated(p, pull) && pull.head.sha === run.head) {
-      try {
-        state = await applyGate(gate, p, pull);
-        gateText = gateLine(state, d.db.hold(p.id, run.pr)?.approved_by);
-      } catch (err) {
-        state = gateState(d.db, p, pull);
-        gateText = `⚠️ gespann could not change the PR's draft state: ${(err as Error).message.slice(0, 200)}`;
-      }
-      log(`merge gate: ${state}`);
-    }
-    const body = runComment(d.config.baseUrl, run, judged, files, gateText);
-    const conflict = run.conflict ? conflictNote(run.base_ref, JSON.parse(run.conflict) as string[]) : null;
-    const conclusion = checkConclusion({ outcome, tested: !conflict && !!judged?.verdict, gate: p.gate === 1, approved: approvedHead(d.db, p, run.pr, run.head) });
-    const checkId = d.db.run_(run.id)?.check_run_id ?? run.check_run_id;
-    if (checkId) {
-      await gh
-        .updateCheck(p.installation_id, p.repo, checkId, {
-          status: "completed",
-          conclusion,
-          title: conflict ? conflict.title.slice(0, 200) : !judged?.verdict ? `gespann could not test this PR: ${(run.error ?? "no verdict").slice(0, 160)}` : `${outcome}${judged.verdict.summary ? `: ${judged.verdict.summary.slice(0, 200)}` : ""}`,
-          summary: body.slice(0, 60_000),
-        })
-        .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
-    }
-    // A comment when there is something to read: a verdict, or a held PR that needs a person. Runs of
-    // one PR run side by side; one of an older push that ends last must not replace the newer result.
-    const current = pull?.head.sha === run.head;
-    if (!current) log(pull ? "the PR has a newer push: its comment stays with the newer run" : "could not read the PR: its comment stays as it is");
-    // A PR with merge conflicts gets the comment too: it tells the PR's agent to update the branch.
-    else if ((outcome !== "SKIP" && judged?.verdict) || conflict || state === "failed" || state === "skipped") {
-      const commentId = await upsertComment(gate, p, run.pr, body).catch((err: Error) => {
-        log(`could not comment on the PR: ${err.message}`);
-        return null;
-      });
-      if (commentId) d.db.updateRun(run.id, { comment_id: commentId });
-    }
+  let state = "off" as GateState;
+  let gateText = "";
+  let followupError: unknown;
+  const pull = await retryRunSnapshot(() => readRunSnapshot(d, p, run.pr)).catch((err: unknown) => {
+    if (err instanceof StaleRunSnapshot && outcome !== "PASS") throw err;
+    followupError = err;
+    return null;
   });
+  if (owns && !owns()) return;
+  const latest = d.db.runsOfPr(p.id, run.pr, 1)[0];
+  const stored = d.db.run_(run.id);
+  if (stored?.status === "cancelled" || stored?.obsolete) return;
+  const obsolete = pull?.head.sha === run.head && (!matchesPull(run, pull) || (run.automatic && !automaticTestAllowed(d.db, p, pull)));
+  const current = pull?.state === "open" && matchesPull(run, pull) && !obsolete && latest?.id === run.id;
+  if (pull && current && gated(p, pull)) {
+    try {
+      state = await applyGate(gate, p, pull);
+      gateText = gateLine(state, d.db.hold(p.id, run.pr)?.approved_by, run.head);
+    } catch (err) {
+      followupError = err;
+      state = gateState(d.db, p, pull);
+    }
+    log(`merge gate: ${state}`);
+  }
+  const filterOutput = d.db.evidence(run.id);
+  const currentRun = d.db.run_(run.id) ?? run;
+  const titles = trackerTitles(p, currentRun, judged);
+  const body = filterOutput(runComment(d.config.baseUrl, currentRun, judged, files, gateText, d.db.jobOfRun(run.id)?.log, titles, d.db));
+  const conflict = run.conflict ? conflictNote(run.base_ref, JSON.parse(run.conflict) as string[]) : null;
+  const conclusion = checkConclusion({ outcome, tested: !conflict && !!judged?.verdict, gate: p.gate === 1, approved: approvedHead(d.db, p, run.pr, run.head) });
+  const checkId = stored?.check_run_id ?? run.check_run_id;
+  if (conclusion === "success" && !pull) {
+    if (checkId) await updateRunCheck(d, p, { ...run, check_run_id: checkId }, {
+      status: "in_progress", title: "Waiting to confirm the pull request target",
+      summary: "The test result is saved. GitHub has not confirmed the tested head and target branch.",
+    });
+    throw followupError;
+  }
+  if (conclusion === "success" && pull && (pull.head.sha !== run.head || pull.number !== run.pr || pull.base.repo.id !== p.repo_id)) {
+    await neutralizeObsoleteCheck(gate, p, { ...run, check_run_id: checkId }, "the pull request no longer matches this test");
+    log("this result is no longer current: it does not update the PR comment");
+    return;
+  }
+  if (obsolete && pull.state === "open" && pull.base.ref !== run.base_ref && latest?.id === run.id) {
+    // Dispatch through the normal trigger, fork approval and run deduplication path,
+    // including when the retarget webhook itself is delayed or never arrives.
+    d.db.storeWebhook(`observed-retarget-${run.id}-${pull.runGeneration}`, "pull_request", JSON.stringify({
+      action: "edited", changes: { base: true }, repository: { id: p.repo_id },
+      pull_request: { number: run.pr, state: "open" },
+    }));
+  }
+  // A CI skip's check has its own check-only writer, which retries refusals (queued with the skip, see queue_ci_skip_check).
+  const skipWriter = !!checkId && !obsolete && !ciPageLimitBlocked(currentRun) && d.db.hasCheckWrite(run.id);
+  const ciSkip = checkId && !obsolete ? await ciSkipCheck(d, p, currentRun, !skipWriter && ciPageLimitBlocked(currentRun)) : undefined;
+  // Without its writer (e.g. a publication retry), a CI skip's check still lets an approval or a newer test win; null: a newer test owns the check.
+  const skip = ciSkip && !skipWriter && !ciPageLimitBlocked(currentRun) ? await finalSkipCheck(d, p, currentRun, checkId!, true) : ciSkip;
+  const summary = checkId && !obsolete && !ciSkip ? (body + filterOutput(await earlierCiFailures(d, p, run))).slice(0, 60_000) : "";
+  if (owns && !owns()) return;
+  if (checkId && obsolete) {
+    const reason = matchesPull(run, pull) ? "the pull request is outside automatic testing" : "the pull request changed target branch";
+    await neutralizeObsoleteCheck(gate, p, { ...run, check_run_id: checkId }, reason).catch((err: Error) => {
+      if (owns) throw err;
+      log(`could not complete the GitHub check: ${err.message}`);
+    });
+  } else if (checkId && skip && skipWriter) {
+    // A write held elsewhere or backing off completes the check there.
+    const lease = d.db.takeCheckWrite(run.id);
+    if (lease) await publishPhase(d.db, run.id, "Publish check", () => writeSkipCheck(d, run.id, lease.tries, lease.check_id, true, log));
+  } else if (checkId && skip !== null) {
+    const output = {
+      title: filterOutput(checkTitle({ outcome, judged, error: run.error, conflict: run.conflict ? (JSON.parse(run.conflict) as string[]) : null, baseRef: run.base_ref })),
+      summary,
+    };
+    await publishPhase(d.db, run.id, "Publish check", async () => {
+      if ((outcome === "FAIL" && !conflict && judged?.verdict) || ciPageLimitBlocked(run)) {
+        await publishFailedCheck(gate, p, run, checkId, skip ?? output, pull ?? undefined, publication);
+      } else {
+        if (conclusion === "success" && pull) checkRunSnapshot(d.db, p.id, pull);
+        await gh.updateCheck(p.installation_id, p.repo, checkId, skip ?? { status: "completed", conclusion, ...output });
+      }
+    }, !!judged?.verdict && !conflict)
+      .catch((err: Error) => {
+        if (owns) throw err;
+        log(`could not complete the GitHub check: ${err.message}`);
+      });
+  }
+  // A comment when there is something to read: a verdict, a tracker notice or a held PR that needs a person. Runs of
+  // one PR run side by side; one of an older push that ends last must not replace the newer result.
+  if (current && pull && judged?.verdict && !d.db.sql.prepare("select 1 from run_clocks where run_id=? and pushed is not null").get(run.id)) {
+    void recordPush(d.db, gh, p.installation_id, pull, run.id).catch(() => {});
+  }
+  if (owns && !owns()) return;
+  if (!current) log(pull ? "this result is no longer current: it does not update the PR comment" : "could not read the PR: its comment stays as it is");
+  // A PR with merge conflicts gets the comment too: it tells the PR's agent to update the branch.
+  else if ((outcome !== "SKIP" && (judged?.verdict || currentRun.tracker_notice)) || conflict || state === "failed" || state === "skipped") {
+    const commentId = await publishPhase(d.db, run.id, "Publish comment", () => upsertComment(gate, p, run.pr, body, retry)).catch((err: Error) => {
+      if (owns) throw err;
+      log(`could not comment on the PR: ${err.message}`);
+      return null;
+    });
+    if (commentId && (!owns || owns())) d.db.updateRun(run.id, { comment_id: commentId });
+  }
+  if (owns && followupError) throw followupError;
+  if (run.status === "failed") logTimings(d.db, run.id);
 }
 
 /**
@@ -168,101 +362,281 @@ export function checkConclusion(r: { outcome: NonNullable<Run["outcome"]>; teste
 }
 
 /** How often a run asks GitHub again while the PR's other checks run. */
-export const CI_POLL_MS = 10_000;
+export const CI_POLL_MS = 30_000;
+const CI_SLOW_POLL_MS = 120_000;
+const CI_SLOW_AFTER_MS = 5 * 60_000;
 /** A PR without any other check yet gets this long for its CI to report, so a slow CI start is not taken for none. */
 export const CI_GRACE_MS = 30_000;
 /** Checks that still run after this long do not hold the test back any further. */
 export const CI_MAX_WAIT_MS = 60 * 60_000;
 
-export type CiStep = { kind: "go"; note?: string } | { kind: "wait"; ms: number; line: string } | { kind: "skip"; reason: string };
+export type CiStep = { kind: "go"; note?: string } | { kind: "wait"; ms: number; line: string } | { kind: "skip"; reason: string; unread?: true; blocked?: true };
 
 /**
  * gespann is the last and most expensive stage: types, lint, tests and build run first, and the agent
  * starts only on a head whose other checks passed. A red check ends the run before it takes a sandbox.
+ * With `parallelCi = true` (`PARALLEL_CI=1`), gespann starts in parallel with pending CI checks for faster merges.
  */
-export function ciStep(c: OtherChecks, ageMs: number): CiStep {
+export function ciStep(c: OtherChecks, ageMs: number, parallelCi = false): CiStep {
   const names = (l: string[]) => (l.length > 5 ? `${l.slice(0, 5).join(", ")} and ${l.length - 5} more` : l.join(", "));
   if (c.failed.length) return { kind: "skip", reason: `the PR's other checks failed first (${names(c.failed)}); gespann tests once they pass` };
+  if (parallelCi) return { kind: "go" };
   if (c.pending.length) {
     if (ageMs >= CI_MAX_WAIT_MS) return { kind: "go", note: `other checks still run after ${Math.round(ageMs / 60_000)} min (${names(c.pending)}): testing anyway` };
-    return { kind: "wait", ms: CI_POLL_MS, line: `waiting for the PR's other checks: ${names(c.pending)}` };
+    return { kind: "wait", ms: ageMs >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, line: `waiting for the PR's other checks: ${names(c.pending)}` };
   }
   if (!c.passed.length && ageMs < CI_GRACE_MS) return { kind: "wait", ms: CI_GRACE_MS - ageMs, line: "no other checks yet: waiting 30 s for CI to report" };
-  return { kind: "go" };
+  return c.ignored?.length ? { kind: "go", note: `the required upstream checks passed; optional checks did not hold the run (${names(c.ignored)})` } : { kind: "go" };
 }
 
-/** A run whose PR failed its other checks ends as SKIP, without a sandbox; a held PR stays held for a person. */
-async function skipForChecks(d: ReportDeps, started: Project, run: Run, reason: string, log: (s: string) => void): Promise<void> {
-  d.db.updateRun(run.id, { status: "done", outcome: "SKIP", error: reason, finished: new Date().toISOString() });
-  log(`skipped: ${reason}`);
-  const gate = { db: d.db, github: d.github, baseUrl: d.config.baseUrl };
-  await withPrLock(started, run.pr, async () => {
-    const p = d.db.project(started.id) ?? started; // the merge gate as it is now
-    const checkId = d.db.run_(run.id)?.check_run_id ?? run.check_run_id;
-    if (checkId)
-      await d
-        .github()
-        .updateCheck(p.installation_id, p.repo, checkId, { status: "completed", conclusion: "skipped", title: "Skipped: other checks failed first", summary: `${reason[0]?.toUpperCase()}${reason.slice(1)}. Fix them, then push or start gespann again.` })
-        .catch((err: Error) => log(`could not complete the GitHub check: ${err.message}`));
-    const pull = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
-    if (pull && pull.state === "open" && gated(p, pull) && pull.head.sha === run.head) {
-      const state = await applyGate(gate, p, pull).catch((err: Error) => {
-        log(`merge gate: ${err.message}`);
-        return null;
-      });
-      const line = state === "approved" ? gateLine(state, d.db.hold(p.id, run.pr)?.approved_by) : state ? gateLine("failed") : "";
-      const body = runComment(d.config.baseUrl, { ...run, outcome: "SKIP", error: reason }, null, [], line);
-      const commentId = await upsertComment(gate, p, run.pr, body).catch((err: Error) => {
-        log(`could not comment on the PR: ${err.message}`);
-        return null;
-      });
-      if (commentId) d.db.updateRun(run.id, { comment_id: commentId });
-    }
-  });
+const UNREAD_ACTION = "gespann starts a new test of this commit by itself once it can read all of them and they passed, while the commit is still the PR's head and target and the draft and fork rules allow it. It looks about once a minute. It needs the GitHub App's read access to both check runs and commit statuses for that. A `/gespann test` comment requests a new test, which also waits for CI first.";
+
+async function ciSkipCheck(d: ReportDeps, p: Project, run: Run, history = true): Promise<Parameters<Github["updateCheck"]>[3] | undefined> {
+  const filter = d.db.evidence(run.id);
+  const reason = run.error;
+  if (!reason) return;
+  const blocked = ciPageLimitBlocked(run);
+  const unread = run.outcome === "SKIP" && reason.startsWith("could not read the PR's other checks");
+  const failed = run.outcome === "SKIP" && reason.startsWith("the PR's other checks failed first");
+  if (!blocked && !unread && !failed) return;
+  const title = blocked ? "Blocked: incomplete CI results" : unread ? "Skipped: could not read CI results" : checkTitle({ outcome: "SKIP", judged: null, error: reason, conflict: null, baseRef: run.base_ref });
+  const action = blocked ? "Reduce the number of CI results on this commit, then start gespann again." : unread ? UNREAD_ACTION : "gespann retries automatically when those checks pass on this pull request.";
+  return {
+    status: "completed",
+    conclusion: blocked ? (p.gate === 1 && !approvedHead(d.db, p, run.pr, run.head) ? "failure" : "neutral") : "skipped",
+    title: filter(title),
+    summary: filter(`${reason[0]?.toUpperCase()}${reason.slice(1)}. ${action}${acceptanceHistory(d.db, d.config.baseUrl, run)}${history ? await earlierCiFailures(d, p, run) : ""}`).slice(0, 60_000),
+  };
 }
+
+/** After this long without a successful write, a skip's check is left as GitHub shows it. */
+export const CHECK_WRITE_GIVE_UP_MS = 24 * 60 * 60_000;
+const SUPERSEDED = { status: "completed", conclusion: "neutral", title: "Superseded by a newer test", summary: "A newer gespann test of this commit replaces this one: see its check." } as const;
+
+/** A skip's final check from the state stored now: an approval wins, and a newer test of the head supersedes it. */
+async function finalSkipCheck(d: ReportDeps, p: Project, run: Run, checkId: number, history: boolean): Promise<Parameters<Github["updateCheck"]>[3] | null> {
+  const newer = d.db.sql.prepare("select check_run_id from runs where project_id = ? and pr = ? and head = ? and id > ?").all(p.id, run.pr, run.head, run.id) as { check_run_id: number | null }[];
+  if (newer.some((n) => n.check_run_id === checkId)) return null; // the newer test owns this check now
+  if (newer.some((n) => n.check_run_id !== null)) return SUPERSEDED; // only when there is a newer check to point at
+  const hold = d.db.hold(p.id, run.pr);
+  const skip = await ciSkipCheck(d, p, run, history);
+  if (hold?.approved_head === run.head && hold.approved_by) {
+    const approved = approvedCheck(hold.approved_by);
+    return ciPageLimitBlocked(run) && skip?.summary ? { ...approved, summary: `${approved.summary}\n\n${skip.summary}` } : approved;
+  }
+  return skip ?? null;
+}
+
+/**
+ * Completes a finished CI skip's check by its ID and writes nothing else: no PR read, comment, draft state or
+ * label. The intent is stored with the skip (trigger queue_ci_skip_check), so a refused or interrupted write is retried from
+ * SQLite. Permanent answers, a closed PR, a removed installation and 24 hours of refusals end the retries.
+ */
+async function writeSkipCheck(d: ReportDeps, id: number, tries: number, checkId: number, history: boolean, log?: (s: string) => void): Promise<void> {
+  const run = d.db.run_(id);
+  const p = run && d.db.project(run.project_id);
+  const retire = (why: string) => {
+    d.db.finishCheckWrite(id, tries);
+    console.info(JSON.stringify({ at: "check write retired", run: id, checkId, why }));
+  };
+  if (!run || !p || run.status !== "done") return retire("the run is gone or not finished");
+  if (!p.installation_id) return retire("the GitHub App no longer has this repository");
+  if (Date.now() - Date.parse(run.finished ?? run.created) > CHECK_WRITE_GIVE_UP_MS) return retire("GitHub refused the write for 24 hours");
+  const cooldown = d.db.ciRetryAt(p.installation_id);
+  if (cooldown > Date.now()) return d.db.retryCheckWrite(id, tries, cooldown, "the installation is rate-limited");
+  try {
+    let fields = await finalSkipCheck(d, p, run, checkId, history);
+    for (let round = 0; fields && round < 3; round++) {
+      // "Test no longer applies" dropped the row, or another holder took it over: write nothing.
+      if (!d.db.ownsCheckWrite(id, tries)) return;
+      if (d.db.run_(id)?.obsolete) return retire("the test no longer applies");
+      await d.github().updateCheck(p.installation_id, p.repo, checkId, fields);
+      // An approval or a newer test recorded while the write was on its way wins: write again.
+      const after = await finalSkipCheck(d, p, run, checkId, false);
+      fields = after && (after.title !== fields.title || after.conclusion !== fields.conclusion) ? after : null;
+    }
+    d.db.finishCheckWrite(id, tries);
+  } catch (err) {
+    const message = errText(err);
+    log?.(`could not complete the GitHub check: ${message}`);
+    const now = Date.now();
+    if (err instanceof GithubRateLimited) return d.db.retryCheckWrite(id, tries, err.retryAt, message);
+    if (err instanceof GithubError && isRateLimit(err)) return d.db.retryCheckWrite(id, tries, d.db.deferCiReads(p.installation_id, now, rateLimitUntil(err, now), true), message);
+    if (err instanceof GithubError && [403, 404, 410, 422].includes(err.status)) return retire(`GitHub refused it for good: ${message}`);
+    if (d.db.prClosure(p.id, run.pr)) return retire(`the pull request is closed: ${message}`);
+    d.db.retryCheckWrite(id, tries, now + Math.min(3_600_000, 5000 * 2 ** Math.min(tries - 1, 10)), message);
+  }
+}
+
+async function drainCheckWrite(d: ReportDeps, id: number): Promise<void> {
+  // The lease guards across servers, the PR lock against an approval in this one.
+  const lease = d.db.takeCheckWrite(id);
+  if (!lease) return;
+  const run = d.db.run_(id);
+  const p = run && d.db.project(run.project_id);
+  // The first attempt shows the earlier CI failures, as the publication would; retries spare those reads.
+  const write = () => writeSkipCheck(d, id, lease.tries, lease.check_id, lease.tries === 1);
+  await (run && p ? withPrLock(p, run.pr, write) : write());
+}
+
+/** Both CI sources were read in full. The recovery sweep needs that before it replaces an unreadable-CI skip. */
+export const completeRead = (c: OtherChecks) => c.complete ?? (c.statuses && c.checkRuns !== false);
+
+export const unreadCiSkip = (r: Run) => r.outcome === "SKIP" && r.ci_failed === null && r.error?.startsWith("could not read the PR's other checks") === true;
 
 /** Marks the run's check as waiting or testing, unless a person approved its head: that check stays neutral. */
-export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: { status: "queued" | "in_progress"; title: string; summary: string }): Promise<void> {
+export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: { status: "queued" | "in_progress"; title: string; summary: string }, owns = () => true): Promise<void> {
   if (p.source) return;
   // In the PR's lock, so an approval that lands at the same time is not undone.
-  await withPrLock(p, run.pr, async () => {
-    if (run.check_run_id && !approvedHead(d.db, p, run.pr, run.head)) await d.github().updateCheck(p.installation_id, p.repo, run.check_run_id, fields);
-  }).catch(() => undefined);
+  const reopened = await withPrLock(p, run.pr, async () => {
+    if (!owns()) return null;
+    const live = (s?: Run["status"]) => s === "queued" || s === "running";
+    // A finished run's check is completed; a late write must not reopen it.
+    const latest = d.db.run_(run.id);
+    const checkId = latest?.check_run_id;
+    if (!checkId || !live(latest.status) || approvedHead(d.db, p, latest.pr, latest.head)) return null;
+    const filter = d.db.evidence(run.id);
+    await d.github().updateCheck(p.installation_id, p.repo, checkId, { ...fields, title: filter(fields.title), summary: filter(fields.summary) });
+    // The run may have finished on another server while this write was on its way: send its final write again.
+    const after = d.db.run_(run.id);
+    if (!after || live(after.status)) return null;
+    if (after.status === "done" && !after.obsolete && await ciSkipCheck(d, p, after, false) && !ciPageLimitBlocked(after)) {
+      d.db.queueCheckWrite(run.id, checkId);
+      return "check";
+    }
+    d.db.republishRun(run.id);
+    return "publication";
+  }).catch(() => null);
+  if (reopened) await (reopened === "check" ? drainCheckWrite(d, run.id) : publishRun(d, run.id)).catch(() => undefined);
 }
 
-/** "go" when the run may take a sandbox now; otherwise the job went back into the queue or the run ended. */
-export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run, log: (s: string) => void): Promise<"go" | "later" | "skipped"> {
-  if (p.source) return "go";
-  const age = Date.now() - Date.parse(run.created);
+// Concurrent jobs for the same repository and commit share the upstream read. The result is not
+// cached after the read finishes: a later check cycle may see a new status or a retried check.
+const pendingChecks = new WeakMap<Db, Map<string, Promise<OtherChecks>>>();
+
+async function readOtherChecks(d: ReportDeps, p: Project, run: Run): Promise<OtherChecks> {
+  const pending = pendingChecks.get(d.db) ?? new Map<string, Promise<OtherChecks>>();
+  pendingChecks.set(d.db, pending);
+  const revision = d.db.ciRevision(p.repo_id, run.head);
+  const key = JSON.stringify([p.installation_id, p.repo, run.head, run.base_ref, revision]);
+  const existing = pending.get(key);
+  if (existing) return existing;
+  const request = d.github().otherChecks(p.installation_id, p.repo, run.head, d.db, run.base_ref, revision);
+  pending.set(key, request);
+  try {
+    return await request;
+  } finally {
+    pending.delete(key);
+  }
+}
+
+/**
+ * Sent by workers that save BLOCKED and the failed checks' identities from a CI skip. A worker without it
+ * gets the legacy handler: the server applies the wait or the skip under the worker's claim.
+ */
+export const CI_DECISION_PROTOCOL = 2;
+
+export type CiDecision = Exclude<CiStep, { kind: "skip" }> | {
+  kind: "skip"; reason: string; blocked?: true; failed?: (string | CheckIdentity)[];
+};
+
+/** The worker applies this decision under its job lease. */
+export async function ciDecision(d: ReportDeps, job: Job, p: Project, run: Run): Promise<{ decision: CiDecision; rateLimited: boolean }> {
+  const created = Date.parse(run.created);
+  const parallelCi = d.config.parallelCi === true;
   let checks: OtherChecks | null = null;
   let unread = "";
+  let retryAt = 0;
+  let pageLimit = false;
   try {
-    checks = await d.github().otherChecks(p.installation_id, p.repo, run.head);
+    checks = await readOtherChecks(d, p, run);
   } catch (err) {
     unread = (err as Error).message.slice(0, 200);
+    pageLimit = err instanceof GithubCiPageLimit;
+    if (err instanceof GithubRateLimited) retryAt = err.retryAt;
   }
-  if (d.db.run_(run.id)?.status === "cancelled") return "go";
+  const now = Date.now();
+  const age = now - created;
+  // Spread retries across jobs that were deferred to the same installation reset time.
+  const retryIn = retryAt ? retryAt - now + (job.id % 30) * 1000 : 0;
   const step: CiStep = checks
-    ? ciStep(checks, age)
-    : age >= CI_MAX_WAIT_MS
-      ? { kind: "go", note: `could not read the PR's other checks for an hour (${unread}): testing anyway` }
-      : { kind: "wait", ms: CI_POLL_MS, line: `could not read the PR's other checks (${unread}): trying again` };
+    ? ciStep(checks, age, parallelCi)
+    : pageLimit
+      ? { kind: "skip", blocked: true, reason: unread }
+      : parallelCi
+        ? { kind: "go", note: `could not read the PR's other checks (${unread}): testing in parallel` }
+        : age >= CI_MAX_WAIT_MS
+          ? { kind: "skip", unread: true, reason: `could not read the PR's other checks for an hour (${unread})` }
+          : { kind: "wait", ms: Math.max(age >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, retryIn), line: `could not read the PR's other checks (${unread}): trying again` };
   if (step.kind === "go") {
-    if (step.note) log(step.note);
-    if (checks && !checks.statuses && !job.log.includes("commit statuses")) log("the GitHub App may not read commit statuses: only check runs count as other checks");
-    return "go";
+    // Pre-boot triage: skip PRs that only touch tests, docs, CI, or recipe-ignored files without starting a sandbox.
+    const gh = d.github();
+    if (typeof gh.matchChangedFiles === "function") {
+      let ignore: string[] = [];
+      let label: string | undefined;
+      if (p.recipe) {
+        try {
+          const trigger = parseRecipe(p.recipe).trigger;
+          ignore = trigger.ignore;
+          label = trigger.label;
+        } catch {
+          ignore = [];
+        }
+      }
+      const forced = label ? await gh.pull(p.installation_id, p.repo, run.pr).then((pr) => pr.labels.some((l) => l.name === label)).catch(() => false) : false;
+      if (!forced) {
+        const matched = await gh.matchChangedFiles(p.installation_id, p.repo, { number: run.pr }, (path) => isRuntimeFile(path, ignore)).catch(() => "incomplete" as const);
+        if (matched === "no-match") {
+          return {
+            decision: { kind: "skip", reason: "only non-runtime files changed (tests, docs, or CI); skipped without starting a sandbox" },
+            rateLimited: false,
+          };
+        }
+      }
+    }
+    const notes = [step.note];
+    if (checks?.checkRuns === false && !job.log.includes("could not read check runs")) notes.push("the GitHub App could not read check runs: check its Checks permission");
+    if (checks && !checks.statuses && !job.log.includes("commit statuses")) notes.push("the GitHub App may not read commit statuses: only check runs count as other checks");
+    const note = notes.filter(Boolean).join("\n");
+    return { decision: { kind: "go", ...(note ? { note } : {}) }, rateLimited: false };
   }
   if (step.kind === "skip") {
-    await skipForChecks(d, p, run, step.reason, log);
-    return "skipped";
+    const failed = checks?.failed.length ? checks.observations?.filter((o) => o.result === "failed").map((o) => o.check) ?? checks.failed : undefined;
+    return { decision: { kind: "skip", reason: step.reason, ...(step.blocked ? { blocked: true } : {}), ...(failed ? { failed } : {}) }, rateLimited: false };
   }
-  const last = d.db.job(job.id)?.log.trimEnd().split("\n").at(-1) ?? "";
-  if (!last.endsWith(step.line)) {
-    log(step.line);
-    if (run.check_run_id) await pendingCheck(d, p, run, { status: "queued", title: "Waiting for the other checks", summary: `gespann tests this PR once its other checks pass. ${step.line[0]?.toUpperCase()}${step.line.slice(1)}.` });
+  // Keep a short cooldown from aligning the entire queue on the polling floor.
+  const jitter = step.ms === CI_POLL_MS ? (job.id * 997) % 2000 : 0;
+  return { decision: { ...step, ms: Math.max(1, Math.min(step.ms + jitter, created + CI_MAX_WAIT_MS - now)) }, rateLimited: !!retryAt };
+}
+
+/** Compatibility path for workers that expect the server to apply CI waits and skips. */
+export async function awaitChecks(d: ReportDeps, job: Job, p: Project, run: Run, log: (s: string) => void, result?: Awaited<ReturnType<typeof ciDecision>>): Promise<"go" | "later" | "skipped"> {
+  if (p.source) return "go";
+  waitPhase(d.db, run.id, "Upstream CI");
+  const { decision, rateLimited } = result ?? await ciDecision(d, job, p, run);
+  if (!d.db.ownsCiJob(job)) return "go";
+  if (decision.kind === "go") {
+    waitPhase(d.db, run.id, "Queue wait");
+    if (decision.note) for (const line of decision.note.split("\n")) log(line);
+    return "go";
   }
-  d.db.deferJob(job.id, new Date(Date.now() + step.ms).toISOString());
-  return "later";
+  if (decision.kind === "wait") await publishCiWait(d, job, p, run, decision, rateLimited);
+  if (!d.db.applyLegacyCi(job, decision)) return "go";
+  if (decision.kind === "wait") return "later";
+  await publishRun(d, run.id, false, log);
+  logTimings(d.db, run.id);
+  return "skipped";
+}
+
+export async function publishCiWait(d: ReportDeps, job: Job, p: Project, run: Run, decision: Extract<CiDecision, { kind: "wait" }>, rateLimited: boolean): Promise<void> {
+  if (rateLimited) return;
+  const last = d.db.job(job.id)?.log.trimEnd().split("\n").at(-1);
+  if (last?.endsWith(decision.line)) return;
+  await pendingCheck(d, p, run, {
+    status: "queued",
+    title: "Waiting for the other checks",
+    summary: `gespann tests this PR once its other checks pass. ${decision.line[0]?.toUpperCase()}${decision.line.slice(1)}.`,
+  }, () => d.db.ownsCiJob(job));
 }
 
 /** What the server module's calls need. */
@@ -346,10 +720,33 @@ export async function ended(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Pro
 async function endOnce(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project): Promise<void> {
   const j = d.db.job(job.id);
   if (!j?.started || !j.finished || j.ended_noted) return;
+  // A manager's first setup: its access list is the approved one from now on (docs/access.md#who-approves-the-list).
+  if (j.kind === "setup") d.db.settleFirstSetup(p.id);
   if (d.module?.jobEnded) {
     const seconds = Math.max(0, (Date.parse(j.finished) - Date.parse(j.started)) / 1000);
+    const sandboxIntervals = d.db.sql.prepare("select ready_ms as readyMs, elapsed_ms as elapsedMs from sandbox_intervals where job_id = ? order by id")
+      .all(job.id) as { readyMs: number; elapsedMs: number | null }[];
     try {
-      await d.module.jobEnded({ ...moduleJob(d, job, p), status: j.status, started: j.started, finished: j.finished, seconds });
+      // A takeover can finish an interval-aware admission on a legacy worker.
+      const announced = !sandboxIntervals.length && !j.restarts
+        && d.db.sql.prepare("select 1 from sqlite_schema where name = 'job_steps'").get()
+        && d.db.sql.prepare("select 1 from job_steps where job_id = ? and key = 'admit' and result = ?").get(job.id, '{"sandboxIntervals":true}');
+      // Legacy workers journal the first install process after the provider confirmed
+      // readiness. Its timestamp proves use, but cannot measure the interval to stop.
+      const journal = !sandboxIntervals.length && !announced && d.db.sql.prepare("select 1 from sqlite_schema where name = 'job_procs'").get();
+      const started = journal ? d.db.sql.prepare("select started from job_procs where job_id = ? order by started limit 1").get(job.id)?.started : undefined;
+      if (started) {
+        const readyMs = Date.parse(String(started));
+        const runFinish = j.run_id == null ? null : d.db.run_(j.run_id)?.finished;
+        const endMs = Math.min(Date.parse(j.finished), Date.parse(runFinish ?? j.finished));
+        const elapsedMs = Math.min(seconds * 1000, Math.max(0, endMs - readyMs));
+        sandboxIntervals.push({ readyMs, elapsedMs: j.restarts ? null : elapsedMs });
+        await d.module.sandboxReady?.(job.id, readyMs);
+      }
+      await d.module.jobEnded({
+        ...moduleJob(d, job, p), status: j.status, started: j.started, finished: j.finished, seconds,
+        sandboxIntervals, ...(!sandboxIntervals.length && { sandboxIntervalsKnown: true }),
+      });
     } catch (err) {
       console.error(JSON.stringify({ level: "error", at: `${d.module.name} jobEnded`, job: job.id, message: errText(err) }));
       // The orchestrator asks again.
@@ -357,7 +754,9 @@ async function endOnce(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project)
     }
   }
   // Noted once the module took it: a call that failed is asked again, one that went through never.
-  if (!d.db.noteEnded(job.id) || !d.mailer || !d.config) return;
+  if (!d.db.noteEnded(job.id)) return;
+  if (j.run_id && (p.source || d.db.run_(j.run_id)?.status !== "failed")) logTimings(d.db, j.run_id);
+  if (!d.mailer || !d.config) return;
   // Once per job, after the note. The orchestrator does not wait for the mail server.
   void alertJobEnded({ db: d.db, config: d.config, mailer: d.mailer }, job.id).catch((err: unknown) => console.error(JSON.stringify({ level: "error", at: "alerts", job: job.id, message: errText(err) })));
 }

@@ -1,3 +1,8 @@
+import type { CiDecision } from "./jobs.ts";
+import { evidenceFilter } from "./evidence.ts";
+import { outputFilter } from "../verify/output.ts";
+import { closeTimingWriter, TIMING_SCHEMA, waitPhase } from "./timings.ts";
+import type { ProjectRole } from "./roles.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -39,6 +44,8 @@ export interface User {
   avatar: string | null;
   /** When GitHub last reported this user's repositories (sign-in). */
   repos_synced?: string | null;
+  repos_dirty?: string | null;
+  repos_outage?: number;
   /** Where gespann sends this user's mail; null until a sign-in brought one or the user confirmed one. */
   email?: string | null;
   /** Who vouched for `email`: `github`, another sign-in's id, or `user` (confirmed by a link in a mail). */
@@ -60,7 +67,20 @@ export interface AlertStreak {
   mailed: number;
 }
 
+export const REPO_MAX_AGE = 5 * 60_000;
+export const REPO_READ_GRACE = 60 * 60_000;
+
+// Check expiry inside grant queries as well, including callers outside HTTP middleware.
+function readableGrants(alias: string) {
+  return `${alias}.repos_synced > ? and (${alias}.repos_outage = 1 or ${alias}.repos_synced > ?)`;
+}
+function readCutoffs() {
+  const at = Date.now();
+  return [new Date(at - REPO_READ_GRACE).toISOString(), new Date(at - REPO_MAX_AGE).toISOString()];
+}
+
 export interface UserRepo {
+  role: ProjectRole | null;
   repo_id: number;
   installation_id: number;
   account: string;
@@ -88,6 +108,23 @@ export interface Project {
   setup: SetupState;
   setup_error: string | null;
   recipe: string | null;
+  /**
+   * The saved recipe whose `access` list is approved for stored keys: the key policy when the default
+   * branch has no committed `.gespann/verify.yml` (access-policy.ts). The server writes it only
+   * for a manager's explicit approval, a setup a manager started on this server while none is approved, or the
+   * upgrade that added it. In Lite the worker binds the first setup to its output when it saves the recipe.
+   */
+  access_recipe: string | null;
+  /** Where `access_recipe` came from (AccessOrigin); null while none is approved. */
+  access_origin: AccessOrigin | null;
+  /** The manager who approved it, or who started the setup whose list counts as approved. */
+  access_by: number | null;
+  access_at: string | null;
+  /**
+   * The owner who added the project on a server with the approved key policy, which asks for its first setup:
+   * the server records it on that setup's job when it queues it (`autoSetup`), and clears it with any setup it queues.
+   */
+  setup_request_by: number | null;
   notes: string | null;
   /** Checks Codex proposed on request, until the user takes or dismisses them. */
   suggestion: string | null;
@@ -96,6 +133,10 @@ export interface Project {
   gate: number;
   /** 1: images of the intended result in the PR text or its issues are compared with the copy (references.ts); 0: images are not read. */
   target_images: number;
+  /** Project owner’s tracker allow rules as JSON. */
+  tracker_policy: string | null;
+  /** Exact Jira issues this repository had already tested at the time of the tracker-access upgrade. */
+  jira_legacy_scope: string | null;
   /** Screen sizes the tester checks every PR at, preset ids joined with commas (`phone-s,desktop`); empty: the browser's own size. */
   viewports: string;
   /** What the project's sandboxes run on: `linux` (web apps, servers) or `macos` (iOS apps, built with Xcode). */
@@ -129,6 +170,7 @@ export interface Job {
   restarts: number;
   /** When the server running it last said it still does; a stale beat means that server is gone. */
   heartbeat: string | null;
+  owner?: string | null;
   /** JSON [[sandboxId, processId], ...]: the background commands it started, stopped when it starts again. */
   procs: string;
   /** Set while a run waits for its PR's other checks: not taken before then. Null: starts as soon as there is room. */
@@ -137,6 +179,12 @@ export interface Job {
   waiting: string | null;
   /** When the server module heard that the job ended; set once, so a job is never billed twice. */
   ended_noted: string | null;
+  /**
+   * A setup job: the project manager who started it (or added the project, which asks for it), as this server
+   * recorded it in the transaction that queued the job. Null for every other setup (anyone else's, an older
+   * server's, any doubt): its list only proposes (docs/access.md#who-approves-the-list).
+   */
+  access_by: number | null;
 }
 
 /** One of a project's sandboxes. A job holds one at a time, so parallel jobs never share a checkout. */
@@ -151,6 +199,14 @@ export interface Slot {
   fork: number;
 }
 
+/**
+ * How the approved access list came about: a manager approved it on the Setup page ("manager"), it is the
+ * result of a setup a manager started ("first-setup"), or the upgrade that added the policy carried the saved
+ * recipe's list over without review ("carried"; "carried-setup" when setup last wrote that recipe,
+ * "carried-repair" when a repair on a pull request did).
+ */
+export type AccessOrigin = "manager" | "first-setup" | "carried" | "carried-setup" | "carried-repair";
+
 export interface Run {
   id: number;
   project_id: number;
@@ -159,10 +215,20 @@ export interface Run {
   head: string;
   base: string;
   base_ref: string;
+  /** 1 when a PR webhook started the test. Existing and explicit tests may run on drafts. */
+  automatic: number;
+  /** A retarget invalidated this test. Keep the result in run history. */
+  obsolete: number;
   status: "queued" | "running" | "done" | "failed" | "cancelled";
   outcome: "PASS" | "FAIL" | "BLOCKED" | "SKIP" | null;
+  /** JSON check names when CI failed before a test could start. */
+  ci_failed: string | null;
   /** JSON: the judged verdict (verdict, problems). */
   verdict: string | null;
+  /** Issue keys and titles of external tracker context that reached this run. */
+  tracker_context: string | null;
+  /** Safe to show on GitHub: how to restore issue goals omitted by tracker access rules. */
+  tracker_notice: string | null;
   check_run_id: number | null;
   comment_id: number | null;
   /** Unguessable part of the public proof URLs. */
@@ -174,8 +240,10 @@ export interface Run {
   error: string | null;
   /** JSON: live progress while the run runs (see verify/progress.ts). */
   progress: string | null;
-  /** When the screenshots and recording were deleted after the PR closed; null while they are kept. */
+  /** When the screenshots and recording were deleted; null while they are kept. */
   media_cleared: string | null;
+  /** Why media was cleared ("superseded" or "closed"); null when kept or from older rows (treated as "closed"). */
+  media_cleared_reason?: string | null;
   /**
    * JSON list of the files in conflict when the PR head does not merge onto its base. Such a run is
    * not tested: it has no outcome, and the PR's agent brings the branch up to date.
@@ -183,6 +251,17 @@ export interface Run {
   conflict: string | null;
   /** 1 when the PR comes from a fork: the run never gets the project's keys for outside services (docs/access.md). */
   fork: number;
+  /**
+   * "legacy-worker": a worker from before the approved key policy ran it, so the PR's recipe decided its keys
+   * (worker-protocol.ts).
+   */
+  access_mode: string | null;
+  /**
+   * The target branch's commit the server recorded when it queued the run (GitHub's base of the PR, or the
+   * local branch in Lite): the base of the changed files that decide which keys the run gets. Only the server
+   * writes it; the worker may test on a newer target tip (`base`), never on one without this commit.
+   */
+  access_base: string | null;
   /** Lite: the branch this run tests (its `pr` is a stable number per branch); null for a pull request. */
   branch: string | null;
   /** Lite: the calling agent's summary of the change, which the tester reads as the PR text. */
@@ -213,8 +292,52 @@ export interface Release {
 /** The lite user's `github_id`: GitHub numbers its users from 1, so it never meets a real account. */
 export const LITE_GITHUB_ID = 0;
 
+export const MAX_PUBLICATION_ATTEMPTS = 12;
+
+// Also installed by the orchestrator, so either deploy order captures old and new workers' writes.
+// The stamp changes on every write even if the worker's own clock repeats a timestamp.
+const ORCHESTRATOR_BEATS_SCHEMA = `
+create table if not exists orchestrator_beats (
+    instance text primary key, value text not null, stamp text not null default (lower(hex(randomblob(16))))
+);
+create trigger if not exists orchestrator_beat_insert after insert on settings when new.key = 'orchestrator'
+begin
+    insert into orchestrator_beats (instance, value)
+    values (coalesce(json_extract(case when json_valid(new.value) then new.value end, '$.instance'), 'legacy'), new.value)
+    on conflict(instance) do update set value = excluded.value, stamp = excluded.stamp;
+end;
+create trigger if not exists orchestrator_beat_update after update of value on settings when new.key = 'orchestrator'
+begin
+    insert into orchestrator_beats (instance, value)
+    values (coalesce(json_extract(case when json_valid(new.value) then new.value end, '$.instance'), 'legacy'), new.value)
+    on conflict(instance) do update set value = excluded.value, stamp = excluded.stamp;
+end;
+insert or ignore into orchestrator_beats (instance, value)
+select coalesce(json_extract(case when json_valid(value) then value end, '$.instance'), 'legacy'), value
+from settings where key = 'orchestrator';
+`;
+
+export interface OrchestratorBeat {
+  instance: string;
+  value: string;
+  stamp: string;
+  latest: number;
+}
+
+export interface Rated {
+  user_id: number;
+  login: string;
+  run_id: number;
+  item: string;
+  rating: string | null;
+  note: string | null;
+  updated: string;
+}
+
 const SCHEMA = `
 create table if not exists settings (key text primary key, value text not null);
+create table if not exists github_ci_backoff (
+  installation_id integer primary key, retry_at integer not null, failures integer not null);
 create table if not exists users (
   id integer primary key, github_id integer unique not null, login text not null,
   name text, avatar text, created text not null);
@@ -231,6 +354,13 @@ create table if not exists projects (
   codex text not null default 'none', codex_login text,
   setup text not null default 'none', setup_error text, recipe text, notes text,
   active integer not null default 0, created text not null);
+create table if not exists gate_check_writes (
+  token text primary key, run_id integer not null references runs(id) on delete cascade,
+  check_id integer not null, retry_at integer not null);
+create table if not exists gate_release_requests (
+  project_id integer primary key references projects(id) on delete cascade,
+  token text not null
+);
 create table if not exists runs (
   id integer primary key, project_id integer not null references projects(id), pr integer not null, title text,
   head text not null, base text not null, base_ref text not null,
@@ -238,26 +368,72 @@ create table if not exists runs (
   token text not null, files text not null default '[]',
   created text not null, started text, finished text, error text, conflict text, fork integer not null default 0);
 create index if not exists runs_project on runs(project_id, id);
+-- "Needs a look" (attention.ts): each PR's latest run that was not cancelled, and whether anything runs.
+-- Partial, so they stay small, and the sidebar's poll does not scan every run of every project.
+create index if not exists runs_open on runs(project_id, pr, id) where status != 'cancelled';
+create index if not exists runs_active on runs(status) where status in ('queued', 'running');
 create table if not exists jobs (
   id integer primary key, project_id integer not null references projects(id), kind text not null,
   status text not null, run_id integer references runs(id),
   created text not null, started text, finished text, error text, log text not null default '');
 create index if not exists jobs_status on jobs(status, id);
+create table if not exists ci_check_changes (
+  repo_id integer not null, head text not null, revision integer not null, primary key (repo_id, head));
+create index if not exists jobs_run on jobs(run_id);
+-- Legacy servers can still enqueue after startup has repaired their run.
+create trigger if not exists ignore_duplicate_run_job before insert on jobs
+  when new.kind = 'run' and new.run_id is not null
+    and exists (select 1 from jobs where run_id = new.run_id and kind = 'run')
+  begin select raise(ignore); end;
+create table if not exists run_publications (
+  run_id integer primary key references runs(id) on delete cascade,
+  tries integer not null default 0, due text not null default '', error text);
+-- A finished CI skip's check that still needs its final write, by ID only. Older servers ignore it.
+create table if not exists run_check_writes (
+  run_id integer primary key references runs(id) on delete cascade,
+  check_id integer not null, tries integer not null default 0, due text not null default '', error text);
+create table if not exists webhook_deliveries (
+  id text primary key, event text not null, body text, run_id integer references runs(id),
+  tries integer not null default 0, due text default '', error text, created text not null default '');
+create index if not exists webhook_due on webhook_deliveries(due) where due is not null;
+create table if not exists pr_run_generations (
+  project_id integer not null references projects(id) on delete cascade,
+  pr integer not null, generation integer not null,
+  primary key (project_id, pr)
+);
+create table if not exists pr_observed_times (project_id integer not null references projects(id) on delete cascade, pr integer not null, updated_at text not null, primary key (project_id, pr));
+create trigger if not exists advance_pr_run_generation after insert on runs begin
+  insert into pr_run_generations (project_id, pr, generation) values (new.project_id, new.pr, 1)
+  on conflict (project_id, pr) do update set generation = generation + 1;
+end;
 create table if not exists holds (
   project_id integer not null references projects(id), pr integer not null,
   held integer not null default 0, approved_by text, approved_head text, comment_id integer, updated text not null,
-  test_head text, test_by text, wait_head text, wait_check integer, scan_head text, scan text,
+  test_head text, test_by text, access_owner integer, wait_head text, wait_check integer, scan_head text, scan text,
   primary key (project_id, pr));
 create table if not exists pulls (
   project_id integer not null references projects(id), pr integer not null,
   closed text not null, merged integer not null default 0,
   primary key (project_id, pr));
+create table if not exists sandbox_intervals (
+  id integer primary key, job_id integer not null references jobs(id) on delete cascade,
+  ready_ms integer not null, elapsed_ms integer
+);
+create index if not exists sandbox_intervals_job on sandbox_intervals(job_id);
 create table if not exists slots (
   id integer primary key, project_id integer not null references projects(id), sandbox_id text not null,
   job_id integer, bundle integer not null default 0, fork integer not null default 0);
+create table if not exists ratings (
+  user_id integer not null references users(id), run_id integer not null references runs(id), item text not null,
+  rating text, note text, updated text not null,
+  primary key (user_id, run_id, item));
 create table if not exists api_tokens (
   id integer primary key, user_id integer not null references users(id), name text not null,
   hash text not null unique, hint text not null, created text not null, last_used text);
+create table if not exists oauth_grants (
+  hash text primary key, user_id integer not null references users(id) on delete cascade,
+  client text not null, name text not null, redirect text not null, challenge text not null, expires integer not null, scope text not null default 'read write');
+create index if not exists oauth_grants_expires on oauth_grants(expires);
 create table if not exists alert_rules (
   user_id integer not null references users(id), category text not null, "on" integer not null, after integer not null,
   primary key (user_id, category));
@@ -301,6 +477,10 @@ export interface ApiToken {
   client: string | null;
 }
 
+/** A write grant also grants read access. */
+export type OAuthScope = "read" | "read write";
+type OAuthTokens = { access: string; refresh: string; scope: OAuthScope };
+
 /** An OAuth access token lives this long; the agent renews it with its refresh token. */
 export const ACCESS_SECONDS = 3600;
 /** A refresh token stays valid this long after the last renewal. */
@@ -325,15 +505,19 @@ export interface Hold {
   /** A fork PR's head a maintainer let gespann test with `/gespann test`, and who; a new push needs a new one. */
   test_head: string | null;
   test_by: string | null;
+  /** Project owner who explicitly authorized this test head’s access policy. */
+  access_owner: number | null;
   /** The head whose gespann check says it waits for a maintainer (or why forks are not tested), and that check. */
   wait_head: string | null;
   wait_check: number | null;
   /** The fork head gespann scanned before a maintainer's `/gespann test`, and the scan as JSON (scan.ts). */
   scan_head: string | null;
   scan: string | null;
+  /** The target branch of the last retarget handled by the webhook. */
+  target_branch: string | null;
 }
 
-type HoldFields = "held" | "approved_by" | "approved_head" | "comment_id" | "test_head" | "test_by" | "wait_head" | "wait_check" | "scan_head" | "scan";
+type HoldFields = "held" | "approved_by" | "approved_head" | "comment_id" | "test_head" | "test_by" | "access_owner" | "wait_head" | "wait_check" | "scan_head" | "scan";
 
 export const now = () => new Date().toISOString();
 
@@ -357,23 +541,83 @@ export interface BoxTime {
   jobs: number;
 }
 
+const filterLog = outputFilter();
+
 export class Db {
   readonly sql: DatabaseSync;
 
-  constructor(path: string) {
+  evidenceSeed?: string;
+  openEvidenceSecret?: (sealed: string) => string;
+  evidence(run: number) { return evidenceFilter(this, run, this.openEvidenceSecret); }
+  readonly path: string;
+  constructor(path: string, options: { exclusive?: boolean } = {}) {
+    this.path = path;
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.sql = new DatabaseSync(path);
-    this.sql.exec("pragma journal_mode = wal; pragma foreign_keys = on; pragma busy_timeout = 5000;");
+    try {
+      if (options.exclusive) this.sql.exec("pragma locking_mode = exclusive");
+      this.sql.exec("pragma busy_timeout = 5000; pragma journal_mode = wal; pragma foreign_keys = on;");
+      // Both the server and orchestrator acquire the write lock before reading the schema.
+      this.sql.exec("begin immediate");
+      this.migrate();
+      this.sql.exec("commit");
+    } catch (err) {
+      // Closing rolls back any uncommitted schema changes and backfills.
+      this.sql.close();
+      throw err;
+    }
+  }
+
+  /** Stop the timing writer before closing the main connection used by in-flight work. */
+  async close(): Promise<void> {
+    try {
+      const stopping = closeTimingWriter(this);
+      if (stopping) await stopping;
+    } finally {
+      if (this.sql.isOpen) this.sql.close();
+    }
+  }
+
+  private migrate(): void {
     this.sql.exec(SCHEMA);
+    this.sql.exec(ORCHESTRATOR_BEATS_SCHEMA);
+    if (!this.sql.prepare("select 1 from pragma_table_info('oauth_grants') where name = 'scope'").get()) {
+      this.sql.exec("alter table oauth_grants add column scope text not null default 'read write'");
+    }
+    this.sql.exec(TIMING_SCHEMA);
+    const columns = this.all<{ name: string }>("pragma table_info(webhook_deliveries)");
+    if (!columns.some((column) => column.name === "created")) {
+      this.sql.exec("alter table webhook_deliveries add column created text not null default ''");
+      // Give existing delivery IDs a full dedupe window after upgrading.
+      this.run("update webhook_deliveries set created = ?, body = case when due is null then null else body end", now());
+    }
+    this.sql.exec(`create trigger if not exists stamp_webhook_created after insert on webhook_deliveries
+      when new.created = ''
+      begin
+        update webhook_deliveries set created = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') where id = new.id;
+      end;
+      create index if not exists webhook_retention on webhook_deliveries(created) where due is null`);
+    const role = this.sql.prepare("select dflt_value from pragma_table_info('user_repos') where name = 'role'").get();
+    if (!role) this.sql.exec("alter table user_repos add column role text");
+    else if (role.dflt_value === "'read'") {
+      // The earlier default made old grants indistinguishable from confirmed readers.
+      this.sql.exec(`alter table user_repos rename column role to old_role;
+        alter table user_repos add column role text;
+        update user_repos set role = old_role where old_role in ('run','manage');
+        alter table user_repos drop column old_role`);
+    }
     // Columns added after the first deploy.
     const cols = new Set((this.sql.prepare("pragma table_info(users)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
       ["codex_state", "text not null default 'none'"],
       ["codex_login", "text"],
+      ["codex_login_request", "text"],
       ["codex_auth", "text"],
       ["codex_account", "text"],
       ["codex_model", "text"],
       ["repos_synced", "text"],
+      ["repos_dirty", "text"],
+      ["repos_outage", "integer not null default 0"],
       ["max_jobs", "integer"],
       ["job_cap", "integer"],
       ["job_priority", "integer"],
@@ -383,7 +627,7 @@ export class Db {
       ["openrouter_model", "text"],
       ["openrouter_context", "integer"],
       ...KEY_AGENTS.flatMap((a) => [[`${a}_key`, "text"], [`${a}_label`, "text"], [`${a}_model`, "text"]] as const),
-      ...SIGN_IN_AGENTS.flatMap((a) => [[`${a}_login_state`, "text"], [`${a}_login`, "text"]] as const),
+      ...SIGN_IN_AGENTS.flatMap((a) => [[`${a}_login_state`, "text"], [`${a}_login`, "text"], [`${a}_login_request`, "text"]] as const),
       ["grok_auth", "text"],
       ["email", "text"],
       ["email_source", "text"],
@@ -396,13 +640,7 @@ export class Db {
       ["jira_token", "text"],
       ["jira_site", "text"],
     ] as const) {
-      if (cols.has(name)) continue;
-      try {
-        this.sql.exec(`alter table users add column ${name} ${def}`);
-      } catch (err) {
-        // The orchestrator adds the same columns and may have done so since `table_info` was read.
-        if (!String((err as Error).message).includes("duplicate column")) throw err;
-      }
+      if (!cols.has(name)) this.sql.exec(`alter table users add column ${name} ${def}`);
     }
     const pcols = new Set((this.sql.prepare("pragma table_info(projects)").all() as { name: string }[]).map((c) => c.name));
     if (!pcols.has("suggestion")) this.sql.exec("alter table projects add column suggestion text");
@@ -413,12 +651,29 @@ export class Db {
     // Existing projects start private: stored repository lists may be old. The next job's live check, sign-in or webhook sets the real value.
     if (!pcols.has("private")) this.sql.exec("alter table projects add column private integer not null default 1");
     if (!pcols.has("branches")) this.sql.exec("alter table projects add column branches text");
+    // Which manager started a setup (Job.access_by).
+    const setupCols = new Set((this.sql.prepare("pragma table_info(jobs)").all() as { name: string }[]).map((c) => c.name));
+    if (!setupCols.has("access_by")) this.sql.exec("alter table jobs add column access_by integer");
+    if (!pcols.has("access_recipe")) {
+      this.sql.exec("alter table projects add column access_recipe text");
+      this.sql.exec("alter table projects add column access_origin text");
+      this.sql.exec("alter table projects add column access_by integer");
+      this.sql.exec("alter table projects add column access_at text");
+      this.carryAccessOver();
+    }
+    if (!pcols.has("setup_request_by")) this.sql.exec("alter table projects add column setup_request_by integer");
+    // Any first recipe write consumes Lite's one-time setup request, including an older worker's.
+    // Only the current setup writer can bind its own bytes to that request in the same transaction.
+    this.sql.exec(`create trigger if not exists consume_lite_setup after update of recipe on projects
+      when new.source is not null and new.setup_request_by is not null and new.recipe is not null
+      begin update projects set setup_request_by = null where id = new.id; end`);
     if (!pcols.has("gate")) {
       // New projects start with the gate off; projects from before the setting keep the gate they had.
       this.sql.exec("alter table projects add column gate integer not null default 0");
       this.sql.exec("update projects set gate = 1");
     }
     if (!pcols.has("target_images")) this.sql.exec("alter table projects add column target_images integer not null default 1");
+    if (!pcols.has("tracker_policy")) this.sql.exec("alter table projects add column tracker_policy text");
     if (!pcols.has("kits")) this.sql.exec("alter table projects add column kits text not null default ''");
     const tcols = new Set((this.sql.prepare("pragma table_info(api_tokens)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
@@ -428,31 +683,70 @@ export class Db {
       ["family", "text"],
       // 1: made after agents could set gespann up, so its person agreed to that; older sign-ins and tokens only read and rerun.
       ["setup", "integer not null default 0"],
+      // A null scope keeps the permissions of personal tokens and OAuth grants issued before scopes.
+      ["oauth_scope", "text"],
     ] as const) {
       if (!tcols.has(name)) this.sql.exec(`alter table api_tokens add column ${name} ${def}`);
     }
     this.sql.exec("create unique index if not exists api_tokens_refresh on api_tokens(refresh_hash)");
     const rcols = new Set((this.sql.prepare("pragma table_info(runs)").all() as { name: string }[]).map((c) => c.name));
+    if (!rcols.has("tracker_context")) this.sql.exec("alter table runs add column tracker_context text");
+    if (!rcols.has("tracker_notice")) this.sql.exec("alter table runs add column tracker_notice text");
+    if (!rcols.has("ci_failed")) this.sql.exec("alter table runs add column ci_failed text");
     if (!rcols.has("progress")) this.sql.exec("alter table runs add column progress text");
     if (!rcols.has("media_cleared")) this.sql.exec("alter table runs add column media_cleared text");
+    if (!rcols.has("media_cleared_reason")) this.sql.exec("alter table runs add column media_cleared_reason text");
     if (!rcols.has("conflict")) this.sql.exec("alter table runs add column conflict text");
+    if (!rcols.has("automatic")) this.sql.exec("alter table runs add column automatic integer not null default 0");
+    if (!rcols.has("obsolete")) this.sql.exec("alter table runs add column obsolete integer not null default 0");
     if (!rcols.has("fork")) this.sql.exec("alter table runs add column fork integer not null default 0");
+    if (!rcols.has("access_mode")) this.sql.exec("alter table runs add column access_mode text");
+    if (!rcols.has("access_base")) this.sql.exec("alter table runs add column access_base text");
+    if (!pcols.has("jira_legacy_scope")) this.migrateJiraScope();
     const scols = new Set((this.sql.prepare("pragma table_info(slots)").all() as { name: string }[]).map((c) => c.name));
-    try {
-      if (!scols.has("fork")) this.sql.exec("alter table slots add column fork integer not null default 0");
-    } catch (err) {
-      // The orchestrator adds the same column and may have done so since `table_info` was read.
-      if (!String((err as Error).message).includes("duplicate column")) throw err;
-    }
+    if (!scols.has("fork")) this.sql.exec("alter table slots add column fork integer not null default 0");
     const ucols = new Set((this.sql.prepare("pragma table_info(pulls)").all() as { name: string }[]).map((c) => c.name));
     if (!ucols.has("title")) this.sql.exec("alter table pulls add column title text");
+    if (!ucols.has("merged_head")) this.sql.exec("alter table pulls add column merged_head text");
+    if (!ucols.has("merged_base_ref")) this.sql.exec("alter table pulls add column merged_base_ref text");
     if (!rcols.has("branch")) this.sql.exec("alter table runs add column branch text");
     if (!rcols.has("summary")) this.sql.exec("alter table runs add column summary text");
+    const pubCols = this.all<{ name: string }>("pragma table_info(run_publications)");
+    if (!pubCols.some((c) => c.name === "revision")) this.sql.exec("alter table run_publications add column revision integer not null default 0");
+    // Both the Rust worker and the web process write terminal states. The publication intent
+    // commits in the same SQLite transaction as the verdict, even if the worker dies before HTTP.
+    // Replace the existing trigger atomically so older databases get the new retry behavior.
+    this.sql.exec(`
+      drop trigger if exists publish_final_run;
+      create trigger publish_final_run after update of status on runs
+      when old.status != new.status and new.status in ('done', 'failed', 'cancelled')
+        and new.branch is null
+      begin
+        insert into run_publications (run_id, revision) values (new.id, 1)
+          on conflict(run_id) do update set
+            revision = revision + 1,
+            tries = case when due = '9999' then 0 else tries end,
+            error = case when due = '9999' then null else error end,
+            due = case when due = '9999' then '' else due end;
+      end`);
+    // A CI skip's check gets its own check-only write, queued in the transaction that ends the run, whoever ends it:
+    // the server for an older worker, or the worker under its job lease. A stale worker changes no run, so queues nothing.
+    this.sql.exec(`
+      drop trigger if exists queue_ci_skip_check;
+      create trigger queue_ci_skip_check after update of status on runs
+      when old.status != new.status and new.status = 'done' and new.outcome = 'SKIP' and new.verdict is null
+        and new.branch is null and new.check_run_id is not null
+        and (new.error glob 'the PR''s other checks failed first*' or new.error glob 'could not read the PR''s other checks*')
+      begin
+        insert into run_check_writes (run_id, check_id) values (new.id, new.check_run_id) on conflict do nothing;
+      end`);
     const hcols = new Set((this.sql.prepare("pragma table_info(holds)").all() as { name: string }[]).map((c) => c.name));
+    if (!hcols.has("target_branch")) this.sql.exec("alter table holds add column target_branch text");
     if (!hcols.has("comment_id")) this.sql.exec("alter table holds add column comment_id integer");
     for (const [name, def] of [
       ["test_head", "text"],
       ["test_by", "text"],
+      ["access_owner", "integer"],
       ["wait_head", "text"],
       ["wait_check", "integer"],
       ["scan_head", "text"],
@@ -474,11 +768,36 @@ export class Db {
     }
   }
 
+  private migrateJiraScope(): void {
+    this.sql.exec("alter table projects add column jira_legacy_scope text");
+    const histories = this.all<{ id: number; site: string; goal: string }>(
+      `select p.id, u.jira_url as site, goal.value as goal
+       from projects p join users u on u.id = p.owner_id join runs r on r.project_id = p.id
+       join json_each(case when json_valid(r.verdict) then r.verdict else '{}' end, '$.verdict.goals') goal
+       where p.source is null and p.tracker_policy is null and u.jira_url is not null and u.jira_token is not null
+         and r.created >= ? and r.status = 'done' and r.fork = 0 and r.tracker_context is null and goal.type = 'object'`,
+      new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString(),
+    );
+    const scopes = new Map<number, { site: string; projects: Set<string> }>();
+    for (const { id, site, goal } of histories) {
+      const { issue, url } = JSON.parse(goal) as { issue?: unknown; url?: unknown };
+      const key = typeof issue === "string" ? issue.trim().toUpperCase() : "";
+      const project = /^([A-Z][A-Z0-9]{0,9})-\d{1,7}$/.exec(key)?.[1];
+      if (!project || url !== `${site}/browse/${key}`) continue;
+      const scope = scopes.get(id) ?? { site, projects: new Set<string>() };
+      scope.projects.add(project);
+      scopes.set(id, scope);
+    }
+    for (const [id, { site, projects }] of scopes) {
+      this.updateProject(id, { jira_legacy_scope: JSON.stringify({ site, projects: [...projects].sort() }) });
+    }
+  }
+
   codex(userId: number): { codex_state: CodexState; codex_login: string | null; codex_account: string | null; codex_model: string | null } | undefined {
     return this.one("select codex_state, codex_login, codex_account, codex_model from users where id = ?", userId);
   }
 
-  setCodex(userId: number, fields: Partial<{ codex_state: CodexState; codex_login: string | null; codex_auth: string | null; codex_account: string | null; codex_model: string | null }>): void {
+  setCodex(userId: number, fields: Partial<{ codex_state: CodexState; codex_login: string | null; codex_login_request: string | null; codex_auth: string | null; codex_account: string | null; codex_model: string | null }>): void {
     const keys = Object.keys(fields);
     if (!keys.length) return;
     this.run(`update users set ${keys.map((k) => `${k} = ?`).join(", ")} where id = ?`, ...keys.map((k) => (fields as Record<string, string | null>)[k] ?? null), userId);
@@ -509,7 +828,7 @@ export class Db {
       return { state, ...progress };
     };
     const keyed = Object.fromEntries(
-      KEY_AGENTS.map((a) => [a, { connected: !!r[`${a}_has`] || (a === "grok" && !!r.grok_signed_in), label: s(`${a}_label`), model: s(`${a}_model`), login: login(a) }]),
+      KEY_AGENTS.map((a) => [a, { connected: !!r[`${a}_has`] || (a === "grok" && !!r.grok_signed_in && s("grok_login_state") !== "failed"), label: s(`${a}_label`), model: s(`${a}_model`), login: login(a) }]),
     ) as Record<KeyAgent, KeyAgentState>;
     const agent = AGENT_PROVIDERS.find((p) => p === r.agent) ?? "codex";
     return { agent, openrouter: !!r.has_key, openrouter_label: s("openrouter_label"), openrouter_model: s("openrouter_model"), openrouter_context: typeof r.openrouter_context === "number" ? r.openrouter_context : null, ready: !!r.ready, ...keyed };
@@ -522,10 +841,21 @@ export class Db {
   }
 
   /** Sets a key agent's sealed key, its label or its model. */
-  setKeyAgent(userId: number, agent: KeyAgent, fields: Partial<{ key: string | null; label: string | null; model: string | null; login_state: string | null; login: string | null; auth: string | null }>): void {
+  setKeyAgent(userId: number, agent: KeyAgent, fields: Partial<{ key: string | null; label: string | null; model: string | null; login_state: string | null; login: string | null; login_request: string | null; auth: string | null }>): void {
     const keys = Object.keys(fields) as (keyof typeof fields)[];
     if (!keys.length) return;
     this.run(`update users set ${keys.map((k) => `${agent}_${k} = ?`).join(", ")} where id = ?`, ...keys.map((k) => fields[k] ?? null), userId);
+  }
+
+  /** Atomically start a device sign-in, or leave the same request waiting for its code. */
+  requestDeviceLogin(userId: number, agent: "codex" | (typeof SIGN_IN_AGENTS)[number]): void {
+    const state = agent === "codex" ? "codex_state" : `${agent}_login_state`;
+    this.run(
+      `update users set ${state} = 'pending', ${agent}_login = null, ${agent}_login_request = ?
+       where id = ? and (${state} is not 'pending' or ${agent}_login_request is null)`,
+      randomBytes(16).toString("hex"),
+      userId,
+    );
   }
 
   /** The agent of the user's projects can run: Codex connected, or an OpenRouter key and model. */
@@ -563,12 +893,58 @@ export class Db {
     return Number(this.sql.prepare(q).run(...p).lastInsertRowid);
   }
 
+  /** The gespann user of a GitHub account, e.g. a comment's signed sender; undefined without an account. */
+  userByGithubId(githubId: number): User | undefined {
+    return this.one<User>("select * from users where github_id = ?", githubId);
+  }
+
   setting(key: string): string | undefined {
     return this.one<{ value: string }>("select value from settings where key = ?", key)?.value;
   }
 
   setSetting(key: string, value: string): void {
     this.run("insert into settings (key, value) values (?, ?) on conflict(key) do update set value = excluded.value", key, value);
+  }
+
+  orchestratorBeats(): OrchestratorBeat[] {
+    return this.all<OrchestratorBeat>(`select beat.instance, beat.value, beat.stamp, coalesce(beat.value = settings.value, 0) as latest
+      from orchestrator_beats beat left join settings on settings.key = 'orchestrator'`);
+  }
+
+  forgetOrchestratorBeat({ instance, stamp }: OrchestratorBeat): void {
+    // A publish or a change to the legacy mirror may have raced the server's last look.
+    this.run(`delete from orchestrator_beats where instance = ? and stamp = ?
+      and not exists (select 1 from settings where key = 'orchestrator' and value = orchestrator_beats.value)`, instance, stamp);
+  }
+
+  ciRetryAt(installationId: number): number {
+    return this.one<{ retry_at: number }>("select retry_at from github_ci_backoff where installation_id = ?", installationId)?.retry_at ?? 0;
+  }
+
+  /** Keep the latest cooldown even when responses arrive at different server processes. */
+  deferCiReads(installationId: number, now: number, advertised: number, throttled: boolean): number {
+    this.sql.exec("begin immediate");
+    try {
+      const prior = this.one<{ retry_at: number; failures: number }>("select retry_at, failures from github_ci_backoff where installation_id = ?", installationId);
+      const failures = throttled ? (prior?.failures ?? 0) + (prior && prior.retry_at > now ? 0 : 1) : 0;
+      const until = throttled && advertised <= now ? now + 60_000 * 2 ** Math.min(Math.max(0, failures - 1), 4) : advertised;
+      const latest = Math.max(prior?.retry_at ?? 0, until);
+      if (throttled || until > (prior?.retry_at ?? 0)) {
+        this.run(
+          "insert into github_ci_backoff (installation_id, retry_at, failures) values (?, ?, ?) on conflict(installation_id) do update set retry_at = excluded.retry_at, failures = excluded.failures",
+          installationId, latest, failures,
+        );
+      }
+      this.sql.exec("commit");
+      return latest;
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
+  clearExpiredCiBackoff(installationId: number, now: number): void {
+    this.run("delete from github_ci_backoff where installation_id = ? and retry_at <= ?", installationId, now);
   }
 
   upsertUser(u: Omit<User, "id">): User {
@@ -612,8 +988,10 @@ export class Db {
 
   /** One more job of the project in this category; the streak as it is now. */
   bumpStreak(projectId: number, category: string): AlertStreak {
-    this.run("insert into alert_streaks (project_id, category, count) values (?, ?, 1) on conflict(project_id, category) do update set count = count + 1", projectId, category);
-    return this.one<AlertStreak>("select count, mailed from alert_streaks where project_id = ? and category = ?", projectId, category) as AlertStreak;
+    return this.one<AlertStreak>(
+      "insert into alert_streaks (project_id, category, count) values (?, ?, 1) on conflict(project_id, category) do update set count = count + 1 returning count, mailed",
+      projectId, category,
+    )!;
   }
 
   /** A job of the project ended outside these categories: their streaks start over. */
@@ -636,13 +1014,22 @@ export class Db {
     return this.run("delete from project_access where project_id = ? and name = ?", projectId, name) > 0;
   }
 
-  /** Marks the streak mailed; false when another call already did. */
-  markStreakMailed(projectId: number, category: string): boolean {
-    return Number(this.sql.prepare("update alert_streaks set mailed = 1 where project_id = ? and category = ? and mailed = 0").run(projectId, category).changes) > 0;
+  /** Claims the mail with the negated job id, distinct from the old mailed flag (1). */
+  claimStreakMail(projectId: number, category: string, jobId: number, threshold: number): boolean {
+    const claim = this.sql.prepare("update alert_streaks set mailed = ? where project_id = ? and category = ? and mailed = 0 and count >= ?");
+    return Number(claim.run(-jobId, projectId, category, threshold).changes) > 0;
+  }
+
+  releaseStreakMail(projectId: number, category: string, jobId: number): void {
+    this.run("update alert_streaks set mailed = 0 where project_id = ? and category = ? and mailed = ?", projectId, category, -jobId);
+  }
+
+  private sessionId(token: string): string {
+    return this.setting("session_hashes") === "1" ? `sha256:${tokenHash(token)}` : token;
   }
 
   createSession(id: string, userId: number, days = 7): void {
-    this.run("insert into sessions (id, user_id, created, expires) values (?, ?, ?, ?)", id, userId, now(), new Date(Date.now() + days * 86_400_000).toISOString());
+    this.run("insert into sessions (id, user_id, created, expires) values (?, ?, ?, ?)", this.sessionId(id), userId, now(), new Date(Date.now() + days * 86_400_000).toISOString());
   }
 
   user(id: number): User | undefined {
@@ -650,11 +1037,11 @@ export class Db {
   }
 
   sessionUser(id: string): User | undefined {
-    return this.one<User>("select u.* from sessions s join users u on u.id = s.user_id where s.id = ? and s.expires > ?", id, now());
+    return this.one<User>("select u.* from sessions s join users u on u.id = s.user_id where s.id = ? and s.expires > ?", this.sessionId(id), now());
   }
 
   deleteSession(id: string): void {
-    this.run("delete from sessions where id = ?", id);
+    this.run("delete from sessions where id = ?", this.sessionId(id));
   }
 
   /** The user a module's sign-in (provider, subject) is linked to. */
@@ -662,19 +1049,14 @@ export class Db {
     return this.one<User>("select u.* from identities i join users u on u.id = i.user_id where i.provider = ? and i.subject = ?", provider, subject);
   }
 
-  /** Links a module's sign-in to a user; a later link of the same sign-in replaces it. */
-  linkIdentity(provider: string, subject: string, userId: number, email: string | null): void {
-    this.run(
-      "insert into identities (provider, subject, user_id, email, created) values (?, ?, ?, ?, ?) on conflict(provider, subject) do update set user_id = excluded.user_id, email = excluded.email",
-      provider,
-      subject,
-      userId,
-      email,
-      now(),
-    );
+  /** First link wins, including when two GitHub callbacks complete concurrently. */
+  linkIdentity(provider: string, subject: string, userId: number, email: string | null): boolean {
+    return Number(this.sql.prepare(
+      "insert into identities (provider, subject, user_id, email, created) values (?, ?, ?, ?, ?) on conflict(provider, subject) do update set email = excluded.email where identities.user_id = excluded.user_id",
+    ).run(provider, subject, userId, email, now()).changes) > 0;
   }
 
-  /** The user's GitHub token, sealed; kept only on instances with other sign-ins, to re-read repositories. */
+  /** The user's GitHub token, sealed for repository access checks. */
   githubToken(userId: number): string | null {
     return this.one<{ github_token: string | null }>("select github_token from users where id = ?", userId)?.github_token ?? null;
   }
@@ -688,23 +1070,93 @@ export class Db {
     return Number(this.sql.prepare("update users set github_token = ? where id = ? and github_token = ?").run(to, userId, from).changes) > 0;
   }
 
-  /** The repositories this user can access through the app, as GitHub reported at sign-in. */
-  setRepos(userId: number, list: UserRepo[]): void {
-    this.run("delete from user_repos where user_id = ?", userId);
-    this.run("update users set repos_synced = ? where id = ?", now(), userId);
-    for (const r of list) {
-      this.run(
-        "insert or replace into user_repos (user_id, repo_id, installation_id, account, full_name, private, default_branch) values (?, ?, ?, ?, ?, ?, ?)",
-        userId,
-        r.repo_id,
-        r.installation_id,
-        r.account,
-        r.full_name,
-        r.private ? 1 : 0,
-        r.default_branch,
-      );
-      this.run("update projects set private = ? where repo_id = ?", r.private ? 1 : 0, r.repo_id);
+  /** Atomically replace the complete grant list after a successful GitHub read. */
+  setRepos(userId: number, list: UserRepo[], snapshot?: { revision?: string; previous?: string | null; dirty?: string | null; started: number }): void {
+    this.sql.exec("begin immediate");
+    try {
+      const user = this.user(userId);
+      if (snapshot && (snapshot.dirty !== user?.repos_dirty || snapshot.revision !== this.setting("access_revision") || snapshot.previous !== user?.repos_synced || Date.now() - snapshot.started >= REPO_MAX_AGE)) {
+        throw new Error("Repository access changed during the check. Try again.");
+      }
+      this.run("delete from user_repos where user_id = ?", userId);
+      this.run("update users set repos_synced = ?, repos_dirty = null, repos_outage = 0 where id = ?", snapshot ? new Date(snapshot.started).toISOString() : now(), userId);
+      for (const r of list) {
+        this.run(
+          "insert or replace into user_repos (user_id, repo_id, installation_id, account, full_name, private, default_branch, role) values (?, ?, ?, ?, ?, ?, ?, ?)",
+          userId,
+          r.repo_id,
+          r.installation_id,
+          r.account,
+          r.full_name,
+          r.private ? 1 : 0,
+          r.default_branch,
+          r.role ?? null,
+        );
+        this.reconcileRepo(r);
+      }
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
     }
+  }
+
+  invalidateAccess(): void {
+    this.setSetting("access_revision", randomBytes(16).toString("hex"));
+  }
+
+  /** The deletion and refresh marker must become visible together, including to other server processes. */
+  removeMember(githubId: number, scope?: { repoId?: number; installation?: number; account?: string }): void {
+    const user = this.one<User>("select * from users where github_id = ?", githubId);
+    if (!user) return;
+    this.sql.exec("begin immediate");
+    try {
+      this.run("update users set repos_dirty = ? where id = ?", randomBytes(16).toString("hex"), user.id);
+      this.run("delete from user_repos where user_id = ? and (? is null or repo_id = ?) and (? is null or installation_id = ?) and (? is null or account = ? collate nocase)",
+        user.id, scope?.repoId ?? null, scope?.repoId ?? null, scope?.installation ?? null, scope?.installation ?? null, scope?.account ?? null, scope?.account ?? null);
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
+  privatizeRepo(repoId: number): void {
+    this.sql.exec("begin immediate");
+    try {
+      this.invalidateAccess();
+      this.run("update users set repos_dirty = ? where id in (select user_id from user_repos where repo_id = ?)", randomBytes(16).toString("hex"), repoId);
+      this.run("delete from user_repos where repo_id = ?", repoId);
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
+  revokeUserAccess(githubId: number): void {
+    this.removeMember(githubId);
+    this.run("delete from sessions where user_id = (select id from users where github_id = ?)", githubId);
+    this.run("delete from api_tokens where user_id = (select id from users where github_id = ?)", githubId);
+    this.run("update users set github_token = null, repos_synced = null where github_id = ?", githubId);
+  }
+
+  /** GitHub identified the repository by id. Its old name may already belong to another repo. */
+  reconcileRepo(r: Pick<UserRepo, "repo_id" | "installation_id" | "full_name" | "default_branch" | "private">): void {
+    const displaced = this.one<Project>("select * from projects where source is null and repo = ? and repo_id != ?", r.full_name, r.repo_id);
+    if (displaced) {
+      this.run("delete from user_repos where repo_id = ?", displaced.repo_id);
+      this.updateProject(displaced.id, { repo: `[disconnected ${displaced.repo_id}]`, installation_id: 0, private: 1 });
+    }
+    this.run("delete from user_repos where repo_id = ? and installation_id != ?", r.repo_id, r.installation_id);
+    this.run("update projects set installation_id = ?, repo = ?, default_branch = ?, private = ? where repo_id = ? and source is null",
+      r.installation_id, r.full_name, r.default_branch, r.private ? 1 : 0, r.repo_id);
+  }
+
+  disconnectInstallation(installation: number, repoId: number | null): void {
+    this.invalidateAccess();
+    this.run("delete from user_repos where installation_id = ? and (? is null or repo_id = ?)", installation, repoId, repoId);
+    this.run("update projects set installation_id = 0, private = 1 where installation_id = ? and (? is null or repo_id = ?)", installation, repoId, repoId);
   }
 
   /** The repository's visibility as a webhook reported it: a repository can switch between public and private. */
@@ -714,7 +1166,23 @@ export class Db {
   }
 
   repos(userId: number): UserRepo[] {
-    return this.all<UserRepo>("select repo_id, installation_id, account, full_name, private, default_branch from user_repos where user_id = ? order by account, full_name", userId);
+    return this.all<UserRepo>(`select repo_id, installation_id, account, full_name, private, default_branch, role from user_repos where user_id = ? and exists (select 1 from users u where u.id = user_id and ${readableGrants("u")}) order by account, full_name`, userId, ...readCutoffs());
+  }
+
+  /** Candidates for an independent GitHub check. These may already have expired. */
+  grantCandidates(userId: number) {
+    return this.all<Pick<UserRepo, "repo_id" | "installation_id">>("select repo_id, installation_id from user_repos where user_id = ?", userId);
+  }
+
+  unknownGrant(userId: number, repoId: number): UserRepo | undefined {
+    return this.one<UserRepo>("select * from user_repos where user_id = ? and repo_id = ? and role is null", userId, repoId);
+  }
+
+  cacheGrant(userId: number, repo: UserRepo, role: ProjectRole | null): void {
+    const where = "where user_id = ? and repo_id = ? and installation_id = ? and full_name = ? and role is null";
+    const keys = [userId, repo.repo_id, repo.installation_id, repo.full_name] as const;
+    if (role === null) this.run("delete from user_repos " + where, ...keys);
+    else this.run("update user_repos set role = ? " + where, role, ...keys);
   }
 
   /** The one user of a lite instance (login `local`), created when missing. */
@@ -729,9 +1197,10 @@ export class Db {
    */
   projects(userId: number): Project[] {
     return this.all<Project>(
-      "select p.* from projects p where (p.source is not null and p.owner_id = ?) or (p.source is null and exists (select 1 from user_repos r where r.repo_id = p.repo_id and r.user_id = ?)) order by p.repo",
+      `select p.* from projects p where (p.source is not null and p.owner_id = ?) or (p.source is null and exists (select 1 from user_repos r join users u on u.id = r.user_id where r.repo_id = p.repo_id and r.user_id = ? and ${readableGrants("u")})) order by p.repo`,
       userId,
       userId,
+      ...readCutoffs(),
     );
   }
 
@@ -749,8 +1218,14 @@ export class Db {
   }
 
   canSee(userId: number, p: Project): boolean {
-    if (p.source !== null) return p.owner_id === userId;
-    return !!this.one("select 1 from user_repos where user_id = ? and repo_id = ?", userId, p.repo_id);
+    return this.projectRole(userId, p) !== null;
+  }
+
+  projectRole(userId: number, p: Project): ProjectRole | null {
+    if (p.source !== null) return p.owner_id === userId ? "manage" : null;
+    const grant = this.one<{ role: ProjectRole | null }>(`select role from user_repos r join users u on u.id = r.user_id where user_id = ? and repo_id = ? and ${readableGrants("u")}`, userId, p.repo_id, ...readCutoffs());
+    if (!grant) return null;
+    return p.owner_id === userId ? "manage" : (grant.role ?? "read");
   }
 
   /** The lite project of the git repository at this path. */
@@ -767,12 +1242,13 @@ export class Db {
     let repo = base;
     for (let n = 2; this.one("select 1 from projects where repo = ?", repo); n++) repo = `${base}-${n}`;
     return this.run(
-      "insert into projects (owner_id, installation_id, repo, repo_id, default_branch, source, created) values (?, 0, ?, 0, ?, ?, ?)",
+      "insert into projects (owner_id, installation_id, repo, repo_id, default_branch, source, created, setup_request_by) values (?, 0, ?, 0, ?, ?, ?, ?)",
       p.owner_id,
       repo,
       p.default_branch,
       p.source,
       now(),
+      p.owner_id,
     );
   }
 
@@ -799,6 +1275,56 @@ export class Db {
     );
   }
 
+  /** A gate-off setting and its GitHub reconciliation must survive a restart together. */
+  setProjectGate(id: number, gate: boolean): void {
+    this.sql.exec("begin immediate");
+    try {
+      this.updateProject(id, { gate: gate ? 1 : 0 });
+      this.run("update pr_run_generations set generation = generation + 1 where project_id = ?", id);
+      if (gate) this.run("delete from gate_release_requests where project_id = ?", id);
+      else this.requestGateRelease(id);
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
+  // Each outstanding PATCH owns a row. Another server completing a newer PATCH cannot
+  // acknowledge this one. If its sender dies, the next sweep can repair the same check.
+  startGateCheckWrite(runId: number, checkId: number): string {
+    const token = randomBytes(16).toString("hex");
+    this.run("insert into gate_check_writes values (?, ?, ?, ?)", token, runId, checkId, Date.now() + 60_000);
+    return token;
+  }
+
+  finishGateCheckWrite(token: string): void {
+    this.run("delete from gate_check_writes where token = ?", token);
+  }
+
+  retryGateCheckWrite(token: string, runId: number, checkId: number): void {
+    this.run("insert into gate_check_writes values (?, ?, ?, 0) on conflict(token) do update set retry_at = 0", token, runId, checkId);
+  }
+
+  dueGateCheckWrites(projectId?: number): { token: string; run_id: number; check_id: number }[] {
+    return this.all(`select w.* from gate_check_writes w join runs r on r.id = w.run_id
+      where retry_at <= ? and (? is null or r.project_id = ?) order by retry_at, token`, Date.now(), projectId ?? null, projectId ?? null);
+  }
+
+  requestGateRelease(id: number): void {
+    this.run("insert into gate_release_requests (project_id, token) values (?, ?) on conflict (project_id) do update set token = excluded.token", id, randomBytes(16).toString("hex"));
+  }
+
+  gateReleaseRequests(projectId?: number): { project_id: number; token: string }[] {
+    return projectId === undefined
+      ? this.all("select project_id, token from gate_release_requests order by project_id")
+      : this.all("select project_id, token from gate_release_requests where project_id = ?", projectId);
+  }
+
+  finishGateRelease(projectId: number, token: string): void {
+    this.run("delete from gate_release_requests where project_id = ? and token = ?", projectId, token);
+  }
+
   updateProject(id: number, fields: Partial<Omit<Project, "id">>): void {
     const keys = Object.keys(fields);
     if (!keys.length) return;
@@ -808,16 +1334,31 @@ export class Db {
 
   /** Queues the one-time setup for projects that never had one: it needs nothing from the user but a ready agent. */
   autoSetup(ownerId: number): void {
-    if (!this.agentReady(ownerId)) return;
+    if (!this.agentReady(ownerId) || !(Date.parse(this.user(ownerId)?.repos_synced ?? "") > Date.now() - REPO_MAX_AGE)) return;
     // Lite projects prepare their environment in their first run (no separate setup job).
-    for (const p of this.all<Project>("select * from projects where owner_id = ? and setup = 'none' and source is null", ownerId)) {
-      this.updateProject(p.id, { setup: "queued", setup_error: null });
-      this.enqueue(p.id, "setup");
+    for (const p of this.projects(ownerId)) {
+      if (p.owner_id !== ownerId || p.setup !== "none" || p.source) continue;
+      // The owner who added the project on this server asked for its first setup: recorded on that job, and only
+      // when no setup of the project was ever queued before (an older server may have queued one, recording nothing).
+      this.write(() => {
+        const first = !this.one("select 1 from jobs where project_id = ? and kind = 'setup'", p.id);
+        this.queueSetup(p.id, first && p.setup_request_by === p.owner_id ? p.owner_id : null);
+      });
     }
   }
 
+  /** Queues a setup, recording the manager who asked for it (Job.access_by); clears the project's request. */
+  private queueSetup(projectId: number, manager: number | null): number {
+    this.run("update projects set setup = 'queued', setup_error = null, setup_request_by = null where id = ?", projectId);
+    const job = this.enqueue(projectId, "setup");
+    if (manager !== null) this.run("update jobs set access_by = ? where id = ?", manager, job);
+    return job;
+  }
+
   enqueue(projectId: number, kind: JobKind, runId: number | null = null): number {
-    return this.run("insert into jobs (project_id, kind, status, run_id, created) values (?, ?, 'queued', ?, ?)", projectId, kind, runId, now());
+    const id = this.run("insert into jobs (project_id, kind, status, run_id, created) values (?, ?, 'queued', ?, ?)", projectId, kind, runId, now());
+    if (kind === "run" && runId !== null) return this.one<{ id: number }>("select id from jobs where run_id = ? and kind = 'run' order by id limit 1", runId)?.id ?? id;
+    return id;
   }
 
   /** How many jobs of the user's projects may run at once; null leaves it to the sandbox host. */
@@ -852,7 +1393,7 @@ export class Db {
     return this.all<RunningBox>(
       `select j.id as job_id, j.kind, j.project_id, p.repo, r.pr, (select s.sandbox_id from slots s where s.job_id = j.id order by s.id limit 1) as sandbox_id, j.started
          from jobs j join projects p on p.id = j.project_id left join runs r on r.id = j.run_id
-        where p.owner_id = ? and j.status = 'running' and j.started is not null order by j.started, j.id`,
+        where p.owner_id = ? and (p.source is not null or exists (select 1 from user_repos r where r.user_id = p.owner_id and r.repo_id = p.repo_id)) and j.status = 'running' and j.started is not null order by j.started, j.id`,
       userId,
     );
   }
@@ -903,6 +1444,98 @@ export class Db {
   }
 
   /**
+   * A manager's approval on the Setup page (docs/access.md#who-approves-the-list): the saved recipe's
+   * proposed list (`list` "proposed"), or the approved list as it stands ("approved", e.g. one carried over
+   * at the upgrade). Only while the recipe text is the one the page showed; false when it changed meanwhile.
+   */
+  approveAccess(projectId: number, list: "proposed" | "approved", recipe: string, userId: number): boolean {
+    const sql = list === "proposed"
+      ? "update projects set access_recipe = recipe, access_origin = 'manager', access_by = ?, access_at = ? where id = ? and recipe = ?"
+      : "update projects set access_origin = 'manager', access_by = ?, access_at = ? where id = ? and access_recipe = ?";
+    return Number(this.sql.prepare(sql).run(userId, now(), projectId, recipe).changes) > 0;
+  }
+
+  /**
+   * A person starts a setup explicitly (the Setup page, `prepare_project`). `manager`: the project manager who
+   * did, recorded on the job in the transaction that queues it; null for anyone else, whose setup only proposes.
+   * A setup that already ended is settled before, so this one never takes its place.
+   */
+  startSetup(projectId: number, manager: number | null): number {
+    return this.write(() => {
+      this.settleFirstSetup(projectId);
+      return this.queueSetup(projectId, manager);
+    });
+  }
+
+  /** The setup jobs whose list will count as approved when they end (`settleFirstSetup`), while none is approved. */
+  private approvingSetups(p: Project): Job[] {
+    return this.all<Job>("select * from jobs where project_id = ? and kind = 'setup' and access_by = ? order by id", p.id, p.owner_id);
+  }
+
+  /** A setup a manager started is queued or running while no list is approved (the Setup page says so). */
+  firstSetupPending(projectId: number): boolean {
+    const p = this.project(projectId);
+    if (!p || p.source || p.access_recipe !== null || p.access_origin !== null) return false;
+    return this.approvingSetups(p).some((j) => j.status === "queued" || j.status === "running");
+  }
+
+  /** The recipe a current worker saved with this setup job, in the transaction that saved the project's (journal step `saved-recipe`). */
+  private savedRecipe(jobId: number): string | null {
+    if (!this.one("select 1 from sqlite_master where type = 'table' and name = 'job_steps'")) return null;
+    const step = this.one<{ result: string }>("select result from job_steps where job_id = ? and key = 'saved-recipe'", jobId);
+    const recipe = step ? (JSON.parse(step.result) as unknown) : null;
+    return typeof recipe === "string" ? recipe : null;
+  }
+
+  /**
+   * A setup's list becomes the approved one in exactly one case (docs/access.md#who-approves-the-list): no list
+   * is approved yet, this server recorded on the job that a project manager started it (`queueSetup`), and the
+   * worker that ran it is current: it saved the recipe with the job (`savedRecipe`), so the server knows exactly
+   * which recipe that setup produced, whatever wrote the project's recipe since. Every other setup (an older
+   * worker, a setup nobody with that role started, any repair) only proposes: the Setup page asks a manager to
+   * approve it. Called when a setup ends, before a new one is queued, and before every key decision. Lite: the
+   * only user's first saved recipe counts as approved by them. Idempotent; true when it approved a list now.
+   */
+  settleFirstSetup(projectId: number): boolean {
+    return this.write(() => {
+      const p = this.project(projectId);
+      if (!p || p.access_recipe !== null || p.access_origin !== null) return false;
+      // Lite records its first setup in the worker transaction that saves it.
+      if (p.source) return false;
+      for (const job of this.approvingSetups(p)) {
+        const recipe = job.status === "done" && job.finished ? this.savedRecipe(job.id) : null;
+        if (recipe === null) continue;
+        this.run(
+          "update projects set access_recipe = ?, access_origin = 'first-setup', access_by = ?, access_at = ? where id = ? and access_recipe is null and access_origin is null",
+          recipe, job.access_by, now(), projectId,
+        );
+        return true;
+      }
+      return false;
+    });
+  }
+
+  /**
+   * The upgrade that added the approved key policy: each project keeps its saved recipe's list, which was in
+   * force until then, marked as not reviewed. What last wrote that recipe is told by the jobs: a setup, or a
+   * run whose repair kept its fixed recipe for the project (a label only). A project without a saved recipe gets
+   * none: whatever setup ends later only proposes.
+   */
+  private carryAccessOver(): void {
+    const projects = this.all<{ id: number }>("select id from projects where recipe is not null");
+    for (const p of projects) {
+      const last = this.one<{ kind: string; log: string }>(
+        `select kind, log from jobs where project_id = ? and status = 'done' and finished is not null
+           and (kind = 'setup' or (kind = 'run' and (log like '%is kept for the project%' or log like '%preparing the environment again before the test%')))
+         order by finished desc, id desc limit 1`,
+        p.id,
+      );
+      const origin = !last ? "carried" : last.kind === "run" && last.log.includes("is kept for the project") ? "carried-repair" : "carried-setup";
+      this.run("update projects set access_recipe = recipe, access_origin = ?, access_at = ? where id = ?", origin, now(), p.id);
+    }
+  }
+
+  /**
    * Moves the project to another platform and resets what belonged to the old one (setup, recipe, its
    * sandbox), unless a job of it is queued or running. In one statement, so no job starts in between.
    */
@@ -931,9 +1564,57 @@ export class Db {
     return new Set(this.all<{ run_id: number }>("select run_id from jobs where project_id = ? and status = 'queued' and run_id is not null and not_before is not null and waiting is null", projectId).map((j) => j.run_id));
   }
 
-  /** Puts a running job that has not touched a sandbox back into the queue until `until`; the wait is no sandbox time. */
-  deferJob(id: number, until: string): void {
-    this.run("update jobs set status = 'queued', started = null, heartbeat = null, not_before = ?, waiting = null where id = ? and status = 'running'", until, id);
+  ownsCiJob(job: Job): boolean {
+    const current = this.job(job.id);
+    return !!current && current.status === "running" && current.run_id === job.run_id
+      && current.started === job.started && current.restarts === job.restarts && current.owner === job.owner;
+  }
+
+  /** The previous worker expects the server to apply decisions under its original claim. */
+  applyLegacyCi(job: Job, step: Exclude<CiDecision, { kind: "go" }>): boolean {
+    return this.write(() => {
+      if (!this.ownsCiJob(job) || job.run_id === null) return false;
+      const run = this.run_(job.run_id);
+      if (step.kind === "skip" && run?.status === "done" && (run.outcome === "SKIP" || run.outcome === "BLOCKED")) return true;
+      if (run?.status !== "queued") return false;
+      if (step.kind === "wait") {
+        if (!this.job(job.id)?.log.trimEnd().split("\n").at(-1)?.endsWith(step.line)) this.appendLog(job.id, step.line);
+        this.run("update jobs set status = 'queued', started = null, heartbeat = null, not_before = ?, waiting = null where id = ?",
+          new Date(Date.now() + step.ms).toISOString(), job.id);
+      } else {
+        this.updateRun(run.id, { status: "done", outcome: step.blocked ? "BLOCKED" : "SKIP", error: step.reason, ci_failed: step.failed ? JSON.stringify(step.failed) : null, finished: now() });
+        this.appendLog(job.id, `${step.blocked ? "blocked" : "skipped"}: ${step.reason}`);
+      }
+      return true;
+    });
+  }
+
+  ciRevision(repoId: number, head: string): number {
+    return this.one<{ revision: number }>("select revision from ci_check_changes where repo_id = ? and head = ?", repoId, head)?.revision ?? 0;
+  }
+
+  /** Invalidate readiness and in-flight CI reads, and wake waits when a check settles. */
+  changedChecks(repoId: number, head: string, settled: boolean): void {
+    const at = now();
+    const headRuns = "select r.id from runs r join projects p on p.id = r.project_id where p.repo_id = ? and r.head = ? and r.status = 'queued'";
+    this.sql.exec("begin immediate");
+    try {
+      this.run(
+        `insert into ci_check_changes (repo_id, head, revision)
+         select ?, ?, 1 where exists (select 1 from jobs where kind = 'run' and status in ('queued', 'running') and run_id in (${headRuns}))
+         on conflict (repo_id, head) do update set revision = revision + 1`,
+        repoId, head, repoId, head,
+      );
+      if (settled) this.run(
+        `update jobs set not_before = ? where kind = 'run' and status = 'queued' and waiting is null and not_before > ?
+           and run_id in (${headRuns})`,
+        at, at, repoId, head,
+      );
+      this.sql.exec("commit");
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
   }
 
   /** Marks the job's end as told to the server module; false when it already was. */
@@ -942,45 +1623,272 @@ export class Db {
   }
 
   appendLog(id: number, line: string): void {
-    this.run("update jobs set log = substr(log || ?, -200000) where id = ?", `${now().slice(11, 19)} ${line}\n`, id);
+    const run = this.one<{ run_id: number | null }>("select run_id from jobs where id=?", id)?.run_id;
+    const filter = run ? this.evidence(run) : filterLog;
+    this.run("update jobs set log = substr(log || ?, -200000) where id = ?", `${now().slice(11, 19)} ${filter(line)}\n`, id);
   }
 
-  createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; branch?: string | null; summary?: string | null }): number {
-    return this.run(
-      "insert into runs (project_id, pr, title, head, base, base_ref, status, token, created, fork, branch, summary) values (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
+  private write<T>(fn: () => T): T {
+    if (this.sql.isTransaction) return fn();
+    this.sql.exec("begin immediate");
+    try {
+      const result = fn();
+      this.sql.exec("commit");
+      return result;
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
+  storeWebhook(id: string, event: string, body: string): void {
+    this.run("insert into webhook_deliveries (id, event, body) values (?, ?, ?) on conflict do nothing", id, event, body);
+  }
+
+  dueWebhooks(): string[] {
+    return this.all<{ id: string }>("select id from webhook_deliveries where due <= ? order by due limit 20", now()).map((row) => row.id);
+  }
+
+  takeWebhook(id: string): { event: string; body: string; tries: number; run_id: number | null } | undefined {
+    return this.one("update webhook_deliveries set tries = tries + 1, due = ? where id = ? and due <= ? returning event, body, tries, run_id", new Date(Date.now() + 120_000).toISOString(), id, now());
+  }
+
+  finishWebhook(id: string, tries: number): void {
+    this.run("update webhook_deliveries set body = null, due = null, error = null where id = ? and tries = ?", id, tries);
+  }
+
+  retryWebhook(id: string, tries: number, error: string): boolean {
+    const delay = Math.min(600_000, 5000 * 2 ** Math.min(tries - 1, 7));
+    const retry = tries < 12;
+    const row = this.one(`update webhook_deliveries set due = ?, error = ?, body = case when ? then body else null end
+      where id = ? and tries = ? and due is not null returning id`,
+    retry ? new Date(Date.now() + delay).toISOString() : null, error.slice(0, 400), Number(retry), id, tries);
+    return !retry && !!row;
+  }
+
+  pruneWebhooks(): void {
+    const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString();
+    this.run("delete from webhook_deliveries where due is null and created < ?", cutoff);
+  }
+
+  /** The run, worker job, supersession and check intent commit together. */
+  queueRun(input: Omit<Parameters<Db["createRun"]>[0], "pr" | "branch"> & ({ pr: number; branch?: null } | { branch: string }), delivery?: string, validate?: () => void): { run: Run; joined: boolean; superseded: Run[] } {
+    return this.write(() => {
+      const r = { ...input, pr: "pr" in input ? input.pr : this.prForBranch(input.project_id, input.branch) };
+      const delivered = delivery ? this.one<Run>("select r.* from webhook_deliveries w join runs r on r.id = w.run_id where w.id = ?", delivery) : undefined;
+      if (delivered) return { run: delivered, joined: true, superseded: [] };
+      validate?.();
+      const live = this.liveRunForHead(r.project_id, r.pr, r.head);
+      if (live?.base_ref === r.base_ref) {
+        if (!r.automatic && live.automatic) this.updateRun(live.id, { automatic: 0 });
+        if (delivery) this.run("update webhook_deliveries set run_id = ? where id = ?", live.id, delivery);
+        return { run: live, joined: true, superseded: [] };
+      }
+      const superseded = this.cancelRuns(r.project_id, r.pr, "superseded by a newer push", true);
+      const id = this.createRun(r);
+      this.enqueue(r.project_id, "run", id);
+      if (delivery) this.run("update webhook_deliveries set run_id = ? where id = ?", id, delivery);
+      if (!r.branch) {
+        const hold = this.hold(r.project_id, r.pr);
+        if (hold?.wait_head === r.head && hold.wait_check) {
+          this.updateRun(id, { check_run_id: hold.wait_check });
+          this.setHold(r.project_id, r.pr, { wait_head: null, wait_check: null });
+        }
+        this.run("insert into run_publications (run_id) values (?)", id);
+      }
+      return { run: this.run_(id) as Run, joined: false, superseded };
+    });
+  }
+
+  /** Restore queued rows left by versions that stored the run and job separately. */
+  recoverRunQueue(): void {
+    this.write(() => {
+      // The old server may still be finishing its check POST during a rolling upgrade.
+      this.sql.exec(`insert into run_publications (run_id, tries, due)
+        select r.id, 1, strftime('%Y-%m-%dT%H:%M:%fZ', r.created, '+120 seconds')
+        from runs r join projects p on p.id = r.project_id
+        where r.status = 'queued' and p.source is null and r.check_run_id is null
+          and not exists (select 1 from jobs where run_id = r.id)
+        on conflict do nothing`);
+      this.run(`insert into jobs (project_id, run_id, kind, status, created)
+        select project_id, id, 'run', 'queued', created from runs r
+        where status = 'queued' and not exists (select 1 from jobs where run_id = r.id)`);
+    });
+  }
+
+  dueRunPublications(): number[] {
+    return this.all<{ run_id: number }>("select run_id from run_publications where due <= ? order by due, run_id limit 20", now()).map((row) => row.run_id);
+  }
+
+  hasPendingRunPublication(id: number): boolean {
+    return !!this.one("select 1 from run_publications where run_id = ?", id);
+  }
+
+  rearmRunPublication(id: number, tries: number): void {
+    this.run("update run_publications set due = '' where run_id = ? and tries = ?", id, tries);
+  }
+
+  takeRunPublication(id: number): { tries: number; revision: number } | undefined {
+    const at = now();
+    this.run("update run_publications set due = '9999', error = ? where run_id = ? and tries >= ? and due <= ?",
+      `GitHub publication stopped after ${MAX_PUBLICATION_ATTEMPTS} attempts. Rerun the test to try again.`, id, MAX_PUBLICATION_ATTEMPTS, at);
+    return this.one("update run_publications set tries = tries + 1, due = ? where run_id = ? and due <= ? and not exists (select 1 from gate_check_writes where run_id = run_publications.run_id) returning tries, revision", new Date(Date.now() + 120_000).toISOString(), id, at);
+  }
+
+  ownsRunPublication(id: number, tries: number): boolean {
+    return !!this.one("select 1 from run_publications where run_id = ? and tries = ? and due != '9999' and due > ?", id, tries, now());
+  }
+
+  setPublicationCheck(id: number, tries: number, previous: number | null, checkId: number | null): void {
+    this.run(`update runs set check_run_id = ? where id = ? and check_run_id is ?
+      and exists (select 1 from run_publications where run_id = ? and tries = ? and due != '9999' and due > ?)`,
+    checkId, id, previous, id, tries, now());
+  }
+
+  canCreateRunCheck(run: Run): boolean {
+    return !!this.one(`select 1 from runs where id = ? and status != 'cancelled'
+      and not exists (select 1 from runs newer where newer.project_id = ? and newer.pr = ? and newer.head = ? and newer.id > ?)`,
+    run.id, run.project_id, run.pr, run.head, run.id);
+  }
+
+  finishRunPublication(id: number, attempt: { tries: number; revision: number }): void {
+    this.write(() => {
+      this.run("delete from run_publications where run_id = ? and tries = ? and revision = ? and due != '9999' and due > ?", id, attempt.tries, attempt.revision, now());
+      // A terminal transition happened while this attempt was publishing a queued check.
+      this.run("update run_publications set due = '' where run_id = ? and tries = ? and revision != ? and due != '9999' and due > ?", id, attempt.tries, attempt.revision, now());
+    });
+  }
+
+  /** Publishes a finished run's check again; a holder of the older publication no longer owns it. */
+  republishRun(id: number): void {
+    this.run(`insert into run_publications (run_id, revision) values (?, 1) on conflict(run_id) do update set
+      revision = revision + 1, tries = tries + 1, due = case when due = '9999' then due else '' end`, id);
+  }
+
+  /** Writes a finished CI skip's check again soon, e.g. after a late progress write reopened it. */
+  queueCheckWrite(id: number, checkId: number): void {
+    this.run("insert into run_check_writes (run_id, check_id) values (?, ?) on conflict do update set due = '', tries = tries + 1", id, checkId);
+  }
+
+  hasCheckWrite(id: number): boolean {
+    return !!this.one("select 1 from run_check_writes where run_id = ?", id);
+  }
+
+  /** The check no longer shows the skip (e.g. it was neutralized as obsolete): nothing left to write. */
+  dropCheckWrite(id: number): void {
+    this.run("delete from run_check_writes where run_id = ?", id);
+  }
+
+  dueCheckWrites(): number[] {
+    return this.all<{ run_id: number }>("select run_id from run_check_writes where due <= ? order by due, run_id limit 20", now()).map((row) => row.run_id);
+  }
+
+  takeCheckWrite(id: number): { tries: number; check_id: number } | undefined {
+    return this.one("update run_check_writes set tries = tries + 1, due = ? where run_id = ? and due <= ? returning tries, check_id", new Date(Date.now() + 120_000).toISOString(), id, now());
+  }
+
+  ownsCheckWrite(id: number, tries: number): boolean {
+    return !!this.one("select 1 from run_check_writes where run_id = ? and tries = ?", id, tries);
+  }
+
+  finishCheckWrite(id: number, tries: number): void {
+    this.run("delete from run_check_writes where run_id = ? and tries = ?", id, tries);
+  }
+
+  retryCheckWrite(id: number, tries: number, due: number, error: string): void {
+    this.run("update run_check_writes set due = ?, error = ? where run_id = ? and tries = ?", new Date(due).toISOString(), error.slice(0, 400), id, tries);
+  }
+
+  retryRunPublication(id: number, tries: number, error: string, blocked: boolean): void {
+    const delay = Math.min(600_000, 5000 * 2 ** Math.min(tries - 1, 7));
+    this.run("update run_publications set due = ?, error = ? where run_id = ? and tries = ? and due != '9999' and due > ?", blocked ? "9999" : new Date(Date.now() + delay).toISOString(), error, id, tries, now());
+  }
+
+  publicationError(id: number): string | null {
+    return this.one<{ error: string | null }>("select error from run_publications where run_id = ? and due = '9999'", id)?.error ?? null;
+  }
+
+  /** Records the target commit of a run an older server queued without one; the first recorded value stays. */
+  pinAccessBase(runId: number, target: string): string {
+    this.run("update runs set access_base = ? where id = ? and access_base is null", target, runId);
+    return this.run_(runId)?.access_base ?? target;
+  }
+
+  createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; automatic?: boolean; branch?: string | null; summary?: string | null }): number {
+    const id = this.run(
+      // `access_base` is the server's own record of the target the keys are decided against; the worker may move `base` on.
+      "insert into runs (project_id, pr, title, head, base, access_base, base_ref, status, token, created, fork, automatic, branch, summary) values (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
       r.project_id,
       r.pr,
       r.title,
       r.head,
       r.base,
+      r.base,
       r.base_ref,
       r.token,
       now(),
       r.fork ? 1 : 0,
+      r.automatic ? 1 : 0,
       r.branch ?? null,
       r.summary ?? null,
     );
+    waitPhase(this,id,"Queue wait");
+    return id;
   }
 
-  /** Cancels the PR's queued runs: a newer push supersedes them, or the PR was merged or closed. */
-  cancelQueuedRuns(projectId: number, pr: number, reason = "superseded by a newer push", only?: number): Run[] {
-    const runs = this.all<Run>("select * from runs where project_id = ? and pr = ? and status = 'queued'", projectId, pr).filter((r) => only === undefined || r.id === only);
+  private cancelRuns(projectId: number, pr: number, reason: string, running: boolean, only?: number): Run[] {
+    const at = now();
+    const runs = this.all<Run>(
+      `update runs set status = 'cancelled', finished = ?, error = ?
+       where project_id = ? and pr = ? and (status = 'queued' or (? and status = 'running'))
+         and (? is null or id = ?) returning *`,
+      at, reason, projectId, pr, Number(running), only ?? null, only ?? null,
+    );
     for (const r of runs) {
-      this.run("update runs set status = 'cancelled', finished = ?, error = ? where id = ?", now(), reason, r.id);
-      this.run("update jobs set status = 'cancelled', finished = ? where run_id = ? and status = 'queued'", now(), r.id);
+      this.run("update jobs set status = 'cancelled', finished = ? where run_id = ? and status = 'queued'", at, r.id);
+      if (running && !r.branch && r.check_run_id) {
+        this.run("insert into run_publications (run_id) values (?) on conflict do nothing", r.id);
+      }
     }
     return runs;
   }
 
-  /**
-   * A newer push supersedes the PR's queued and running runs: one test per PR at a time, the newest.
-   * A running run's job keeps its sandbox until the worker sees the cancel and has torn the copy down.
-   */
-  supersedeRuns(projectId: number, pr: number): Run[] {
-    const reason = "superseded by a newer push";
-    const running = this.all<Run>("select * from runs where project_id = ? and pr = ? and status = 'running'", projectId, pr);
-    for (const r of running) this.run("update runs set status = 'cancelled', finished = ?, error = ? where id = ?", now(), reason, r.id);
-    return [...this.cancelQueuedRuns(projectId, pr, reason), ...running];
+  /** Cancels queued runs for a closed PR. A job already claimed is left to the worker to clean up. */
+  cancelQueuedRuns(projectId: number, pr: number, reason = "superseded by a newer push", only?: number): Run[] {
+    return this.write(() => this.cancelRuns(projectId, pr, reason, false, only));
+  }
+
+  /** A new push cancels queued and running runs. Running jobs keep their sandbox through teardown. */
+  supersedeRuns(projectId: number, pr: number, reason = "superseded by a newer push"): Run[] {
+    return this.write(() => this.cancelRuns(projectId, pr, reason, true));
+  }
+
+  /** The replacement is the claim. A competing recovery sees it before it can create its own. */
+  claimCiRecovery(skippedId: number, project: Project, run: Parameters<Db["createRun"]>[0], validate: () => void): Run | undefined {
+    return this.write(() => {
+      validate();
+      const skipped = this.runsOfPr(run.project_id, run.pr, 1)[0];
+      const current = this.project(run.project_id);
+      if (skipped?.id !== skippedId || skipped.status !== "done" || skipped.outcome !== "SKIP"
+        || !current?.active || current.setup !== "ready" || current.recipe !== project.recipe || current.gate !== project.gate || current.branches !== project.branches) return;
+      return this.queueRun({ ...run, branch: null }).run;
+    });
+  }
+
+  /** Only the latest run of a PR can restart on CI recovery. Older CI skips used a fixed error message. */
+  ciRecoveryCandidates(after: number, limit: number): Run[] {
+    return this.all<Run>(
+      `select r.* from runs r join projects p on p.id = r.project_id
+       where r.id > ? and r.status = 'done' and r.outcome = 'SKIP'
+       and (r.ci_failed is not null or (r.verdict is null and (r.error glob 'the PR''s other checks failed first (*); gespann tests once they pass'
+         or r.error glob 'could not read the PR''s other checks for an hour (*)')))
+       and p.source is null and p.active = 1 and p.setup = 'ready' and p.recipe is not null
+       and not exists (select 1 from pulls c where c.project_id = r.project_id and c.pr = r.pr)
+       and not exists (select 1 from runs n where n.project_id = r.project_id and n.pr = r.pr and n.id > r.id)
+       order by r.id limit ?`,
+      after,
+      limit,
+    );
   }
 
   run_(id: number): Run | undefined {
@@ -992,9 +1900,19 @@ export class Db {
     return this.one<{ n: number }>("select count(*) n from runs where project_id = ? and pr = ? and head = ? and status != 'cancelled'", projectId, pr, head)?.n ?? 0;
   }
 
-  /** The newest run of this PR head that was not superseded. */
+  /** Keep the old results in history but stop using them to deduplicate tests or release the gate. */
+  invalidateTestsAgainstOtherBranches(projectId: number, pr: number, base: string): void {
+    this.run("update runs set obsolete = 1 where project_id = ? and pr = ? and base_ref != ? and status in ('done', 'failed') and obsolete = 0", projectId, pr, base);
+  }
+
+  /** The newest run of this PR head that still applies. */
   runForHead(projectId: number, pr: number, head: string): Run | undefined {
-    return this.one<Run>("select * from runs where project_id = ? and pr = ? and head = ? and status != 'cancelled' order by id desc limit 1", projectId, pr, head);
+    return this.one<Run>("select * from runs where project_id = ? and pr = ? and head = ? and status != 'cancelled' and obsolete = 0 order by id desc limit 1", projectId, pr, head);
+  }
+
+  /** Completed attempts of this head against this target branch, oldest first. */
+  completedAttempts(run: Pick<Run, "project_id" | "pr" | "head" | "base_ref" | "id">): Pick<Run, "id" | "outcome" | "error">[] {
+    return this.all("select id, outcome, error from runs where project_id = ? and pr = ? and head = ? and base_ref = ? and id < ? and outcome is not null and status in ('done', 'failed') order by id", run.project_id, run.pr, run.head, run.base_ref, run.id);
   }
 
   /** The queued or running run of this PR head, if one is. */
@@ -1016,6 +1934,23 @@ export class Db {
     return this.one<Run>("select * from runs where project_id = ? and pr = ? and comment_id = ? order by id desc limit 1", projectId, pr, commentId);
   }
 
+  /** PRs with a check that could have failed while the gate was on. Merged PRs need no update. */
+  failedCheckPrs(projectId: number): number[] {
+    return this.all<{ pr: number }>(
+      `select distinct r.pr from runs r where r.project_id = ? and r.status = 'done' and r.check_run_id is not null
+       and ((r.outcome = 'FAIL' and r.verdict is not null and r.conflict is null)
+         or (r.outcome = 'BLOCKED' and instr(r.error, '100-page limit') > 0))
+       and not exists (select 1 from pulls c where c.project_id = r.project_id and c.pr = r.pr and c.merged = 1)
+       order by r.pr`,
+      projectId,
+    ).map((r) => r.pr);
+  }
+
+  /** The newest published check for this PR's current head. */
+  runWithCheckForHead(projectId: number, pr: number, head: string): Run | undefined {
+    return this.one<Run>("select * from runs where project_id = ? and pr = ? and head = ? and check_run_id is not null order by id desc limit 1", projectId, pr, head);
+  }
+
   /** PRs gespann holds as drafts right now. */
   heldPrs(projectId: number): number[] {
     return this.all<{ pr: number }>("select pr from holds where project_id = ? and held = 1", projectId).map((h) => h.pr);
@@ -1025,11 +1960,15 @@ export class Db {
     return this.one<Hold>("select * from holds where project_id = ? and pr = ?", projectId, pr);
   }
 
+  recordRetarget(projectId: number, pr: number, branch: string): void {
+    this.run("insert into holds (project_id, pr, target_branch, updated) values (?, ?, ?, ?) on conflict (project_id, pr) do update set target_branch = excluded.target_branch", projectId, pr, branch, now());
+  }
+
   setHold(projectId: number, pr: number, fields: Partial<Pick<Hold, HoldFields>>): void {
-    const h = this.hold(projectId, pr) ?? { held: 0, approved_by: null, approved_head: null, comment_id: null, test_head: null, test_by: null, wait_head: null, wait_check: null, scan_head: null, scan: null };
-    const next = { ...h, ...fields };
+    const h = this.hold(projectId, pr) ?? { held: 0, approved_by: null, approved_head: null, comment_id: null, test_head: null, test_by: null, access_owner: null, wait_head: null, wait_check: null, scan_head: null, scan: null };
+    const next = { ...h, ...(fields.test_head !== undefined ? { access_owner: null } : {}), ...fields };
     this.run(
-      "insert into holds (project_id, pr, held, approved_by, approved_head, comment_id, test_head, test_by, wait_head, wait_check, scan_head, scan, updated) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (project_id, pr) do update set held = excluded.held, approved_by = excluded.approved_by, approved_head = excluded.approved_head, comment_id = excluded.comment_id, test_head = excluded.test_head, test_by = excluded.test_by, wait_head = excluded.wait_head, wait_check = excluded.wait_check, scan_head = excluded.scan_head, scan = excluded.scan, updated = excluded.updated",
+      "insert into holds (project_id, pr, held, approved_by, approved_head, comment_id, test_head, test_by, access_owner, wait_head, wait_check, scan_head, scan, updated) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict (project_id, pr) do update set held = excluded.held, approved_by = excluded.approved_by, approved_head = excluded.approved_head, comment_id = excluded.comment_id, test_head = excluded.test_head, test_by = excluded.test_by, access_owner = excluded.access_owner, wait_head = excluded.wait_head, wait_check = excluded.wait_check, scan_head = excluded.scan_head, scan = excluded.scan, updated = excluded.updated",
       projectId,
       pr,
       next.held,
@@ -1038,6 +1977,7 @@ export class Db {
       next.comment_id,
       next.test_head,
       next.test_by,
+      next.access_owner,
       next.wait_head,
       next.wait_check,
       next.scan_head,
@@ -1062,13 +2002,58 @@ export class Db {
     return this.one<{ n: number }>("select count(*) as n from api_tokens where user_id = ? and client is null", userId)?.n ?? 0;
   }
 
+  /** Stores only a hash of the short-lived code returned to the client. */
+  saveOAuthGrant(code: string, userId: number, client: string, name: string, redirect: string, challenge: string, expires: number, scope: OAuthScope): void {
+    this.run("delete from oauth_grants where expires <= ?", Date.now());
+    this.run(
+      "insert into oauth_grants (hash, user_id, client, name, redirect, challenge, expires, scope) values (?, ?, ?, ?, ?, ?, ?, ?)",
+      tokenHash(code), userId, client, name, redirect, challenge, expires, scope,
+    );
+  }
+
+  /** Consumes the grant and issues tokens together under the SQLite write lock. */
+  oauthGrantUser(code: string, client: string, challenge: string): User | undefined {
+    const grant = this.one<{ user_id: number }>(
+      "select user_id from oauth_grants where hash = ? and client = ? and challenge = ? and expires > ?",
+      tokenHash(code), client, challenge, Date.now(),
+    );
+    return grant ? this.user(grant.user_id) : undefined;
+  }
+
+  exchangeOAuthGrant(code: string, client: string, redirect: string, challenge: string | null, requested: OAuthScope | undefined, allowedUserId: number | undefined): OAuthTokens | "unknown" | "redirect" | "verifier" | "scope" | "access" {
+    return this.oauthWrite(() => {
+      const grant = this.one<{ user_id: number; client: string; name: string; redirect: string; challenge: string; expires: number; scope: OAuthScope }>(
+        "delete from oauth_grants where hash = ? returning user_id, client, name, redirect, challenge, expires, scope",
+        tokenHash(code),
+      );
+      if (!grant || grant.expires <= Date.now() || grant.client !== client) return "unknown";
+      if (redirect && redirect !== grant.redirect) return "redirect";
+      if (challenge !== grant.challenge) return "verifier";
+      if (requested && requested !== grant.scope) return "scope";
+      if (grant.user_id !== allowedUserId) return "access";
+      return this.createOAuthToken(grant.user_id, client, grant.name, grant.scope);
+    });
+  }
+
+  private oauthWrite<T>(write: () => T): T {
+    this.sql.exec("begin immediate");
+    try {
+      const result = write();
+      this.sql.exec("commit");
+      return result;
+    } catch (err) {
+      this.sql.exec("rollback");
+      throw err;
+    }
+  }
+
   /** Starts an agent's OAuth sign-in: an access token and a refresh token, returned once. */
-  createOAuthToken(userId: number, client: string, name: string): { access: string; refresh: string } {
+  private createOAuthToken(userId: number, client: string, name: string, scope: OAuthScope): OAuthTokens {
     // Sign-ins nobody renewed for a month cannot be renewed any more: drop them.
     this.run("delete from api_tokens where user_id = ? and client is not null and expires < ?", userId, new Date(Date.now() - REFRESH_DAYS * 86_400_000).toISOString());
     const access = `gsp_${randomBytes(24).toString("hex")}`;
     const id = this.run(
-      "insert into api_tokens (user_id, name, hash, hint, created, client, expires, setup) values (?, ?, ?, ?, ?, ?, ?, 1)",
+      "insert into api_tokens (user_id, name, hash, hint, created, client, expires, setup, oauth_scope) values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       userId,
       name,
       tokenHash(access),
@@ -1076,11 +2061,17 @@ export class Db {
       now(),
       client,
       new Date(Date.now() + ACCESS_SECONDS * 1000).toISOString(),
+      scope === "read write" ? 1 : 0,
+      scope,
     );
     const family = randomBytes(16).toString("hex");
     const refresh = refreshToken(id, family);
     this.run("update api_tokens set refresh_hash = ?, family = ? where id = ?", tokenHash(refresh), tokenHash(family), id);
-    return { access, refresh };
+    return { access, refresh, scope };
+  }
+
+  oauthRefreshUser(raw: string, client: string): User | undefined {
+    return this.one<User>("select u.* from users u join api_tokens t on u.id = t.user_id where t.refresh_hash = ? and t.client = ? and t.expires >= ?", tokenHash(raw), client, new Date(Date.now() - REFRESH_DAYS * 86_400_000).toISOString());
   }
 
   /**
@@ -1088,59 +2079,71 @@ export class Db {
    * `allowed` rejects the user, nothing changes and the result says so. A refresh token that was
    * already used ends the sign-in: either the agent or a thief holds a copy (RFC 9700 4.14.2).
    */
-  refreshOAuthToken(refresh: string, client: string, allowed: (u: User) => boolean): { access: string; refresh: string } | "unknown" | "denied" {
+  refreshOAuthToken(refresh: string, client: string, allowed: (u: User) => boolean, requested?: OAuthScope): OAuthTokens | "unknown" | "denied" | "scope" {
     // A refresh token names its sign-in, so an old one is recognised however many renewals ago it was spent.
     const [, id, family] = /^gsr_(\d+)_([0-9a-f]{32})_[0-9a-f]{48}$/.exec(refresh) ?? [];
-    const row = id ? this.one<{ id: number; user_id: number; expires: string; refresh_hash: string; family: string }>("select id, user_id, expires, refresh_hash, family from api_tokens where id = ? and client = ?", Number(id), client) : undefined;
-    if (!row || row.family !== tokenHash(family!)) return "unknown";
-    if (row.refresh_hash !== tokenHash(refresh)) {
-      this.run("delete from api_tokens where id = ?", row.id);
-      return "unknown";
-    }
-    if (Date.parse(row.expires) < Date.now() - REFRESH_DAYS * 86_400_000) {
-      this.run("delete from api_tokens where id = ?", row.id);
-      return "unknown";
-    }
-    if (!allowed(this.one<User>("select * from users where id = ?", row.user_id) as User)) return "denied";
-    const access = `gsp_${randomBytes(24).toString("hex")}`;
-    const next = refreshToken(row.id, family!);
-    this.run(
-      "update api_tokens set hash = ?, hint = ?, refresh_hash = ?, expires = ? where id = ?",
-      tokenHash(access),
-      access.slice(-4),
-      tokenHash(next),
-      new Date(Date.now() + ACCESS_SECONDS * 1000).toISOString(),
-      row.id,
-    );
-    return { access, refresh: next };
+    if (!id || !family) return "unknown";
+    return this.oauthWrite(() => {
+      const row = this.one<{ id: number; user_id: number; expires: string; refresh_hash: string; family: string; oauth_scope: OAuthScope | null }>("select id, user_id, expires, refresh_hash, family, oauth_scope from api_tokens where id = ? and client = ?", Number(id), client);
+      if (!row || row.family !== tokenHash(family)) return "unknown";
+      if (row.refresh_hash !== tokenHash(refresh)) {
+        this.run("delete from api_tokens where id = ?", row.id);
+        return "unknown";
+      }
+      if (Date.parse(row.expires) < Date.now() - REFRESH_DAYS * 86_400_000) {
+        this.run("delete from api_tokens where id = ?", row.id);
+        return "unknown";
+      }
+      const user = this.user(row.user_id);
+      if (!user || !allowed(user)) return "denied";
+      const previous = row.oauth_scope ?? "read write";
+      if (previous === "read" && requested === "read write") return "scope";
+      const scope = requested ?? previous;
+      const access = `gsp_${randomBytes(24).toString("hex")}`;
+      const next = refreshToken(row.id, family);
+      this.run(
+        "update api_tokens set hash = ?, hint = ?, refresh_hash = ?, expires = ?, oauth_scope = ?, setup = case when ? then 0 else setup end where id = ?",
+        tokenHash(access),
+        access.slice(-4),
+        tokenHash(next),
+        new Date(Date.now() + ACCESS_SECONDS * 1000).toISOString(),
+        row.oauth_scope === null && !requested ? null : scope,
+        scope === "read" ? 1 : 0,
+        row.id,
+      );
+      return { access, refresh: next, scope };
+    });
   }
 
   deleteToken(userId: number, id: number): void {
     this.run("delete from api_tokens where user_id = ? and id = ?", userId, id);
   }
 
-  /** The user a token belongs to; notes when it was used. */
-  /** The token's person, and whether the token may set gespann up (`token_setup`). */
-  tokenUser(raw: string): (User & { token_setup: number }) | undefined {
+  /** The token's person and permissions. Notes when the token was used. */
+  tokenUser(raw: string): (User & { token_setup: number; token_scope: OAuthScope | null }) | undefined {
     if (!raw.startsWith("gsp_")) return undefined;
     const hash = tokenHash(raw);
-    const user = this.one<User & { token_setup: number }>("select u.*, t.setup as token_setup from api_tokens t join users u on u.id = t.user_id where t.hash = ? and (t.expires is null or t.expires > ?)", hash, now());
+    const user = this.one<User & { token_setup: number; token_scope: OAuthScope | null }>("select u.*, t.setup as token_setup, t.oauth_scope as token_scope from api_tokens t join users u on u.id = t.user_id where t.hash = ? and (t.expires is null or t.expires > ?)", hash, now());
     if (user) this.run("update api_tokens set last_used = ? where hash = ?", now(), hash);
     return user;
   }
 
   /** Marks the PR merged or closed (at `closed`), or open again with null. */
-  setPrClosed(projectId: number, pr: number, closed: { at: string; merged: boolean; title?: string | null } | null): void {
+  setPrClosed(projectId: number, pr: number, closed: { at: string; merged: boolean; title?: string | null; head?: string; baseRef?: string } | null): boolean {
+    const previous = this.prClosure(projectId, pr);
     if (!closed) this.run("delete from pulls where project_id = ? and pr = ?", projectId, pr);
     else
       this.run(
-        "insert into pulls (project_id, pr, closed, merged, title) values (?, ?, ?, ?, ?) on conflict (project_id, pr) do update set closed = excluded.closed, merged = excluded.merged, title = coalesce(excluded.title, pulls.title)",
+        "insert into pulls (project_id, pr, closed, merged, title, merged_head, merged_base_ref) values (?, ?, ?, ?, ?, ?, ?) on conflict (project_id, pr) do update set closed = excluded.closed, merged = excluded.merged, title = coalesce(excluded.title, pulls.title), merged_head = excluded.merged_head, merged_base_ref = excluded.merged_base_ref",
         projectId,
         pr,
         closed.at,
         closed.merged ? 1 : 0,
         closed.title ?? null,
+        closed.merged ? closed.head ?? null : null,
+        closed.merged ? closed.baseRef ?? null : null,
       );
+    return !!previous !== !!closed || !!previous?.merged !== !!closed?.merged;
   }
 
   /** The project's PRs that are merged or closed, as far as gespann heard. */
@@ -1148,16 +2151,27 @@ export class Db {
     return this.all<{ pr: number; merged: number }>("select pr, merged from pulls where project_id = ?", projectId).map((r) => ({ pr: r.pr, merged: r.merged === 1 }));
   }
 
-  /** PRs with runs that gespann still counts as open, with their project's repo. Lite branches have no PR to ask about. */
-  openPrsWithRuns(): { project_id: number; pr: number; repo: string; installation_id: number }[] {
+  /** PRs with runs that can still change state. Merges are final and Lite branches have no PR. */
+  prsToSync(): { project_id: number; pr: number }[] {
     return this.all(
-      "select distinct r.project_id, r.pr, p.repo, p.installation_id from runs r join projects p on p.id = r.project_id where p.source is null and not exists (select 1 from pulls u where u.project_id = r.project_id and u.pr = r.pr) order by r.project_id, r.pr",
+      `select distinct r.project_id, r.pr from runs r join projects p on p.id = r.project_id
+       where p.source is null and not exists (select 1 from pulls u where u.project_id = r.project_id and u.pr = r.pr and u.merged = 1)
+       order by r.project_id, r.pr`,
     );
+  }
+
+  prClosure(projectId: number, pr: number): { merged: number } | undefined {
+    return this.one("select merged from pulls where project_id = ? and pr = ?", projectId, pr);
   }
 
   /** The newest runs of one PR, superseded ones included. */
   runsOfPr(projectId: number, pr: number, limit = 20): Run[] {
     return this.all<Run>("select * from runs where project_id = ? and pr = ? order by id desc limit ?", projectId, pr, limit);
+  }
+
+  /** A PR's runs, newest first, with only what a run page compares: no verdict, progress or files. */
+  runBriefsOfPr(projectId: number, pr: number, limit = 50): Pick<Run, "id" | "head" | "base" | "status" | "outcome" | "conflict" | "branch">[] {
+    return this.all("select id, head, base, status, outcome, conflict, branch from runs where project_id = ? and pr = ? order by id desc limit ?", projectId, pr, limit);
   }
 
   jobOfRun(runId: number): Job | undefined {
@@ -1168,16 +2182,26 @@ export class Db {
     return this.one<Run>("select * from runs where token = ?", token);
   }
 
-  /** Finished runs of GitHub projects whose screenshots or recording are still kept (lite branches never close), with their project's repo. */
-  runsWithMedia(): (Run & { repo: string; installation_id: number })[] {
-    return this.all<Run & { repo: string; installation_id: number }>(
-      "select r.*, p.repo, p.installation_id from runs r join projects p on p.id = r.project_id where p.source is null and r.media_cleared is null and r.status in ('done', 'failed', 'cancelled') and r.files != '[]' order by r.id",
+  /** Finished GitHub runs eligible for the on-disk media sweep. Lite branches never close. */
+  runsForMediaSweep(): (Pick<Run, "id" | "project_id" | "pr" | "files"> & Pick<Project, "repo" | "repo_id" | "installation_id">)[] {
+    return this.all(
+      "select r.id, r.project_id, r.pr, r.files, p.repo, p.repo_id, p.installation_id from runs r join projects p on p.id = r.project_id where p.source is null and r.status in ('done', 'failed', 'cancelled') order by r.id",
+    );
+  }
+
+  /** Older finished/failed/cancelled runs of the same PR that may still hold media on disk. */
+  priorRunsWithMedia(projectId: number, pr: number, keepRunId: number): Pick<Run, "id" | "files">[] {
+    return this.all(
+      "select id, files from runs where project_id = ? and pr = ? and id < ? and media_cleared is null and status in ('done', 'failed', 'cancelled') order by id",
+      projectId,
+      pr,
+      keepRunId,
     );
   }
 
   /** The project's PRs merged in [from, to), oldest first, as far as gespann heard. */
-  mergedPrs(projectId: number, from: string, to: string): { pr: number; closed: string; title: string | null }[] {
-    return this.all("select pr, closed, title from pulls where project_id = ? and merged = 1 and closed >= ? and closed < ? order by closed, pr", projectId, from, to);
+  mergedPrs(projectId: number, from: string, to: string): { pr: number; closed: string; title: string | null; merged_head: string | null; merged_base_ref: string | null }[] {
+    return this.all("select pr, closed, title, merged_head, merged_base_ref from pulls where project_id = ? and merged = 1 and closed >= ? and closed < ? order by closed, pr", projectId, from, to);
   }
 
   /** Runs of the project that ended (with a verdict or without) in [from, to), oldest first. */
@@ -1266,6 +2290,29 @@ export class Db {
     this.run(`update releases set ${keys.map((k) => `${k} = ?`).join(", ")}, updated = ? where id = ?`, ...values, now(), id);
   }
 
+  runGeneration(projectId: number, pr: number): number {
+    return this.one<{ generation: number }>("select generation from pr_run_generations where project_id = ? and pr = ?", projectId, pr)?.generation ?? 0;
+  }
+
+  advanceRunGeneration(projectId: number, pr: number): void {
+    this.run("insert into pr_run_generations (project_id, pr, generation) values (?, ?, 1) on conflict (project_id, pr) do update set generation = generation + 1", projectId, pr);
+  }
+
+  observePull(projectId: number, pr: number, updatedAt?: string): boolean {
+    if (updatedAt) {
+      const wrote = this.sql.prepare(`insert into pr_observed_times values (?, ?, ?)
+        on conflict(project_id, pr) do update set updated_at = excluded.updated_at
+        where excluded.updated_at >= updated_at`).run(projectId, pr, updatedAt);
+      if (!wrote.changes) return false;
+    }
+    this.advanceRunGeneration(projectId, pr);
+    return true;
+  }
+
+  writeRunChange<T>(fn: () => T): T {
+    return this.write(fn);
+  }
+
   /** Queues the agent that writes the notes and links it to them in one step, so the orchestrator never takes a job without its notes. */
   enqueueRelease(projectId: number, releaseId: number): void {
     this.sql.exec("begin immediate");
@@ -1287,8 +2334,94 @@ export class Db {
     this.run("delete from releases where id = ?", id);
   }
 
+  /** One person's rating of one part of a run (see ratings.ts); a second rating of the same part replaces the first. */
+  rate(userId: number, runId: number, item: string, rating: string | null, note: string | null): void {
+    this.run(
+      "insert into ratings (user_id, run_id, item, rating, note, updated) values (?, ?, ?, ?, ?, ?) on conflict (user_id, run_id, item) do update set rating = excluded.rating, note = excluded.note, updated = excluded.updated",
+      userId,
+      runId,
+      item,
+      rating,
+      note,
+      now(),
+    );
+  }
+
+  /** Ratings, oldest first; without userId everyone's. */
+  ratings(userId?: number): Rated[] {
+    const q = "select r.*, u.login from ratings r join users u on u.id = r.user_id";
+    return userId === undefined ? this.all<Rated>(`${q} order by r.updated`) : this.all<Rated>(`${q} where r.user_id = ? order by r.updated`, userId);
+  }
+
   runs(projectId: number, limit = 50): Run[] {
     return this.all<Run>("select * from runs where project_id = ? order by id desc limit ?", projectId, limit);
+  }
+
+  /**
+   * One page of the project's runs for the runs list, newest first: older than `before`, ending as `result`
+   * (the words of web/src/runs.ts `result`), and matching `q`, a PR number or words of the title or branch.
+   * `more`: older runs match too.
+   */
+  runsPage(projectId: number, o: { before?: number; result?: string; q?: string; limit: number }): { runs: Run[]; more: boolean } {
+    const where = ["project_id = ?"];
+    const args: (string | number)[] = [projectId];
+    if (o.before) {
+      where.push("id < ?");
+      args.push(o.before);
+    }
+    if (o.result) {
+      where.push(`${RUN_RESULT} = ?`);
+      args.push(o.result);
+    }
+    if (o.q) where.push(runMatch(o.q, args));
+    const rows = this.all<Run>(`select * from runs where ${where.join(" and ")} order by id desc limit ?`, ...args, o.limit + 1);
+    return { runs: rows.slice(0, o.limit), more: rows.length > o.limit };
+  }
+
+  /** How many of the project's runs (matching `q`, as in runsPage) ended which way. */
+  runCounts(projectId: number, q?: string): Record<string, number> {
+    const args: (string | number)[] = [projectId];
+    const match = q ? ` and ${runMatch(q, args)}` : "";
+    return Object.fromEntries(this.all<{ result: string; n: number }>(`select ${RUN_RESULT} as result, count(*) as n from runs where project_id = ?${match} group by 1`, ...args).map((r) => [r.result, r.n]));
+  }
+
+  /**
+   * Of these projects, each open pull request (or lite branch) whose latest run that was not cancelled
+   * failed, was blocked, or broke off before a verdict: what the runs list puts under "Needs a look" and
+   * "Could not test" (web/src/runs.ts groupByPr), across projects, newest first. A PR that is merged or
+   * closed, or whose newest head waits for a maintainer, is not here.
+   */
+  attentionRuns(projectIds: number[]): Pick<Run, "id" | "project_id" | "pr" | "title" | "branch" | "status" | "outcome" | "conflict" | "created" | "finished">[] {
+    if (!projectIds.length) return [];
+    return this.all(ATTENTION_RUNS, JSON.stringify(projectIds));
+  }
+
+  /**
+   * Of these projects, the open pull requests whose newest head waits for a maintainer's `/gespann test`
+   * (fork.ts), with the newest title gespann knows for each. A head that has a run already does not wait.
+   */
+  approvalWaits(projectIds: number[]): { project_id: number; pr: number; title: string | null; at: string }[] {
+    if (!projectIds.length) return [];
+    return this.all(
+      `select h.project_id, h.pr, h.updated as at,
+         (select title from runs t where t.project_id = h.project_id and t.pr = h.pr and t.title is not null order by t.id desc limit 1) as title
+       from holds h
+       where h.project_id in (select value from json_each(?)) and ${WAITING}
+         and not exists (select 1 from pulls u where u.project_id = h.project_id and u.pr = h.pr)
+       order by h.updated desc`,
+      JSON.stringify(projectIds),
+    );
+  }
+
+  /** A run of these projects is queued or running. */
+  anyRunActive(projectIds: number[]): boolean {
+    if (!projectIds.length) return false;
+    return !!this.one(ANY_RUN_ACTIVE, JSON.stringify(projectIds));
+  }
+
+  /** When the project's newest setup job ended (or was queued, if it has not ended). */
+  setupEnded(projectId: number): string | null {
+    return this.one<{ at: string | null }>("select coalesce(finished, created) as at from jobs where project_id = ? and kind = 'setup' order by id desc limit 1", projectId)?.at ?? null;
   }
 
   updateRun(id: number, fields: Partial<Omit<Run, "id">>): void {
@@ -1297,4 +2430,39 @@ export class Db {
     const values = keys.map((k) => (fields as Record<string, string | number | null>)[k] ?? null);
     this.run(`update runs set ${keys.map((k) => `${k} = ?`).join(", ")} where id = ?`, ...values, id);
   }
+}
+
+/**
+ * The hold `h` waits for a maintainer: its head has a waiting check (app.ts waitForMaintainer) and no run yet.
+ * The run check matters because the wait is cleared only when the waiting check was created.
+ */
+const WAITING = "h.wait_head is not null and not exists (select 1 from runs w where w.project_id = h.project_id and w.pr = h.pr and w.head = h.wait_head)";
+
+/** What a run ended as, in SQL: the same order of rules as web/src/runs.ts `result`. */
+const RUN_RESULT = "(case when status in ('running', 'queued', 'cancelled') then status when coalesce(conflict, '') != '' then 'conflict' when status = 'failed' then 'error' when outcome = 'PASS' then 'pass' when outcome = 'BLOCKED' then 'blocked' when outcome = 'SKIP' then 'skip' else 'fail' end)";
+
+/**
+ * Db.attentionRuns. The latest run per PR comes from the partial index `runs_open` (its `where` must match
+ * `status != 'cancelled'` word for word); merged and closed PRs drop out before the grouping, which keeps it small.
+ */
+export const ATTENTION_RUNS = `select r.id, r.project_id, r.pr, r.title, r.branch, r.status, r.outcome, r.conflict, r.created, r.finished
+  from runs r
+  join (select g.project_id, g.pr, max(g.id) as id from runs g
+        where g.project_id in (select value from json_each(?)) and g.status != 'cancelled'
+          and not exists (select 1 from pulls u where u.project_id = g.project_id and u.pr = g.pr)
+        group by g.project_id, g.pr) l on l.id = r.id
+  where ${RUN_RESULT} in ('fail', 'blocked', 'error')
+    and not exists (select 1 from holds h where h.project_id = r.project_id and h.pr = r.pr and ${WAITING})
+  order by coalesce(r.finished, r.created) desc, r.id desc`;
+
+/** Db.anyRunActive: only queued and running runs, from the partial index `runs_active`. */
+export const ANY_RUN_ACTIVE = "select 1 from runs where status in ('queued', 'running') and project_id in (select value from json_each(?)) limit 1";
+
+/** A runs filter: `#412` or `412` also finds the PR by number; any text finds words of the title or the lite branch. */
+function runMatch(q: string, args: (string | number)[]): string {
+  const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+  const num = /^#?(\d{1,9})$/.exec(q)?.[1];
+  args.push(like, like);
+  if (num) args.push(Number(num));
+  return `(title like ? escape '\\' or branch like ? escape '\\'${num ? " or pr = ?" : ""})`;
 }

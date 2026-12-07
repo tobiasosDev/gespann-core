@@ -97,7 +97,7 @@ async fn each_provider_runs_its_own_number_and_a_full_one_holds_up_no_one_else()
     assert_eq!((providers[1]["parallel"].as_u64(), providers[1]["default"].as_bool()), (Some(3), Some(true)));
 
     stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -115,7 +115,7 @@ async fn without_a_default_provider_only_named_users_get_sandboxes() {
     settle(&db, &[(1, 2), (2, 0)]).await;
 
     stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -134,7 +134,86 @@ async fn a_long_queue_for_a_full_provider_hides_no_job_of_another() {
     settle(&db, &[(1, 1), (2, 1)]).await;
 
     stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_second_worker_cannot_take_over_while_the_first_still_holds_the_queue() {
+    let ui = silent_ui().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let db = file_db(&path);
+    user_with_setups(&db, 1, "owner", 2);
+    db.claim_job(1, "paused").unwrap();
+    db.with(|c| c.execute("update jobs set heartbeat = '2000-01-01T00:00:00.000Z' where id = 1", [])).unwrap();
+    // Model a paused process: its heartbeat is stale, but the OS still holds its lock.
+    let first = std::fs::File::create(dir.path().join("db.sqlite.orchestrator.lock")).unwrap();
+    first.try_lock().unwrap();
+
+    let pool = Pool::single(Arc::new(Fake::default()), worker::Parallel { jobs: 1, why: "test".into() });
+    let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(worker::run(ctx, "replacement".into(), stop.clone()));
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let during_pause = db.job(1).unwrap().unwrap().owner;
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while db.job(1).unwrap().unwrap().owner.as_deref() != Some("replacement") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("takes over when the original worker exits");
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    assert_eq!(during_pause.as_deref(), Some("paused"));
+    assert_eq!(db.job(2).unwrap().unwrap().status, "queued");
+}
+
+#[tokio::test]
+async fn recovering_jobs_obey_the_provider_cap() {
+    let ui = silent_ui().await;
+    let db = Db::memory().unwrap();
+    user_with_setups(&db, 1, "owner", 3);
+    db.claim_job(1, "old").unwrap();
+    db.claim_job(2, "old").unwrap();
+    db.release_leases("old").unwrap();
+    let pool = Pool::single(Arc::new(Fake::default()), worker::Parallel { jobs: 1, why: "test".into() });
+    let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(worker::run(ctx, "me".into(), stop.clone()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while db.job(1).unwrap().unwrap().owner.as_deref() != Some("me") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("the first job resumes");
+    let second = db.job(2).unwrap().unwrap();
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    assert_eq!((second.owner, second.restarts), (None, 0));
+    assert_eq!(db.job(3).unwrap().unwrap().status, "queued");
+}
+
+#[tokio::test]
+async fn a_recent_orphan_reserves_only_one_provider_slot() {
+    let ui = silent_ui().await;
+    let db = Db::memory().unwrap();
+    user_with_setups(&db, 1, "previous", 1);
+    user_with_setups(&db, 2, "waiting", 3);
+    db.claim_job(1, "old").unwrap();
+    let pool = Pool::single(Arc::new(Fake::default()), worker::Parallel { jobs: 3, why: "test".into() });
+    let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(worker::run(ctx, "replacement".into(), stop.clone()));
+
+    // Before the old lease expires, both free slots fill and the third new job waits.
+    settle(&db, &[(1, 1), (2, 2)]).await;
+    assert_eq!(db.job(1).unwrap().unwrap().owner.as_deref(), Some("old"));
+
+    stop.cancel();
+    task.await.unwrap().unwrap();
 }
 
 fn running_on(db: &Db, platform: &str) -> i64 {
@@ -162,7 +241,7 @@ async fn macos_projects_go_to_the_macos_provider_and_wait_without_one() {
     assert_eq!(state["parallel"].as_u64(), Some(5), "the top number stays Linux's");
     assert_eq!(state["providers"][1]["platform"].as_str(), Some("macos"));
     stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
 
     // An instance without Mac sandboxes runs the web projects and leaves the iOS apps queued.
     let db = Db::memory().unwrap();
@@ -176,39 +255,232 @@ async fn macos_projects_go_to_the_macos_provider_and_wait_without_one() {
     settle(&db, &[(1, 2)]).await;
     assert_eq!(running_on(&db, "macos"), 0);
     stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
 }
 
 #[tokio::test]
-async fn an_unreachable_mac_service_leaves_the_linux_provider_running() {
-    // A service that answers /info with 404, as an app without the macOS service does.
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/hosted/macos-sandboxes", l.local_addr().unwrap());
-    tokio::spawn(async move {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        while let Ok((mut s, _)) = l.accept().await {
-            let mut buf = [0u8; 4096];
-            let _ = s.read(&mut buf).await;
-            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 9\r\nconnection: close\r\n\r\nnot found").await;
-        }
-    });
+async fn an_offline_provider_does_not_hold_the_healthy_queue_and_can_recover() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn remote(ready: Arc<AtomicBool>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let ready = ready.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0; 4096];
+                    if socket.read(&mut buf).await.is_err() {
+                        return;
+                    }
+                    if !ready.load(Ordering::Relaxed) {
+                        let _ = socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        return;
+                    }
+                    let body = r#"{"kind":"fixture","home":"/home/fixture","maxJobs":1}"#;
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        url
+    }
+
+    let mac_ready = Arc::new(AtomicBool::new(false));
+    let mac = remote(mac_ready.clone()).await;
+    let linux = remote(Arc::new(AtomicBool::new(true))).await;
     let dir = tempfile::tempdir().unwrap();
-    let token = "m".repeat(32);
-    let cfg = Config::from(|k| {
-        let v = match k {
-            "SANDBOX_PROVIDER" => "ssh".to_string(),
-            "SSH_HOST" => "ci@linux".to_string(),
-            "SANDBOX_PROVIDER_MACOS" => "remote".to_string(),
-            "MACOS_SANDBOX_REMOTE_URL" => url.clone(),
-            "MACOS_SANDBOX_REMOTE_TOKEN" => token.clone(),
-            "MAX_PARALLEL_JOBS" => "2".to_string(),
-            "DATA_DIR" => dir.path().to_string_lossy().into_owned(),
+    let cfg = Config::from(|key| {
+        Some(match key {
+            "SANDBOX_PROVIDER" | "SANDBOX_PROVIDER_MACOS" => "remote".into(),
+            "SANDBOX_REMOTE_URL" => linux.clone(),
+            "MACOS_SANDBOX_REMOTE_URL" => mac.clone(),
+            "SANDBOX_REMOTE_TOKEN" | "MACOS_SANDBOX_REMOTE_TOKEN" => "m".repeat(32),
+            "DATA_DIR" => dir.path().display().to_string(),
             _ => return None,
-        };
-        Some(v)
-    })
-    .unwrap();
-    let pool = tokio::time::timeout(Duration::from_secs(20), Pool::from_config(&cfg)).await.expect("no long wait").expect("the Linux provider still starts");
-    assert!(pool.serves(Platform::Linux));
-    assert!(!pool.serves(Platform::Macos));
+        })
+    }).unwrap();
+
+    let pool = Pool::from_config(&cfg);
+    let db = Db::memory().unwrap();
+    user_with_setups(&db, 1, "owner", 2);
+    db.with(|c| c.execute("update projects set platform = 'macos' where id = 2", [])).unwrap();
+    let ui = silent_ui().await;
+    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(worker::run(ctx, "me".into(), stop.clone()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while running_on(&db, "linux") == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("Linux starts before the Mac provider answers");
+    assert_eq!(running_on(&db, "macos"), 0);
+    mac_ready.store(true, Ordering::Relaxed);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while running_on(&db, "macos") == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("macOS starts after reconnecting, without a restart");
+    stop.cancel();
+    task.await.unwrap().unwrap();
+}
+
+
+fn file_db(path: &std::path::Path) -> Db {
+    let seed = Db::memory().unwrap();
+    let schema: Vec<String> = seed.with(|c| {
+        c.prepare("select sql from sqlite_master where type = 'table' and sql is not null and name not like 'sqlite_%'")?
+            .query_map([], |r| r.get(0))?.collect()
+    }).unwrap();
+    let connection = rusqlite::Connection::open(path).unwrap();
+    for sql in schema {
+        connection.execute_batch(&sql).unwrap();
+    }
+    drop(connection);
+    Db::open(path.to_str().unwrap()).unwrap()
+}
+
+async fn start_with_stub(
+    dir: &tempfile::TempDir,
+    provider: &str,
+    script: &str,
+) -> (Db, tokio::process::Child) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir(&bin_dir).unwrap();
+    let bin = bin_dir.join(provider);
+    std::fs::write(&bin, format!("#!/bin/sh\n{script}")).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let db = file_db(&dir.path().join("gespann.sqlite"));
+    user_with_setups(&db, 1, "owner", 4);
+    let log = std::fs::File::create(dir.path().join("orchestrator.log")).unwrap();
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_gespann-orchestrator"))
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .env("DATA_DIR", dir.path())
+        .env("HEALTH_PORT", "0")
+        .env("UI_URL", silent_ui().await)
+        .env("SANDBOX_PROVIDER", provider)
+        .env("SANDBOX_IMAGE", "fixture")
+        .env("SSH_HOST", "fixture")
+        .env("SANDBOX_TRUSTED_OWNER", "owner")
+        .stdout(log)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    (db, child)
+}
+
+async fn wait_for_running(db: &Db, jobs: i64, deadline: Duration) {
+    tokio::time::timeout(deadline, async {
+        while running_of(db, 1) != jobs {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("expected {jobs} running jobs, got {}", running_of(db, 1)));
+}
+
+#[tokio::test]
+async fn slow_small_docker_host_stays_at_one_job() {
+    slow_docker_host("4 8589934592", 1).await;
+}
+
+#[tokio::test]
+async fn slow_large_docker_host_grows_after_the_size_is_known() {
+    slow_docker_host("16 34359738368", 4).await;
+}
+
+async fn slow_docker_host(reported_size: &str, measured_jobs: i64) {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, mut child) = start_with_stub(&dir, "docker", &format!(r#"
+case "$1" in
+    version) echo 27 ;;
+    info)
+        while [ ! -f release-info ]; do sleep 0.1; done
+        echo '{reported_size}'
+        ;;
+    *) exit 1 ;;
+esac
+"#)).await;
+    let initial = tokio::time::timeout(Duration::from_secs(13), async {
+        while running_of(&db, 1) == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        running_of(&db, 1)
+    }).await;
+    // Allow another scheduler tick with the capacity query still blocked.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before_release = running_of(&db, 1);
+    // Release even on failure so the test stub can finish.
+    std::fs::write(dir.path().join("release-info"), "").unwrap();
+    initial.expect("starts while docker info is still blocked");
+    assert_eq!(before_release, 1, "only one job can start before the size is known");
+    wait_for_running(&db, measured_jobs, Duration::from_secs(6)).await;
+    if measured_jobs == 1 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(running_of(&db, 1), 1);
+    }
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reachable_ssh_host_with_a_failed_capacity_script_runs_two_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, mut child) = start_with_stub(&dir, "ssh", r#"
+for arg in "$@"; do
+    case "$arg" in ControlPath=*/%C) control=${arg#ControlPath=}; rmdir "${control%/%C}" 2>/dev/null ;; esac
+    last="$arg"
+done
+case "$last" in
+    "bash -c 'true'") exit 0 ;;
+    *) echo "could not read memory size" >&2; exit 1 ;;
+esac
+"#).await;
+    wait_for_running(&db, 2, Duration::from_secs(8)).await;
+    child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unavailable_provider_backs_off_after_the_first_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, mut child) = start_with_stub(&dir, "docker", r#"
+echo probe >> attempts
+echo 'engine unavailable' >&2
+exit 1
+"#).await;
+    let attempts = || std::fs::read_to_string(dir.path().join("attempts")).unwrap_or_default().lines().count();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while attempts() < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("retries the unreachable provider");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    child.kill().await.unwrap();
+    assert_eq!(attempts(), 2, "the second retry waits longer than five seconds");
+    assert_eq!(running_of(&db, 1), 0);
+    let log = std::fs::read_to_string(dir.path().join("orchestrator.log")).unwrap();
+    assert_eq!(log.matches("engine unavailable").count(), 1, "{log}");
+}
+
+#[tokio::test]
+async fn a_reassigned_login_does_not_inherit_a_shared_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from(|key| Some(match key {
+        "DATA_DIR" => dir.path().to_str().unwrap(),
+        "SANDBOX_PROVIDER" => "ssh",
+        "SSH_HOST" => "ci@example.test",
+        "SANDBOX_TRUSTED_OWNER" => "alice",
+        "MAX_PARALLEL_JOBS" => "1",
+        _ => return None,
+    }.into())).unwrap();
+    let db = Db::memory().unwrap();
+    user_with_setups(&db, 1, "alice", 1);
+    let pool = Pool::from_config(&cfg);
+    let ctx = Ctx { db, pool, ui: Ui::new("http://127.0.0.1", SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() };
+    assert!(ctx.pool.index_for_owner(&ctx.cfg, &ctx.db, 1, Platform::Linux).unwrap().is_some());
+    ctx.db.with(|c| c.execute("update users set login = 'renamed' where id = 1", [])).unwrap();
+    user_with_setups(&ctx.db, 2, "alice", 0);
+    assert!(ctx.pool.index_for_owner(&ctx.cfg, &ctx.db, 2, Platform::Linux).unwrap().is_none());
+    assert!(ctx.sign_in_sandboxes(2).is_err());
 }

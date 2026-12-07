@@ -4,9 +4,13 @@ A recipe tells `gespann verify` how to bring up a production-near copy of one pu
 
 ## Where the recipe comes from
 
-gespann's setup writes a recipe for each project and keeps it, with its scripts, on the server. The repair updates it there when a test finds the copy lacking.
+Commit `.gespann/verify.yml` and its scripts under `.gespann/` to use your own recipe. Project setup validates the default branch's recipe when present and skips recipe generation. Every PR uses the recipe and scripts from its merged checkout, including on the very first run. `$GESPANN_PROJECT` points to the copied recipe folder. An invalid recipe fails before the copy starts, with the validation error on the run and the GitHub check.
 
-A repository can keep its recipe itself instead: commit `.gespann/verify.yml` and its scripts under `.gespann/` (`$GESPANN_PROJECT` is that folder). Every PR is then tested with the `.gespann/` that PR has, merged onto its base. A PR that changes the copy therefore tests itself on the changed copy. gespann's repair never changes a recipe from the repository: when the copy lacks something, the check stays blocked with its `fix`, and a PR fixes `.gespann/`. A repository without `.gespann/verify.yml` keeps the saved recipe, even when `.gespann/` holds other files.
+The [access policy for stored keys](access.md#which-policy-a-run-uses) comes from the default branch, the list a project manager approved, or a PR head a manager approved.
+
+If the merged checkout has no `.gespann/verify.yml`, the saved project recipe applies even when `.gespann/` holds other files. If there is no saved recipe, a branch run uses the default branch's recipe when present or asks the agent to write one. Outside contributors need maintainer approval for fork runs on eligible providers. Fork runs receive no project keys and never save a recipe for the project.
+
+gespann can repair an agent-generated recipe when a test finds a gap in the copy. A recipe from the repository changes through PRs. When its copy lacks something every test needs (`setup`), the check stays blocked and describes the fix; data only this PR's test needs (`data`) is still set up for the run, without touching the recipe.
 
 Check a recipe and see the order it runs in:
 
@@ -19,7 +23,7 @@ git diff --name-only origin/dev... | gespann recipe trigger --base dev --labels 
 
 ```yaml
 version: 1
-timeout: 25             # minutes, setup to verdict
+timeout: 25             # shared time for prepare commands, in minutes
 
 trigger:
   branches: [main]      # PR base branches; leave out for any
@@ -51,8 +55,17 @@ env:
   up: |
     docker compose -p "verify-$GESPANN_RUN" up -d --wait
     echo "WEB_URL=http://127.0.0.1:$(docker compose -p "verify-$GESPANN_RUN" port web 3000 | cut -d: -f2)" >> "$GESPANN_ENV"
+    echo "WORKER_URL=http://127.0.0.1:$(docker compose -p "verify-$GESPANN_RUN" port worker 3001 | cut -d: -f2)" >> "$GESPANN_ENV"
   down: docker compose -p "verify-$GESPANN_RUN" down -v
   url: $WEB_URL
+  readiness:
+    - name: API
+      url: $WEB_URL/api/health
+    - name: Worker
+      url: $WORKER_URL/health
+  # entryProbe: $WEB_URL/health    # replaces the entry GET
+  # validate: { name: "seeded login and dashboard", run: "node test/copy-smoke.mjs" }
+  # origins: [$TEST_LOGIN_ORIGIN]  # optional extra origin for a test sign-in provider
 
 replay:
   misses: $GESPANN_WORK/misses
@@ -79,9 +92,17 @@ cleanup:
     run: docker compose -p "verify-$GESPANN_RUN" logs > "$GESPANN_OUT/compose.log"
 ```
 
+## CI polling
+
+Jobs on the same commit share a short-lived CI result, and long-running CI is polled less often. When GitHub rate limits an installation, servers sharing a database pause its CI reads until GitHub's retry time. A run waiting on that cooldown can proceed after an hour without polling GitHub again. The run log explains when CI results could not be read.
+
 ## Order
 
-gespann is the last stage of a PR's checks. Before it takes a sandbox, a run waits until the PR head's other checks (GitHub check runs and commit statuses, for example CI's types, lint, tests and build) have passed. If one fails, the run ends as SKIP and its check says which; push a fix or start gespann again once they pass. A PR whose CI has not reported anything gets a minute for it to start; checks that still run after an hour no longer hold the test back.
+For an eligible target branch, a forcing label starts a run without reading changed files. For path triggers, gespann reads as many pages as it needs to find a match. GitHub lists up to 3,000 changed files. If the PR reports more than 3,000 changed files or the listing cannot be completed, gespann treats the path trigger as a match and explains why in the run log. Fork approval still applies.
+
+gespann is the last stage of a PR's checks. Before it takes a sandbox, a run waits until the PR head's other checks (GitHub check runs and commit statuses, for example CI's types, lint, tests and build) have passed. If one fails, the run ends as SKIP and its check says which; a retry starts a new test automatically when every previously failed check reports success and the PR still has the same head and target and matches its trigger. Older skipped runs whose logs cannot identify every failed check stay skipped. A PR whose CI has not reported anything gets 30 seconds for it to start. Checks still running after an hour no longer hold the test back. If GitHub still has not returned all upstream CI pages after an hour (an outage or a rate limit), the run ends as SKIP. gespann looks again about once a minute and starts a new test of the same commit once it could read both check runs and commit statuses in full and they all passed, while the commit is still the PR's head and target and the draft and fork rules allow it. This needs the GitHub App's read access to both: an installation that does not grant commit statuses is not tested again by itself after such a skip. A `/gespann test` comment requests a new test, which also waits for CI first. Either way gespann completes the skipped run's check with the reason. When GitHub refuses that write, gespann repeats only that write, with backoff and after any rate-limit cooldown; an approval recorded meanwhile wins, and a newer test of the same commit marks the old check superseded. It stops on a permanent refusal, a closed PR or a removed installation, and after 24 hours; the check then stays as GitHub last showed it, and `/gespann test` starts a new test with a new check. If the CI read reaches its 100-page limit with results still missing, the run ends as BLOCKED and the check explains why. The check fails only when the merge gate is on and the head has no approval. Retry history reports when GitHub returned only part of it.
+
+When all upstream checks required by the target branch’s GitHub rulesets and classic branch protection pass, an auxiliary failure or cancellation does not block acceptance. If GitHub’s check or protection data is incomplete, the normal gate still applies. The result shows earlier acceptance attempts for the same head and target branch. The GitHub check also shows older upstream failures that are still visible through GitHub’s checks and statuses APIs.
 
 Then a run executes the recipe in this order. Steps marked *always* run even when an earlier one failed.
 
@@ -90,19 +111,43 @@ Then a run executes the recipe in this order. Steps marked *always* run even whe
 2. `services` start; each waits for its `ready` command
 3. `flags`
 4. `env.up`, then the repair's data script for this run (`--data`, second attempt only)
-5. `alongside` checks start in the background
+5. gespann checks that the copy is ready, then starts the `alongside` checks in the background
 6. the tester works against `env.url`
-7. the run waits for the `alongside` checks
-8. `verdict.json` is validated. When the PR resolves GitHub issues (`Fixes #12`, or linked in the PR sidebar) or, with Linear or Jira connected in Settings, Linear or Jira issues (`ENG-123` in the branch or title, `Fixes ENG-123` in the description, or for Linear the PR attached in Linear), the server writes their title and description to `$GESPANN_WORK/issues.md` (for a Jira Cloud issue also the text of up to 3 Confluence pages it links, in its description or as a Jira link, read with the Jira credentials) and their refs to `issues.json`; the tester then judges each issue's goal (`goals` in `verdict.json`: met, missed or blocked), and a missed goal fails the run
-   Images in the PR text and in those issues' descriptions (PNG, JPEG, GIF or WebP, at most 8 per run, 5 MB each) are saved to `$GESPANN_WORK/references/` and listed in `references.json`. GitHub's come from its rendered text, so uploads to a private repository are readable; a Linear upload in a Linear issue is read with the Linear key and a Jira attachment of a Jira issue with the Jira credentials (never an image from the PR text or after a redirect to another host); any other image only anonymously, over https from a public address. On a public repository, images of Linear and Jira issues reach the tester but are not kept with the run, so the PR comment cannot expose them. The tester decides for each image whether it shows the intended result and judges it in `references` (`target`, `why`, and for a target `result`: met, missed or blocked, with the screenshot it compared in `proof`); a missed target fails the run like a missed goal. *Target images* on the project page (on by default) turns this off: then no image is read and the tester gets none.
-9. *always:* `env.down`, the services stop, the building blocks' containers are removed, `cleanup` in order
+7. the run waits for required `alongside` checks and includes optional results already available
+8. `verdict.json` is validated. Eligible linked issues are written to `$GESPANN_WORK/issues.md` and their refs to `issues.json`. The tester judges each issue's goal in `verdict.json` (`met`, `missed` or `blocked`). A missed goal fails the run. See [Issue goals and tracker access](#issue-goals-and-tracker-access).
+   Images in the PR text and in those issues' descriptions (PNG, JPEG, GIF or WebP, at most 8 per run, 5 MB each) are saved to `$GESPANN_WORK/references/` and listed in `references.json`. GitHub's come from its rendered text, so uploads to a private repository are readable; a Linear upload in a Linear issue is read with the Linear key and a Jira attachment of a Jira issue with the Jira credentials (never an image from the PR text or after a redirect to another host); any other image only anonymously, over https from a public address. On a public repository, images of Linear and Jira issues reach the tester as temporary inputs. They stay out of the published proof and are deleted when the job ends. The tester decides for each image whether it shows the intended result and judges it in `references` (`target`, `why`, and for a target `result`: met, missed or blocked, with the screenshot it compared in `proof`); a missed target fails the run like a missed goal. *Target images* on the project page (on by default) turns this off: then no image is read and the tester gets none.
+9. *always:* `env.down`, the services stop, the building blocks' containers are removed, `cleanup` in order. Setup saves a generated recipe only after `finish` confirms teardown for that run. If a clean teardown cannot be confirmed, the run skips repair and counts any failed check attributed to the base branch against the PR.
+
+Each foreground prepare command gets the time remaining on the shared `timeout` clock, with a minimum of one second. Service and building-block readiness, recording proxies and mirror startup each have their own limits and can finish after that clock expires. When a command times out, gespann stops its process group. Services that are meant to stay up should run in the foreground under `services`, or be stopped by `env.down` if started separately.
+
+The runner gives `env.down` and each `cleanup` command up to ten minutes each. Each building-block removal gets up to one minute. The next command still runs after a timeout. Process groups get a short, bounded wait to stop. If gespann cannot read the run state, finish still removes building-block containers and runs `cleanup`. It also runs `env.down` if it finds evidence that `env.up` ran. Finish reports cleanup as unknown when it cannot confirm the process groups stopped.
+
+Video encoding runs alongside copy teardown or the base comparison when there is one. It has up to 20 minutes, and the verdict is published after the videos. The raw recording stays available if encoding runs out of time.
+
+Each alongside check has its own exit status file, even if two names produce the same log filename. Reusing a run directory tears down the previous copy and clears its work and output files before starting the next one.
+
+## Readiness
+
+After `env.up` and any repair data script, gespann checks that the entry URL answers and runs the named probes in `env.readiness` in parallel. An HTTP response at the default entry URL establishes liveness, including 401, 404, and redirects to sign-in. The probe retries HTTP 502, 503 and 504 because a gateway can answer while the app behind it is still starting. WebSocket and `tcp://host:port` addresses use a TCP connect. For `ios-simulator://<bundle id>`, gespann checks that the app runs in the booted simulator.
+
+To replace the default entry check, set `env.entryProbe` to a health endpoint or a TCP address. Set it to `false` when `env.up` or a service's `ready` command already checks the entry. Use `env.readiness` for named checks of other critical services. A named check accepts an HTTP(S), WebSocket or TCP address, and `url: false` switches off that check. Probe addresses can use variables exported to `GESPANN_ENV`.
+
+An explicit HTTP health endpoint must return 2xx. Its redirects can reach the origins declared by the entry URL, other enabled HTTP probes, or `env.origins`. An origin includes the scheme, host and port. Probes never request an undeclared redirect destination. The probes share their own 30-second budget, even if the setup clock has already expired. A stalled entry GET can retry while the original request still has time to answer.
+
+A service launcher can exit successfully after starting a daemon. Its `ready` command still runs and can export variables. If a declared service exits with an error or a signal, gespann reports its last log lines and includes its readiness URL when a check has the same name. If the mirror fails to start, the tester checks one screen size at a time. A failed probe blocks testing and records the check name, address when available, and what happened in `prepareFailure`.
+
+Use `env.validate: {name, run}` to check that the seeded login and a representative flow work on a fresh copy. The setup and recipe repair checks run it with `gespann verify prepare --validate-copy` after the readiness checks. The command gets the recipe environment and `$GESPANN_URL` and uses the same timeout as other foreground prepare commands. Have it exit nonzero and log the failing step when it finds a problem. Ordinary PR preparation skips this command so the tester can report product failures in those flows. If the recipe has no `env.validate` command, setup and recipe repair require the HTTP entry URL to return 2xx or 3xx, including when the recipe sets `env.entryProbe`. The entry check accepts a redirect at its source.
 
 ## When the copy lacks something
 
-A check the copy cannot show is blocked, with what the copy lacks in its `fix`. gespann's repair then adds it and tests the PR a second time. The second test runs only the checks, issue goals and target images the copy blocked; every check the first test passed or failed stands with its proof (copied as `first-<file>`), so a failure found before the fix is never tested away. A blocked check the second test leaves out stays blocked: a second test that skips never passes it. Checks match by their whole text (a leading screen size included, so a desktop pass never answers a check blocked on the phone), flag and state; a blocked target image takes only a comparison that treats it as a target. `gespann verify finish` adds the first test's settled result (`$GESPANN_WORK/settled.json`) to the second's verdict before it judges it; the orchestrator merges both tests again from the first test's kept result, and that merge is the run's result and its published `verdict.json`. The tester names the kind of gap in `gap`:
+The tester records one stable ID per planned check in `$GESPANN_WORK/progress.json` and uses that ID for its result in `verdict.json`. Gespann compares IDs as strings, and the tester can reword the expectation. Gespann requires a result for each ID that started or remains in the last plan it saw, even if the progress file is missing or unreadable. If there is no usable plan, Gespann records a note and judges the verdict on its own. A result must agree with the latest execution status. Marking a check `running` again starts a retry and clears the earlier result. Older plans and verdicts can omit IDs. A verdict with no IDs still needs one matching result per completed planned ID. The result is `pass`, `fail`, `blocked`, or `not_applicable` with a reason in `observed`. Include the flag key and state on results for feature flags. Use `SKIP` with a reason when there is nothing observable to test or CI already covers it. A failed or blocked check rules out `SKIP`.
+
+How the run's result follows, in this order: a failed check, a missed issue goal or target image makes the run FAIL, and so does a required alongside check that exited with another code than 0, also when the test stopped early. A required check counts with its exit from the latest test that reported: one that failed in the first test and passed in the second, after the copy was fixed, counts as passed, and the result says so in a line of its own. Otherwise a test that could not finish is BLOCKED, never PASS: `finish` did not report, the copy did not start, the tester stopped or ran out of time, or it wrote no readable `verdict.json`. A required check that did not finish fails the run when the tester itself ran to its end. A report that breaks the rules above fails the run as before. A run whose files could not be collected at all is BLOCKED (a FAIL stays FAIL and says so). Then an untested feature flag or a blocked check makes it BLOCKED, `SKIP` skips it, and everything else passes. A second test after a repair counts only when it ran to its end with a valid report. If it did not, only its failed checks are added to the result, and a line says why it did not count and which of its failures count.
+
+A check the copy cannot show is blocked, with what the copy lacks in its `fix`. gespann's repair then adds it and tests the PR a second time. The retest requires restoring and verifying the same merged commit. If that fails, the first result stands and the run log gives the reason. The second test runs only the checks, issue goals and target images the copy blocked; every check the first test passed or failed stands with its proof (copied as `first-<file>`), so a failure found before the fix is never tested away. A blocked check the second test leaves out stays blocked: a second test that skips never passes it. Checks match by their whole text (a leading screen size included, so a desktop pass never answers a check blocked on the phone), flag and state; a blocked target image takes only a comparison that treats it as a target. `gespann verify finish` adds the first test's settled result (`$GESPANN_WORK/settled.json`) to the second's verdict before it judges it; the orchestrator merges both tests again from the first test's kept result, and that merge is the run's result and its published `verdict.json`. The tester names the kind of gap in `gap`:
 
 - `setup` (the default): something every test needs, such as a site that is not built, a worker that does not run, a fake for an outside service or seed data. The repair changes the recipe and its scripts and proves the fix with `prepare` and an HTTP or data check, without a browser. After the second test has reported, the recipe is checked on the base branch and kept for later PRs, unless another run saved a newer recipe for the project meanwhile (that one stays); when the check fails, the recipe from before the repair comes back and the run's result stands.
-- `data`: stored data only this PR's test needs and no user can create in the copy during the test, such as history, rows an older version of the app wrote or another account's records. The repair leaves the recipe alone and writes a script for this run only (`data.sh`, with `data.json` listing each state with `what` and `source`, the code or test its shape comes from). The second attempt runs it with `gespann verify prepare --data <script>` after `env.up`, in the recipe's environment and without any service key, and the result names every state it set up. A script that fails keeps the copy from coming up; the first test's result then stands.
+- `data`: stored data only this PR's test needs and no user can create in the copy during the test, such as history, rows an older version of the app wrote or another account's records. The repair leaves the recipe alone and writes a script for this run only (`data.sh`, with `data.json` listing each state with `what` and `source`, the code or test its shape comes from). The second attempt runs it with `gespann verify prepare --data <script>` after `env.up`, in the recipe's environment and without any service key, and the result names every state it set up. A script that fails keeps the copy from coming up; the first test's result then stands. This repair also runs when the recipe comes from `.gespann/` in the repository: the PR's recipe is put back as it was and never saved.
 
 The tester never creates such data itself: it only tests, so a check it ran shows what a user sees.
 
@@ -119,7 +164,7 @@ The tester tests a real feature flag on the same copy twice, off first:
 1. **Off**, before it is ever switched on, so nothing the new feature writes exists yet: the app behaves exactly as on the base branch. Anything a user can notice is a failed check: with the flag off, the PR must not affect any user.
 2. **On**: the change works.
 
-It switches the flag with `flags.switch` (it calls `gespann verify flag <key> on|off --work <work dir>`, which runs the command in the recipe's environment), on the `flags.admin` page, or the way the app does it. When it cannot, the checks of that state are blocked and gespann's repair adds a `switch` command to the recipe. `verdict.json` then holds one `flags` entry per flag (`{"flag","tested":true,"how"}`, or `{"flag","tested":false,"why"}` for a found flag that is none (an operator setting, for instance), never reaches a user or is removed), and those checks carry `"flag"` and `"state"`. A found flag without an entry, or a tested one without a check off and on, rejects the verdict.
+It switches the flag with `flags.switch` (it calls `gespann verify flag <key> on|off --work <work dir>`, which runs the command in the recipe's environment), on the `flags.admin` page, or the way the app does it. When it cannot, the checks of that state are blocked and gespann's repair adds a `switch` command to the recipe. `verdict.json` then holds one `flags` entry per flag (`{"flag","tested":true,"how"}`, or `{"flag","tested":false,"exception","why"}`), and those checks carry `"flag"` and `"state"`. The exception is `operator_setting`, `removed`, `no_user_impact`, or `not_a_flag` (the candidate is ordinary code). It counts only when `why` quotes, in backticks, one whole added or deleted line of the PR's diff that names the flag (spacing may differ; a removed flag is quoted from its deleted line). Part of a line, a file name or a sentence alone does not count; whether the quoted line means what `why` says is the tester's judgement. A found flag without an entry, or a tested one without a check off and on, rejects the verdict. A flag with `"tested": false` and no valid exception keeps the run from passing: a real failure stays FAIL, otherwise the run is BLOCKED (also when the tester wrote PASS or SKIP). The verdict lists such flags in `untestedFlags`, and the PR comment, the run page and MCP name each with the fix "add a flags.switch command to the recipe that switches <key> on the copy". gespann derives this from the final result, also after a repair round, so a later switch or a valid exception clears it. If git cannot read the PR's diff, the tester looks for flags in the code itself and the result notes that the scan failed. When a service gespann started exits while a switch command runs, or after it and before the next switch or the end of the test, the PR comment and the run page carry a note naming those services and when they exited: the two states may not have run against the same services, for instance a real service before the switch and its fake after it. gespann sees only that a process exited, not why, so the note never says the switch stopped it. Notes from a test before a repair round stay in the result, marked as the first test's. The note changes no result; gespann cannot tell from a process which dependencies the app used.
 
 ## Commands
 
@@ -144,12 +189,16 @@ Every command runs with `sh -c` in the repo root. These variables are set:
 | `trigger.ignore` | | changed files matching these never start a run |
 | `trigger.branches` | | PR base branches; empty means any. *Target branches* on the project's setup page takes its place once set. |
 | `trigger.label` | | a PR with this label always runs (still only into `branches`) |
-| `timeout` | | minutes, default 25 |
+| `timeout` | | shared clock in minutes for prepare commands, default 25. Each command gets at least one second. Also the base allowance for the tester. |
 | `uses[]` | | building blocks from gespann's catalog: `postgres`, `redis`, `mail`, `oauth`, each a name or a name with its options (`- postgres: { version: 15 }`). See [kits.md](kits.md). |
 | `setup[]` | | `{name, run}` |
 | `services[]` | | `{name, run, ready?, readyTimeout?}`: background processes for the whole run. `ready` is polled every second until it exits 0 (default 60 s). |
 | `flags` | | `{run, admin?, switch?}`: `run` prints the flag state the tester judges against; `admin` is the page where it switches a flag; `switch` is a command that switches one flag on the running copy, with `GESPANN_FLAG` (the key) and `GESPANN_FLAG_STATE` (`on` or `off`), and exits 0 once the copy runs in that state. See [Feature flags](#feature-flags). |
-| `env` | yes | `{up, down, url}`: `url` is where the tester finds the copy, `http(s)://…`, or for an iOS app in a macOS sandbox `ios-simulator://<bundle id>` (the app on the booted simulator) |
+| `env` | yes | `{up, down, url, entryProbe?, readiness?, origins?, validate?}`: `url` is where the tester finds the copy. Use HTTP(S), WebSocket, TCP, or `ios-simulator://<bundle id>` in a macOS sandbox. |
+| `env.entryProbe` | | A health address or `false` to replace or turn off the default entry probe. |
+| `env.readiness[]` | | `{name, url}`: named health address, or `url: false` to disable the probe. |
+| `env.validate` | | `{name, run}`: command to check a seeded login and representative flow during setup validation. |
+| `env.origins` | | additional HTTP(S) test origins allowed as redirect targets. |
 | `replay.misses` | | directory where your own replay layer writes one file per request it had no recording for. A replay miss is never a failed check. gespann's own proxy (`access[].proxy`) needs no such entry. |
 | `alongside[]` | | `{name, run, output?, required?}`: scripted checks beside the tester. `output` is a file in `GESPANN_WORK` the tester reads. With `required` (default true) a non-zero exit fails the run. |
 | `login` | | `{user, password, path?, note?}`: an account that exists only on the copy. Never a real credential. |
@@ -163,3 +212,18 @@ Unknown fields are errors, so a typo never drops a setting silently.
 ## What stays out of a recipe
 
 Secrets. Commands get credentials from the CI environment or a secret manager at run time, never from the recipe. On app.gespann.app a project stores keys for its outside services on its Setup page ([access.md](access.md)).
+
+
+## Issue goals and tracker access
+
+GitHub issues in the PR's repository set a test goal when the PR closes them with a reference like `Fixes #12` or links them as closing issues in GitHub.
+
+Connect Linear or Jira in Settings. Use a Linear personal API key, a Jira Cloud email and API token, or a Jira Server/Data Center personal access token. The external trackers are only consulted for PRs from the repository itself.
+
+- **Linear** reads issues with an attachment for the PR. It also reads issues the PR names in its branch or title, or after a closing word in its description such as `Fixes ENG-123`, when the issue is attached to the repository or its team key is allowed in **Setup → Tracker access**.
+- **Jira** checks candidate keys named in the branch, title or description after a closing word. It reads the goal when the Jira issue has a remote link to the PR or repository, or its project key is allowed under **Tracker access**.
+- **Confluence Cloud** reads up to three pages linked from an eligible Jira issue when their space keys are allowed under **Tracker access**. Add the space key shown in Confluence. The same Atlassian account needs access to those pages.
+
+An upgrade carries over Jira project keys from this repository’s completed, non-fork runs in the previous 90 days on the connected Jira site. New issues in those projects work immediately, and Setup prefills the keys so owners can keep or remove them when saving. Add other project keys under **Setup → Tracker access** to read issues without a Jira remote link. Older runs did not record which Confluence spaces they used, so add the appropriate space keys there as well. The run page and GitHub report flag skipped Jira references. Check the run log for the specific goals or linked pages that could not be read.
+
+Allow only keys whose contents are suitable for people and code with access to the project. On private repositories, GitHub checks and comments include generated summaries, observations and proof. On public repositories, tracker-backed reports show the outcome, issue keys and titles by default. The project owner can allow full reports on GitHub under **Tracker access**.

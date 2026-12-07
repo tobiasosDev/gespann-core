@@ -1,0 +1,177 @@
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getRequestListener } from "@hono/node-server";
+import { createApp } from "../../dist/server/app.js";
+import { loadConfig } from "../../dist/server/config.js";
+import { Db } from "../../dist/server/db.js";
+import { seal } from "../../dist/server/openrouter.js";
+import { copyMedia, planRelease } from "../../dist/server/releases.js";
+
+// The acceptance fixture normally imports these from its container's mount paths.
+const fixtureDir = new URL("../../.gespann/", import.meta.url);
+const mounts = new Map([
+  ["/app/dist/", new URL("../../dist/", import.meta.url)],
+  ["/opt/fixture/", fixtureDir],
+]);
+async function loadGithubFixture(dataDir) {
+  const previous = process.env.ACCEPTANCE_STATE_DIR;
+  process.env.ACCEPTANCE_STATE_DIR = dataDir;
+  const hook = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (context.parentURL?.startsWith(fixtureDir.href)) {
+        for (const [mount, local] of mounts) {
+          if (specifier.startsWith(mount)) return nextResolve(new URL(specifier.slice(mount.length), local).href, context);
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  try {
+    return await import("../../.gespann/github-fixture.mjs");
+  } finally {
+    hook.deregister();
+    if (previous === undefined) delete process.env.ACCEPTANCE_STATE_DIR;
+    else process.env.ACCEPTANCE_STATE_DIR = previous;
+  }
+}
+
+export const releaseToken = "0".repeat(32);
+export const mergedDay = "2026-11-20";
+export const runTitle = "Show a welcome heading";
+export const blockedTitle = "Greet signed-in users by name";
+export const releaseTitle = "What's new in gespann-demo";
+
+/**
+ * `role`: the demo user's access to the repository. `extraProjects`: that many more repositories and projects for the same user (`acme/service-01` …, every
+ * third one under `labs`), each with one run; every fourth failed. For the sidebar's switcher.
+ * `seed` adds rows for one spec: it gets the database and the demo project, and what it returns comes back as `seeded`.
+ */
+export async function startDemoServer({ role = "manage", extraProjects = 0, seed } = {}) {
+  const dataDir = mkdtempSync(join(tmpdir(), "gespann-browser-"));
+  const server = createServer();
+  const config = loadConfig({ DATA_DIR: dataDir });
+  const db = new Db(config.dbPath);
+  async function close() {
+    try {
+      if (server.listening) {
+        const closed = once(server, "close");
+        server.close();
+        await closed;
+      }
+    } finally {
+      await db.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  }
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const baseURL = config.baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const base = "a".repeat(40);
+    const head = "b".repeat(40);
+    // The render suite only reads the demo. There are no worker jobs or Git operations.
+    const { createGithubFixture, githubAppSettings, repoAccess, user } = await loadGithubFixture(dataDir);
+    const fixture = createGithubFixture(baseURL, { base, head, quoteHeads: {}, scenarioHeads: {} }, join(dataDir, "github.json"), {});
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+    const github = fixture.github({ ...githubAppSettings, privateKey });
+    const owner = db.upsertUser({ github_id: user.id, login: user.login, name: user.name, avatar: user.avatar_url });
+    db.setRepos(owner.id, repoAccess.map((repo) => ({ ...repo, role })));
+    db.setCodex(owner.id, { codex_state: "connected", codex_account: "Local Codex fixture" });
+    db.setPendingEmail(owner.id, "acceptance-tester@example.test");
+    db.confirmEmail(owner.id, "acceptance-tester@example.test");
+    const session = randomUUID();
+    db.createSession(session, owner.id);
+
+    const extraRepos = Array.from({ length: extraProjects }, (_, i) => {
+      const n = String(i + 1).padStart(2, "0");
+      return { repo_id: 90_000 + i, installation_id: repoAccess[0].installation_id, account: i % 3 === 2 ? "labs" : "acme", full_name: `${i % 3 === 2 ? "labs" : "acme"}/service-${n}`, private: true, default_branch: "main" };
+    });
+    if (extraRepos.length) db.setRepos(owner.id, [...repoAccess, ...extraRepos].map((repo) => ({ ...repo, role })));
+    for (const [i, r] of extraRepos.entries()) {
+      const id = db.createProject({ owner_id: owner.id, installation_id: r.installation_id, repo: r.full_name, repo_id: r.repo_id, default_branch: "main" });
+      db.updateProject(id, { active: 1, setup: "ready" });
+      const when = `${mergedDay}T${String(10 + (i % 10)).padStart(2, "0")}:00:00.000Z`;
+      db.sql.prepare("insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, token, files, created, started, finished) values (?, ?, ?, ?, ?, 'main', 'done', ?, ?, '[]', ?, ?, ?)")
+        .run(id, 100 + i, `Change ${i + 1}`, head, base, i % 4 === 0 ? "FAIL" : "PASS", randomUUID().replaceAll("-", ""), when, when, when);
+    }
+
+    const [repo] = repoAccess;
+    // The GitHub fake detects branch support under /app in the acceptance container.
+    github.branches = async () => [repo.default_branch, "release"];
+    const projectId = db.createProject({
+      owner_id: owner.id, installation_id: repo.installation_id, repo: repo.full_name,
+      repo_id: repo.repo_id, default_branch: repo.default_branch,
+    });
+    db.updateProject(projectId, {
+      active: 1, gate: 0, setup: "ready",
+      recipe: readFileSync(new URL("fixture-recipe.yml", fixtureDir), "utf8"),
+      criteria: "Open the demo page and check its welcome heading.",
+      notes: "This is the seeded demo project. Its recipe starts the local HTML page.",
+    });
+    // Outside services: a list carried over at the upgrade (a repair last wrote it), a stored key, and a
+    // repair's proposal that adds a service, so the Setup page shows every part of the key policy.
+    const fixtureRecipe = readFileSync(new URL("fixture-recipe.yml", fixtureDir), "utf8");
+    const service = '  - { name: OPENAI_API_KEY, about: Answer drafts, paths: ["src/answers/**"], proxy: openai }\n';
+    const extra = '  - { name: MAPS_API_KEY, about: Store locator map, paths: ["src/stores/**", "src/locator/**"] }\n';
+    db.updateProject(projectId, { recipe: `${fixtureRecipe.trimEnd()}\naccess:\n${service}${extra}` });
+    db.sql.prepare("update projects set access_recipe = ?, access_origin = 'carried-repair', access_at = ? where id = ?")
+      .run(`${fixtureRecipe.trimEnd()}\naccess:\n${service}`, `${mergedDay}T12:00:00.000Z`, projectId);
+    // Sealed with the instance key, as the Setup page stores a key (app.ts); the server opens them to keep them out of run evidence.
+    db.setAccessKey(projectId, "OPENAI_API_KEY", seal(config.sessionSecret, "sk-browser-fixture-openai-f1x7"), "…f1x7");
+    db.setAccessKey(projectId, "MAPS_API_KEY", seal(config.sessionSecret, "browser-fixture-maps-key-m4p5"), "…m4p5");
+    const at = `${mergedDay}T12:00:00.000Z`;
+    const summary = "The demo page now shows a clear welcome heading.";
+    const verdict = {
+      verdict: { verdict: "PASS", summary, checks: [{ expect: "The demo page shows its welcome heading.", observed: summary, result: "pass", proof: ["welcome.png"] }], proof: ["welcome.png"] },
+      outcome: "PASS", problems: [],
+      decision: { v: 2, row: "D-14", outcome: "PASS", headline: "Passed: 1 check", fix: null, lines: [], changed: [], proof: [],
+        attempts: [{ n: 1, tester: "ok", finish: "acked", doc: "valid", counts: true, partial: [] }] },
+    };
+    const proofToken = randomUUID().replaceAll("-", "");
+    const { lastInsertRowid: runId } = db.sql.prepare(
+      "insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished) values (?, 41, ?, ?, ?, 'main', 'done', 'PASS', ?, ?, ?, ?, ?, ?)",
+    ).run(projectId, runTitle, head, base, JSON.stringify(verdict), proofToken, JSON.stringify(["welcome.png", "recording.webm"]), at, at, at);
+    const finished = Date.parse(at);
+    db.sql.prepare("insert into run_spans (run_id, attempt, phase, started, ended, outcome) values (?, 1, 'Test the change', ?, ?, 'ok')")
+      .run(runId, finished - 60_000, finished);
+    db.sql.prepare("insert into run_clocks (run_id, pushed, published) values (?, ?, ?)")
+      .run(runId, finished - 90_000, finished);
+    db.setPrClosed(projectId, 41, { at, merged: true, title: runTitle });
+    // A newer, blocked run, so the warn tone (the "Blocked" badge in the lists) is checked for contrast too.
+    const later = `${mergedDay}T13:00:00.000Z`;
+    const blocked = {
+      verdict: { verdict: "BLOCKED", summary: "The copy has no test user, so the tester could not sign in.", checks: [{ expect: "A signed-in user sees the welcome heading.", observed: "No test user exists in the copy.", result: "blocked", proof: [] }], proof: [] },
+      outcome: "BLOCKED", problems: [],
+    };
+    db.sql.prepare(
+      "insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished) values (?, 42, ?, ?, ?, 'main', 'done', 'BLOCKED', ?, ?, '[]', ?, ?, ?)",
+    ).run(projectId, blockedTitle, head, base, JSON.stringify(blocked), randomUUID().replaceAll("-", ""), later, later, later);
+    const proofDir = join(dataDir, "runs", String(runId));
+    mkdirSync(proofDir, { recursive: true });
+    copyFileSync(new URL("reference-target.png", fixtureDir), join(proofDir, "welcome.png"));
+    copyFileSync(new URL("recording.webm", import.meta.url), join(proofDir, "recording.webm"));
+    const plan = planRelease(db, projectId, repo.full_name, mergedDay, mergedDay);
+    const releaseId = db.createRelease({
+      project_id: projectId, token: releaseToken, start_day: mergedDay, end_day: mergedDay,
+      instructions: "", content: JSON.stringify(plan.content),
+    });
+    db.sql.prepare("update releases set created = ? where id = ?").run(at, releaseId);
+    db.updateRelease(releaseId, { content: JSON.stringify(copyMedia(dataDir, releaseId, plan)), published: at });
+    const seeded = seed ? await seed({ db, projectId, dataDir, fixtureDir, proofDir: (id) => join(dataDir, "runs", String(id)) }) : undefined;
+    const app = createApp({
+      config, db, github: () => github, githubReady: () => true,
+      mailer: { sends: true, send: async () => { throw new Error("Mail is unavailable in the browser fixture"); } },
+      fetch: async () => { throw new Error("External requests are unavailable in the browser fixture"); },
+    });
+    server.on("request", getRequestListener(app.fetch));
+    return { baseURL, session, projectId, runId, releaseId, seeded, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}

@@ -6,6 +6,19 @@ export PATH="/opt/gespann-ci/node24/bin:${PATH}"
 cd "$(git rev-parse --show-toplevel)"
 echo "--- toolchain"
 echo "node $(node --version), npm $(npm --version)"
+# Buildkite's post-checkout hook pins the base before merging it. Fork CI
+# supplies the event SHAs. Compare the PR head, even on a merged checkout.
+if [[ "${BUILDKITE_PULL_REQUEST:-false}" =~ ^[0-9]+$ ]]; then
+  A11Y_PR_BASE_SHA="$(buildkite-agent meta-data get gespann:base-sha)"
+  : "${A11Y_PR_BASE_SHA:?PR build without a pinned base}"
+  A11Y_PR_HEAD_SHA="${BUILDKITE_COMMIT:?PR build without a head}"
+fi
+if [[ -n "${A11Y_PR_BASE_SHA:-}${A11Y_PR_HEAD_SHA:-}" ]]; then
+  echo "+++ accessibility exemptions"
+  node scripts/check-a11y-allowlist.mjs "${A11Y_PR_BASE_SHA:-}" "${A11Y_PR_HEAD_SHA:-}"
+fi
+echo "+++ scan new commits for secrets"
+.buildkite/jobs/scan-secrets.sh
 echo "--- npm ci"
 npm ci --no-audit --no-fund
 echo "+++ audit (runtime dependencies)"
@@ -14,9 +27,157 @@ echo "+++ lint"
 npm run lint
 echo "+++ typecheck"
 npm run typecheck
+echo "+++ CLA replay fixture"
+cla_dir="$(mktemp -d "${TMPDIR:-/tmp}/gespann-cla.XXXXXX")"
+trap 'rm -rf "$cla_dir"' EXIT
+# Match cla.yml. The replay verifies this bundle's SHA-256 before running it.
+curl --fail --silent --show-error --retry 2 --max-time 30 \
+  --output "$cla_dir/index.js" \
+  https://raw.githubusercontent.com/contributor-assistant/github-action/ca4a40a7d1004f18d9960b404b97e5f30a505a08/dist/index.js
 echo "+++ tests"
-npm test
+CLA_SIGNER_BUNDLE="$cla_dir/index.js" npm test
+rm -rf "$cla_dir"
+trap - EXIT
+echo "+++ viewport recording regression (Xvfb)"
+# Buildkite's Node host can lack the X11 tools. Use the same Linux toolchain
+# on that queue and on GitHub's fork runners, and fail if the test would skip.
+viewport_image="gespann-viewport-proof:${BUILDKITE_JOB_ID:-${GITHUB_RUN_ID:-local}-$$}"
+trap 'docker image rm "$viewport_image" >/dev/null 2>&1 || true' EXIT
+docker build -t "$viewport_image" - < .buildkite/viewport-proof.Dockerfile
+docker run --rm --network none -v "$PWD:/repo:ro" -w /repo \
+  -e GESPANN_REQUIRE_VIEWPORT_PROOF=1 "$viewport_image" node --test test/viewport-proof.test.ts
 echo "+++ build"
 npm run build
+echo "+++ built CLI help matches documented commands"
+node scripts/check-cli-docs.mjs
 echo "+++ built CLI prints the package version"
 test "$(node dist/bin.js --version)" = "$(node -p "require('./package.json').version")"
+echo "+++ browser layout, keyboard and accessibility"
+npm ci --prefix .gespann/comment-renderer --no-audit --no-fund
+PLAYWRIGHT_SKIP_BROWSER_GC=1 npx --no-install playwright install --only-shell chromium
+npm run test:browser
+echo "+++ clean sandbox checkout uses the fixture HTTPS Git endpoint"
+docker run --rm --network none --add-host github.com:127.0.0.1 \
+  -v "$PWD/.gespann:/acceptance:ro" -v "$PWD/dist:/app/dist:ro" \
+  -v "$PWD/node_modules:/app/node_modules:ro" \
+  -v "$PWD/.gespann/comment-renderer:/opt/fixture/comment-renderer:ro" \
+  "$viewport_image" bash /acceptance/probe-git-https.sh
+docker image rm "$viewport_image" >/dev/null 2>&1 || true
+trap - EXIT
+echo "+++ prebuilt CLI installs from Git"
+package_test_dir=$(mktemp -d)
+image="gespann-cli-smoke:$(basename "$package_test_dir")"
+trap 'docker image rm "$image" >/dev/null 2>&1 || true; rm -rf "$package_test_dir"' EXIT
+version=$(node -p "require('./package.json').version")
+repo="$package_test_dir/package"
+bash scripts/package-cli.sh "$repo"
+
+check_installed_cli() {
+  local prefix=$1
+  local expected_version=$2
+  "$prefix/bin/gespann" --help
+  test "$("$prefix/bin/gespann" --version)" = "$expected_version"
+  "$prefix/bin/gespann" lite start --help
+  test -s "$prefix/lib/node_modules/gespann/dist/web/index.html"
+}
+
+check_install() {
+  local spec=$1
+  local prefix=$2
+  local expected_version=$3
+  local -a options=(--prefix "$prefix" --cache "$prefix/cache" --no-audit --no-fund)
+  if [[ "$(npm --version | cut -d. -f1)" -ge 12 ]]; then
+    options+=(--allow-git=root)
+  fi
+  (
+    cd "$package_test_dir"
+    npm i -g "$spec" "${options[@]}"
+    check_installed_cli "$prefix" "$expected_version"
+  )
+}
+
+check_install "git+file://$repo#cli-v$version" "$package_test_dir/from-build" "$version"
+
+echo "+++ the README install command works"
+install=$(node scripts/read-cli-release.mjs < README.md)
+(
+  export npm_config_prefix="$package_test_dir/from-readme"
+  export npm_config_cache="$package_test_dir/from-readme-cache"
+  expected_version=$version
+  if [[ "$install" == "git clone "* ]]; then
+    # Exercise the documented clone and install against the commit under test.
+    export GIT_CONFIG_COUNT=1
+    export GIT_CONFIG_KEY_0="url.file://$PWD.insteadOf"
+    export GIT_CONFIG_VALUE_0=https://github.com/tobiasosDev/gespann-core.git
+  else
+    expected_version=${install#*#cli-v}
+    expected_version=${expected_version%% *}
+  fi
+  cd "$package_test_dir"
+  bash -euo pipefail -c "$install"
+  check_installed_cli "$npm_config_prefix" "$expected_version"
+)
+
+echo "+++ npm pack builds an installable tarball from clean source"
+source_dir="$package_test_dir/source"
+mkdir "$source_dir"
+git archive HEAD | tar -x -C "$source_dir"
+(
+  cd "$source_dir"
+  if npm pack >"$package_test_dir/pack.log" 2>&1; then
+    echo "Packing with missing build dependencies unexpectedly succeeded." >&2
+    exit 1
+  fi
+  grep -F 'Run npm ci to install build dependencies' "$package_test_dir/pack.log"
+)
+ln -s "$PWD/node_modules" "$source_dir/node_modules"
+(cd "$source_dir" && npm pack --pack-destination "$package_test_dir")
+check_install "$package_test_dir/gespann-$version.tgz" "$package_test_dir/from-tarball" "$version"
+
+echo "+++ the Docker image ships the CLI and web build"
+docker build --tag "$image" .
+test "$(docker run --rm "$image" gespann --version)" = "$version"
+docker run --rm "$image" gespann --help
+
+echo "+++ the acceptance copy models GitHub authorisation and installation changes"
+docker run --rm --network none -e DATA_DIR=/tmp \
+  -v "$PWD/.gespann:/acceptance:ro" \
+  -v "$PWD/.gespann/comment-renderer:/opt/fixture/comment-renderer:ro" \
+  "$image" node /acceptance/probe-github-lifecycle.mjs
+
+echo "+++ the acceptance copy supplies aged media closure cases"
+docker run --rm --network none -e DATA_DIR=/tmp \
+  -v "$PWD/.gespann:/acceptance:ro" \
+  -v "$PWD/.gespann/comment-renderer:/opt/fixture/comment-renderer:ro" \
+  "$image" node /acceptance/probe-media.mjs
+
+echo "+++ the acceptance copy can fail repair restore and SQLite writes"
+docker run --rm --network none -v "$PWD/.gespann:/acceptance:ro" \
+  "$image" node /acceptance/probe-repair-failures.mjs
+
+echo "+++ the acceptance copy can pair a trusted fork with a synthetic endpoint key"
+docker run --rm --network none -e DATA_DIR=/tmp \
+  -v "$PWD/.gespann:/acceptance:ro" \
+  -v "$PWD/.gespann/comment-renderer:/opt/fixture/comment-renderer:ro" \
+  "$image" node /acceptance/probe-fork-endpoint.mjs
+
+echo "+++ the acceptance copy can read the image's capabilities"
+(
+  export GESPANN_RUN=ci
+  export GESPANN_WORK="$package_test_dir/copy-work"
+  export GESPANN_ENV="$GESPANN_WORK/env"
+  mkdir -p "$GESPANN_WORK"
+  printf '%s\n' "$image" > "$GESPANN_WORK/image"
+  for probe in provider server-module allowlist; do
+    .gespann/copy.sh "$probe"
+  done
+  grep -q '^SANDBOX_PROVIDER=' "$GESPANN_ENV"
+  grep -Fxq 'SERVER_MODULE=/acceptance/server-module.mjs' "$GESPANN_ENV"
+  grep -Fxq 'ACCEPTANCE_ALLOWLIST=1' "$GESPANN_ENV"
+)
+
+echo "+++ the acceptance copy serves paginated CI history and rate limits"
+docker run --rm --network none -e DATA_DIR=/tmp \
+  -v "$PWD/.gespann:/acceptance:ro" \
+  -v "$PWD/.gespann/comment-renderer:/opt/fixture/comment-renderer:ro" \
+  "$image" node /acceptance/probe-ci-history.mjs

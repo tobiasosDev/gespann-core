@@ -1,0 +1,36 @@
+version: 1
+timeout: 5
+
+trigger:
+  branches: [main]
+  paths: [index.html, ".gespann/**"]
+
+env:
+  up: |
+    rm -f "$GESPANN_WORK/site-url"
+    node -e '
+      const fs = require("node:fs");
+      const server = require("node:http").createServer((_req, res) => {
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.end(fs.readFileSync("index.html"));
+      });
+      server.listen(0, "127.0.0.1", () => {
+        fs.writeFileSync(process.env.GESPANN_WORK + "/site-url", "http://127.0.0.1:" + server.address().port);
+      });
+    ' > "$GESPANN_WORK/site.log" 2>&1 &
+    echo "$!" > "$GESPANN_WORK/site.pid"
+    for attempt in {1..50}; do
+      if [ -s "$GESPANN_WORK/site-url" ]; then
+        printf 'SITE_URL=%s\n' "$(cat "$GESPANN_WORK/site-url")" >> "$GESPANN_ENV"
+        exit 0
+      fi
+      sleep 0.1
+    done
+    cat "$GESPANN_WORK/site.log" >&2
+    exit 1
+  down: |
+    if [ -s "$GESPANN_WORK/site.pid" ]; then
+      kill "$(cat "$GESPANN_WORK/site.pid")" 2>/dev/null || true
+      rm -f "$GESPANN_WORK/site.pid" "$GESPANN_WORK/site-url"
+    fi
+  url: $SITE_URL

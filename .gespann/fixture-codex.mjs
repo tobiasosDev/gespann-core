@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { spawnSync, execFileSync, spawn } from "node:child_process";
+import { createInterface } from "node:readline";
 import { once } from "node:events";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout } from "node:timers/promises";
@@ -9,14 +10,15 @@ import { recordCiPrompt, recordModel, recordOperatorPrompt } from "./fixture-cod
 import { projectChecks, testerSmokePlan, visitSmoke } from "./fixture-ci.mjs";
 import { claimRetry, isMixedRetry, mixedRetrySupported, repairRetry, retryArmed, retryFix, retrySeedPath } from "./fixture-retry.mjs";
 import { appGeneration, failingDemoTestFile, readOptional, waitForRelease } from "./restart-state.mjs";
-import { captureMirror, captureViewport, requestedScreens } from "./viewport-proof.mjs";
+import { captureMirror, captureViewport, displayWindow, requestedScreens } from "./viewport-proof.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
-import { performancePr, readHeadingGoal, readPerformanceGoal, readsPrGoal, testsDemoPr } from "./fixture-goal.mjs";
+import { redisDemo, setupKitNames } from "./fixture-setup.mjs";
+import { blockedFixture, goalPromptGap, performancePr, readHeadingGoal, readPerformanceGoal, testsDemoPr, testsHeadingFixture } from "./fixture-goal.mjs";
 import { checkoutExpect, checkoutModes, observeCheckout } from "./fixture-checkout.mjs";
 import { cloudIssue } from "./jira-cloud-fixture.mjs";
 import { requestOpenRouterAction } from "./openrouter-fixture.mjs";
 import { quoteEntries, quoteProxySupported, quoteScenarios } from "./fixture-quote.mjs";
-import { mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repairSetup, setupFix, setupReleasePath, setupRepairPr, setupRepairSupported } from "./fixture-repair.mjs";
+import { failRestoreAfterRepair, mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repairSetup, setupFix, setupReleasePath, setupRepairPr, setupRepairSupported } from "./fixture-repair.mjs";
 
 const captureProfile = process.env.ACCEPTANCE_CAPTURE_PROFILE;
 const secondTrySupported = process.env.ACCEPTANCE_SECOND_TRY === "1";
@@ -43,7 +45,16 @@ function capture(url, file) {
 }
 
 async function checkPerformance(prompt, url, mirror, work, out) {
-  const { goal, path, heading, detail, reportUnmeasurable } = readPerformanceGoal(prompt, work);
+  const expect = "The tester distinguishes an unmeasured PR goal from the behavior it can check.";
+  const gap = goalPromptGap(prompt, true);
+  if (gap) return blockedFixture(expect, gap);
+  let plan;
+  try {
+    plan = readPerformanceGoal(prompt, work);
+  } catch (error) {
+    return blockedFixture(expect, error.message);
+  }
+  const { goal, path, heading, detail } = plan;
   const target = new URL(path, url);
   const response = await fetch(target);
   const page = await response.text();
@@ -72,9 +83,7 @@ async function checkPerformance(prompt, url, mirror, work, out) {
   }
   const passed = checks.every(({ result }) => result === "pass");
   const observation = passed ? "The run details page showed a completed run." : "The run details page did not show a completed run at every tested size.";
-  const summary = reportUnmeasurable
-    ? `Whether reusing the rendered page can ${goal.split(" by ")[0]} was not tested because this copy has no production workload. ${observation}`
-    : observation;
+  const summary = `Whether the change can ${goal} was not tested because this copy has no production workload. ${observation}`;
   return { verdict: passed ? "PASS" : "FAIL", summary, checks, proof: checks.flatMap(({ proof }) => proof) };
 }
 
@@ -197,10 +206,11 @@ async function retestCheckoutOnBase(prompt, url, mirror, out) {
 }
 
 async function showTesterOnDisplay(url, generation, recordingPage = true) {
+  const window = displayWindow();
   const profile = mkdtempSync(join(tmpdir(), "acceptance-screen-chrome-"));
   const browser = spawn("chromium", [
     "--no-sandbox", "--disable-dev-shm-usage", "--disable-background-networking",
-    "--no-first-run", "--kiosk", `--user-data-dir=${profile}`, recordingPage ? new URL("/recording", url).href : url,
+    "--no-first-run", ...window, `--user-data-dir=${profile}`, recordingPage ? new URL("/recording", url).href : url,
   ], { stdio: "ignore" });
   const exited = once(browser, "exit");
   try {
@@ -236,7 +246,21 @@ function attachRecording(screenshot, recording) {
 }
 
 const args = process.argv.slice(2);
-if (args[0] === "login") {
+if (args[0] === "app-server") {
+  for await (const line of createInterface({ input: process.stdin })) {
+    const message = JSON.parse(line);
+    if (message.method === "account/read") {
+      const path = join(process.env.CODEX_HOME, "auth.json");
+      const login = JSON.parse(readFileSync(path, "utf8"));
+      if (!login.fixture || login.tokens.refresh_token !== "fixture-refresh-token") throw new Error("Invalid fixture login");
+      const claims = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 86400 })).toString("base64url");
+      login.tokens.access_token = `fixture.${claims}.fixture`;
+      login.last_refresh = new Date().toISOString();
+      writeFileSync(path, JSON.stringify(login));
+    }
+    if (message.id) console.log(JSON.stringify({ id: message.id, result: {} }));
+  }
+} else if (args[0] === "login") {
   if (args[1] === "--device-auth") {
     const dir = join(homedir(), ".codex");
     mkdirSync(dir, { recursive: true });
@@ -257,7 +281,8 @@ if (args[0] === "login") {
   console.log("Fixture Codex refreshed its sign-in.");
 } else if (args[0] === "exec") {
   const last = args[args.indexOf("-o") + 1];
-  const job = basename(last);
+  const job = last === "/dev/null" ? "last.txt" : basename(last);
+  const testerWork = () => (last === "/dev/null" ? dirname(readlinkSync("/proc/self/fd/0")) : dirname(last));
   if (process.env.ACCEPTANCE_LITE_SANDBOX === "1") {
     // The local branch fixture uses the same setup and tester entry points as real Codex.
     readFileSync(0, "utf8");
@@ -270,7 +295,7 @@ if (args[0] === "login") {
       capture(`file://${join(process.cwd(), "index.html")}`, join(project, "setup-proof.png"));
       writeFileSync(last, "Prepared the Lite demo recipe.\n");
     } else if (job === "last.txt") {
-      const work = dirname(last);
+      const work = testerWork();
       const { url } = JSON.parse(readFileSync(join(work, "prepared.json"), "utf8"));
       const target = new URL(url);
       if (target.protocol !== "http:" || target.hostname !== "127.0.0.1") throw new Error("Expected the local Lite demo URL");
@@ -302,7 +327,7 @@ if (args[0] === "login") {
     const project = join(dirname(last), "project");
     const scoped = projectChecks(prompt);
     mkdirSync(project, { recursive: true });
-    writeFileSync(join(project, "verify.yml"), fixtureRecipe());
+    writeFileSync(join(project, "verify.yml"), fixtureRecipe(setupKitNames(last)));
     writeFileSync(join(project, "NOTES.md"), "The fixture recipe starts the demo branch's local HTML page.\n" + (scoped?.notes ?? ""));
     writeFileSync(join(project, "CHECKS.md"), scoped?.checks ?? "Open the demo page and confirm its fixture heading.\n");
     capture(`file://${join(process.cwd(), "index.html")}`, join(project, "setup-proof.png"));
@@ -338,6 +363,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
 `;
       writeFileSync(join(dir, "data.sh"), script);
       writeFileSync(join(dir, "data.json"), JSON.stringify(mode === "empty" ? [] : [{ what: "Demo 47 published release", source: "release-47.mjs:3" }, { what: "Demo 48 draft release", source: "release-47.mjs:4" }]) + "\n");
+      if (mixedData) failRestoreAfterRepair();
       writeFileSync(last, `Prepared ${mode} run-only data fixture.\n`);
     } else if (setupRepairSupported && prompt.includes(`The copy lacks: ${setupFix}`)) {
       repairSetup(dirname(last));
@@ -347,8 +373,9 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       writeFileSync(last, "Added a local release seed to the demo retry recipe.\n");
     } else throw new Error("Unsupported fixture repair");
   } else if (job === "last.txt") {
-    if (!process.env.ACCEPTANCE_CLAUDE_RUN) recordModel(last, args.slice(1), openRouter);
-    const work = dirname(last);
+    const work = testerWork();
+    const workLast = join(work, "last.txt");
+    if (!process.env.ACCEPTANCE_CLAUDE_RUN) recordModel(workLast, args.slice(1), openRouter);
     const { url, mirror } = JSON.parse(readFileSync(join(work, "prepared.json"), "utf8"));
     const out = join(dirname(work), "out");
     if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(url)) throw new Error("Expected the local demo URL");
@@ -367,12 +394,14 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       writeFileSync(last, verdict.summary + "\n");
       process.exit(0);
     }
-    const testsPr = (number) => testsDemoPr(prompt, number);
-    if (testsPr(performancePr.number)) {
-      const verdict = await checkPerformance(prompt, url, mirror, work, out);
+    function finishFixture(verdict) {
       writeFileSync(join(out, "verdict.json"), JSON.stringify(verdict) + "\n");
       writeFileSync(last, verdict.summary + "\n");
       process.exit(0);
+    }
+    const testsPr = (number) => testsDemoPr(prompt, number);
+    if (testsPr(performancePr.number)) {
+      finishFixture(await checkPerformance(prompt, url, mirror, work, out));
     }
     let repairVerdict;
     if (mixedRepairSupported && testsPr(mixedRepairPr.number)) {
@@ -387,6 +416,23 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       writeFileSync(join(out, "verdict.json"), JSON.stringify(repairVerdict) + "\n");
       writeFileSync(last, repairVerdict.summary + "\n");
       process.exit(0);
+    }
+    const redisPr = prompt.startsWith(`You are the independent tester for pull request #42 of ${redisDemo.full_name},`);
+    const headingFixture = testsHeadingFixture(prompt);
+    if (!headingFixture && !redisPr && !testsPr(46)) {
+      finishFixture(blockedFixture("Exercise the change described by the PR.",
+        "This PR has no scripted test in the local Codex fixture. Add a scenario that exercises the change or use real Codex."));
+    }
+    let expectedHeading = "Demo PR #42";
+    if (headingFixture) {
+      const expect = "Test the heading change described by the PR and lead the summary with its outcome.";
+      const gap = goalPromptGap(prompt);
+      if (gap) finishFixture(blockedFixture(expect, gap));
+      try {
+        expectedHeading = readHeadingGoal(prompt, work);
+      } catch (error) {
+        finishFixture(blockedFixture(expect, error.message));
+      }
     }
     const response = await fetch(url);
     const page = response.ok ? await response.text() : "";
@@ -405,7 +451,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       const flagFile = join(work, "flag-changes.json");
       const candidates = existsSync(flagFile) ? JSON.parse(readFileSync(flagFile, "utf8")) : [];
       const flags = candidates.map(({ key }) => ({ flag: key, tested: false, why: "SIGNUPS_ENABLED is an installation operator setting, not a feature flag." }));
-      recordOperatorPrompt(last, prompt, candidates);
+      recordOperatorPrompt(workLast, prompt, candidates);
       const summary = closed ? "Signups are closed by default as intended. The operator opt-in was not available on this copy." : "The intended default did not close signups.";
       const verdict = { verdict: closed ? "PASS" : "FAIL", summary, checks: [{ expect: "Signups are closed by default.", observed: closed ? "The signup page shows Signups closed." : "The signup page did not show Signups closed.", result: closed ? "pass" : "fail", proof: [screenshot] }], ...(flags.length ? { flags } : {}), proof: [screenshot] };
       writeFileSync(join(out, "verdict.json"), JSON.stringify(verdict) + "\n");
@@ -419,6 +465,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     const retryToken = armed && seed?.status === 503 && claimRetry(join(work, "..", "..", ".."));
     if (retryToken) {
       const missing = "The demo copy has no seeded release data.";
+      /** @type {{expect: string, observed: string, result: string, fix?: string, proof?: string[]}[]} */
       const checks = [{ expect: releaseSeedCheck, observed: missing, result: "blocked", fix: retryFix }];
       const goals = issue ? [{ issue: issue[1], goal: issue[2], observed: missing, result: "blocked" }] : [];
       const proof = [];
@@ -467,7 +514,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     }
     const generation = appGeneration();
     const smokePlan = demoPr ? testerSmokePlan(prompt) : null;
-    if (smokePlan) recordCiPrompt(last, smokePlan);
+    if (smokePlan) recordCiPrompt(workLast, smokePlan);
     const ownedDisplay = captureProfile === "docker" ||
       (captureProfile === "ssh" && process.env.DISPLAY &&
         readOptional(join(homedir(), ".gespann-display"))?.trim() === process.env.DISPLAY);
@@ -477,8 +524,6 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       const [, width, height] = info.match(/dimensions:\s+(\d+)x(\d+) pixels/);
       display = ` The private SSH Xvfb display (${process.env.DISPLAY}) measured ${width} × ${height}.`;
     }
-    const goalFirst = demoPr && readsPrGoal(prompt);
-    const expectedHeading = goalFirst ? readHeadingGoal(prompt, work) : "Demo PR #42";
     const checks = [];
     const headings = [];
     for (const viewport of viewports.length && !canvas ? viewports : [null]) {
@@ -541,6 +586,15 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
         }
       }
     }
+    if (redisPr) {
+      const readyBeforeSetup = readOptional(join(work, "run.log"))?.includes("Redis answered through REDIS_URL before the demo site started");
+      checks.push({
+        expect: "Redis responds through REDIS_URL during setup.",
+        observed: readyBeforeSetup ? "The setup probe got PONG through REDIS_URL before the demo site started." : "The run has no successful Redis setup probe.",
+        result: readyBeforeSetup ? "pass" : "fail",
+        proof: [],
+      });
+    }
     let seededReleaseCheck;
     let flagVerdicts;
     const flagFile = join(work, "flag-changes.json");
@@ -569,6 +623,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     // Older revisions do not understand focus checks or make change clips.
     const focused = demoPr && ownedDisplay && headings[0].result === "pass" &&
       prompt.includes('Add "focus": true to the checks');
+    /** @type {{expect: string, result: string | null, observed?: string}[]} */
     const smokeProgress = smokePlan?.planned.map(({ check }) => ({ expect: check, result: null })) ?? [];
     const progressChecks = [{ expect: headings[0].expect, result: null, focus: true }, ...smokeProgress];
     const writeProgress = (now) => {
@@ -586,7 +641,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     if (headings.some((check) => check.result === "pass") && ownedDisplay) await showTesterOnDisplay(canvas ? mirror : url, generation, !canvas);
     else await waitForRelease("tester", generation);
     if (focused || smokePlan) progress(headings[0].result, headings[0].observed);
-    if (demoPr && existsSync(flagFile) && JSON.parse(readFileSync(flagFile, "utf8")).some((flag) => flag.key === "new-welcome")) {
+    if ((demoPr || redisPr) && existsSync(flagFile) && JSON.parse(readFileSync(flagFile, "utf8")).some((flag) => flag.key === "new-welcome")) {
       flagVerdicts = [{ flag: "new-welcome", tested: true, how: "Switched the local /flags admin page off and on." }];
       for (const state of ["off", "on"]) {
         const expected = state === "off" ? "Welcome to the demo." : "Welcome to the new demo experience!";
@@ -675,7 +730,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     if (preExistingReason) summary += ` ${checkoutObservation.observed}`;
     for (const goal of goals) summary += ` ${goal.observed}`;
     if (smokePlan) summary += smokePlan.summary;
-    if (goalFirst) {
+    if (demoPr) {
       summary = headings.every(({ result }) => result === "pass")
         ? "The demo page shows the updated heading."
         : "The demo page did not show the updated heading at every tested size.";

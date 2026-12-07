@@ -17,12 +17,34 @@ export const performancePr = {
 
 // This local tester implements the summary instructions for the seeded demo scenarios.
 export function readsPrGoal(prompt) {
-  return /^1\..*what the PR sets out to achieve.*whether the copy can show it/m.test(prompt) &&
-    /^ +"summary" .*Start with the PR's goal/m.test(prompt);
+  return /^\d+\.\s.*what the PR sets out to achieve.*whether the copy can show it/m.test(prompt) &&
+    /^\s*"summary" .*Start with the PR's goal/m.test(prompt);
 }
 
-export function testsDemoPr(prompt, number) {
-  return prompt.startsWith(`You are the independent tester for pull request #${number} of acceptance-fixture/gespann-demo,`);
+export function goalPromptGap(prompt, unmeasurable = false) {
+  if (!readsPrGoal(prompt)) {
+    return "The tester prompt does not say to read the PR goal and lead the summary with its outcome.";
+  }
+  if (unmeasurable && !(
+    /cannot be judged on a copy that runs on fakes/.test(prompt) &&
+    /cannot show the goal, say so plainly/.test(prompt) &&
+    /no blocked check/.test(prompt)
+  )) {
+    return "The tester prompt does not say how to report a goal the copy cannot show separately from what it checked.";
+  }
+  return null;
+}
+
+export function blockedFixture(expect, observed) {
+  return { verdict: "BLOCKED", summary: observed, checks: [{ expect, observed, result: "blocked" }], proof: [] };
+}
+
+export function testsDemoPr(prompt, number, repo = "gespann-demo") {
+  return prompt.startsWith(`You are the independent tester for pull request #${number} of acceptance-fixture/${repo},`);
+}
+
+export function testsHeadingFixture(prompt) {
+  return ["gespann-demo", "extra-demo", "queue-demo", "guest-demo", "redis-demo"].some((repo) => testsDemoPr(prompt, 42, repo));
 }
 
 export function readHeadingGoal(prompt, work) {
@@ -42,7 +64,5 @@ export function readPerformanceGoal(prompt, work) {
     throw new Error("The performance PR text and diff must describe the run-details change");
   }
   const [, path, heading, detail] = check;
-  const reportUnmeasurable = readsPrGoal(prompt) && /cannot be judged on a copy that runs on fakes/.test(prompt) &&
-    /cannot show the goal, say so plainly/.test(prompt) && /no blocked check/.test(prompt);
-  return { goal, path, heading, detail, reportUnmeasurable };
+  return { goal, path, heading, detail };
 }

@@ -12,6 +12,13 @@ import { runDetailsFile, runDetailsPath } from "./fixture-goal.mjs";
 import { checkoutConfirmed, checkoutModes } from "./fixture-checkout.mjs";
 import { quoteEntries, quoteKey, quoteScenarioFile } from "./fixture-quote.mjs";
 
+/** @param {import("node:net").Server} server */
+function port(server) {
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("The demo server has no TCP port.");
+  return address.port;
+}
+
 const captureProfile = process.env.ACCEPTANCE_CAPTURE_PROFILE;
 const releaseSeeded = process.env.DEMO_RELEASE_SEEDED === "1";
 const mixedRetrySeeded = process.env.DEMO_MIXED_RETRY === "1";
@@ -63,7 +70,7 @@ if (process.argv[2] === "check") {
     process.env.GESPANN_PR === "42" && process.env.GESPANN_HEAD === process.env.GESPANN_BASE &&
     readOptional(failingDemoTestFile) === checkoutModes.basePasses;
   const smokeModule = join(process.cwd(), "smoke", "server.mjs");
-  const smokePage = existsSync(smokeModule) ? (await import(pathToFileURL(smokeModule))).smokePage : null;
+  const smokePage = existsSync(smokeModule) ? (await import(pathToFileURL(smokeModule).href)).smokePage : null;
   const runDetails = existsSync(runDetailsFile) ? readFileSync(runDetailsFile) : null;
   const server = createServer(async (req, res) => {
     if (smokePage?.(req, res)) return;
@@ -81,11 +88,11 @@ if (process.argv[2] === "check") {
     }
     if (req.url === "/quote") {
       try {
-        const { quote } = await import(pathToFileURL(join(process.cwd(), "provider-client.mjs")));
+        const { quote } = await import(pathToFileURL(join(process.cwd(), "provider-client.mjs")).href);
         const entry = quoteScenario && quoteEntries[quoteScenario.provider];
         const requests = entry
           ? quoteScenario.destinations.map((destination) => quote(`${process.env[entry.url]}/quotes/${destination}`, process.env[entry.name]))
-          : [quote(`http://127.0.0.1:${server.address().port}/fixture-quote-provider`, process.env.DEMO_PROVIDER_KEY)];
+          : [quote(`http://127.0.0.1:${port(server)}/fixture-quote-provider`, process.env.DEMO_PROVIDER_KEY)];
         const results = await Promise.all(requests);
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(`<!doctype html><meta charset="utf-8"><title>Demo quote</title><h1>Demo quote</h1>${results.map((result) => `<p>${result.quote}</p><p>Provider: ${result.mode}</p>`).join("")}`);
@@ -112,7 +119,7 @@ if (process.argv[2] === "check") {
     if (req.url === "/release-47") {
       const module = join(process.cwd(), "release-47.mjs");
       if (!existsSync(module)) { res.writeHead(404).end(); return; }
-      const release = (await import(pathToFileURL(module))).release;
+      const release = (await import(pathToFileURL(module).href)).release;
       const record = release(process.env.GESPANN_WORK);
       const draft = release(process.env.GESPANN_WORK, "release-48.json");
       res.writeHead(record ? 200 : 404, { "Content-Type": "text/html; charset=utf-8" });
@@ -121,7 +128,7 @@ if (process.argv[2] === "check") {
     }
     if (req.url === "/signup") {
       const setting = join(process.cwd(), "operator-settings.mjs");
-      const enabled = existsSync(setting) ? (await import(pathToFileURL(setting))).signupsEnabled : true;
+      const enabled = existsSync(setting) ? (await import(pathToFileURL(setting).href)).signupsEnabled : true;
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       res.end(`<!doctype html><title>Signups</title><main><h1>${enabled ? "Signups open" : "Signups closed"}</h1><p>${enabled ? "New users can sign up." : "The operator has not enabled new signups."}</p></main>`);
       return;
@@ -183,6 +190,6 @@ if (process.argv[2] === "check") {
     res.end(quoteScenario ? home.replace("</main>", '<p><a href="/quote">Get delivery quote</a></p></main>') : home);
   });
   server.listen(0, "127.0.0.1", () => {
-    appendFileSync(process.env.GESPANN_ENV, `DEMO_URL=http://127.0.0.1:${server.address().port}\n`);
+    appendFileSync(process.env.GESPANN_ENV, `DEMO_URL=http://127.0.0.1:${port(server)}\n`);
   });
 }

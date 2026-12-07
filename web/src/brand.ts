@@ -55,18 +55,23 @@ function statusIcon(color: string, glyph: string): string {
 
 const stroke = (d: string) => `<path d="${d}" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`;
 
+/**
+ * The app's indigo (web/src/index.css `--primary`) in each GitHub theme: a filled button to open the run,
+ * outlined ones for the videos, as gespann.app draws the comment. Text is 7:1 or more on the fill and on
+ * GitHub's own page colours (#ffffff, #0d1117). The status icons keep GitHub's colours, which read on both.
+ */
+const INDIGO = { light: { fill: "#3a27e8", text: "#ffffff" }, dark: { fill: "#a597ff", text: "#0c0b1c" } } as const;
+
 export function commentBadges(): Record<string, string> {
-  const light = { fill: "#ffffff", stroke: "#d0d7de", text: "#1f2328" };
-  const dark = { fill: "#21262d", stroke: "#3d444d", text: "#f0f6fc" };
   const video = (label: string, width: number) => ({
-    light: button(width, label, light.fill, light.stroke, light.text, play(light.text)),
-    dark: button(width, label, dark.fill, dark.stroke, dark.text, play(dark.text)),
+    light: button(width, label, "none", INDIGO.light.fill, INDIGO.light.fill, play(INDIGO.light.fill)),
+    dark: button(width, label, "none", INDIGO.dark.fill, INDIGO.dark.fill, play(INDIGO.dark.fill)),
   });
   const change = video("Watch the change", 156);
   const recording = video("Watch recording", 148);
   return {
-    view: button(142, "View in gespann", "#0a0a0a", "#0a0a0a", "#fafafa", badgeMark("#fafafa")),
-    "view-dark": button(142, "View in gespann", "#ededed", "#ededed", "#0a0a0a", badgeMark("#0a0a0a")),
+    view: button(142, "View in gespann", INDIGO.light.fill, INDIGO.light.fill, INDIGO.light.text, badgeMark(INDIGO.light.text)),
+    "view-dark": button(142, "View in gespann", INDIGO.dark.fill, INDIGO.dark.fill, INDIGO.dark.text, badgeMark(INDIGO.dark.text)),
     change: change.light,
     "change-dark": change.dark,
     recording: recording.light,
@@ -76,5 +81,7 @@ export function commentBadges(): Record<string, string> {
     blocked: statusIcon("#bf8700", stroke("M6.5 10h7")),
     skip: statusIcon("#6e7781", stroke("M7 6.5l4 3.5-4 3.5M12.5 6.5v7")),
     same: statusIcon("#6e7781", stroke("M6.5 8h7M6.5 12h7")),
+    // gespann stopped before a verdict: a hollow, broken ring, so it never reads as a failed PR.
+    untested: `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8.5" fill="none" stroke="#8c959f" stroke-width="3" stroke-dasharray="4.45 2.22"/></svg>\n`,
   };
 }

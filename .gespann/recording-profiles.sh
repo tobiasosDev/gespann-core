@@ -16,8 +16,9 @@ wait_for_profile() {
 }
 
 start_ssh_host() {
-  local name=$1 state=$2
+  local name=$1 state=$2 redis=$3
   local -a fixture_flags=(
+    --env "ACCEPTANCE_REDIS=$redis"
     --env "ACCEPTANCE_DATA_REPAIR=${ACCEPTANCE_DATA_REPAIR:-0}"
     --env "ACCEPTANCE_REPAIR_RETEST=${ACCEPTANCE_REPAIR_RETEST:-0}"
     --env "ACCEPTANCE_DEFERRED_REPAIR=${ACCEPTANCE_DEFERRED_REPAIR:-0}"
@@ -27,7 +28,7 @@ start_ssh_host() {
     --env "ACCEPTANCE_PRE_EXISTING=${ACCEPTANCE_PRE_EXISTING:-0}"
   )
   SSH_AUTHORIZED_KEY=$client_pub docker run --detach --init --name "$name" \
-    --label "$label" --network "$fixture_network" --user root --shm-size 128m \
+    --label "$label" --network "$fixture_network" --add-host github.com:127.0.0.1 --user root --shm-size 128m \
     --mount "type=bind,source=$GESPANN_PROJECT,target=/acceptance,readonly" \
     --mount "type=bind,source=$state,target=/fixture-state" \
     --env SSH_AUTHORIZED_KEY "${fixture_flags[@]}" "$image" /acceptance/recording-screen.sh ssh
@@ -62,18 +63,22 @@ case "$action" in
       name="gespann-acceptance-$GESPANN_RUN-$profile"
       profile_dir="$transport/$profile"
       profile_cookie=$profile
+      redis=0
       if [[ "$profile" == external && "${ACCEPTANCE_RUST_ONLY:-0}" == 1 ]]; then
         name="gespann-acceptance-$GESPANN_RUN"
         profile_dir="$transport"
         profile_cookie=.
+        redis=${ACCEPTANCE_REDIS:-0}
       fi
       state="$profile_dir/state"
       install -d -m 1777 "$profile_dir" "$state"
+      startup=(node /acceptance/supervise.mjs)
       if [[ "$profile" == remote ]]; then
-        provider_args=(--network "$fixture_network")
+        provider_args=(--network "$fixture_network" --add-host github.com:127.0.0.1 --user root)
+        startup=(bash /acceptance/recording-screen.sh remote)
       elif [[ "$profile" != docker ]]; then
         ssh_host="$name-host"
-        start_ssh_host "$ssh_host" "$state"
+        start_ssh_host "$ssh_host" "$state" "$redis"
         host_key=$(docker exec "$ssh_host" cat /run/fixture-ssh/host.pub)
         provider_args=(--network "container:$ssh_host" --env SSH_PRIVATE_KEY
           --env SSH_HOST=node@127.0.0.1 --env "SSH_KNOWN_HOSTS=127.0.0.1 $host_key"
@@ -101,7 +106,7 @@ case "$action" in
         --env SANDBOX_REMOTE_TOKEN=gespann-acceptance-fake-sandbox-token)
       case "$profile" in
         ssh|docker)
-          profile_args=(--env "SANDBOX_PROVIDER=$profile" --env "ACCEPTANCE_CAPTURE_PROFILE=$profile"
+          profile_args=(--env SANDBOX_TRUSTED_OWNER=acceptance-tester --env "SANDBOX_PROVIDER=$profile" --env "ACCEPTANCE_CAPTURE_PROFILE=$profile"
             --env "MAX_PARALLEL_JOBS=${MAX_PARALLEL_JOBS:-}")
           ;;
         module-ssh|ssh-only)
@@ -122,7 +127,7 @@ case "$action" in
           profile_args=("${remote_args[@]}" --env ACCEPTANCE_REMOTE_KIND=fixture-http --env ACCEPTANCE_REMOTE_JOBS=3)
           ;;
         external)
-          profile_args=(--env SANDBOX_PROVIDER=ssh --env "MAX_PARALLEL_JOBS=${MAX_PARALLEL_JOBS:-}"
+          profile_args=(--env SANDBOX_TRUSTED_OWNER=acceptance-tester --env SANDBOX_PROVIDER=ssh --env "MAX_PARALLEL_JOBS=${MAX_PARALLEL_JOBS:-}"
             --env "ACCEPTANCE_RICH_SETTINGS=${ACCEPTANCE_RICH_SETTINGS:-0}" \
       --env "ACCEPTANCE_JOB_CAP=${ACCEPTANCE_JOB_CAP:-0}")
           ;;
@@ -133,6 +138,7 @@ case "$action" in
         --mount "type=bind,source=$GESPANN_PROJECT,target=/acceptance,readonly" \
         --mount "type=bind,source=$profile_dir,target=/transport" \
         --mount "type=bind,source=$state,target=/fixture-state" \
+        --env "ACCEPTANCE_REDIS=$redis" \
         --env "ACCEPTANCE_DATA_REPAIR=${ACCEPTANCE_DATA_REPAIR:-0}" \
         --env "ACCEPTANCE_REPAIR_RETEST=${ACCEPTANCE_REPAIR_RETEST:-0}" \
         --env "ACCEPTANCE_DEFERRED_REPAIR=${ACCEPTANCE_DEFERRED_REPAIR:-0}" \
@@ -156,8 +162,9 @@ case "$action" in
         --env "ACCEPTANCE_PR_GOAL=${ACCEPTANCE_PR_GOAL:-0}" \
         --env "ACCEPTANCE_CI_SCOPE=${ACCEPTANCE_CI_SCOPE:-0}" \
         --env "ACCEPTANCE_OPENROUTER=${ACCEPTANCE_OPENROUTER:-0}" \
+        --env "ACCEPTANCE_FORK_ENDPOINT=${ACCEPTANCE_FORK_ENDPOINT:-0}" \
         --env "ACCEPTANCE_SSH_FORKS=${ACCEPTANCE_SSH_FORKS:-0}" \
-        "$image" node /acceptance/supervise.mjs
+        "$image" "${startup[@]}"
       wait_for_profile "$name" "$url" "$profile_cookie"
       if (("${#worker_args[@]}" > 0)); then
         for ((attempt=0; attempt<100; attempt++)); do

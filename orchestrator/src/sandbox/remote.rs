@@ -11,6 +11,7 @@ use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::scripts::q;
 use super::{CommandResult, CreateOpts, ProcState, ProcessStatus, Purpose, Sandboxes};
 
 /// What `GET /info` answers once at startup.
@@ -24,6 +25,12 @@ pub struct Info {
     /// How many jobs the service allows at once.
     #[serde(default)]
     pub max_jobs: Option<u32>,
+    /// Supports caller-keyed allocation and the matching lookup endpoint.
+    #[serde(default)]
+    pub recoverable_creates: bool,
+    /// Supports durable, caller-keyed process starts and receipt lookup.
+    #[serde(default)]
+    pub recoverable_starts: bool,
     /// Poll background processes no more often than this.
     #[serde(default)]
     pub poll_seconds: Option<u64>,
@@ -39,6 +46,7 @@ pub struct Remote {
     base: String,
     token: String,
     http: reqwest::Client,
+    signing_secret: Option<String>,
     info: Info,
     /// How long a call keeps trying while the service does not answer (a deploy).
     patience: Duration,
@@ -50,16 +58,38 @@ struct ErrorBody {
     error: Option<String>,
 }
 
+/// A process status the adapter refuses for good (unknown process, bad request): no retry helps.
+#[derive(Debug)]
+pub(super) struct PermanentStatus(String);
+
+impl std::fmt::Display for PermanentStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PermanentStatus {}
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 impl Remote {
     /// Reads `/info`, waiting up to 10 minutes for the service to answer (it may deploy right now).
     pub async fn connect(url: &str, token: &str) -> Result<Remote> {
-        let mut r = Remote { base: url.trim_end_matches('/').to_string(), token: token.to_string(), http: client()?, info: Info::default(), patience: Duration::from_secs(10 * 60) };
-        let info: Info = serde_json::from_value(r.call(Method::GET, "/info", None).await.context("sandbox service")?).context("sandbox service: /info")?;
+        let mut r = Remote { base: url.trim_end_matches('/').to_string(), token: token.to_string(), http: client()?, signing_secret: None, info: Info::default(), patience: STARTUP_TIMEOUT };
+        let response = tokio::time::timeout(STARTUP_TIMEOUT, r.call(Method::GET, "/info", None)).await
+            .context("sandbox service: /info timed out after 10 minutes")?
+            .context("sandbox service")?;
+        let info: Info = serde_json::from_value(response).context("sandbox service: /info")?;
         if info.home.is_empty() || !info.home.starts_with('/') {
             bail!("sandbox service: /info has no absolute home");
         }
         r.info = info;
         Ok(r)
+    }
+
+    pub(super) fn with_signing_secret(mut self, secret: &str) -> Self {
+        self.signing_secret = Some(secret.into());
+        self
     }
 
     /// For tests: a service that answers at once, or not at all.
@@ -72,27 +102,45 @@ impl Remote {
         format!("{}{path}", self.base)
     }
 
-    /// One call. Retries while the service is unreachable (connection refused) or says nothing ran
-    /// (503), which no request can have started. 429, 502 and 504 may come after a POST already created
-    /// a sandbox or started a command, so only reads and deletes, which are safe to repeat, retry on them.
-    async fn send(&self, method: Method, path: &str, body: Option<&Value>) -> Result<reqwest::Response> {
+    /// Reads can recover from a deploy that cuts an in-flight response, including its body.
+    /// Ambiguous transport failures are never replayed for mutations.
+    async fn send(&self, method: Method, path: &str, body: Option<&Value>) -> Result<(StatusCode, Vec<u8>)> {
         let started = Instant::now();
         let mut wait = Duration::from_millis(500);
-        let repeatable = method == Method::GET || method == Method::DELETE;
+        let read = method == Method::GET;
+        let retry_status = read || method == Method::DELETE;
         loop {
             let mut req = self.http.request(method.clone(), self.url(path)).bearer_auth(&self.token);
+            if let Some(secret) = &self.signing_secret {
+                req = req.header("x-gespann-assignment", crate::authority::proof(secret, &self.token, method.as_str(), path));
+            }
             if let Some(b) = body {
                 req = req.json(b);
             }
+            if let Some(seconds) = body.and_then(|b| b["timeoutSeconds"].as_u64()) {
+                req = req.timeout(Duration::from_secs(seconds.saturating_add(10).min(30 * 60)));
+            } else if method == Method::POST && path.ends_with("/processes") {
+                req = req.timeout(Duration::from_secs(15));
+            } else if read {
+                let attempt_limit = if path.contains("/download?") { 240 } else { 90 };
+                req = req.timeout(self.patience.saturating_sub(started.elapsed()).min(Duration::from_secs(attempt_limit)));
+            }
             let retry_why = match req.send().await {
-                Ok(res)
-                    if res.status() == StatusCode::SERVICE_UNAVAILABLE
-                        || (repeatable && matches!(res.status(), StatusCode::TOO_MANY_REQUESTS | StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT)) =>
-                {
-                    format!("{}", res.status())
+                Ok(res) => {
+                    let status = res.status();
+                    if status == StatusCode::SERVICE_UNAVAILABLE
+                        || (retry_status && matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT))
+                    {
+                        status.to_string()
+                    } else {
+                        match res.bytes().await {
+                            Ok(bytes) => return Ok((status, bytes.to_vec())),
+                            Err(e) if read => format!("{e}"),
+                            Err(e) => return Err(anyhow!("sandbox service {method} {path}: {e}")),
+                        }
+                    }
                 }
-                Ok(res) => return Ok(res),
-                Err(e) if e.is_connect() => format!("{e}"),
+                Err(e) if e.is_connect() || (read && (e.is_request() || e.is_timeout())) => format!("{e}"),
                 Err(e) => return Err(anyhow!("sandbox service {method} {path}: {e}")),
             };
             if started.elapsed() + wait > self.patience {
@@ -105,11 +153,20 @@ impl Remote {
 
     /// A JSON call; a non-2xx answer is an error with the service's message.
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
-        let res = self.send(method.clone(), path, body.as_ref()).await?;
-        let status = res.status();
-        let text = res.text().await.unwrap_or_default();
+        let (status, bytes) = self.send(method.clone(), path, body.as_ref()).await?;
+        let text = String::from_utf8_lossy(&bytes);
+        let reports_timing = method == Method::POST && (path == "/sandboxes" || path.ends_with("/running"));
+        if let Some(body) = reports_timing.then(|| serde_json::from_str(&text).ok()).flatten() {
+            crate::timing::provider_events(&body);
+        }
         if !status.is_success() {
-            bail!("sandbox service {method} {path}: {status} {}", error_text(&text));
+            let message = format!("sandbox service {method} {path}: {status} {}", error_text(&text));
+            if method == Method::GET && path.contains("/processes/") && status.is_client_error()
+                && !matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS)
+            {
+                return Err(PermanentStatus(message).into());
+            }
+            bail!(message);
         }
         if text.trim().is_empty() {
             return Ok(Value::Null);
@@ -119,16 +176,33 @@ impl Remote {
 
     /// `call`, but a 404 is None.
     async fn call_opt(&self, method: Method, path: &str, body: Option<Value>) -> Result<Option<Value>> {
-        let res = self.send(method.clone(), path, body.as_ref()).await?;
-        let status = res.status();
+        let (status, bytes) = self.send(method.clone(), path, body.as_ref()).await?;
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let text = res.text().await.unwrap_or_default();
         if !status.is_success() {
-            bail!("sandbox service {method} {path}: {status} {}", error_text(&text));
+            bail!("sandbox service {method} {path}: {status} {}", error_text(&String::from_utf8_lossy(&bytes)));
         }
-        Ok(Some(serde_json::from_str(&text).unwrap_or(Value::Null)))
+        Ok(Some(serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+    }
+
+    async fn create_sandbox(&self, key: Option<&str>, opts: CreateOpts) -> Result<String> {
+        let labels: serde_json::Map<String, Value> = opts.labels.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
+        let purpose = match opts.purpose {
+            Purpose::Project => "project",
+            Purpose::Login => "login",
+        };
+        let mut body = json!({ "name": opts.name, "purpose": purpose, "labels": labels, "ttlSeconds": opts.ttl_seconds });
+        if let Some(key) = key {
+            super::check_create_key(key)?;
+            body["createKey"] = json!(key);
+        }
+        let r = self.call(Method::POST, "/sandboxes", Some(body)).await?;
+        let id = str_of(&r, "id");
+        if id.is_empty() {
+            bail!("sandbox service: POST /sandboxes answered no id");
+        }
+        Ok(id)
     }
 
     fn sandbox(id: &str) -> String {
@@ -138,7 +212,7 @@ impl Remote {
 
 fn client() -> Result<reqwest::Client> {
     // Generous: `running` may wait for a stopped sandbox to resume, `exec` for a command's timeout.
-    Ok(crate::http().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30 * 60)).build()?)
+    Ok(crate::http().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30 * 60)).build()?)
 }
 
 fn error_text(text: &str) -> String {
@@ -174,17 +248,32 @@ impl Sandboxes for Remote {
     }
 
     async fn create(&self, opts: CreateOpts) -> Result<String> {
-        let labels: serde_json::Map<String, Value> = opts.labels.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
-        let purpose = match opts.purpose {
-            Purpose::Project => "project",
-            Purpose::Login => "login",
-        };
-        let r = self.call(Method::POST, "/sandboxes", Some(json!({ "name": opts.name, "purpose": purpose, "labels": labels, "ttlSeconds": opts.ttl_seconds }))).await?;
+        self.create_sandbox(None, opts).await
+    }
+
+    fn relay_kind(&self) -> &str {
+        "remote"
+    }
+
+    fn recoverable_creates(&self) -> bool {
+        self.info.recoverable_creates
+    }
+
+    async fn create_as(&self, key: &str, opts: CreateOpts) -> Result<String> {
+        self.create_sandbox(self.recoverable_creates().then_some(key), opts).await
+    }
+
+    async fn find_create(&self, key: &str) -> Result<Option<String>> {
+        if !self.recoverable_creates() {
+            return Ok(None);
+        }
+        super::check_create_key(key)?;
+        let Some(r) = self.call_opt(Method::GET, &format!("/sandbox-creates/{}", enc(key)), None).await? else { return Ok(None) };
         let id = str_of(&r, "id");
         if id.is_empty() {
-            bail!("sandbox service: POST /sandboxes answered no id");
+            bail!("sandbox service: create lookup answered no id");
         }
-        Ok(id)
+        Ok(Some(id))
     }
 
     async fn exists(&self, id: &str) -> Result<bool> {
@@ -227,6 +316,35 @@ impl Sandboxes for Remote {
         r.get("pid").and_then(Value::as_u64).ok_or_else(|| anyhow!("sandbox service: POST processes answered no pid"))
     }
 
+    fn recoverable_process_starts(&self) -> bool {
+        self.info.recoverable_starts
+    }
+
+    async fn start_as(&self, id: &str, handle: u64, command: &str) -> Result<u64> {
+        if !self.recoverable_process_starts() {
+            return self.start(id, command).await;
+        }
+        let r = self.call(Method::POST, &format!("{}/processes", Self::sandbox(id)), Some(json!({ "command": command, "handle": handle }))).await?;
+        anyhow::ensure!(r["pid"].as_u64() == Some(handle), "The sandbox service did not confirm the requested process handle");
+        Ok(handle)
+    }
+
+    async fn find_process_start(&self, id: &str, handle: u64) -> Result<bool> {
+        if !self.recoverable_process_starts() {
+            return Ok(false);
+        }
+        let path = format!("{}/process-starts/{handle}", Self::sandbox(id));
+        let response = self.call_opt(Method::GET, &path, None);
+        let r = tokio::time::timeout(super::CLEANUP_TIMEOUT, response).await
+            .context("The sandbox service did not confirm the process receipt within 5 seconds")??;
+        if let Some(r) = r {
+            anyhow::ensure!(r["pid"].as_u64() == Some(handle), "The sandbox service returned a different process receipt");
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     async fn status(&self, id: &str, pid: u64, tail_bytes: usize) -> Result<ProcessStatus> {
         let r = self.call(Method::GET, &format!("{}/processes/{pid}?tailBytes={tail_bytes}", Self::sandbox(id)), None).await?;
         let state = match r.get("state").and_then(Value::as_str) {
@@ -254,13 +372,11 @@ impl Sandboxes for Remote {
 
     async fn download(&self, id: &str, path: &str) -> Result<Vec<u8>> {
         let p = format!("{}/download?path={}", Self::sandbox(id), enc(path));
-        let res = self.send(Method::GET, &p, None).await?;
-        let status = res.status();
+        let (status, bytes) = self.send(Method::GET, &p, None).await?;
         if !status.is_success() {
-            let text = res.text().await.unwrap_or_default();
-            bail!("sandbox service GET {p}: {status} {}", error_text(&text));
+            bail!("sandbox service GET {p}: {status} {}", error_text(&String::from_utf8_lossy(&bytes)));
         }
-        Ok(res.bytes().await?.to_vec())
+        Ok(bytes)
     }
 
     async fn capacity(&self) -> Result<Option<(u32, f64)>> {
@@ -273,6 +389,11 @@ impl Sandboxes for Remote {
 
     async fn stop_recording(&self, id: &str) -> Result<()> {
         self.call_opt(Method::DELETE, &format!("{}/recording", Self::sandbox(id)), None).await.map(|_| ())
+    }
+
+    async fn mark_recording_time(&self, id: &str, path: &str) {
+        // This is best-effort and uses the mirror's clock inside the sandbox.
+        let _ = self.exec(id, &format!("date +%s.%N > {}", q(path)), 10).await;
     }
 
     fn job_script(&self, _home: &str) -> Option<String> {
@@ -291,3 +412,6 @@ impl Sandboxes for Remote {
         Duration::from_secs(self.info.poll_seconds.unwrap_or(0).min(60))
     }
 }
+
+#[cfg(test)]
+mod hosted_contract;

@@ -1,7 +1,8 @@
 import { ArrowDown, ArrowUp, Copy, ExternalLink, Loader2, Sparkles, Trash2, X } from "lucide-react";
 import { useState } from "react";
-import { ago, api, type ReleaseContent, type ReleaseDetail, type ReleaseRow } from "../api.ts";
-import { Badge, Button, Card, CardHeader, Empty, Input, Textarea } from "../components/ui.tsx";
+import { ago, api, canRun, type ProjectRole, type ReleaseContent, type ReleaseDetail, type ReleaseRow } from "../api.ts";
+import { PageState } from "../components/states.tsx";
+import { Badge, Button, Card, CardHeader, EmptyState, Field, Input, LinkButton, MediaImage, MediaVideo, Notice, PageHeader, Textarea } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 import { Link } from "../nav.tsx";
 
@@ -19,15 +20,14 @@ function State({ r }: { r: Pick<ReleaseRow, "writing" | "published" | "error"> }
 
 /** A project's release notes: make new ones for a date range, open the ones made before. */
 export function Releases({ id }: { id: number }) {
-  const { data, error, reload } = useResource<{ releases: ReleaseRow[]; agentReady: boolean }>(`/projects/${id}/releases`, listBusy);
+  const { data, reload } = useResource<{ role: ProjectRole; releases: ReleaseRow[]; agentReady: boolean }>(`/projects/${id}/releases`, listBusy);
   const [start, setStart] = useState(() => day(new Date(Date.now() - 13 * 86_400_000)));
   const [end, setEnd] = useState(() => day(new Date()));
   const [instructions, setInstructions] = useState("");
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
 
-  if (error) return <p className="text-bad">{error}</p>;
-  if (!data) return <p className="text-muted-foreground">Loading…</p>;
+  if (!data) return <PageState path={`/projects/${id}/releases`} what="the release notes" />;
 
   const create = async () => {
     setBusy(true);
@@ -45,34 +45,31 @@ export function Releases({ id }: { id: number }) {
 
   return (
     <>
-      <h1 className="mb-5 text-title font-semibold">Release notes</h1>
-      <Card className="mb-6">
+      <PageHeader title="Release notes" />
+      {canRun(data.role) ? <Card className="mb-6">
         <CardHeader
           title="New release notes"
           description={`Every pull request merged in the period becomes a feature, with the screenshots and the video of its gespann test.${data.agentReady ? " Your agent then rewrites the tester's notes for your users; you review and publish." : " Connect an agent in Settings to have the text rewritten for your users."}`}
         />
         <div className="grid gap-3 px-4 py-4 sm:grid-cols-[auto_auto_1fr] sm:items-end">
-          <label className="grid gap-1 text-small text-muted-foreground">
-            From
+          <Field label="From">
             <Input type="date" value={start} max={end} onChange={(e) => setStart(e.target.value)} />
-          </label>
-          <label className="grid gap-1 text-small text-muted-foreground">
-            To
+          </Field>
+          <Field label="To">
             <Input type="date" value={end} min={start} onChange={(e) => setEnd(e.target.value)} />
-          </label>
-          <label className="grid gap-1 text-small text-muted-foreground">
-            For the agent (optional)
+          </Field>
+          <Field label="For the agent (optional)">
             <Input placeholder="e.g. in German, for teachers, friendly tone" value={instructions} maxLength={1000} onChange={(e) => setInstructions(e.target.value)} disabled={!data.agentReady} />
-          </label>
+          </Field>
         </div>
         <div className="flex flex-wrap items-center gap-3 border-t border-border px-4 py-3">
           <Button onClick={() => void create()} disabled={busy || !start || !end}>
             {busy ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" /> : <Sparkles className="size-4" />}
             Create release notes
           </Button>
-          {failed && <span className="text-body text-bad">{failed}</span>}
+          {failed && <Notice tone="bad">{failed}</Notice>}
         </div>
-      </Card>
+      </Card> : <p className="mb-4 text-body text-muted-foreground">GitHub write access is required to create release notes.</p>}
 
       <Card>
         <CardHeader title="Made before" />
@@ -81,7 +78,7 @@ export function Releases({ id }: { id: number }) {
             {data.releases.map((r) => (
               <li key={r.id} className="border-b border-border last:border-0">
                 <Link to={`/releases/${r.id}`} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3 hover:bg-accent">
-                  <span className="min-w-0 flex-1 truncate font-medium">{r.title}</span>
+                  <span className="min-w-0 basis-full font-medium break-words sm:flex-1 sm:truncate">{r.title}</span>
                   <span className="font-mono text-small text-muted-foreground">{period(r.start, r.end)}</span>
                   <span className="text-small text-muted-foreground">
                     {r.features} {r.features === 1 ? "feature" : "features"} · {ago(r.created)}
@@ -92,7 +89,7 @@ export function Releases({ id }: { id: number }) {
             ))}
           </ul>
         ) : (
-          <Empty>No release notes yet.</Empty>
+          <EmptyState title="No release notes yet">{canRun(data.role) ? "Pick a period above and create the first ones." : "Someone with GitHub write access can create them."}</EmptyState>
         )}
       </Card>
     </>
@@ -108,18 +105,17 @@ const move = <T,>(list: T[], i: number, by: number): T[] => {
 
 /** One release: review and edit the text, drop what should not be published, publish. */
 export function Release({ id }: { id: number }) {
-  const { data: r, error, reload } = useResource<ReleaseDetail>(`/releases/${id}`, detailBusy);
+  const { data: r, reload } = useResource<ReleaseDetail>(`/releases/${id}`, detailBusy);
   /** The user's unsaved edit; null shows the stored notes. */
   const [draft, setDraft] = useState<ReleaseContent | null>(null);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  if (error) return <p className="text-bad">{error}</p>;
-  if (!r) return <p className="text-muted-foreground">Loading…</p>;
+  if (!r) return <PageState path={`/releases/${id}`} what="the release notes" />;
 
   const c = draft ?? r.content;
-  const locked = r.writing || busy;
+  const locked = !canRun(r.role) || r.writing || busy;
   const change = (next: Partial<ReleaseContent>) => setDraft({ ...c, ...next });
   const changeFeature = (i: number, next: Partial<ReleaseContent["features"][number]>) => change({ features: c.features.map((f, j) => (j === i ? { ...f, ...next } : f)) });
   const media = (file: string) => `/api/releases/${r.id}/media/${encodeURIComponent(file)}`;
@@ -170,13 +166,22 @@ export function Release({ id }: { id: number }) {
         <State r={r} />
       </div>
 
+      {!canRun(r.role) && <p className="mb-4 text-body text-muted-foreground">GitHub write access is required to edit or publish these notes.</p>}
       {r.writing && (
-        <p className="mb-4 flex items-center gap-2 rounded-md border border-info/30 bg-info/10 px-3 py-2 text-body text-info">
+        <p className="mb-4 flex items-center gap-2 rounded-md border border-info/30 bg-info-soft px-3 py-2 text-body text-info">
           <Loader2 className="size-4 shrink-0 animate-spin motion-reduce:animate-none" /> Your agent rewrites the text for your users. This takes a few minutes; the page updates by itself.
         </p>
       )}
-      {r.error && !r.writing && <p className="mb-4 rounded-md border border-bad/30 bg-bad/10 px-3 py-2 text-body text-bad">The agent could not write the text: {r.error}</p>}
-      {failed && <p className="mb-4 text-body text-bad">{failed}</p>}
+      {r.error && !r.writing && (
+        <Notice tone="bad" className="mb-4 rounded-md border border-bad/30 bg-bad-soft px-3 py-2">
+          The agent could not write the text: {r.error}
+        </Notice>
+      )}
+      {failed && (
+        <Notice tone="bad" className="mb-4">
+          {failed}
+        </Notice>
+      )}
 
       <Card className="mb-6">
         <CardHeader
@@ -204,9 +209,9 @@ export function Release({ id }: { id: number }) {
                   <Button size="sm" variant="outline" disabled={!!draft} title={draft ? "Save your changes first" : undefined} onClick={() => void markdown()}>
                     <Copy className="size-4" /> {copied ? "Copied" : "Copy Markdown"}
                   </Button>
-                  <a className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-card px-3 text-body font-medium hover:bg-accent" href={r.url ?? "#"} target="_blank" rel="noreferrer">
+                  <LinkButton size="sm" variant="outline" href={r.url ?? "#"} target="_blank" rel="noreferrer">
                     <ExternalLink className="size-4" /> Open page
-                  </a>
+                  </LinkButton>
                   <Button size="sm" variant="ghost" disabled={locked} onClick={() => void call("/publish", { on: false })}>
                     Unpublish
                   </Button>
@@ -229,14 +234,12 @@ export function Release({ id }: { id: number }) {
         />
         {r.published && r.url && <p className="border-b border-border px-4 py-2 font-mono text-small break-all text-muted-foreground">{r.url}</p>}
         <div className="grid gap-3 px-4 py-4">
-          <label className="grid gap-1 text-small text-muted-foreground">
-            Title
+          <Field label="Title">
             <Input value={c.title} maxLength={200} disabled={locked} onChange={(e) => change({ title: e.target.value })} />
-          </label>
-          <label className="grid gap-1 text-small text-muted-foreground">
-            Introduction
+          </Field>
+          <Field label="Introduction">
             <Textarea className="min-h-20 font-sans" value={c.intro} maxLength={4000} disabled={locked} placeholder="A few sentences on what this release brings." onChange={(e) => change({ intro: e.target.value })} />
-          </label>
+          </Field>
         </div>
       </Card>
 
@@ -263,7 +266,7 @@ export function Release({ id }: { id: number }) {
             <Textarea aria-label="Feature text" className="min-h-24 font-sans" value={f.text} maxLength={4000} disabled={locked} onChange={(e) => changeFeature(i, { text: e.target.value })} />
             {f.video && (
               <div className="relative">
-                <video className="w-full rounded-md border border-border bg-black" src={media(f.video)} controls playsInline preload="metadata" />
+                <MediaVideo className="w-full" src={media(f.video)} controls playsInline preload="metadata" />
                 <RemoveButton disabled={locked} label="Remove the video" onClick={() => changeFeature(i, { video: null })} />
               </div>
             )}
@@ -271,7 +274,7 @@ export function Release({ id }: { id: number }) {
               <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
                 {f.shots.map((s) => (
                   <figure key={s.file} className="relative">
-                    <img className="w-full rounded-md border border-border" src={media(s.file)} alt={s.caption || f.title} loading="lazy" />
+                    <MediaImage className="w-full" src={media(s.file)} alt={s.caption || f.title} loading="lazy" />
                     <RemoveButton disabled={locked} label="Remove the screenshot" onClick={() => changeFeature(i, { shots: f.shots.filter((x) => x.file !== s.file) })} />
                     {s.caption && <figcaption className="mt-1 text-small text-muted-foreground">{s.caption}</figcaption>}
                   </figure>
@@ -300,7 +303,11 @@ export function Release({ id }: { id: number }) {
         </Card>
       )}
 
-      {!c.features.length && !c.others.length && <Empty>Nothing left in these notes.</Empty>}
+      {!c.features.length && !c.others.length && (
+        <Card>
+          <EmptyState title="Nothing left in these notes" />
+        </Card>
+      )}
 
       <div className="mt-8 flex items-center gap-3 text-small text-muted-foreground">
         <span>Saved {ago(r.updated)}</span>
@@ -308,7 +315,8 @@ export function Release({ id }: { id: number }) {
           size="sm"
           variant="danger"
           className="ml-auto"
-          disabled={busy}
+          disabled={busy || r.role !== "manage"}
+          title={r.role !== "manage" ? "Only the project creator or a repository admin can delete release notes" : undefined}
           onClick={() =>
             void (async () => {
               if (!confirm("Delete these release notes? The public page and its media go too.")) return;
@@ -325,8 +333,8 @@ export function Release({ id }: { id: number }) {
 
 function RemoveButton({ label, disabled, onClick }: { label: string; disabled: boolean; onClick: () => void }) {
   return (
-    <button type="button" aria-label={label} title={label} disabled={disabled} onClick={onClick} className="absolute top-2 right-2 grid size-7 cursor-pointer place-items-center rounded-full bg-black/60 text-white hover:bg-black/80 disabled:opacity-40">
+    <Button variant={null} size="icon-sm" aria-label={label} title={label} disabled={disabled} onClick={onClick} className="absolute top-2 right-2 rounded-full bg-stage/60 text-stage-foreground hover:bg-stage/80">
       <X className="size-4" />
-    </button>
+    </Button>
   );
 }

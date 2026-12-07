@@ -1,3 +1,4 @@
+import { weeklyTimings } from "./timings.ts";
 import type { Judged } from "../verify/verdict.ts";
 import { alertRules } from "./alerts.ts";
 import type { Db, Project, Run, User } from "./db.ts";
@@ -30,6 +31,7 @@ export interface Classified {
 }
 
 export interface WeeklyReport {
+  timing: ReturnType<typeof weeklyTimings>;
   project: { id: number; repo: string };
   /** The week's Monday, `YYYY-MM-DD` (UTC). */
   week: string;
@@ -146,7 +148,8 @@ export function weeklyReport(db: Db, p: Pick<Project, "id" | "repo">, week: stri
         const later = all.filter((x) => x.pr === r.pr && x.id > r.id && x.status !== "cancelled");
         const c = causeOf(r, later);
         causes[c.cause]++;
-        items.push({ run: r.id, pr: r.pr, title: r.title, head: r.head, outcome: as, ...c });
+        const filter = db.evidence(r.id);
+        items.push({ run: r.id, pr: r.pr, title: r.title && filter(r.title), head: r.head, outcome: as, ...c, evidence: filter(c.evidence) });
       }
     }
   }
@@ -164,6 +167,7 @@ export function weeklyReport(db: Db, p: Pick<Project, "id" | "repo">, week: stri
   }
   return {
     project: { id: p.id, repo: p.repo },
+    timing: weeklyTimings(db, p.id, from, to),
     week: monday,
     end: day(to - DAY),
     partial: now < to,
@@ -202,6 +206,9 @@ export function reportMail(baseUrl: string, r: WeeklyReport, owner: User): Mail 
   const lines = [`Hi ${owner.name || owner.login},`, "", `What gespann did for ${r.project.repo} from ${r.week} to ${r.end} (UTC):`, ""];
   lines.push(`PRs tested: ${r.prs}`);
   lines.push(`Verdicts: ${v.total} (PASS ${v.PASS}, FAIL ${v.FAIL}, BLOCKED ${v.BLOCKED}, SKIP ${v.SKIP})`);
+  const t = r.timing;
+  lines.push(t.samples ? `Push to verdict (${t.samples} ${t.samples === 1 ? "push" : "pushes"}): median ${Math.round(t.median_ms! / 1000)} s, p90 ${Math.round(t.p90_ms! / 1000)} s.` : "Push to verdict: no measured pushes.");
+  if (t.slowest.length) lines.push(`Most time spent: ${t.slowest.map(s => `${s.phase} (${Math.round(s.ms / 1000)} s)`).join(", ")}.`);
   if (r.errors || r.conflicts) lines.push(`Not tested: ${r.errors} could not test, ${r.conflicts} merge ${r.conflicts === 1 ? "conflict" : "conflicts"}`);
   if (bad) {
     lines.push("", `Why the ${bad} FAIL and BLOCKED ${bad === 1 ? "verdict" : "verdicts"} happened:`);

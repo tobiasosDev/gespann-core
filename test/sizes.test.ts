@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { renderComment } from "../src/server/comment.ts";
+import { sizeVideoNotices } from "../src/server/size-video-notices.ts";
 import { MARKER, mirrorPage, parseLayout, startMirror } from "../src/verify/mirror.ts";
 import { cropsOf, findMarker, sizeFile, sizeOfFile, streamSize } from "../src/verify/sizes.ts";
 import { judge } from "../src/verify/verdict.ts";
@@ -77,4 +78,28 @@ test("the PR comment shows each screenshot of the mirror cut to its sizes, and l
   assert.match(body, /<td width="26%" valign="top"><a href="\/p\/order\.size-phone-s\.png">.*<sub>Small phone 375x667<\/sub><\/td><td width="74%" valign="top"><a href="\/p\/order\.size-desktop\.png">/);
   assert.match(body, /<summary>1 other screenshot<\/summary>/);
   assert.doesNotMatch(body, /<img src="\/p\/order\.png"/, "the screenshot with every size is linked, not shown again");
+});
+
+
+test("the PR comment explains size videos that used the overview or could not be saved", () => {
+  const files = ["change.mp4", "change.size-phone-s.mp4"];
+  const log = [
+    "12:34:56 size video phone-s expected",
+    "12:34:56 size video laptop expected",
+    "12:34:56 size video desktop-l expected",
+    "12:34:57 size video change.size-phone-s.mp4 overview",
+    "12:34:57 size video change.size-desktop-l.mp4 encode-failed",
+  ].join("\n");
+  const notices = sizeVideoNotices(log, files);
+  assert.deepEqual(notices, [
+    "Small phone: The video shows the full screen where the pane could not be cropped.",
+    "Laptop: The video could not be saved with the run.",
+    "Large desktop: FFmpeg could not encode the video.",
+  ]);
+  const body = renderComment({
+    outcome: "FAIL", judged: null, files, fileUrl: (f) => `/p/${f}`,
+    runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main", sizeVideoNotices: notices,
+  });
+  assert.match(body, /\[Small phone\]\(\/p\/change.size-phone-s.mp4\)/);
+  for (const notice of notices) assert.ok(body.includes(notice));
 });

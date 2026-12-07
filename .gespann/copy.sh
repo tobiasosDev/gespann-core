@@ -4,28 +4,52 @@ set -euo pipefail
 container="gespann-acceptance-${GESPANN_RUN:?}"
 transport=$(realpath -m "${GESPANN_WORK:?}/transport")
 image_file="$GESPANN_WORK/image"
-core_context="$GESPANN_WORK/core-context"
 
-case "${1:?expected stage-core, build, provider, server-module, allowlist, up or down}" in
-  stage-core)
+probe_config() {
+  local probe=$1
+  shift
+  # These probes only inspect capabilities. Keep config loading from writing a
+  # session secret to the image's app directory.
+  docker run --rm --network none "$@" "$(cat "$image_file")" node --input-type=module -e '
+    import { randomBytes } from "node:crypto";
+    import { loadConfig } from "./dist/server/config.js";
+    const probeConfig = (overrides = {}) => loadConfig({
+      SESSION_SECRET: randomBytes(32).toString("hex"), ...overrides,
+    });
+  '"$probe" >> "$GESPANN_ENV"
+}
+
+case "${1:?expected build, provider, server-module, allowlist, up or down}" in
+  build)
+    # Stable build input paths let file-backed Docker caches survive a new run directory.
+    # Keep them outside the app's build context and lock them for the whole build.
+    build_dir="$GESPANN_WORK/build-inputs"
+    if command -v flock >/dev/null; then
+      git_dir=$(git rev-parse --absolute-git-dir)
+      exec 9>"$git_dir/gespann-acceptance-build.lock"
+      flock 9
+      build_dir="$git_dir/gespann-acceptance-build"
+    fi
+    rm -rf "$build_dir"
+    trap 'rm -rf "$build_dir"' EXIT
+    core_context="$build_dir/core-context"
     revision=$(git rev-parse HEAD)
     core_remote="$core_context/gespann-core.git"
     git init --quiet --bare --initial-branch=main "$core_remote"
     git --git-dir="$core_remote" fetch --quiet --no-tags "$PWD" "+$revision:refs/heads/main"
     git --git-dir="$core_remote" show HEAD:package.json > "$core_context/package.json"
     git --git-dir="$core_remote" show HEAD:package-lock.json > "$core_context/package-lock.json"
-    ;;
-  build)
     revision=$(git rev-parse --short=12 HEAD)
     production="gespann-acceptance:$revision"
     image="gespann-acceptance-runtime:$revision"
+    cp -R "$GESPANN_PROJECT/fixture-tools" "$core_context/fixture-tools"
     install -d "$core_context/comment-renderer"
     cp "$GESPANN_PROJECT"/comment-renderer/{package.json,package-lock.json,comment-markdown.mjs} "$core_context/comment-renderer/"
-    node "$GESPANN_PROJECT/cache-build.mjs" Dockerfile > "$GESPANN_WORK/App.Dockerfile"
+    node "$GESPANN_PROJECT/cache-build.mjs" Dockerfile > "$build_dir/App.Dockerfile"
     if [[ -f Dockerfile.dockerignore ]]; then
-      cp Dockerfile.dockerignore "$GESPANN_WORK/App.Dockerfile.dockerignore"
+      cp Dockerfile.dockerignore "$build_dir/App.Dockerfile.dockerignore"
     fi
-    docker build --file "$GESPANN_WORK/App.Dockerfile" --tag "$production" .
+    docker build --file "$build_dir/App.Dockerfile" --tag "$production" .
     target=fixture
     if [[ "${ACCEPTANCE_CAPTURE_PROFILES:-0}" == 1 || "${ACCEPTANCE_ROUTING_PROFILES:-0}" == 1 ]]; then target=recording; fi
     copilot_real=0
@@ -34,56 +58,58 @@ case "${1:?expected stage-core, build, provider, server-module, allowlist, up or
     if [[ -n "${CODEX_AUTH_JSON:-}" ]]; then codex_real=1; fi
     build_args=(--build-arg "CODEX_REAL=$codex_real" --build-arg "APP_IMAGE=$production" --build-arg "COPILOT_REAL=$copilot_real")
     if [[ "${ACCEPTANCE_EXTERNAL_WORKER:-0}" == 1 || "${ACCEPTANCE_RUST_ONLY:-0}" == 1 || "${ACCEPTANCE_LITE:-0}" == 1 ]]; then
-      orchestrator="gespann-acceptance-orchestrator:$revision"
-      node "$GESPANN_PROJECT/cache-build.mjs" orchestrator/Dockerfile > "$GESPANN_WORK/Orchestrator.Dockerfile"
-      if [[ -f orchestrator/Dockerfile.dockerignore ]]; then
-        cp orchestrator/Dockerfile.dockerignore "$GESPANN_WORK/Orchestrator.Dockerfile.dockerignore"
+      orch_tree=$(git rev-parse HEAD:orchestrator 2>/dev/null || printf '%s' "$revision")
+      orchestrator="gespann-acceptance-orchestrator:${orch_tree:0:12}"
+      if ! docker image inspect "$orchestrator" >/dev/null 2>&1; then
+        node "$GESPANN_PROJECT/cache-build.mjs" orchestrator/Dockerfile > "$build_dir/Orchestrator.Dockerfile"
+        if [[ -f orchestrator/Dockerfile.dockerignore ]]; then
+          cp orchestrator/Dockerfile.dockerignore "$build_dir/Orchestrator.Dockerfile.dockerignore"
+        fi
+        docker build --file "$build_dir/Orchestrator.Dockerfile" --tag "$orchestrator" .
       fi
-      docker build --file "$GESPANN_WORK/Orchestrator.Dockerfile" --tag "$orchestrator" .
       build_args+=(--build-arg "ORCHESTRATOR_IMAGE=$orchestrator")
       target=external
     fi
-    # FROM the two images built above: the build-cache builder (BUILDX_BUILDER) cannot see local images.
-    docker build --builder default --target "$target" --file "$GESPANN_PROJECT/Fixture.Dockerfile" "${build_args[@]}" --tag "$image" "$core_context"
+    cp "$GESPANN_PROJECT/Fixture.Dockerfile" "$build_dir/Fixture.Dockerfile"
+    if [[ -f "$GESPANN_PROJECT/Fixture.Dockerfile.dockerignore" ]]; then
+      cp "$GESPANN_PROJECT/Fixture.Dockerfile.dockerignore" "$build_dir/Fixture.Dockerfile.dockerignore"
+    fi
+    # FROM the two images built above: another builder cannot see local images.
+    docker build --builder default --target "$target" --file "$build_dir/Fixture.Dockerfile" "${build_args[@]}" --tag "$image" "$core_context"
     # Keep the exact image ID for this run even if another build updates the tag.
     docker image inspect --format '{{.Id}}' "$image" > "$image_file"
     install -d -m 1777 "$transport"
     ;;
   provider)
     # Ask the built config parser whether this revision supports module providers.
-    docker run --rm --network none --env SANDBOX_PROVIDER=module:/acceptance/sandboxes.mjs \
-      "$(cat "$image_file")" node --input-type=module -e '
-        import { loadConfig } from "./dist/server/config.js";
-        const provider = process.env.SANDBOX_PROVIDER;
-        let supported;
-        try {
-          supported = loadConfig({ SANDBOX_PROVIDER: provider }).sandboxProvider === provider;
-        } catch (error) {
-          if (!error.message.startsWith(`SANDBOX_PROVIDER ${provider} is not `)) throw error;
-        }
-        console.log(`SANDBOX_PROVIDER=${supported ? provider : ""}`);
-      ' >> "$GESPANN_ENV"
+    probe_config '
+      const provider = process.env.SANDBOX_PROVIDER;
+      let supported;
+      try {
+        supported = probeConfig({ SANDBOX_PROVIDER: provider }).sandboxProvider === provider;
+      } catch (error) {
+        if (!error.message.startsWith(`SANDBOX_PROVIDER ${provider} is not `)) throw error;
+      }
+      console.log(`SANDBOX_PROVIDER=${supported ? provider : ""}`);
+    ' --env SANDBOX_PROVIDER=module:/acceptance/sandboxes.mjs
     ;;
   server-module)
-    docker run --rm --network none --env SERVER_MODULE=/acceptance/server-module.mjs \
-      "$(cat "$image_file")" node --input-type=module -e '
-        import { existsSync } from "node:fs";
-        import { loadConfig } from "./dist/server/config.js";
-        const fixture = process.env.SERVER_MODULE;
-        const supported = loadConfig({ SERVER_MODULE: fixture }).serverModule === fixture &&
-          existsSync("./dist/server/extension.js");
-        console.log(`SERVER_MODULE=${supported ? fixture : ""}`);
-        const jobCap = supported && typeof (await import("./dist/server/extension.js")).capFor === "function";
-        console.log(`ACCEPTANCE_JOB_CAP=${jobCap ? 1 : 0}`);
-        const queue = supported && typeof (await import("./dist/server/extension.js")).priorityFor === "function" && typeof (await import("./dist/server/extension.js")).isWait === "function";
-        console.log(`ACCEPTANCE_MODULE_QUEUE=${queue ? 1 : 0}`);
-      ' >> "$GESPANN_ENV"
+    probe_config '
+      import { existsSync } from "node:fs";
+      const fixture = process.env.SERVER_MODULE;
+      const supported = probeConfig({ SERVER_MODULE: fixture }).serverModule === fixture &&
+        existsSync("./dist/server/extension.js");
+      console.log(`SERVER_MODULE=${supported ? fixture : ""}`);
+      const jobCap = supported && typeof (await import("./dist/server/extension.js")).capFor === "function";
+      console.log(`ACCEPTANCE_JOB_CAP=${jobCap ? 1 : 0}`);
+      const queue = supported && typeof (await import("./dist/server/extension.js")).priorityFor === "function" && typeof (await import("./dist/server/extension.js")).isWait === "function";
+      console.log(`ACCEPTANCE_MODULE_QUEUE=${queue ? 1 : 0}`);
+    ' --env SERVER_MODULE=/acceptance/server-module.mjs
     ;;
   allowlist)
-    docker run --rm --network none "$(cat "$image_file")" node --input-type=module -e '
-      import { loadConfig } from "./dist/server/config.js";
-      console.log(`ACCEPTANCE_ALLOWLIST=${Object.hasOwn(loadConfig({}), "allowedUsers") ? 1 : 0}`);
-    ' >> "$GESPANN_ENV"
+    probe_config '
+      console.log(`ACCEPTANCE_ALLOWLIST=${Object.hasOwn(probeConfig(), "allowedUsers") ? 1 : 0}`);
+    '
     ;;
   up)
     url=$(cat "$transport/url")
@@ -121,7 +147,6 @@ case "${1:?expected stage-core, build, provider, server-module, allowlist, up or
       --env "GITHUB_COMPARE_TOKEN=${GITHUB_COMPARE_TOKEN:-}" \
       --env "ACCEPTANCE_ISSUE_GOALS=${ACCEPTANCE_ISSUE_GOALS:-0}" \
       --env "ACCEPTANCE_UPSTREAM_CI=${ACCEPTANCE_UPSTREAM_CI:-0}" \
-      --env "ACCEPTANCE_PR_GOAL=${ACCEPTANCE_PR_GOAL:-0}" \
       --env "ACCEPTANCE_CI_SCOPE=${ACCEPTANCE_CI_SCOPE:-0}" \
       --env "ACCEPTANCE_COMMIT_APPROVAL=${ACCEPTANCE_COMMIT_APPROVAL:-0}" \
       --env "ACCEPTANCE_PRE_EXISTING=${ACCEPTANCE_PRE_EXISTING:-0}" \
@@ -155,6 +180,7 @@ case "${1:?expected stage-core, build, provider, server-module, allowlist, up or
       docker rm -fv "$container"
     fi
     "$GESPANN_PROJECT/recording-profiles.sh" down "$transport"
+    rm -f "$transport/state/redis-docker.sock"
     rm -f "$transport/app.sock" "$transport/restart.sock" "$transport/url" "$transport/lite-url" "$transport/ready"
     ;;
   *)

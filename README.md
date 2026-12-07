@@ -4,29 +4,35 @@ Acceptance testing for pull requests.
 
 For every PR, gespann:
 
-1. starts a production-near copy of your app in a cloud sandbox,
-2. lets an AI tester click through the change, on your own agent account,
-3. posts the verdict with screenshots and a video on the PR, as the check `gespann/verify`.
+1. starts a production-near copy of your app in a sandbox,
+2. lets a tester click through the change, on your own agent account or key,
+3. posts the verdict on the PR as the check `gespann/verify`.
+
+Optional alongside checks never hold up the verdict.
 
 ## Quick start
 
 1. Open [app.gespann.app](https://app.gespann.app) and sign in with GitHub.
 2. Connect your agent once in **Settings**.
 3. Add a repository.
+4. Once the environment is ready, select **Start testing** on the project page.
 
-The agent prepares the environment by itself. From then on, every pull request is tested. Nothing to install or run.
+gespann then tests PRs that match the project's branch, path and label rules. Ordinary drafts are skipped, and [fork rules](#pull-requests-from-forks) also apply.
 
-Or let your coding agent do it: connect it over MCP (see [Agents and MCP](#agents-and-mcp)) and ask it to "set up gespann for this repo".
+Or let your coding agent do the setup: see [Agents and MCP](#agents-and-mcp).
 
 ## Contents
 
 - [How it works](#how-it-works)
+- [When a PR is tested](#when-a-pr-is-tested)
 - [What the tester checks](#what-the-tester-checks)
 - [What you get](#what-you-get)
 - [Agents and MCP](#agents-and-mcp)
 - [Pull requests from forks](#pull-requests-from-forks)
 - [Lite: local, for individuals](#lite-local-for-individuals)
-- [CLI and stop hook](#cli-and-stop-hook)
+- [CLI](#cli)
+- [Stop hook](#stop-hook)
+- [Examples and versions](#examples-and-versions)
 - [Develop](#develop)
 - [Run your own instance](#run-your-own-instance)
 - [License](#license)
@@ -39,71 +45,146 @@ The tester runs on your own account, so gespann sends no model bill. Pick one:
 
 | Agent | Account |
 |---|---|
-| Codex | your ChatGPT plan (`codex login --device-auth`), or any OpenRouter model that calls tools and reads images (your OpenRouter key). Which model: [docs/models.md](docs/models.md) |
+| Codex | your ChatGPT plan (`codex login --device-auth`), or OpenRouter with a model that supports tools and images (your OpenRouter key) |
 | Claude Code | an Anthropic API key, or the `claude setup-token` token of a Claude Pro or Max plan |
 | GitHub Copilot CLI | a GitHub token of an account with Copilot |
 | Grok CLI | an xAI API key |
 
+- Claude Code, Copilot and Grok report failures of optional MCP integrations in the tester log and keep the test result.
+- Required browser tools: [tester setup](docs/models.md#bringing-another-tester).
+- Codex and Grok steps use an access-only copy of a connected login. The orchestrator renews it before a step starts: [tester credentials](docs/access.md).
+
 ### Sandboxes
 
-- One sandbox per project. It is kept between jobs, so later PRs start fast.
-- Several PRs are tested side by side.
+- Projects can reuse sandbox capacity between jobs.
+- Parallel PR tests use separate sandbox slots. Run data is pruned when a slot is reused.
 - **Settings** shows your running sandboxes and your sandbox time per month. You can lower how many jobs run at once.
+- PRs waiting for upstream CI leave sandbox lanes free for ready jobs.
+- A cancelled or superseded run frees its lane within seconds, also when the sandbox service stops answering. Its sandbox returns to the project once its stop is confirmed. Until then, the next run uses another sandbox.
 
 ### The environment recipe
 
-- Codex writes a recipe once per repo: [docs/recipe.md](docs/recipe.md). `gespann verify prepare|finish` runs it.
-- Building blocks start from one line, e.g. `uses: [postgres, mail]`: a database, Redis, a mail inbox, an OAuth sign-in provider. The **Setup** page picks which ones a project uses: [docs/kits.md](docs/kits.md).
-- Outside services (a payment provider, a third-party account, a Mac) run as fakes, and the run says so. Store a key on the **Setup** page, and PRs that change that service's code test the real one: [docs/access.md](docs/access.md).
+- gespann validates and runs the recipe in `.gespann/verify.yml` from the first test.
+- No recipe yet? The selected tester can generate one during setup.
+- `gespann verify prepare|finish` bounds startup and gives each cleanup command time to stop the copy.
+- Before testing, gespann checks that the copy answers and its declared health probes pass.
+- Setup and repair can verify a seeded login and a representative flow with a recipe command. Without one, an HTTP entry page must return 2xx or 3xx.
 
-### Gaps heal themselves
+Details: [docs/recipe.md](docs/recipe.md).
 
-Sometimes the tester is blocked only because the copy lacks something, like a site that was not built or a provider that was not faked. Then:
+### Recipe repair
 
-1. Codex adds the missing part to the recipe.
-2. gespann checks the copy and runs the test once more.
-3. The PR gets the second result. A fix that does not work is rolled back.
+When a clean run finds a gap in the test copy, the selected tester can fix a generated recipe and retry the blocked checks.
+
+1. The retest runs on the same verified merge.
+2. If gespann cannot restore that merge, the first result stands.
+3. A fix that does not work is rolled back.
+
+- Change a repository-owned recipe through a PR. Data only one PR's test needs is still set up for that run.
+- Repair starts only after the copy confirms teardown.
+- If a sandbox cannot be cleaned up, gespann retries in the background and can replace it once the provider deletes it. On SSH, the affected project waits for cleanup.
+
+### Building blocks and outside services
+
+- **Building blocks:** a database, Redis, a mail inbox and an OAuth sign-in provider start from one line in the recipe (`uses: [postgres, mail]`). The **Setup** page chooses which ones a project uses: [docs/kits.md](docs/kits.md).
+- **Outside services** (a payment provider, a third-party account, a Mac) run as fakes, and the run says so. Store a key on the **Setup** page. Runs use the access rules on the default branch, the list a project manager approved, or the exact PR commit a manager approves, never the PR's own: [docs/access.md](docs/access.md).
+- **Recorded answers:** outside APIs can replay recorded answers. This includes eligible answers from the first attempt when a recipe repair retries the test: [service access and replay](docs/access.md#recorded-answers-gespanns-proxy-for-http-apis).
+
+### Access
+
+- Repository access controls who can view proof, run tests and change setup. Existing sessions check missing permissions with GitHub on first use: [project roles](docs/access.md#project-roles).
+- Direct GitHub checkouts use a fresh read-only token for the repository under test. gespann requests revocation before running the recipe: [checkout access](docs/access.md#github-checkout), [proxy, CA and mirror settings](docs/self-host.md#github-checkout-transport).
+- Run text filters credentials. Keep credentials out of the screens used for proof.
+
+## When a PR is tested
+
+- **Project rules:** PRs that match the project's branch, path and label rules. Ordinary drafts are skipped; drafts can be tested on request.
+- **Path triggers** still test eligible PRs when GitHub's file list is incomplete, and explain why in the run log.
+- **CI fails first:** gespann waits for a successful CI retry on the same PR, then starts a fresh acceptance test.
+- **Target branch changed:** the earlier result is invalid. If the new target qualifies, gespann starts a fresh test.
+- **CI reads** share results for the same commit and pause when GitHub rate limits the installation. A cooldown can hold a run for up to one hour from when it was queued.
+- **A stalled GitHub response** times out, so later actions on the PR can proceed.
+
+### PR commands
+
+Post each command as its own comment.
+
+| Command | What it does |
+|---|---|
+| `/gespann test` | On a branch in the same repository: tests the current head, no SHA needed |
+| `/gespann test <full commit SHA>` | Approves exactly that commit of a fork PR for testing |
+| `/gespann approve <full commit SHA>` | Merge override; always needs the SHA |
+
+If an authorized command is incomplete or names a stale commit, gespann replies with the command for the current head.
 
 ## What the tester checks
 
-### The PR's goal, from linked issues
+### The PR's goal, from issues
 
-When a PR resolves issues, the tester reads each one and checks that the PR does what it asks. A missed goal fails the PR.
+Issues set the goal when the PR references them (`Fixes #12`, `Fixes ENG-123`), or when Linear attaches the PR to an issue.
 
-- GitHub issues of the same repository: `Fixes #12`.
-- Linear or Jira issues: `ENG-123` in the branch or title, `Fixes ENG-123` in the description, or (Linear only) the PR attached in Linear.
-- Confluence: when a Jira Cloud issue links a Confluence page, the tester reads that page too, with the same Atlassian account.
+1. Connect Linear or Jira in **Settings**.
+2. Allow team, project or Confluence space keys in **Setup → Tracker access**.
 
-Connect Linear or Jira in **Settings**:
+- Upgrades carry over Jira project keys used in the repository's recent runs.
+- Fork PRs use GitHub context alone.
+- Private repositories show full test details and proof on GitHub. On public repositories, the owner can opt in to showing these for tracker-backed runs.
 
-| Service | Credential |
-|---|---|
-| Linear | personal API key |
-| Jira Cloud | email and API token |
-| Jira Server / Data Center | personal access token; gespann must reach it over https. On your own instance inside your network, set `JIRA_ALLOW_PRIVATE=1` |
+Details: [issue and tracker settings](docs/recipe.md#issue-goals-and-tracker-access).
 
 ### Target images
 
-When the PR text or a linked issue shows how the result should look (a mockup, a design, a screenshot marked "expected"), the tester compares the copy with it. A PR that looks different fails.
+When the PR text or a linked GitHub, Linear or Jira issue shows how the result should look (a mockup, a design, a screenshot marked "expected"), the tester compares the copy with it. A PR that looks different fails.
 
 - The run page and the PR comment show each target image next to the same view in the copy.
+- Private tracker images used on a public repository are temporary and are deleted when the job ends.
 - Other images (a bug's screenshot, the author's own screenshots) are named but do not count.
 - On by default. Turn it off with *Target images* on the project page.
 
-### Several screen sizes
+### Feature flags
 
-Several screen sizes are tested at once. The run page and the PR comment show each size on its own: one video per size, and screenshots side by side.
+Feature flags the PR touches are tested off and on.
+
+- A flag the copy never switched on makes the run BLOCKED instead of PASS or SKIP, with the `flags.switch` the recipe needs.
+- Exception: the tester names a reason (an operator setting, a removed flag, no user impact, or ordinary code the scanner mistook for a flag) and quotes the line of the PR's diff that shows it.
+- When a service gespann started exits during or after a flag switch, the PR comment and the run page say so in a note. The result does not change.
+
+### Checks and results
+
+- Every started check and every check in the final plan needs a result under its original ID, even if the progress file is removed.
+- Testers can reword checks in the verdict. Older testers can omit IDs, but still need matching results for completed checks.
+- A failed check blamed on the base branch still counts against the PR if teardown prevents a test on the base branch.
+
+### Screen sizes
+
+- For tests with several screen sizes, the run page and PR comment can show screenshots and recordings for each size.
+- The videos follow the mirror layout and keep the full screen when the crop is unknown.
+- The run page and PR comment report those sections and any missing size videos.
+- Lite sizes its display for the screen sizes configured on the project.
 
 ## What you get
 
-- **On each PR:** the check `gespann/verify` and a comment with the verdict, screenshots and a short sped-up GIF of the tester's path (about 16 s, at most 720 px wide and 4 MB).
-- **Video:** every run records the tester's screen. Watch it on the run page or via the *Watch* button in the PR comment.
-- **Weekly report:** a page per project, and a mail to its owner every Monday. It shows PRs tested, verdicts, and why each FAIL and BLOCKED happened (real bug, environment gap, false alarm), counted as in [docs/measure.md](docs/measure.md).
-- **Release notes:** pick a period, and every PR merged in it becomes a feature with its screenshots and video. Your agent rewrites the tester's notes for your users and picks the screenshots. You edit, then publish a public page or copy it as Markdown. The media are copied, so they stay after the runs are deleted.
+- **Evidence:** when available, screenshots and a recording on the run page. The PR comment can also link to the recording or show a short GIF.
+- **Merge gate:** PRs labeled `gespann` on selected branches stay in draft until the test passes or an authorized person releases them. Switching the merge gate off releases failed checks on open PRs and keeps the test results.
+- **Runs page:** reopened PRs return to the active list. A periodic sync catches missed events.
+- **Run timing:** the run page shows where each attempt spent its time. The weekly report shows median and p90 push-to-verdict time.
+- **Weekly report:** the project's Weekly report page shows test activity, verdicts and why runs failed or were blocked, as described in [docs/measure.md](docs/measure.md). Monday emails need activity, configured mail delivery, and an owner who opts in and has an email address.
+
+### Release notes
+
+Pick a period on a project's Release notes page.
+
+- Tested changes can include screenshots and short videos when available. Untested and skipped PRs appear under other changes.
+- Only merges from the project's connected GitHub repository are included.
+- Screenshots and video come from a test of the merged PR's head commit and target branch. Without verified test evidence for that merge, the notes list the PR by title.
+- Your agent rewrites the tester's notes for your users and picks the screenshots that show each change. You edit, then publish a public page or copy it as Markdown.
+- The media are copied into the notes, so they stay after [run media retention](docs/self-host.md) clears the original files.
+
+How pilots count results: [docs/measure.md](docs/measure.md).
 
 ## Agents and MCP
 
-Your coding agent reads gespann's results over MCP: status, issues, the review, screenshots and the recording of each run.
+Your coding agent reads results over MCP: status, issues, the review, and any available screenshots or recording.
 
 ```bash
 claude mcp add --transport http gespann https://app.gespann.app/mcp   # then /mcp → gespann → Authenticate
@@ -116,41 +197,63 @@ What the agent can do:
 
 - **Read** every run's result.
 - **Rerun** a PR, e.g. after a run failed on something outside the PR. At most 3 runs of the same commit.
-- **Follow the `gespann` skill:** after a PR it waits for the result, fixes what the tester found, and shows you the result with screenshots in the chat. The skill comes over the MCP skills extension, or as the resource `skill://gespann/SKILL.md`.
-- **Set gespann up:** it calls `setup_status` and follows the next step. It sends you the GitHub App install link, signs in your tester (Codex, Copilot or Grok) with a link and code you confirm, adds the repo, follows the preparation and turns on PR testing.
+- **Follow the `gespann` skill:** after a PR it waits for the result, fixes what the tester found, and shows you the result with the tester's screenshots in the chat, so you do not have to open GitHub. The skill comes over the MCP skills extension, or as the resource `skill://gespann/SKILL.md` for other clients.
+- **Set gespann up:** ask it to "set up gespann for this repo". It calls `setup_status` and follows the next step: it sends you the link that installs the GitHub App, signs in your tester (Codex, Copilot or Grok) with a link and code you confirm in the browser, adds the repository, follows the preparation and, once the copy runs, turns on PR testing.
 
-What it cannot do: cancel, approve, or switch PR testing off (that stays with you, on the project page). Keys (Claude Code, OpenRouter, outside services) never go through the chat: you paste them in **Settings** or on the project page.
+For setup, approve read and write access during sign-in, or use a personal token. If authorization omits scope, it inherits the client's registered scope. Registration defaults to read and write access.
+
+What it cannot do:
+
+- Cancel runs.
+- Switch PR testing off. That stays with you, on the project page.
+- Approve things for you. Exception: when an agent adds or prepares a project you manage that has no approved key list, that setup's list counts as approved by you.
+- Handle keys. Keys (Claude Code, OpenRouter, outside services) never go through the chat: you paste them in **Settings** or on the project page.
 
 ## Pull requests from forks
 
-- **Author has access to the repository:** the PR is tested on its own.
-- **Anyone else:** it waits until a maintainer reads it and comments `/gespann test <full commit SHA>`. The check shows the exact command. This approves exactly that commit.
-- Before that, gespann scans the diff for code that reaches for sign-ins and keys, and shows the maintainer what to read closely.
-- Fork runs never get the project's keys. They run in a fresh sandbox that is deleted afterwards, and outside services always run as fakes.
+Fork PRs are tested on [eligible sandbox providers](docs/self-host.md#pull-requests-from-forks).
+
+1. Every new head waits until a repository writer or project creator reads it.
+2. gespann scans the diff for code that reaches for sign-ins and keys, and shows the maintainer what to read closely.
+3. The maintainer comments `/gespann test <full commit SHA>`. The check shows the exact command. This approves exactly that commit.
+
+Fork runs never get the project's keys. They run in a fresh sandbox that is deleted afterwards, and outside services always run as fakes.
 
 Details: [docs/access.md](docs/access.md#pull-requests-from-forks).
 
 ## Lite: local, for individuals
 
-No GitHub App allowed, or everything should stay on your laptop? Lite runs gespann on your machine with only Docker.
+No GitHub App allowed, or everything should stay on your laptop? Lite runs gespann on your machine with Docker.
 
 ```bash
 gespann lite start
 claude mcp add --transport http gespann http://localhost:3737/mcp
 ```
 
+`gespann lite start` waits for the UI and orchestrator to be ready. Run it again to recover an interrupted start. The local sandbox includes the runner and its recipe reference.
+
 1. Your coding agent commits a change.
 2. It calls the MCP tool `verify` with the repository path, branch and a short summary.
-3. gespann tests the branch merged onto its base in a local sandbox: same tester, recipe, screenshots and recording.
+3. gespann tests the branch merged onto its base in a local sandbox, with the same tester and recipe, and screenshots and recording when available.
 4. The agent reads the verdict over MCP.
 
 Limits: one user, one test at a time, no PR check or comment. Details: [docs/lite.md](docs/lite.md).
 
-## CLI and stop hook
+## CLI
+
+Install the CLI with Git and Node 22.18 or newer:
 
 ```bash
-npm install -g github:tobiasosDev/gespann-core
-cd your-repo
+git clone https://github.com/tobiasosDev/gespann-core.git && (cd gespann-core && npm ci && npm run build && archive=$(npm pack --ignore-scripts --silent) && npm install -g "./$archive")
+gespann --help
+```
+
+- For a GitHub npm install, npm 12 requires `--allow-git=root`.
+- The npm registry package named `gespann` is from the archived CLI.
+
+In the repository where you want the stop hook:
+
+```bash
 gespann init          # installs the stop hook for Claude Code and Codex
 gespann status        # which hooks are installed
 gespann recipe        # validate .gespann/verify.yml and print the run plan
@@ -161,11 +264,15 @@ gespann uninstall     # remove gespann's hooks, keep all others
 - If a teammate has no `gespann` installed, the hook does nothing.
 - Codex runs new project hooks only after you trust them: open Codex in the repo and run `/hooks` once.
 
+## Stop hook
+
 At each stop, the hook runs gespann's stop checks. If a check returns a reason, the agent gets it as its next prompt. This happens at most twice per session, so a check that cannot pass never traps the agent. Hook errors go to `<git-common-dir>/gespann/errors.log` and never break the agent.
 
-### Earlier versions
+## Examples and versions
 
-Up to `v0.2.0`, gespann was a rule loop (observe sessions, propose and approve versioned rules, measure them in a trial). That code is archived at the tag [`v0.2.0`](https://github.com/tobiasosDev/gespann-core/tree/v0.2.0). `gespann init` removes the hooks it installed.
+- Try the [static-site recipe](docs/examples/static-site.md) with Lite or a GitHub PR.
+- Changes by version: [changelog](CHANGELOG.md).
+- Up to `v0.2.0`, gespann was a rule loop (observe sessions, propose and approve versioned rules, measure them in a trial). That code is archived at the tag [`v0.2.0`](https://github.com/tobiasosDev/gespann-core/tree/v0.2.0). `gespann init` removes the hooks it installed.
 
 ## Develop
 
@@ -179,25 +286,65 @@ npm install
 npm run check    # typecheck (server + web) and tests (node --test, Node ≥ 22.18)
 npm run build    # server to dist/, React app to dist/web
 DATA_DIR=.data node src/bin.ts serve   # the UI on http://localhost:3000
-cargo test --manifest-path orchestrator/Cargo.toml
+cargo test --manifest-path orchestrator/Cargo.toml   # the orchestrator (Rust), which runs the jobs
 DATA_DIR=.data SANDBOX_PROVIDER=docker SANDBOX_IMAGE=… cargo run --manifest-path orchestrator/Cargo.toml
 ```
 
-Contributions are welcome, also from forks: [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately: [SECURITY.md](SECURITY.md).
+### Local secrets and binding
+
+- Development listens on loopback by default.
+- On first start, the UI or orchestrator creates `.session-secret` beside the database, and both reuse it. Keep this file with the database.
+- Upgrading a local checkout that used the old default? Reconnect any accounts or keys it stored before.
+- For a public URL or another interface, set `BIND_HOST` as needed and give both processes the same unique `SESSION_SECRET` of at least 32 characters.
+
+### Orchestrator behavior
+
+- One orchestrator at a time holds the queue for a database.
+- Unreachable sandbox providers are retried independently, so healthy queues can start.
+- Jobs can start in free sandbox slots while other jobs await recovery.
+- An interrupted job restarts on a fresh sandbox if its original disk or an unconfirmed process start cannot be verified.
+- Docker and SSH allocations can be recovered after an interrupted create.
+- Server modules can read each job's confirmed sandbox intervals separately from its total elapsed time.
+
+### Contributing
+
+- Container builds use reviewed image and tool pins: [refresh build inputs](CONTRIBUTING.md#refresh-build-inputs).
+- Contributions are welcome, also from forks: [CONTRIBUTING.md](CONTRIBUTING.md).
+- Report security problems privately: [SECURITY.md](SECURITY.md).
 
 ## Run your own instance
 
-The source is public, so you can run gespann yourself: [docs/self-host.md](docs/self-host.md).
+To run Gespann Core on your own machines, see [docs/self-host.md](docs/self-host.md).
 
 You need:
 
 - a public HTTPS URL,
-- your own GitHub App,
+- your own GitHub App, with the Repository event enabled so projects follow repository renames and transfers,
 - a sandbox host with Docker or SSH access,
 - for UI checks: a desktop with Chrome and `ffmpeg` on that host.
 
-You keep it updated and running. We support the hosted service only: self-hosted instances get no help with setup or operation. Bug reports are welcome when they also happen on [app.gespann.app](https://app.gespann.app).
+Good to know:
+
+- You keep it updated and running.
+- During a GitHub outage, previously confirmed results stay readable for up to one hour after the last successful access check. Project writes still need a current check.
+- If SSH cleanup fails repeatedly, the affected project's runs fail with [steps for the operator](docs/self-host.md#how-a-project-works).
+- For iOS tests, a [shared Mac over SSH](docs/self-host.md#macos) runs one job at a time. Use a remote sandbox service with isolated simulators for parallel runs.
+- You can [rotate the instance secret](docs/self-host.md#rotate-the-instance-secret) and optionally sign out all browser sessions.
+
+We support the hosted service only. Self-hosted instances get no help with setup or operation. Bug reports are welcome when they also happen on [app.gespann.app](https://app.gespann.app).
 
 ## License
 
-[FSL-1.1-ALv2](LICENSE) (Functional Source License, Apache-2.0 future license). Use, change and self-host gespann freely, but don't offer it as a competing service. Each version becomes Apache-2.0 two years after its release. Versions up to v0.2.0 remain Apache-2.0.
+Gespann Core is source available under the [Functional Source License](LICENSE) (FSL-1.1-ALv2, Apache-2.0 future license).
+
+- The license permits use, modification, redistribution and self-hosting for permitted purposes.
+- Competing use means making the software available to others in a commercial product or service that substitutes for it or a covered Gespann offering, or offers substantially similar functionality.
+- Each FSL release is also available under Apache-2.0 two years after release.
+- Versions up to v0.2.0 remain Apache-2.0.
+
+Third-party notices:
+
+- Web bundle: `dist/web/licenses/` (`/licenses/` when served).
+- UI and Lite images: the project license at `/app/LICENSE`.
+- Orchestrator dependencies: `/usr/local/share/doc/gespann-orchestrator/third-party/` in the orchestrator and Lite images.
+- Both images also carry the [Docker CLI license and notice](https://github.com/docker/cli/tree/v28.5.2) in `/usr/local/share/doc/docker-cli/`.

@@ -6,21 +6,26 @@
 //! Reads (result files, progress.json) run again, they change nothing.
 
 mod boxes;
+mod decision;
 mod release;
 mod repair;
 mod run;
 mod setup;
 mod suggest;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 
 use crate::db::{self, Job, Project};
 use crate::journal::Journal;
 use crate::sandbox::Sandboxes;
-use crate::ui::Admission;
+use crate::ui::{Admission, CiDecision};
 use crate::{worker, Ctx};
+
+/// How long a cancelled remote run may take to stop its tester and take its copy down.
+const CANCEL_GRACE: Duration = Duration::from_secs(60);
 
 /// One job on its way: what every step needs.
 pub(crate) struct Cx<'a> {
@@ -29,6 +34,13 @@ pub(crate) struct Cx<'a> {
     pub job: &'a Job,
     /// The sandbox provider of the project's owner.
     pub sb: Arc<dyn Sandboxes>,
+    interval: Mutex<Option<(i64, Instant)>>,
+    /// Sandbox stops sent and not yet answered.
+    stops: Mutex<std::collections::HashMap<String, boxes::Stop>>,
+    /// Sandboxes whose last stop by this job was confirmed and which nothing started since.
+    confirmed: Mutex<std::collections::HashSet<String>>,
+    /// Stops still unanswered when the cancelled job freed its lane.
+    late: Mutex<Vec<boxes::LateStop>>,
 }
 
 impl Cx<'_> {
@@ -54,13 +66,17 @@ impl Cx<'_> {
 
     /// `Sandboxes::public`: an error as users may read it (job log, run error, setup error).
     pub fn public(&self, text: &str) -> String {
-        self.sb.public(text)
+        self.jr.text(&self.sb.public(text))
     }
 
     /// The job tests a PR from a fork: it gets a fresh sandbox of its own, deleted when it ends, and
     /// nothing it changes flows back to the project (boxes.rs, repair.rs, codex.rs). Read once with the job.
     pub fn fork(&self) -> bool {
         self.jr.fork
+    }
+
+    fn is_remote(&self) -> bool {
+        self.ctx.pool.provider_of(self.sb()).is_some_and(|provider| provider.spec == "remote")
     }
 
     /// The job was cancelled, or a newer push superseded its run: what it still runs stops, and it reports nothing.
@@ -98,11 +114,23 @@ enum Flow {
 /// Called for a freshly claimed job and, after a takeover, for a job another orchestrator ran.
 /// Never panics on job errors: they end the job as failed, as in TypeScript.
 pub async fn process(ctx: Arc<Ctx>, job: Job) {
+    let journal = Journal::new(ctx.db.clone(), job.id);
+    crate::authority::job(&job, process_with_journal(ctx, job.clone(), journal)).await;
+}
+
+/// Runs the same job loop with shorter process polling in sandbox tests.
+#[doc(hidden)]
+pub async fn process_with_poll(ctx: Arc<Ctx>, job: Job, poll: Duration) {
+    let journal = Journal::new(ctx.db.clone(), job.id).with_poll(poll);
+    crate::authority::job(&job, process_with_journal(ctx, job.clone(), journal)).await;
+}
+
+async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
     let ctx = &*ctx;
     let p = match ctx.db.project(job.project_id) {
         Ok(Some(p)) => p,
         Ok(None) => {
-            let _ = ctx.db.end_job(job.id, "failed", Some("project gone"));
+            let _ = ctx.db.finish_job(&job, "failed", Some("project gone"));
             return;
         }
         // The lease runs out and another pass picks the job up again.
@@ -119,6 +147,17 @@ pub async fn process(ctx: Arc<Ctx>, job: Job) {
             return;
         }
     };
+    // This worker records what it writes into the job's sandbox (credential_note.rs): said before it can
+    // write anything, for this start or takeover. Without the row the run's record stays unknown.
+    if let Err(e) = crate::credential_note::record_lease(&ctx.db, job.id, job.restarts) {
+        crate::log("warn", &format!("job {}: could not record that this worker runs it; its run's credential record stays unknown: {e:#}", job.id));
+    }
+    // Takeovers also pass here, even if the scheduler's slot is already occupied.
+    let _mac_job = if !job.is_preflight() && ctx.pool.key_of(sb.as_ref()).as_deref() == Some("macos:ssh") {
+        Some(ctx.locks.lock("macos-ssh-job", 0).await)
+    } else {
+        None
+    };
     // Whether the job's PR comes from a fork decides what its sandbox may hand back: read once, and a job
     // that cannot tell does not run (it counts as a fork while it fails, so nothing is trusted).
     let fork = match job.run_id.map(|id| ctx.db.run(id)) {
@@ -127,23 +166,56 @@ pub async fn process(ctx: Arc<Ctx>, job: Job) {
         Some(Ok(None)) => Err(anyhow!("run gone")),
         Some(Err(e)) => Err(anyhow!("could not tell whether the run's pull request comes from a fork: {e:#}")),
     };
-    let cx = Cx { ctx, jr: Journal::new(ctx.db.clone(), job.id).with_fork(*fork.as_ref().unwrap_or(&true)), job: &job, sb };
-    if let Err(e) = fork {
-        return failed(&cx, &p, &format!("{e:#}")).await;
-    }
-    match body(&cx, &p).await {
-        Ok(Flow::Ended) => {}
-        Ok(Flow::Done) => {
-            // Stopped and freed while the job still counts as running, so no other job takes a sandbox mid-stop.
-            release_slots(&cx).await;
-            finish(&cx, if cx.stopped() { "cancelled" } else { "done" }, None);
+    let journal = match journal.with_output(&ctx.cfg) {
+        Ok(journal) => journal,
+        Err(_) => {
+            let _ = ctx.db.finish_job(&job, "failed", Some("The worker could not read this job’s output filter. Restore the previous instance secret and rerun."));
+            return;
         }
-        Err(e) => failed(&cx, &p, &format!("{e:#}")).await,
+    };
+    let cx = Cx {
+        ctx, jr: journal.with_fork(*fork.as_ref().unwrap_or(&true)), job: &job, sb,
+        interval: Mutex::default(), stops: Mutex::default(), confirmed: Mutex::default(), late: Mutex::default(),
+    };
+    match fork {
+        Err(e) => return failed(&cx, &p, &format!("{e:#}")).await,
+        Ok(true) if !ctx.pool.providers()
+            .any(|provider| Arc::ptr_eq(&provider.sb, &cx.sb) && ctx.cfg.forks_on(&provider.spec)) =>
+        {
+            return failed(&cx, &p, "this sandbox configuration does not allow fork PRs; ask the operator for an isolated sandbox provider").await;
+        }
+        _ => {}
     }
+    crate::timing::scope(&ctx.db, job.run_id, async {
+        if job.restarts > 0 { crate::timing::takeover(); }
+        // Keep the large run future out of the timing scope and its caller.
+        let mut result = Box::pin(body(&cx, &p)).await;
+        if result.as_ref().is_err_and(|e| e.is::<boxes::SandboxLost>()) && !cx.stopped() {
+            result = match recover_lost_sandbox(&cx).await {
+                Ok(true) => Box::pin(body(&cx, &p)).await,
+                Ok(false) => Ok(Flow::Done),
+                Err(e) => Err(e),
+            };
+        }
+        match result {
+            Ok(Flow::Ended) => return,
+            Ok(Flow::Done) => {
+                // Stopped while the job still owns its slots; the terminal transaction frees them.
+                if !release_slots(&cx).await { return; }
+                finish(&cx, if cx.stopped() { "cancelled" } else { "done" }, None);
+            }
+            Err(e) => failed(&cx, &p, &format!("{e:#}")).await,
+        }
+        crate::timing::finished();
+        // The job no longer holds a lane, but a late stop reply can still price its interval and
+        // return its sandbox to the pool.
+        boxes::settle_late_stops(&cx).await;
+    }).await;
 }
 
 async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
     let (ctx, job) = (cx.ctx, cx.job);
+    if job.restarts > 0 { ctx.db.release_recipe_source(job)?; }
     if job.restarts > worker::MAX_TAKEOVERS {
         return Err(anyhow!("the orchestrator restarted during this job {} times; it does not start again", job.restarts));
     }
@@ -175,64 +247,119 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
             // A run whose test started goes on to its own stop, which ends what still runs of it.
             let started = ctx.db.step_get(job.id, "started")?.is_some();
             if run.status == "cancelled" && !started {
-                ctx.db.end_job(job.id, "cancelled", None)?;
+                ctx.db.cancel_unstarted(job)?;
                 return Ok(Flow::Ended);
             }
-            // A PR merged or closed while its run waited (also before gespann heard of it) is not tested.
-            // When GitHub does not answer, the run goes ahead as before. Asked once: after a takeover the test has started.
-            let run_id = run.id;
-            let pull = cx.jr.step("pull", || async move { Ok(ctx.ui.pull(run_id).await.unwrap_or(None)) }).await?;
-            // Only this run: an answer that is already stale must not cancel a run queued after a reopen.
-            // Reopened (or GitHub silent) when the UI asked again: the run goes ahead.
-            if let Some(pr) = pull.filter(|pr| pr.state != "open" && !started) {
-                if ctx.ui.skip_closed(run.id).await? {
-                    cx.log(&format!("skipped: the PR was {} before its test started", if pr.merged { "merged" } else { "closed" }));
-                    ctx.db.end_job(job.id, "cancelled", None)?;
-                    return Ok(Flow::Ended);
-                }
+            let preflight = job.is_preflight();
+            let checks = !preflight && ctx.db.step_get(job.id, "checks")?.is_some();
+            // Check the open PR in the initial preflight and when refreshing an expired decision.
+            // Routine CI polls only read checks until a decision would let the job start.
+            let read_pull = if preflight { job.not_before.is_none() } else { !checks };
+            if read_pull && !started && skip_closed(cx, run.id).await? {
+                return Ok(Flow::Ended);
             }
             // The other checks first: a run whose CI is red or still running never asks the server module or
             // takes a sandbox. "go" is kept: after a takeover the test has started.
-            let step = match ctx.db.step_get(job.id, "checks")? {
-                Some(_) => "go".to_string(),
-                None => ctx.ui.await_checks(run.id, job.id).await?,
-            };
-            match step.as_str() {
-                "go" => {
-                    ctx.db.step_put(job.id, "checks", "\"go\"")?;
-                    // Passed its CI checks: no longer shown as waiting for them, also after a restart.
-                    ctx.db.with(|c| c.execute("update jobs set not_before = null where id = ?", [job.id]))?;
-                }
-                "later" => {
-                    ctx.db.forget_deferred(job.id)?;
-                    return Ok(Flow::Ended);
-                }
-                _ => {
-                    ctx.db.end_unstarted(job.id)?;
+            let revision = if preflight { ctx.db.ci_revision(p.id, &run.head)? } else { 0 };
+            if !checks {
+                let go = match ctx.ui.await_checks(run.id, job.id).await? {
+                    CiDecision::Go { note } if preflight => {
+                        let checked_at = chrono::Utc::now();
+                        if !read_pull && skip_closed(cx, run.id).await? {
+                            return Ok(Flow::Ended);
+                        }
+                        if cx.stopped() {
+                            ctx.db.cancel_unstarted(job)?;
+                        } else if !run::key_preflight(cx, p, &run, false).await? {
+                            return Ok(Flow::Done);
+                        } else {
+                            ctx.db.preflight_ready(job, &run.head, revision, checked_at, note.map(|line| cx.public(&line)).as_deref())?;
+                        }
+                        return Ok(Flow::Ended);
+                    }
+                    CiDecision::Go { note } => ctx.db.ci_go(job, note.map(|line| cx.public(&line)).as_deref())?,
+                    CiDecision::Wait { ms, line } => {
+                        ctx.db.defer_ci(job, ms, &cx.public(&line))?;
+                        false
+                    }
+                    CiDecision::Skip { reason, blocked, failed } => {
+                        ctx.db.skip_ci(job, &cx.public(&reason), blocked, failed.as_deref())?;
+                        false
+                    }
+                    CiDecision::LegacyWait => {
+                        ctx.db.finish_legacy_ci_wait(job)?;
+                        false
+                    }
+                    CiDecision::LegacySkip => {
+                        ctx.db.finish_legacy_ci_skip(job)?;
+                        false
+                    }
+                };
+                if !go {
+                    if ctx.db.run(run.id)?.is_some_and(|r| r.status == "cancelled") {
+                        ctx.db.cancel_unstarted(job)?;
+                    }
                     return Ok(Flow::Ended);
                 }
             }
-            // The UI starts no fork run on a host that does not keep projects apart; this holds when the
-            // operator changed the host or SSH_ALLOW_FORKS since.
+            if !ctx.db.owns_job(job)? {
+                return Ok(Flow::Ended);
+            }
             if run.fork {
-                let spec = ctx.provider_for(p.owner_id, crate::sandbox::Platform::parse(&p.platform))?.map(|x| x.spec.clone()).unwrap_or_default();
-                if !ctx.cfg.forks_on(&spec) {
-                    return Err(anyhow!("not started: this instance does not test pull requests from forks on its {spec} sandbox host, which does not keep projects apart (SSH_ALLOW_FORKS)"));
-                }
+                crate::codex::check_fork_endpoint(ctx, true)?;
+            }
+            // Old queue entries and takeovers may precede the current preflight.
+            if !cx.stopped() && !run::key_preflight(cx, p, &run, started).await? {
+                return Ok(Flow::Done);
             }
             let admitted = admit(cx).await;
             // Closed or superseded while GitHub (or the server module) answered.
             if !started && ctx.db.run(run.id)?.is_some_and(|r| r.status == "cancelled") {
-                ctx.db.end_job(job.id, "cancelled", None)?;
+                ctx.db.cancel_admitted(job)?;
                 return Ok(Flow::Ended);
             }
             if !admitted? {
                 return Ok(Flow::Ended);
             }
-            run::verify_run(cx, p, &run).await?;
+            if !cx.is_remote() {
+                run::verify_run(cx, p, &run).await?;
+                return Ok(Flow::Done);
+            }
+            // A cancelled run stops its tester and takes its copy down itself. A provider that no longer
+            // answers must not hold the lane: after the grace the job stops waiting and frees its sandboxes.
+            let cancelled = || cx.stopped();
+            let mut verify = Box::pin(run::verify_run(cx, p, &run));
+            tokio::select! {
+                biased;
+                result = &mut verify => result?,
+                _ = crate::sandbox::until_cancelled(&cancelled) => {
+                    let grace = ctx.cfg.cancel_grace.unwrap_or(CANCEL_GRACE);
+                    match tokio::time::timeout(grace, &mut verify).await {
+                        Ok(result) => result?,
+                        Err(_) => cx.log(&format!("stopped: this run was cancelled or superseded, and the sandbox did not finish stopping the test within {} s", grace.as_secs())),
+                    }
+                }
+            }
             Ok(Flow::Done)
         }
     }
+}
+
+/// Check again before ending the run so a stale reply cannot cancel a reopened PR.
+async fn skip_closed(cx: &Cx<'_>, run_id: i64) -> Result<bool> {
+    let ctx = cx.ctx;
+    let pull = if cx.job.is_preflight() {
+        ctx.ui.pull(run_id).await.unwrap_or(None)
+    } else {
+        cx.jr.step("pull", || async move { Ok(ctx.ui.pull(run_id).await.unwrap_or(None)) }).await?
+    };
+    let Some(pr) = pull.filter(|pr| pr.state != "open") else { return Ok(false) };
+    if !ctx.ui.skip_closed(run_id).await? {
+        return Ok(false);
+    }
+    cx.log(&format!("skipped: the PR was {} before its test started", if pr.merged { "merged" } else { "closed" }));
+    ctx.db.cancel_unstarted(cx.job)?;
+    Ok(true)
 }
 
 /// The end of a job that threw: it fails (or counts as cancelled when it was stopped), and a run
@@ -242,7 +369,10 @@ async fn failed(cx: &Cx<'_>, p: &Project, message: &str) {
     // The error reaches the job log, the run page, the PR comment and MCP.
     let message = &cx.public(message);
     cx.log(&format!("✗ {message}"));
-    release_slots(cx).await;
+    if !ctx.db.owns_job(job).unwrap_or(false) {
+        return;
+    }
+    if !release_slots(cx).await { return; }
     if job.kind == "run" && cx.stopped() {
         return finish(cx, "cancelled", None);
     }
@@ -253,17 +383,18 @@ async fn failed(cx: &Cx<'_>, p: &Project, message: &str) {
     // The run's failure is stored before the job ends: an orchestrator that stops in between leaves no
     // run in progress. The report follows the end, as in TypeScript, so a UI that is down adds no
     // sandbox time.
-    let failed_run = match (job.kind == "run", job.run_id) {
-        (true, Some(run_id)) => ctx.db.run(run_id).ok().flatten().filter(|r| r.status != "done"),
-        _ => None,
+    let report = if job.kind == "run" && job.run_id.is_some_and(|id| ctx.db.run(id).ok().flatten().is_some()) {
+        let fields = [("status", db::text("failed")), ("outcome", db::text("FAIL")), ("error", db::text(error.clone())), ("finished", db::text(db::now()))];
+        match ctx.db.update_live_run(job, &fields) {
+            Ok(true) => Some(serde_json::json!({ "runId": job.run_id, "jobId": job.id }).to_string()),
+            Ok(false) if cx.stopped() => return finish(cx, "cancelled", None),
+            Ok(false) => None,
+            Err(e) => return crate::log("error", &format!("job {}: could not save its failure: {e:#}", job.id)),
+        }
+    } else {
+        None
     };
-    if let Some(run) = &failed_run {
-        let _ = ctx.db.update_run(run.id, &[("status", db::text("failed")), ("outcome", db::text("FAIL")), ("error", db::text(error.clone())), ("finished", db::text(db::now()))]);
-    }
-    // The report goes into the outbox with the job's end, so an orchestrator that stops right after
-    // still reports it, and a UI that is down adds no sandbox time.
-    let report = failed_run.map(|run| serde_json::json!({ "runId": run.id, "jobId": job.id }).to_string());
-    if let Err(e) = ctx.db.finish_job_and(job.id, "failed", Some(&error), report.as_deref().map(|r| ("report", r))) {
+    if let Err(e) = ctx.db.finish_job_after(job, "failed", Some(&error), report.as_deref().map(|r| ("report", r)), boxes::late_until(cx).as_deref()) {
         crate::log("error", &format!("job {}: could not end it: {e:#}", job.id));
     }
 }
@@ -278,7 +409,8 @@ async fn admit(cx: &Cx<'_>) -> Result<bool> {
     }
     match ctx.ui.admit(id).await {
         Ok(Admission::Go) => {
-            ctx.db.step_put(id, "admit", "null")?;
+            // The server reads this admission even if a different process delivers the end.
+            ctx.db.step_put(id, "admit", r#"{"sandboxIntervals":true}"#)?;
             Ok(true)
         }
         Ok(Admission::Later { wait_ms, reason, priority }) => {
@@ -293,30 +425,156 @@ async fn admit(cx: &Cx<'_>) -> Result<bool> {
 /// Ends the job and queues "ended" for the UI in one transaction, so the server module hears of every
 /// job that held a sandbox, also when the UI is down right now or the orchestrator stops in between.
 fn finish(cx: &Cx<'_>, status: &str, error: Option<&str>) {
-    if let Err(e) = cx.ctx.db.finish_job(cx.job.id, status, error) {
+    if let Err(e) = cx.ctx.db.finish_job_after(cx.job, status, error, None, boxes::late_until(cx).as_deref()) {
         crate::log("error", &format!("job {}: could not end it: {e:#}", cx.job.id));
     }
 }
 
-/// Frees the job's sandboxes, stopped first, also when the job failed halfway. A fork run's sandbox is
-/// deleted instead: on every way a job ends (done, failed, cancelled, after a takeover) it comes here,
-/// and a job that stopped before it is cleaned up by the project's next job (`ensure_sandbox`).
-async fn release_slots(cx: &Cx<'_>) {
+/// Retire any remaining sandbox before clearing its journal. If this worker stops between
+/// those operations, the binding still detects the loss and the next worker resumes cleanup.
+async fn recover_lost_sandbox(cx: &Cx<'_>) -> Result<bool> {
     let db = &cx.ctx.db;
-    for s in db.slots(cx.job.project_id).unwrap_or_default().into_iter().filter(|s| s.job_id == Some(cx.job.id)) {
-        let _ = cx.sb().stop(&s.sandbox_id).await;
-        if s.fork {
-            match cx.sb().remove(&s.sandbox_id).await {
-                Ok(()) => {
-                    let _ = db.drop_slot_if(s.id, &s.sandbox_id);
-                    cx.log(&format!("deleted sandbox {}: it was this fork run's alone", s.sandbox_id));
+    // Not stopped, so not billed: a retirement is no confirmed stop, and its retries are cleanup.
+    boxes::waive_interval(cx);
+    let scope = cx.ctx.sandbox_scope_of(cx.sb())?;
+    for slot in db.slots(cx.job.project_id)?.into_iter().filter(|slot| slot.job_id == Some(cx.job.id)) {
+        if slot.provider.as_ref().is_none_or(|provider| provider == &scope) {
+            boxes::retire_lost(cx, &slot).await?;
+            // A deletion left to the sweep no longer belongs to this job: the restarted job neither
+            // stops it nor bills it, and the sweep may take it while the job still runs.
+            db.detach_quarantined_slot(&slot)?;
+        }
+    }
+    if let Some(id) = cx.job.run_id {
+        if cx.jr.step_done("finished")? || db.run(id)?.is_some_and(|r| matches!(r.status.as_str(), "done" | "failed")) {
+            if !cx.stopped() {
+                if let Err(e) = run::report_saved(cx, id).await {
+                    cx.log(&format!("could not report the saved result: {e:#}"));
                 }
-                // Kept, marked as a fork's: never handed to another job, and deleted at the project's next job.
-                Err(e) => cx.log(&format!("✗ could not delete sandbox {} of this fork run yet; it is never reused and deleted at the project's next job: {e:#}", s.sandbox_id)),
+            }
+            return Ok(false);
+        }
+        let dir = std::path::Path::new(&cx.ctx.cfg.data_dir).join("runs").join(id.to_string());
+        if let Err(e) = std::fs::remove_dir_all(dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e.into());
             }
         }
     }
-    let _ = db.release_slots(cx.job.id);
+    cx.log("The original sandbox state could not be recovered. Starting the job again on a fresh sandbox.");
+    db.reset_sandbox_journal(cx.job)?;
+    Ok(true)
+}
+
+/// Only a confirmed stop returns a slot to the pool. A fork slot must be deleted. A sandbox whose private run
+/// files could not be removed is retired like a fork's (marked disposable first, so older workers exclude it
+/// too). False when the job must not end yet: the slots, the run or the retirement could not be read or saved.
+async fn release_slots(cx: &Cx<'_>) -> bool {
+    if !cx.ctx.db.owns_job(cx.job).unwrap_or(false) {
+        return false;
+    }
+    let db = &cx.ctx.db;
+    let slots = match db.slots(cx.job.project_id) {
+        Ok(slots) => slots,
+        Err(e) => { cx.log(&format!("could not read slots for cleanup: {e:#}")); return false; }
+    };
+    let result: Result<bool> = async {
+        let scope = cx.ctx.sandbox_scope_of(cx.sb())?;
+        let mut mine: Vec<db::Slot> = slots.into_iter()
+            .filter(|s| s.job_id == Some(cx.job.id) && s.provider.as_ref().is_none_or(|provider| provider == &scope))
+            .collect();
+        // Every slot's private run files go, or its sandbox is marked for retirement, before any slot is stopped:
+        // a failed stop or quarantine write of one slot must not leave another's files for the next job.
+        if !mine.is_empty() {
+            let run = match cx.job.run_id.map(|id| db.run(id)).transpose() {
+                Ok(run) => run.flatten(),
+                Err(e) => { cx.log(&format!("could not read the run for cleanup: {e:#}")); return Ok(false); }
+            };
+            if let Some(run) = run {
+                for s in &mut mine {
+                    let b = boxes::sbx(cx, s.clone());
+                    let drop = run::drop_proof(cx, &b, &run);
+                    // A cancelled remote run does not hold its lane for a sandbox that no longer answers.
+                    let dropped = if cx.is_remote() && cx.stopped() {
+                        tokio::time::timeout(CANCEL_DROP_BUDGET, drop).await.unwrap_or_else(|_| Err(anyhow!("the sandbox did not answer")))
+                    } else {
+                        drop.await
+                    };
+                    if let Err(err) = dropped {
+                        cx.log(&format!("could not clean private run files: {err:#}"));
+                        if let Err(e) = db.mark_slot_disposable(s, cx.job.id) {
+                            cx.log(&format!("could not persist sandbox retirement: {e:#}"));
+                            return Ok(false);
+                        }
+                        s.fork = true;
+                    }
+                }
+            }
+        }
+        // A start the provider never confirmed may still launch: that sandbox is retired, not reused.
+        let unconfirmed_start = cx.is_remote() && db.open_procs(cx.job.id)?.iter().any(|(_, proc)| !proc.acked);
+        for s in mine {
+            if unconfirmed_start {
+                boxes::retire_unconfirmed(cx, &s).await?;
+            } else if s.fork {
+                // Preserve any recorded SSH teardown prerequisite for the retry worker.
+                if !db.slot_needs_teardown(s.id, &s.sandbox_id)? {
+                    boxes::retire_fork(cx, &s).await?;
+                }
+            } else {
+                boxes::stop_slot(cx, &s).await?;
+            }
+        }
+        Ok(true)
+    }.await;
+    match result {
+        // Not freed: the job does not end, so a takeover cleans up again.
+        Ok(false) => false,
+        // The terminal transaction frees the stopped slots with the job's end.
+        Ok(true) => true,
+        // A stop or a deletion that failed is quarantined and retried by the sweep: the job still ends.
+        Err(e) => { cx.log(&format!("✗ could not release the job's sandboxes: {e:#}")); true }
+    }
+}
+
+/// How long a cancelled remote run waits to remove a sandbox's private run files before retiring it.
+const CANCEL_DROP_BUDGET: Duration = Duration::from_secs(15);
+
+pub(crate) const SLOT_CLEANUP_ATTEMPTS: u32 = 3;
+
+pub(crate) const SSH_CLEANUP_ACTION: &str =
+    "Ask the operator to clear leftover processes, containers and occupied ports, and fix any failing recipe teardown.";
+
+/// Retry quarantined sandboxes outside the queue, even if their slot is gone.
+pub async fn sweep_sandboxes(ctx: &Ctx) {
+    use futures::{stream, StreamExt};
+    let work = match ctx.db.claim_slot_cleanups() {
+        Ok(work) => work,
+        Err(e) => return crate::log("error", &format!("could not list sandboxes awaiting cleanup: {e:#}")),
+    };
+    stream::iter(work).for_each_concurrent(4, |(work, attempts)| async move {
+        // Right after a start the provider may not have answered its first probe: no failed attempt, and the next
+        // sweep (a minute later) retries it instead of the backoff's, which would land a tick later still.
+        if ctx.pool.probing(&work.provider) {
+            if let Err(e) = ctx.db.defer_slot_cleanup(&work) {
+                crate::log("error", &format!("could not reschedule cleanup of {}: {e:#}", work.sandbox_id));
+            }
+            return;
+        }
+        if let Err(e) = boxes::retry_slot_cleanup(ctx, &work, attempts >= SLOT_CLEANUP_ATTEMPTS).await {
+            if let Err(e) = ctx.db.retry_slot_cleanup_later(&work, attempts) {
+                crate::log("error", &format!("could not reschedule cleanup of {}: {e:#}", work.sandbox_id));
+            }
+            let (level, action) = if attempts < SLOT_CLEANUP_ATTEMPTS {
+                ("warn", "Sandbox remains quarantined. Cleanup will retry.")
+            } else if work.provider.ends_with(":ssh") {
+                ("error", "SSH host degraded. New jobs for this project fail until cleanup is confirmed. Check the sandbox for leftover processes, containers, occupied ports and failing recipe teardown.")
+            } else {
+                ("error", "Sandbox remains quarantined. Deletion will retry with the original provider.")
+            };
+            crate::log(level, &format!("sandbox {} on {}: {e:#}. {action}", work.sandbox_id, work.provider));
+        }
+    }).await;
 }
 
 /// The worker spawns `process` on the runtime, so its future has to be Send.

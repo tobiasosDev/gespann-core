@@ -10,9 +10,11 @@ import { loadConfig } from "/app/dist/server/config.js";
 import { Db } from "/app/dist/server/db.js";
 import { parseRecipe } from "/app/dist/verify/recipe.js";
 import { enableModelLog, modelLog } from "./fixture-codex-model.mjs";
-import { createGithubFixture, githubAppSettings, guest, repoAccess, retentionPulls, user } from "./github-fixture.mjs";
+import { createGithubFixture, githubAppSettings, guest, legacyWriter, repoAccess, retentionPulls, user } from "./github-fixture.mjs";
 import { advanceDemoMain, compareDemo, createFixtureRepos, demoFile, demoMain, fixtureCoreRevision, pushDemoHead, pushScanHead } from "./fixture-git.mjs";
+import { mediaFixture } from "./fixture-media.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
+import { redisDemo } from "./fixture-setup.mjs";
 import { storedChecks } from "./fixture-ci.mjs";
 import { cloudEnabled, cloudPath, cloudResponse, cloudSite } from "./jira-cloud-fixture.mjs";
 import { createLinearFixture } from "./linear-fixture.mjs";
@@ -89,6 +91,7 @@ const showModelLog = process.env.ACCEPTANCE_CODEX_MODEL === "1" || process.env.A
 if (!/^http:\/\/127\.0\.0\.[123]:\d+$/.test(origin.origin)) throw new Error("Expected a loopback acceptance URL");
 if (showModelLog) enableModelLog();
 // Production validates an HTTPS origin. This copy uses HTTP solely on host loopback.
+/** @type {ReturnType<typeof loadConfig> & {worker?: string, sandboxProvider?: string, maxParallel?: number}} */
 const config = loadConfig({
   ...process.env,
   NODE_ENV: process.env.NODE_ENV,
@@ -111,6 +114,7 @@ if (config.serverModule) {
 }
 
 const commits = createFixtureRepos();
+/** @type {Db & {requeueStale?: () => unknown, failPendingLogins?: () => void, failInterrupted?: () => void}} */
 const db = new Db(config.dbPath);
 const rustOnly = process.env.ACCEPTANCE_RUST_ONLY === "1";
 const external = rustOnly || config.worker === "external";
@@ -158,14 +162,14 @@ function fixtureCodexAuth() {
   return [iv, cipher.getAuthTag(), body].map((part) => part.toString("base64")).join(".");
 }
 
-async function seedProject(account, repo) {
+async function seedProject(account, repo, kits = []) {
   if (db.projectByRepoId(repo.repo_id)) return;
   const owner = db.upsertUser({ github_id: account.id, login: account.login, name: account.name, avatar: account.avatar_url });
   db.setRepos(owner.id, repoAccess);
   db.setCodex(owner.id, {
     codex_state: "connected", codex_account: "Local Codex fixture", codex_auth: fixtureCodexAuth(),
   });
-  let recipe = fixtureRecipe();
+  let recipe = fixtureRecipe(kits);
   // Older revisions still use the recipe mode to gate failed runs.
   if (repo.repo_id === repoAccess[0].repo_id && !Object.hasOwn(parseRecipe(recipe), "mode")) {
     recipe = `mode: gate\n${recipe}`;
@@ -200,10 +204,19 @@ async function seedProject(account, repo) {
     recipe,
     criteria: process.env.ACCEPTANCE_CI_SCOPE === "1" && repo.repo_id === repoAccess[0].repo_id
       ? storedChecks : "Open the demo page and check that its heading reads Demo PR #42.",
-    notes: "This is the seeded demo project. Its recipe starts the local HTML page.",
+    notes: "This is a seeded demo project. Its recipe starts the local HTML page." + (kits.includes("redis") ? " The Redis block answers before setup finishes and is removed at teardown." : ""),
   });
 }
 await seedProject(user, repoAccess[0]);
+// Seed the persisted state of a pre-upgrade browser session before its first project request.
+let upgradeSession;
+if (typeof db.unknownGrant === "function") {
+  const member = db.upsertUser({ github_id: legacyWriter.id, login: legacyWriter.login, name: legacyWriter.name, avatar: null });
+  db.setRepos(member.id, [{ ...repoAccess[0], role: null }]);
+  upgradeSession = randomBytes(32).toString("hex");
+  db.createSession(upgradeSession, member.id);
+}
+
 // Only revisions with releases understand this historical merged test.
 if (existsSync("/app/dist/server/releases.js")) {
   const project = db.projectByRepoId(repoAccess[0].repo_id);
@@ -223,6 +236,9 @@ if (existsSync("/app/dist/server/releases.js")) {
       rmSync(page, { force: true });
       rmSync(join(dir, "chrome"), { recursive: true, force: true });
     }
+    const projectDir = join(config.dataDir, "projects", String(project.id));
+    mkdirSync(projectDir, { recursive: true });
+    copyFileSync(join(dir, "welcome.png"), join(projectDir, "setup-proof.png"));
     execFileSync("ffmpeg", ["-loglevel", "error", "-nostdin", "-y", "-loop", "1", "-framerate", "10", "-i", join(dir, "welcome.png"), "-t", "2", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart", join(dir, "change.mp4")]);
   }
 }
@@ -231,6 +247,7 @@ if (existsSync("/app/dist/server/releases.js")) {
 if (existsSync("/app/dist/server/retention.js") && Object.hasOwn(config, "mediaRetentionMergedDays") && existsSync("/app/dist/server/releases.js")) {
   const project = db.projectByRepoId(repoAccess[0].repo_id);
   const source = db.sql.prepare("select id, verdict from runs where project_id = ? and pr = 41").get(project.id);
+  if (!source || typeof source.verdict !== "string") throw new Error("The retention fixture has no seed verdict.");
   for (const pull of retentionPulls) {
     if (db.sql.prepare("select 1 from runs where project_id = ? and pr = ?").get(project.id, pull.number)) continue;
     const files = ["welcome.png", "change.mp4", "verdict.json"];
@@ -246,7 +263,11 @@ if (existsSync("/app/dist/server/retention.js") && Object.hasOwn(config, "mediaR
 if (routing) await seedProject(guest, repoAccess[1]);
 else if (process.env.ACCEPTANCE_MODULE_QUEUE === "1") await seedProject(guest, repoAccess[3]);
 if (process.env.ACCEPTANCE_QUEUE_PROJECT === "1") await seedProject(user, repoAccess[2]);
-for (const { id } of db.sql.prepare("select id from users where codex_state = 'connected'").all()) db.autoSetup(id);
+const redisRepo = repoAccess.find(({ repo_id }) => repo_id === redisDemo.id);
+if (redisRepo) await seedProject(user, redisRepo, ["redis"]);
+for (const { id } of db.sql.prepare("select id from users where codex_state = 'connected'").all()) {
+  if (typeof id === "number") db.autoSetup(id);
+}
 
 const mailer = config.mail ? (await import("/app/dist/server/mail.js")).createMailer(config.mail) : undefined;
 const deps = { config, db, github: () => github, module: serverModule, mailer, fetch: fixtureFetch };
@@ -273,10 +294,17 @@ if (!external) {
     worker.startWorker({ ...deps, sandboxes }, parallel);
   }
 }
-const app = createApp({
-  ...deps, ...appProviders, githubReady: () => !!githubApp(config, db),
-  fetch: fixtureFetch,
-});
+const githubReady = () => !!githubApp(config, db);
+const app = createApp({ ...deps, ...appProviders, githubReady });
+appModule.startCiRecovery?.({ ...deps, githubReady });
+if (existsSync("/app/dist/server/jobs.js")) {
+  const { drainRunPublications } = await import("/app/dist/server/jobs.js");
+  if (typeof drainRunPublications === "function") {
+    const publishRuns = () => void drainRunPublications({ db, github: deps.github, config }).catch((err) => console.error(JSON.stringify({ level: "error", at: "publish runs", message: err.message })));
+    publishRuns();
+    setInterval(publishRuns, 2000).unref();
+  }
+}
 if (rustOnly) {
   const { capFor, priorityFor } = await import("/app/dist/server/extension.js");
   const { startPrSync } = await import("/app/dist/server/pulls.js");
@@ -287,14 +315,29 @@ if (rustOnly) {
 }
 
 // The fixture owns server startup, so start the same production sweep main.ts starts.
+let media;
 if (existsSync("/app/dist/server/retention.js")) {
-  const { startMediaSweep } = await import("/app/dist/server/retention.js");
-  startMediaSweep({ ...deps, dataDir: config.dataDir, days: config.mediaRetentionDays, mergedDays: config.mediaRetentionMergedDays });
+  const { startMediaSweep, sweepMedia } = await import("/app/dist/server/retention.js");
+  const retention = { ...deps, dataDir: config.dataDir, days: config.mediaRetentionDays, mergedDays: config.mediaRetentionMergedDays };
+  startMediaSweep(retention);
+  if (sweepMedia && Object.hasOwn(config, "mediaRetentionMergedDays")) {
+    media = {
+      ...mediaFixture(db, config.dataDir, db.projectByRepoId(repoAccess[0].repo_id), commits, "/acceptance/reference-target.png"),
+      sweep: () => sweepMedia(retention),
+    };
+  }
 }
 
 const listener = getRequestListener(async (request) => {
   const url = new URL(request.url);
   const { pathname } = url;
+  // Resume the seeded session without running the OAuth callback or refreshing grants.
+  if (request.method === "GET" && pathname === "/fixture/upgrade-session" && upgradeSession) {
+    return new Response(null, { status: 303, headers: {
+      location: "/projects/1/runs", "cache-control": "no-store",
+      "set-cookie": `gs=${upgradeSession}; Path=/; HttpOnly; SameSite=Lax`,
+    } });
+  }
   if (pathname === "/fixture/xai") {
     const rows = xaiRefreshes.map(({ at, ok }) => `<li>${at}: ${ok ? "refreshed" : "refused"}</li>`).join("") || "<li>none yet</li>";
     return new Response(`<!doctype html><meta charset="utf-8"><title>Fixture xAI</title><body style="font:16px system-ui;max-width:660px;margin:4rem auto"><h1>Fixture xAI token endpoint</h1><p>Grok sign-in refreshes: <strong id="refreshes">${xaiRefreshes.filter((r) => r.ok).length}</strong></p><ul>${rows}</ul></body>`, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
@@ -305,7 +348,7 @@ const listener = getRequestListener(async (request) => {
   if (pathname === "/fixture/reference/target.png" || pathname === "/fixture/reference/before.png") return new Response(readFileSync(`/acceptance/reference-${pathname.split("/").pop()}`), { headers: { "content-type": "image/png" } });
   if (pathname === "/fixture/jira/browse/FIX-42" && process.env.ACCEPTANCE_JIRA === "1") return new Response('<!doctype html><html><head><title>FIX-42 - Acceptance Jira</title></head><body><h1>FIX-42: Make release notes discoverable</h1><p>Show a Release notes link to /release-notes on the demo home page.</p></body></html>', { headers: { "content-type": "text/html; charset=utf-8" } });
   if (pathname === "/fixture/linear" && process.env.ACCEPTANCE_LINEAR === "1") return linearFixture.browser(request);
-  const setupLink = "/setup?token=gespann-fixture-admin";
+  const setupLink = "/setup";
   if (pathname === "/fixture/github-app") {
     if (request.method === "POST") {
       db.setSetting("github_app", "");
@@ -322,7 +365,7 @@ const listener = getRequestListener(async (request) => {
     return new Response(`<!doctype html><meta charset="utf-8"><title>Fixture GitHub: create app</title><body style="font:16px system-ui;max-width:660px;margin:4rem auto"><h1>Create GitHub App ${escapeHtml(name)}</h1><p>Fixture GitHub received the app manifest.</p><p><a href="${back}">Create GitHub App for acceptance-tester</a></p></body>`, { headers: { "content-type": "text/html; charset=utf-8" } });
   }
   if (pathname.startsWith("/fixture/github/")) {
-    return githubFixture.browser(request, { deliver: (webhook) => app.fetch(webhook), pushDemoHead, pushScanHead, demoMain, advanceDemoMain });
+    return githubFixture.browser(request, { deliver: (webhook) => app.fetch(webhook), pushDemoHead, pushScanHead, demoMain, advanceDemoMain, mediaFixture: media });
   }
   const response = await app.fetch(request);
   const location = response.headers.get("location");
@@ -355,6 +398,10 @@ if (external) {
   const internal = getRequestListener((request) => {
     const { pathname } = new URL(request.url);
     if (pathname === "/fixture/xai/token" && request.method === "POST") return xaiRefresh(request);
+    if (pathname.startsWith("/fixture/codex-endpoint/")) {
+      console.error("A job reached the fixture Codex endpoint.");
+      return Response.json({ error: "The fixture only exercises refusal before Codex starts." }, { status: 503 });
+    }
     return pathname.startsWith("/internal/") ? app.fetch(request) : new Response(null, { status: 404 });
   });
   listeners.push(once(createServer(internal).listen(config.port, "127.0.0.1"), "listening"));

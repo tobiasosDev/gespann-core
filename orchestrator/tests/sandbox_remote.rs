@@ -21,6 +21,12 @@ struct Seen {
     busy: usize,
     /// The first `gateway` requests answer 502.
     gateway: usize,
+    /// Disconnect after sending successful headers and a truncated body.
+    truncate: usize,
+    recoverable_creates: bool,
+    advertises_rooted_downloads: bool,
+    recoverable_starts: bool,
+    started_handle: Option<u64>,
 }
 
 /// A sandbox service with one sandbox `sbx-1`, as a raw HTTP server.
@@ -57,24 +63,46 @@ async fn service(busy: usize) -> (String, Arc<Mutex<Seen>>) {
                 let line = head.lines().next().unwrap_or("").rsplit_once(' ').map(|(a, _)| a.to_string()).unwrap_or_default();
                 let auth_ok = head.lines().any(|l| l.eq_ignore_ascii_case(&format!("authorization: Bearer {TOKEN}")));
                 let line = line.replacen("/sandboxes-api", "", 1);
-                let (status, reply): (u16, Vec<u8>) = {
+                let (status, reply, truncate): (u16, Vec<u8>, bool) = {
                     let mut st = seen.lock().unwrap();
                     st.lines.push(line.clone());
                     st.bodies.push(serde_json::from_slice(&body).unwrap_or(Value::Null));
                     st.auth_ok.push(auth_ok);
                     if st.busy > 0 {
                         st.busy -= 1;
-                        (503, b"{}".to_vec())
+                        (503, b"{}".to_vec(), false)
                     } else if st.gateway > 0 {
                         st.gateway -= 1;
-                        (502, b"{}".to_vec())
+                        (502, b"{}".to_vec(), false)
+                    } else if st.advertises_rooted_downloads && line == "GET /info" {
+                        (200, json!({"kind": "cloud", "home": "/home/user", "downloads": ["rooted"]}).to_string().into_bytes(), false)
+                    } else if (st.recoverable_creates || st.recoverable_starts) && line == "GET /info" {
+                        let info = json!({
+                            "kind": "cloud", "home": "/home/user", "recoverableCreates": st.recoverable_creates,
+                            "recoverableStarts": st.recoverable_starts,
+                        });
+                        (200, info.to_string().into_bytes(), false)
+                    } else if st.recoverable_starts && line == "POST /sandboxes/sbx-1/processes" {
+                        let handle = st.bodies.last().unwrap()["handle"].as_u64().unwrap();
+                        assert!(st.started_handle.is_none(), "only one process launch");
+                        st.started_handle = Some(handle);
+                        let truncate = st.truncate > 0;
+                        st.truncate = st.truncate.saturating_sub(1);
+                        (200, json!({ "pid": handle }).to_string().into_bytes(), truncate)
+                    } else if let Some(handle) = st.started_handle.filter(|pid| line == format!("GET /sandboxes/sbx-1/process-starts/{pid}")) {
+                        (200, json!({ "pid": handle }).to_string().into_bytes(), false)
+                    } else if st.started_handle.is_some_and(|pid| line == format!("GET /sandboxes/sbx-1/processes/{pid}?tailBytes=16000")) {
+                        (200, json!({ "state": "exited", "exitCode": 0 }).to_string().into_bytes(), false)
                     } else {
-                        answer(&line)
+                        let (status, reply) = answer(&line);
+                        let truncate = st.truncate > 0;
+                        st.truncate = st.truncate.saturating_sub(1);
+                        (status, reply, truncate)
                     }
                 };
                 let out = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", reply.len());
                 let _ = s.write_all(out.as_bytes()).await;
-                let _ = s.write_all(&reply).await;
+                let _ = s.write_all(if truncate { &reply[..1] } else { &reply }).await;
             });
         }
     });
@@ -85,6 +113,7 @@ fn answer(line: &str) -> (u16, Vec<u8>) {
     let j = |v: Value| (200, v.to_string().into_bytes());
     match line {
         "GET /info" => j(json!({ "kind": "cloud", "home": "/home/user", "maxJobs": 250, "pollSeconds": 5, "jobScript": "echo ready", "testerNote": "use the browser tool" })),
+        "GET /sandbox-creates/gsp-0123456789abcdef0123456789abcdef" => j(json!({ "id": "sbx-1" })),
         "POST /sandboxes" => j(json!({ "id": "sbx-1" })),
         "GET /sandboxes/sbx-1" => j(json!({ "state": "running" })),
         "GET /sandboxes/gone" => (404, br#"{"error":"no such sandbox"}"#.to_vec()),
@@ -96,6 +125,19 @@ fn answer(line: &str) -> (u16, Vec<u8>) {
         "GET /sandboxes/sbx-1/download?path=%2Fv.mp4" => (200, vec![0, 1, 2, 255]),
         "POST /sandboxes/sbx-1/stop" => (500, br#"{"error":"the sandbox could not stop"}"#.to_vec()),
         _ => j(json!({})),
+    }
+}
+
+#[tokio::test]
+async fn download_capability_advertisement_preserves_legacy_worker_protocol() {
+    for advertises in [false, true] {
+        let (base, seen) = service(0).await;
+        seen.lock().unwrap().advertises_rooted_downloads = advertises;
+        let remote = Remote::connect(&base, TOKEN).await.expect("sandbox /info capability contract");
+        assert_eq!(
+            remote.download("sbx-1", "/v.mp4").await.expect("sandbox absolute download contract"),
+            vec![0, 1, 2, 255]
+        );
     }
 }
 
@@ -161,4 +203,78 @@ async fn a_busy_or_deploying_service_is_waited_for() {
     assert_eq!(seen.lock().unwrap().lines.len(), before + 1, "the start was sent once");
     seen.lock().unwrap().gateway = 1;
     assert!(r.exists("sbx-1").await.unwrap(), "a read tries again after a 502");
+}
+
+#[tokio::test]
+async fn a_disconnect_after_headers_retries_reads_but_never_starts_a_process_twice() {
+    let (base, seen) = service(0).await;
+    let remote = Remote::connect(&base, TOKEN).await.unwrap().with_patience(Duration::from_secs(2));
+    seen.lock().unwrap().truncate = 1;
+    assert_eq!(remote.status("sbx-1", 42, 100).await.unwrap().exit_code, Some(3));
+    seen.lock().unwrap().truncate = 1;
+    assert!(remote.start("sbx-1", "codex exec").await.is_err());
+    let st = seen.lock().unwrap();
+    assert_eq!(st.lines.iter().filter(|line| line.starts_with("GET /sandboxes/sbx-1/processes/")).count(), 2);
+    assert_eq!(st.lines.iter().filter(|line| line.as_str() == "POST /sandboxes/sbx-1/processes").count(), 1);
+}
+
+#[tokio::test]
+async fn the_legacy_recorder_can_be_bracketed_with_the_sandbox_clock() {
+    let (base, seen) = service(0).await;
+    let remote = Remote::connect(&base, TOKEN).await.unwrap();
+    let id = "sbx-1";
+    remote.mark_recording_time(id, "/home/user/work/recording.before").await;
+    remote.start_recording(id, "/home/user/out/recording.mp4").await.unwrap();
+    remote.stop_recording(id).await.unwrap();
+    remote.mark_recording_time(id, "/home/user/work/recording.after").await;
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.lines, ["GET /info", "POST /sandboxes/sbx-1/exec", "POST /sandboxes/sbx-1/recording",
+        "DELETE /sandboxes/sbx-1/recording", "POST /sandboxes/sbx-1/exec"]);
+    for (request, file) in [(1, "recording.before"), (4, "recording.after")] {
+        assert_eq!(seen.bodies[request], json!({
+            "command": format!("date +%s.%N > '/home/user/work/{file}'"),
+            "timeoutSeconds": 10,
+        }));
+    }
+}
+
+#[tokio::test]
+async fn recoverable_remote_allocations_send_and_look_up_the_same_key() {
+    let (base, seen) = service(0).await;
+    seen.lock().unwrap().recoverable_creates = true;
+    let remote = Remote::connect(&base, TOKEN).await.unwrap();
+    let key = "gsp-0123456789abcdef0123456789abcdef";
+    let id = remote.create_as(key, CreateOpts { name: "demo".to_string(), purpose: Purpose::Project, labels: vec![], ttl_seconds: None }).await.unwrap();
+    assert_eq!(remote.find_create(key).await.unwrap().as_deref(), Some(id.as_str()));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.bodies[1]["createKey"], key);
+    assert_eq!(seen.lines[2], format!("GET /sandbox-creates/{key}"));
+}
+
+#[tokio::test]
+async fn takeover_finds_the_remote_start_receipt_instead_of_relaunching_the_process() {
+    use gespann_orchestrator::db::Db;
+    use gespann_orchestrator::journal::{Journal, Long};
+
+    let (base, seen) = service(0).await;
+    seen.lock().unwrap().recoverable_starts = true;
+    let remote = Remote::connect(&base, TOKEN).await.unwrap();
+    seen.lock().unwrap().truncate = 1;
+    let db = Db::memory().unwrap();
+    let journal = Journal::new(db.clone(), 1).with_poll(Duration::from_millis(5));
+    let never = || false;
+    let opts = || Long { timeout: Duration::from_secs(60), cancelled: &never, on_tick: None, done: None };
+    assert!(journal.long(&remote, "sbx-1", "a1.prepare", "prepare", opts()).await.is_err());
+    let receipt = db.proc_get(1, "a1.prepare").unwrap().unwrap();
+    assert!(!receipt.acked);
+
+    let resumed = Journal::new(db.clone(), 1).with_poll(Duration::from_millis(5));
+    let result = resumed.long(&remote, "sbx-1", "a1.prepare", "prepare", opts()).await.unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    assert!(db.proc_get(1, "a1.prepare").unwrap().unwrap().acked);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.lines.iter().filter(|line| line.starts_with("POST ")).count(), 1);
+    assert_eq!(seen.started_handle, Some(receipt.pid));
+    assert_eq!(seen.lines[2], format!("GET /sandboxes/sbx-1/process-starts/{}", receipt.pid));
 }

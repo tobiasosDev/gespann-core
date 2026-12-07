@@ -14,6 +14,9 @@ import { open as openKey, seal as sealKey } from "../src/server/openrouter.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
 import { finish, prepare } from "../src/verify/run.ts";
 import { judge } from "../src/verify/verdict.ts";
+import { setupCopyHttp } from "./fixtures/copy-http.ts";
+
+setupCopyHttp();
 
 const KEY = `lin_api_${"a".repeat(40)}`;
 
@@ -37,7 +40,7 @@ function pull(over: Partial<PullRequest> = {}): PullRequest {
 const issue = (id: string, title: string, description: string | null = "") => ({ identifier: id, title, description, url: `https://linear.app/acme/issue/${id}/x` });
 
 /** A fake Linear: answers the ids it knows and the issues attached to the PR, and records each request. */
-function fakeLinear(known: ReturnType<typeof issue>[], attached: ReturnType<typeof issue>[] = []) {
+function fakeLinear(known: ReturnType<typeof issue>[], attached: ReturnType<typeof issue>[] = [], repoAttached: ReturnType<typeof issue>[] = []) {
   const calls: { auth: string | null; query: string; variables: Record<string, unknown> }[] = [];
   let fail: { status: number; body: unknown } | null = null;
   const fetchImpl = (async (url: string, init: RequestInit) => {
@@ -52,6 +55,7 @@ function fakeLinear(known: ReturnType<typeof issue>[], attached: ReturnType<type
     return json({
       data: {
         attachmentsForURL: { nodes: body.variables.url === "https://github.com/acme/shop/pull/4" ? attached.map((i) => ({ issue: i })) : [] },
+        ...(body.variables.repoUrl === "https://github.com/acme/shop" && body.variables.byRepo !== false ? { repo: { nodes: repoAttached.map((i) => ({ issue: i })) } } : {}),
         ...(body.variables.byId ? { issues: { nodes: known.filter((i) => wanted.has(i.identifier)) } } : {}),
       },
     });
@@ -80,15 +84,15 @@ test("Linear ids the PR resolves: branch, title and closing words; a bare mentio
 test("Linear: an id named by another workspace's URL is not this workspace's issue of the same id", async () => {
   const l = fakeLinear([issue("ENG-12", "Export orders"), issue("ENG-20", "Paging")]);
   const p = pull({ head: { sha: "a", ref: "main", repo: null }, title: "Export", body: "Fixes https://linear.app/other/issue/ENG-12/x, fixes [ENG-20](https://linear.app/ACME/issue/ENG-20/paging)" });
-  assert.deepEqual((await linearIssues(KEY, p, l.fetchImpl)).map((i) => i.ref), ["ENG-20"]);
+  assert.deepEqual((await linearIssues(KEY, p, l.fetchImpl, { teams: ["ENG"] })).map((i) => i.ref), ["ENG-20"]);
   const both = pull({ head: { sha: "a", ref: "main", repo: null }, title: "Export", body: "Fixes https://linear.app/other/issue/ENG-12/x, fixes https://linear.app/acme/issue/ENG-12/x" });
   assert.deepEqual(linearRefs(both), [{ id: "ENG-12", workspaces: ["other", "acme"] }]);
-  assert.deepEqual((await linearIssues(KEY, both, l.fetchImpl)).map((i) => i.ref), ["ENG-12"], "one of the named workspaces is this one");
+  assert.deepEqual((await linearIssues(KEY, both, l.fetchImpl, { teams: ["ENG"] })).map((i) => i.ref), ["ENG-12"], "one of the named workspaces is this one");
 });
 
 test("Linear issues: the ids Linear knows in the order the PR names them, then issues attached to the PR, each once", async () => {
   const l = fakeLinear([issue("ENG-12", "Export orders", "Admins export all orders as CSV."), issue("ENG-3", "Paging", null)], [issue("ENG-12", "Export orders"), issue("OPS-5", "Slow export")]);
-  const got = await linearIssues(KEY, pull({ title: "Export orders UTF-8", body: "Fixes ENG-3" }), l.fetchImpl);
+  const got = await linearIssues(KEY, pull({ title: "Export orders UTF-8", body: "Fixes ENG-3" }), l.fetchImpl, { teams: ["ENG"] });
   assert.deepEqual(got, [
     { ref: "ENG-12", title: "Export orders", body: "Admins export all orders as CSV.", url: "https://linear.app/acme/issue/ENG-12/x" },
     { ref: "ENG-3", title: "Paging", body: "", url: "https://linear.app/acme/issue/ENG-3/x" },
@@ -99,7 +103,6 @@ test("Linear issues: the ids Linear knows in the order the PR names them, then i
   assert.deepEqual(l.calls[0]?.variables.filter, {
     or: [
       { team: { key: { eqIgnoreCase: "ENG" } }, number: { eq: 12 } },
-      { team: { key: { eqIgnoreCase: "UTF" } }, number: { eq: 8 } },
       { team: { key: { eqIgnoreCase: "ENG" } }, number: { eq: 3 } },
     ],
   });
@@ -120,7 +123,7 @@ test("the tester's context: GitHub and Linear issues together; Linear down keeps
     pull: async () => pull({ body: "Fixes #2" }),
     linkedIssues: async (): Promise<LinkedIssue[]> => [{ ref: "#2", title: "Checkout", body: "Users pay.", url: "https://github.com/acme/shop/issues/2" }],
   } as unknown as Github;
-  const p = { installation_id: 9, repo: "acme/shop" } as never;
+  const p = { installation_id: 9, repo: "acme/shop", tracker_policy: JSON.stringify({ linearTeams: ["ENG"], jiraProjects: [], confluenceSpaces: [], publishDetails: false }) } as never;
   const l = fakeLinear([issue("ENG-12", "Export orders", "All orders.")]);
   const both = await prContext(gh, p, 4, { linear: KEY }, { fetchImpl: l.fetchImpl });
   assert.deepEqual(both.issues.map((i) => i.ref), ["#2", "ENG-12"]);
@@ -180,7 +183,7 @@ test("a Linear goal links to its issue: finish adds the url, the PR comment link
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-linear-")));
   writeFileSync(join(dir, "verify.yml"), "");
   const c = { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head: "a".repeat(40), base: "b".repeat(40), run: "0123456789ab", work: join(dir, "work"), out: join(dir, "out") };
-  const r = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://localhost:1\n');
+  const r = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: $TEST_COPY_URL\n');
   assert.ok((await prepare(c, r)).ok);
   mkdirSync(c.out, { recursive: true });
   writeFileSync(join(c.work, "issues.json"), JSON.stringify([{ ref: "#2", url: "https://github.com/acme/shop/issues/2" }, { ref: "ENG-12", url: "https://linear.app/acme/issue/ENG-12/x" }]));
@@ -194,7 +197,45 @@ test("a Linear goal links to its issue: finish adds the url, the PR comment link
   assert.deepEqual(f.judged.verdict?.goals?.map((g) => g.url), ["https://github.com/acme/shop/issues/2", "https://linear.app/acme/issue/ENG-12/x"]);
 
   const body = renderComment({ outcome: f.outcome, judged: f.judged, files: ["a.png"], fileUrl: (x) => `https://x/${x}`, runUrl: "u", baseUrl: "https://x", head: "abcdef1", baseRef: "main" });
-  assert.match(body, /\| <img [^|]*alt="Met"> \| \[eng-12\]\(https:\/\/linear\.app\/acme\/issue\/ENG-12\/x\) \| it works \|/);
+  assert.match(body, /\| <img [^|]*alt="Met"> \[eng-12\]\(https:\/\/linear\.app\/acme\/issue\/ENG-12\/x\): it works \|/);
   const old = judge(JSON.stringify({ verdict: "PASS", summary: "s", checks: [check], goals: [goal("#2")], proof: ["a.png"] }), () => true, ["#2"]);
-  assert.match(renderComment({ outcome: old.outcome, judged: old, files: [], fileUrl: (x) => x, runUrl: "u", baseUrl: "https://x", head: "abcdef1", baseRef: "main" }), /\| #2 \| it works/, "a goal without url stays plain");
+  assert.match(renderComment({ outcome: old.outcome, judged: old, files: [], fileUrl: (x) => x, runUrl: "u", baseUrl: "https://x", head: "abcdef1", baseRef: "main" }), /> #2: it works \|/, "a goal without url stays plain");
+});
+
+test("a named tracker issue needs a matching tracker link or a project allow rule", async () => {
+  const l = fakeLinear([issue("ENG-12", "Private draft", "Private description")], [issue("OPS-5", "Linked goal")]);
+  const got = await linearIssues(KEY, pull(), l.fetchImpl);
+  assert.deepEqual(got.map((i) => i.ref), ["OPS-5"]);
+  assert.equal(l.calls[0]?.variables.byId, false, "no request for unapproved issue contents");
+});
+
+test("repository attachments only qualify issues the PR names", async () => {
+  const l = fakeLinear([], [issue("OPS-5", "Attached to the PR")], [
+    issue("ENG-12", "Named in the branch"),
+    issue("ENG-20", "Mentioned only in the description"),
+    issue("ENG-30", "Named via a different workspace"),
+  ]);
+  const scope = { repoUrl: "https://github.com/acme/shop" };
+  const named = pull({ body: "See ENG-20. Fixes https://linear.app/other/issue/ENG-30/x" });
+  assert.deepEqual((await linearIssues(KEY, named, l.fetchImpl, scope)).map((i) => i.ref), ["ENG-12", "OPS-5"]);
+  const unrelated = pull({ head: { ...named.head, ref: "feature/unrelated" } });
+  assert.deepEqual((await linearIssues(KEY, unrelated, l.fetchImpl, scope)).map((i) => i.ref), ["OPS-5"]);
+});
+
+test("forks and stale runs do not query either external tracker", async () => {
+  const p = { installation_id: 9, repo: "acme/shop", repo_id: 42 } as never;
+  const original = pull({ base: { sha: "b", ref: "main", repo: { full_name: "acme/shop", id: 42 } } });
+  const fork = pull({ ...original, head: { ...original.head, repo: { full_name: "other/shop" } } });
+  const fetchImpl: typeof fetch = async () => assert.fail("tracker request must not run");
+  const trackers = { linear: KEY, jira: { url: "https://jira.example", user: "u", token: "t" } };
+  for (const [current, run, why] of [
+    [fork, { fork: 0, head: fork.head.sha }, /comes from a fork/],
+    [original, { fork: 1, head: original.head.sha }, /comes from a fork/],
+    [original, { fork: 0, head: "old" }, /different head/],
+  ] as const) {
+    const gh = { pull: async () => current, linkedIssues: async () => [] } as unknown as Github;
+    const result = await prContext(gh, p, 4, trackers, { fetchImpl }, run);
+    assert.deepEqual(result.trackerIssues, []);
+    assert.match(result.unread ?? "", why);
+  }
 });

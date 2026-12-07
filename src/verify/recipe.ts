@@ -17,7 +17,7 @@ import { PRESETS, type ProxySpec } from "./proxy.ts";
 export interface Recipe {
   version: 1;
   trigger: Trigger;
-  /** Minutes for the whole run, setup to verdict. */
+  /** Minutes for setup. The orchestrator also uses it as the base tester budget. */
   timeout: number;
   /** Building blocks from gespann's catalog (src/verify/kits.ts): started first, before `setup`, removed at the end. */
   uses: KitUse[];
@@ -108,6 +108,14 @@ export interface Environment {
   down: string;
   /** Base URL of the app under test; `$VAR` refers to $GESPANN_ENV or the process environment. */
   url: string;
+  /** Other test origins that readiness requests may follow redirects to. */
+  origins?: string[];
+  /** Override the entry liveness probe with a health endpoint, or disable it. */
+  entryProbe?: string | false;
+  /** Named health endpoints to check before testing. */
+  readiness?: { name: string; url: string | false }[];
+  /** Exercise a seeded login and representative flow when validating a recipe. */
+  validate?: Step;
 }
 
 export interface Alongside extends Step {
@@ -150,6 +158,11 @@ class Reader {
     this.o = o;
     this.at = at;
     this.problems = problems;
+  }
+
+  /** The same mapping, reporting into `problems`. */
+  withProblems(problems: string[]): Reader {
+    return new Reader(this.o, this.at, problems);
   }
 
   path(k: string): string {
@@ -246,7 +259,7 @@ function step(r: Reader, extra: string[] = []): Step {
 
 /**
  * `proxy: anthropic` (a preset) or a mapping: `upstream`, `url` and `auth`, or a `preset` that fills
- * them, plus `recordings`, `live`, `budget`, `ignore`.
+ * them, plus `recordings`, `ready`, `live`, `budget`, `ignore`.
  */
 function proxySpec(a: Reader, problems: string[]): ProxySpec | undefined {
   const at = a.path("proxy");
@@ -264,7 +277,7 @@ function proxySpec(a: Reader, problems: string[]): ProxySpec | undefined {
   }
   const r = a.obj("proxy");
   if (!r) return undefined;
-  r.fields(["preset", "upstream", "url", "auth", "recordings", "live", "budget", "ignore"]);
+  r.fields(["preset", "upstream", "url", "auth", "recordings", "ready", "live", "budget", "ignore"]);
   const presetName = r.str("preset");
   const preset = presetName ? PRESETS[presetName] : undefined;
   if (presetName && !preset) problems.push(`${at}.preset: unknown preset "${presetName}"; known: ${known}`);
@@ -278,6 +291,7 @@ function proxySpec(a: Reader, problems: string[]): ProxySpec | undefined {
   if (!auth) problems.push(`${at}.auth: required (bearer, or the header that carries the key), or a preset`);
   else if (!/^[A-Za-z][A-Za-z0-9-]*$/.test(auth)) problems.push(`${at}.auth: bearer, or a header name such as x-api-key`);
   const recordings = r.str("recordings");
+  const ready = r.str("ready");
   if (recordings && (recordings.startsWith("/") || recordings.split("/").includes(".."))) problems.push(`${at}.recordings: a repo-relative directory`);
   const live = r.str("live") ?? "miss";
   if (live !== "miss" && live !== "never") problems.push(`${at}.live: miss or never`);
@@ -286,6 +300,7 @@ function proxySpec(a: Reader, problems: string[]): ProxySpec | undefined {
     url: url ?? "",
     auth: auth ?? "",
     ...(recordings ? { recordings } : {}),
+    ...(ready ? { ready } : {}),
     live: live === "never" ? "never" : "miss",
     budget: Math.floor(r.num("budget", 50)),
     ignore: r.strings("ignore"),
@@ -331,6 +346,61 @@ function kitUses(v: unknown, problems: string[]): KitUse[] {
   return out;
 }
 
+/** Basename for the log and exit marker of a named background step. */
+export const stepFileName = (name: string): string => name.replace(/[^A-Za-z0-9._-]+/g, "-");
+
+function accessEntry(a: Reader, problems: string[]): Access {
+  a.fields(["name", "about", "paths", "proxy"]);
+  const name = a.str("name", true);
+  if (name && (!ACCESS_NAME_RE.test(name) || name.startsWith("GESPANN_"))) problems.push(`${a.path("name")}: an environment variable in upper case (A-Z, 0-9, _), not starting with GESPANN_`);
+  const paths = a.strings("paths");
+  if (!paths.length) problems.push(`${a.path("paths")}: needs the files of the code that talks to the service, or no PR would get the key`);
+  const proxy = proxySpec(a, problems);
+  return { name, about: a.str("about", true), paths, ...(proxy ? { proxy } : {}) };
+}
+
+function accessListProblems(list: Access[]): string[] {
+  const problems: string[] = [];
+  const access = list.map((a) => a.name).filter(Boolean);
+  for (const n of new Set(access.filter((n, i) => access.indexOf(n) !== i))) problems.push(`access "${n}" is listed twice`);
+  const urls = list.flatMap((a) => (a.proxy?.url ? [a.proxy.url] : []));
+  for (const n of new Set(urls.filter((n, i) => urls.indexOf(n) !== i))) problems.push(`proxy url "${n}" is used by two services`);
+  for (const n of new Set(urls.filter((n) => access.includes(n)))) problems.push(`proxy url "${n}" is also the name of a key`);
+  return problems;
+}
+
+/**
+ * Only the `access` part of a recipe, as the server reads a committed or saved one to decide which keys a run
+ * gets. Every field outside `access` is ignored: the runner may be newer than the server, and a recipe with a
+ * field this version does not know decides exactly like the same recipe without it. An entry with a field or
+ * preset this version does not know grants nothing: it is left out and listed in `ignored`. Throws RecipeError
+ * when the YAML or the access part itself cannot be read.
+ */
+export function parseAccess(text: string): { access: Access[]; ignored: { name: string; about: string; paths: string[]; problem: string }[] } {
+  let raw: unknown;
+  try {
+    raw = parse(text);
+  } catch (err) {
+    throw new RecipeError([`not valid YAML: ${(err as Error).message}`]);
+  }
+  if (!isObj(raw)) throw new RecipeError(["the recipe must be a mapping"]);
+  const problems: string[] = [];
+  const entries = new Reader(raw, "", problems).list("access");
+  const access: Access[] = [];
+  const ignored: { name: string; about: string; paths: string[]; problem: string }[] = [];
+  for (const entry of entries) {
+    const own: string[] = [];
+    const a = accessEntry(entry.withProblems(own), own);
+    const unknown = own.find((p) => /: unknown (field|preset)/.test(p));
+    if (unknown) ignored.push({ name: a.name, about: a.about, paths: a.paths, problem: unknown });
+    else if (own.length) problems.push(...own);
+    else access.push(a);
+  }
+  problems.push(...accessListProblems(access));
+  if (problems.length) throw new RecipeError(problems);
+  return { access, ignored };
+}
+
 export function parseRecipe(text: string): Recipe {
   const problems: string[] = [];
   let raw: unknown;
@@ -352,8 +422,29 @@ export function parseRecipe(text: string): Recipe {
   if (label) trigger.label = label;
   if (t && trigger.paths.length === 0 && !label) problems.push("trigger: needs paths or a label, or no PR would ever run");
 
-  const e = top.obj("env", true)?.fields(["up", "down", "url"]);
-  const env: Environment = { up: e?.str("up", true) ?? "", down: e?.str("down", true) ?? "", url: e?.str("url", true) ?? "" };
+  const e = top.obj("env", true)?.fields(["up", "down", "url", "origins", "entryProbe", "readiness", "validate"]);
+  const entryProbe = e?.value("entryProbe") === false ? false : e?.str("entryProbe");
+  const validation = e?.obj("validate");
+  const readiness = e?.list("readiness").map((check) => {
+    check.fields(["name", "url"]);
+    return { name: check.str("name", true), url: check.value("url") === false ? false as const : check.str("url", true) };
+  }) ?? [];
+  const checkNames = new Set(["env.url"]);
+  for (const { name } of readiness) {
+    if (!name) continue;
+    if (checkNames.has(name)) problems.push(`env.readiness: duplicate check name "${name}"`);
+    checkNames.add(name);
+  }
+  const origins = e?.strings("origins") ?? [];
+  const env: Environment = {
+    up: e?.str("up", true) ?? "",
+    down: e?.str("down", true) ?? "",
+    url: e?.str("url", true) ?? "",
+    ...(origins.length ? { origins } : {}),
+    ...(entryProbe !== undefined ? { entryProbe } : {}),
+    ...(readiness.length ? { readiness } : {}),
+    ...(validation ? { validate: step(validation) } : {}),
+  };
 
   const services = top.list("services").map((s) => {
     const base = step(s, ["ready", "readyTimeout"]);
@@ -383,22 +474,12 @@ export function parseRecipe(text: string): Recipe {
     env,
     alongside,
     seeds,
-    access: top.list("access").map((a) => {
-      a.fields(["name", "about", "paths", "proxy"]);
-      const name = a.str("name", true);
-      if (name && (!ACCESS_NAME_RE.test(name) || name.startsWith("GESPANN_"))) problems.push(`${a.path("name")}: an environment variable in upper case (A-Z, 0-9, _), not starting with GESPANN_`);
-      const paths = a.strings("paths");
-      if (!paths.length) problems.push(`${a.path("paths")}: needs the files of the code that talks to the service, or no PR would get the key`);
-      const proxy = proxySpec(a, problems);
-      return { name, about: a.str("about", true), paths, ...(proxy ? { proxy } : {}) };
-    }),
+    access: top.list("access").map((a) => accessEntry(a, problems)),
     cleanup: top.list("cleanup").map((s) => step(s)),
   };
+  problems.push(...accessListProblems(recipe.access));
   const access = recipe.access.map((a) => a.name).filter(Boolean);
-  for (const n of new Set(access.filter((n, i) => access.indexOf(n) !== i))) problems.push(`access "${n}" is listed twice`);
   const urls = recipe.access.flatMap((a) => (a.proxy?.url ? [a.proxy.url] : []));
-  for (const n of new Set(urls.filter((n, i) => urls.indexOf(n) !== i))) problems.push(`proxy url "${n}" is used by two services`);
-  for (const n of new Set(urls.filter((n) => access.includes(n)))) problems.push(`proxy url "${n}" is also the name of a key`);
 
   const provided = uses.flatMap((u) => u.provides);
   for (const n of new Set(provided.filter((n, i) => provided.indexOf(n) !== i))) problems.push(`uses: two building blocks set ${n}`);

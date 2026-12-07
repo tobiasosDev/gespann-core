@@ -1,5 +1,7 @@
+import { outputFilter } from "./verify/output.ts";
+import { writeProgress } from "./verify/timings.ts";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -7,7 +9,7 @@ import { adapterFor, adapters } from "./adapters/index.ts";
 import type { Agent } from "./adapters/types.ts";
 import { runHook } from "./hook.ts";
 import { hooksInstalled, installHooks, uninstallHooks } from "./install.ts";
-import { liteCommand } from "./lite.ts";
+import { liteCommand, liteHelp } from "./lite.ts";
 import { gitOk, repoRoot } from "./util.ts";
 import { isTesterAgent, runAgent, TESTER_AGENTS } from "./verify/agents.ts";
 import { renderPlan, triggered } from "./verify/plan.ts";
@@ -15,27 +17,29 @@ import { PROMPT_KINDS, type PromptKind, promptFor } from "./verify/prompt.ts";
 import { loadRecipe, RECIPE_PATH, recipeLine } from "./verify/recipe.ts";
 import { startMirror } from "./verify/mirror.ts";
 import { PRESETS, type ProxyConfig, startProxy } from "./verify/proxy.ts";
-import { contextOf, finish, prepare, type RunContext, screenshot, switchFlag } from "./verify/run.ts";
+import { contextOf, FACTS, finish, prepare, type RunContext, screenshot, switchFlag } from "./verify/run.ts";
 import { VIEWPORTS, viewportsOf } from "./verify/viewports.ts";
 
-const VERSION = "0.3.1";
+const VERSION = "0.3.2";
 
 interface Args {
   _: string[];
   flags: Record<string, string | boolean>;
 }
 
-const BOOL = new Set(["yes", "help", "version", "fork", "build", "follow"]);
+const BOOL = new Set(["yes", "help", "version", "fork", "build", "follow", "validate-copy"]);
 
 export function parseArgs(argv: string[]): Args {
-  const out: Args = { _: [], flags: {} };
+  const out: Args = { _: [], flags: Object.create(null) };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i] as string;
     if (!a.startsWith("--")) {
       out._.push(a);
       continue;
     }
-    const [k, v] = a.slice(2).split("=", 2) as [string, string | undefined];
+    const eq = a.indexOf("=");
+    const k = a.slice(2, eq === -1 ? undefined : eq);
+    const v = eq === -1 ? undefined : a.slice(eq + 1);
     const next = argv[i + 1];
     if (v !== undefined) out.flags[k] = v;
     else if (!BOOL.has(k) && next !== undefined && !next.startsWith("--")) out.flags[k] = argv[++i] as string;
@@ -78,8 +82,14 @@ async function cmdInit(root: string, args: Args) {
 }
 
 function cmdRecipe(root: string, args: Args) {
-  const file = typeof args.flags.file === "string" ? args.flags.file : join(root, RECIPE_PATH);
-  const recipe = loadRecipe(file);
+  const file = args.flags.file === undefined ? join(root, RECIPE_PATH) : need(str(args, "file"), "--file value");
+  let recipe;
+  try {
+    recipe = loadRecipe(file);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    throw new Error(`recipe file ${file} does not exist. Create ${RECIPE_PATH} or pass --file <path>. See https://github.com/tobiasosDev/gespann-core/blob/main/docs/recipe.md`);
+  }
   if (args._[1] !== "trigger") return say(renderPlan(recipe));
   const list = (k: string) => (typeof args.flags[k] === "string" ? (args.flags[k] as string).split(",").filter(Boolean) : []);
   const changed = readFileSync(0, "utf8").split("\n").map((l) => l.trim()).filter(Boolean);
@@ -163,8 +173,20 @@ async function cmdProxy(args: Args, internal: boolean) {
   let cfg: ProxyConfig;
   let secret: string;
   if (internal) {
-    cfg = JSON.parse(readFileSync(need(str(args, "config"), "--config"), "utf8")) as ProxyConfig;
-    secret = await readStdin();
+    // `--config -`: the configuration and the key in one document on stdin. A parse error must not echo it.
+    const input = await readStdin();
+    let both: { cfg: ProxyConfig; secret: string } | undefined;
+    if (str(args, "config") === "-") {
+      try { both = JSON.parse(input) as { cfg: ProxyConfig; secret: string }; }
+      catch { throw new Error("Could not read the proxy configuration"); }
+    }
+    secret = both ? both.secret : input;
+    const redact = outputFilter([secret]);
+    process.setUncaughtExceptionCaptureCallback((err) => {
+      process.stderr.write(redact(err.message) + "\n", () => process.exit(1));
+    });
+    try { cfg = both ? both.cfg : JSON.parse(readFileSync(need(str(args, "config"), "--config"), "utf8")) as ProxyConfig; }
+    catch { throw new Error("Could not read the proxy configuration"); }
   } else {
     const preset = args._[1] ? PRESETS[args._[1]] : undefined;
     if (args._[1] && !preset) throw new Error(`unknown preset ${args._[1]}; known: ${Object.keys(PRESETS).join(", ")}`);
@@ -185,7 +207,7 @@ async function cmdProxy(args: Args, internal: boolean) {
     };
   }
   if (!Number.isInteger(cfg.budget) || cfg.budget < 0) throw new Error("--budget: a whole number of real calls");
-  const p = await startProxy(cfg, secret);
+  const p = await startProxy(cfg, secret).catch((err: Error) => { throw new Error(outputFilter([secret])(err.message)); });
   const urlFile = str(args, "url-file");
   if (urlFile) writeFileSync(urlFile, `${p.url}\n`);
   say(JSON.stringify({ url: p.url, live: cfg.live }));
@@ -199,8 +221,10 @@ async function cmdVerify(root: string, args: Args) {
   const sub = args._[1];
   if (sub === "prepare") {
     const ctx = runContext(root, args, true);
-    const p = await prepare(ctx, loadRecipe(ctx.recipeFile), sizes(args), str(args, "keys"), args.flags.fork === true, str(args, "data"));
-    say(JSON.stringify({ ...p, run: ctx.run, work: ctx.work, out: ctx.out }));
+    const previous = str(args, "previous-attempt");
+    if (previous) ctx.previousAttempt = resolve(previous);
+    const p = await prepare(ctx, loadRecipe(ctx.recipeFile), sizes(args), str(args, "keys"), args.flags.fork === true, str(args, "data"), args.flags["validate-copy"] === true);
+    say(JSON.stringify({ ...p, protocol: 2, run: ctx.run, work: ctx.work, out: ctx.out }));
     // The copy runs on without this process: a handle a recipe's daemon left open must not keep the
     // command running, or the orchestrator waits for it until its timeout.
     return exitAfterOutput(p.ok ? 0 : 1);
@@ -208,9 +232,12 @@ async function cmdVerify(root: string, args: Args) {
   if (sub === "finish") {
     const ctx = runContext(root, args, false);
     const wait = Number(str(args, "wait") ?? 600);
-    const f = await finish(ctx, loadRecipe(ctx.recipeFile), wait * 1000);
-    say(JSON.stringify({ outcome: f.outcome, problems: f.judged.problems, alongside: f.alongside, teardownErrors: f.teardownErrors, run: ctx.run }));
-    if (f.outcome === "FAIL") process.exitCode = 1;
+    const facts = args.flags.facts === true;
+    // An earlier finish's facts must never stand for this one, also when the recipe does not load.
+    if (facts) rmSync(join(ctx.work, FACTS), { force: true });
+    const f = await finish(ctx, loadRecipe(ctx.recipeFile), wait * 1000, facts);
+    say(JSON.stringify({ outcome: f.outcome, problems: f.judged.problems, notes: f.judged.notes, alongside: f.alongside, teardownErrors: f.teardownErrors, ...(f.prepareFailure ? { prepareFailure: f.prepareFailure } : {}), run: ctx.run }));
+    if (f.outcome === "FAIL" || f.teardownErrors.length) process.exitCode = 1;
     return;
   }
   if (sub === "flag") {
@@ -236,19 +263,21 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
   recipe trigger --base b [--labels a,b] [--file f] < changed-files
                                          exit 0 when the PR runs, 1 when it does not
 
-  verify prepare [--recipe f] [--pr n --head sha --base sha] [--sizes phone-s,desktop] [--keys f] [--fork] [--data script]
+  verify prepare [--recipe f] [--pr n --head sha --base sha] [--sizes phone-s,desktop] [--keys f] [--fork] [--data script] [--validate-copy]
                                          bring the copy up; prints {"ok","url","mirror","run","work","out"}
                                          (two sizes or more also start the mirror; --fork: a PR from a fork,
                                          every outside service runs as a fake; --data: a script that sets up
                                          data for this run on the running copy, data.json next to it)
-  verify finish [--run id] [--wait s]    wait for alongside checks, judge verdict.json, tear down
+                 [--run id] [--dir d]
+  verify finish [--recipe f] [--pr n --head sha --base sha] [--run id] [--dir d] [--wait s] [--facts]
+                                         wait for alongside checks, judge verdict.json, tear down
   verify recipe --recipe f               check a recipe; prints {"ok","timeout","prompt"} or {"ok":false,"error"}
   verify flag <key> on|off --work dir    switch one feature flag on the running copy (for the tester)
   verify prompt <tester|base|setup|repair|suggest|release> --input f.json
                                          print an agent prompt (used by the orchestrator)
   verify proxy --config f --url-file f   one outside service's recording proxy for a run, key on stdin
                                          (started by verify prepare)
-  proxy <anthropic|openai|openrouter|mistral> --recordings dir [--key-env NAME] [--budget n] [--port n]
+  proxy <anthropic|openai|openrouter|mistral> --recordings dir [--key-env NAME] [--budget n] [--port n] [--ignore paths] [--url-file f]
   proxy --upstream u --auth bearer|<header> --recordings dir [--key-env NAME]
                                          answer an HTTP API from recordings in dir; with --key-env, a call
                                          without one goes to the real API and is recorded (until stopped)
@@ -259,12 +288,19 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
                                          run one agent step with a tester agent other than Codex
                                          (used by the orchestrator)
   shot <file.png>                        save a screenshot of the desktop (for the tester)
+  progress <work>                        timestamp and save tester progress from JSON on stdin
+  repair-github-secret <field>           replace an overridden GitHub App field on the current key
+  rotate-secrets                         migrate stored credentials with the services stopped
   serve                                  run the gespann web service (see docs/self-host.md)
 
   lite start [--port 3737] [--root ~] [--source dir|git-url] [--build]
                                          gespann lite on this machine (only Docker needed): UI,
                                          MCP and sandboxes for repositories under --root
-  lite stop | status | logs [--follow]   remove the container (data stays), state, log
+  lite stop                              remove the container (data stays)
+  lite status                            show the container state
+  lite logs [--follow] [--tail n]         show the container log
+  --help                                 show this help
+  --version                              show the installed version
 
 Agents call: gespann hook <claude|codex> stop`;
 
@@ -272,17 +308,45 @@ export async function main(argv: string[]): Promise<void> {
   const args = parseArgs(argv);
   const cmd = args._[0];
   if (args.flags.version || cmd === "version") return say(VERSION);
+  if (cmd === "lite") {
+    if (args._[2]) throw new Error(`unexpected argument ${args._[2]}; see gespann lite --help`);
+    if (args.flags.help === true || (!args._[1] && Object.keys(args.flags).length === 0)) return say(liteHelp(args._[1]));
+    return liteCommand(args._[1], args.flags, say);
+  }
   if (!cmd || cmd === "help" || args.flags.help) return say(HELP);
   if (cmd === "hook") return runHook(need(args._[1], "agent"), need(args._[2], "event"));
+  if (cmd === "progress") return writeProgress(need(args._[1], "work directory"), readFileSync(0, "utf8"));
   if (cmd === "shot") {
     if (!screenshot(need(args._[1], "file"))) throw new Error("no screenshot tool worked (import, scrot, ffmpeg, xwd)");
     return say(resolve(args._[1] as string));
   }
+  if (cmd === "repair-github-secret") {
+    const { repairGithubSecret } = await import("./server/rotate-secrets.ts");
+    const { loadConfig } = await import("./server/config.ts");
+    repairGithubSecret(loadConfig(), need(args._[1], "GitHub App field"));
+    return say("Stored GitHub App field replaced.");
+  }
+  if (cmd === "rotate-secrets") {
+    const { migrateSecrets } = await import("./server/rotate-secrets.ts");
+    const { loadConfig } = await import("./server/config.ts");
+    const rows = migrateSecrets(loadConfig());
+    return say(`Stored credential rotation complete. Updated ${rows} encrypted rows.`);
+  }
   if (cmd === "serve") return (await import("./server/main.ts")).serve();
   if (cmd === "mirror") return cmdMirror(args);
+  if (cmd === "mirror-video-tracks") {
+    const [, timeline, clock, prefix, from, length, width, height, ...sizes] = args._;
+    if (!timeline || !clock || !prefix || !from || !length || !width || !height || !Number.isFinite(Number(from))
+      || !Number.isFinite(Number(length)) || Number(length) <= 0) throw new Error("Missing mirror recording arguments");
+    const tiles = sizes.map((size) => {
+      const [id, w, h] = size.split(":");
+      if (!id || !viewportsOf(id).some((v) => v.id === id) || !w || !h || !/^\d{2,4}$/.test(w) || !/^\d{2,4}$/.test(h)) throw new Error("Invalid mirror recording size");
+      return { id, w: Number(w), h: Number(h) };
+    });
+    return (await import("./verify/mirror-video.ts")).trackMirrorVideo(timeline, clock, prefix, Number(from), Number(length), Number(width), Number(height), tiles, Number(args.flags["recording-duration"]));
+  }
   if (cmd === "proxy") return cmdProxy(args, false);
   if (cmd === "verify" && args._[1] === "proxy") return cmdProxy(args, true);
-  if (cmd === "lite") return liteCommand(args._[1], args.flags, say);
   if (cmd === "verify" && (args._[1] === "recipe" || args._[1] === "prompt")) return cmdVerifyTool(args);
   if (cmd === "agent") {
     const agent = need(args._[1], `agent (${TESTER_AGENTS.join(", ")})`);
@@ -299,6 +363,9 @@ export async function main(argv: string[]): Promise<void> {
     });
     return;
   }
+  if (!["init", "uninstall", "status", "recipe", "verify"].includes(cmd)) {
+    throw new Error(`unknown command ${cmd}; see gespann help`);
+  }
   const root = repoRoot(process.cwd());
   switch (cmd) {
     case "init":
@@ -313,7 +380,5 @@ export async function main(argv: string[]): Promise<void> {
       return cmdRecipe(root, args);
     case "verify":
       return cmdVerify(root, args);
-    default:
-      throw new Error(`unknown command ${cmd}; see gespann help`);
   }
 }

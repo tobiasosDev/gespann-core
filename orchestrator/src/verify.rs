@@ -249,7 +249,7 @@ pub fn merge_tester(p: &Progress, raw: Option<&str>, at: &str) -> Progress {
             let expect = if c.is_string() { text(Some(c)) } else { text(c.get("expect")) };
             let Some(expect) = expect else { continue };
             let raw_result = c.get("result").and_then(Value::as_str);
-            let result = raw_result.filter(|r| ["pass", "fail", "blocked"].contains(r)).map(String::from);
+            let result = raw_result.filter(|r| ["pass", "fail", "blocked", "not_applicable"].contains(r)).map(String::from);
             let before = p.checks.iter().find(|b| b.expect == expect);
             let observed = if result.is_some() { text(c.get("observed")) } else { None };
             let active = result.is_none() && raw_result == Some("running");
@@ -335,48 +335,6 @@ pub fn parse_progress(raw: Option<&str>) -> Option<Progress> {
 }
 
 // ---- sizes.ts
-
-/// Where `gespann shot` wrote the mirror's frames on the screen (`MIRROR_CROPS` in sizes.ts), in the run's work dir.
-pub const MIRROR_CROPS: &str = "mirror-crops.json";
-
-/// One size's frame on the screen, in screen pixels.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Crop {
-    pub id: String,
-    pub x: u32,
-    pub y: u32,
-    pub w: u32,
-    pub h: u32,
-}
-
-#[derive(Deserialize)]
-struct CropScreen {
-    w: u32,
-    h: u32,
-}
-
-#[derive(Deserialize)]
-struct Crops {
-    screen: CropScreen,
-    frames: Vec<Crop>,
-}
-
-/// The mirror's frames as the recording can be cut: inside the recording (the screen at even size)
-/// and even, as yuv420p needs. Empty without the file or with one that does not parse.
-pub fn video_crops(raw: Option<&str>) -> Vec<Crop> {
-    let Some(c) = raw.and_then(|r| serde_json::from_str::<Crops>(r).ok()) else { return vec![] };
-    let (sw, sh) = (c.screen.w & !1, c.screen.h & !1);
-    c.frames
-        .into_iter()
-        .filter(|f| !f.id.is_empty() && f.id.len() <= 40 && f.id.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'))
-        .filter_map(|f| {
-            let (x, y) = (f.x & !1, f.y & !1);
-            let w = f.w.min(sw.saturating_sub(x)) & !1;
-            let h = f.h.min(sh.saturating_sub(y)) & !1;
-            (w >= 16 && h >= 16).then_some(Crop { id: f.id, x, y, w, h })
-        })
-        .collect()
-}
 
 /// `change.mp4` cut to the size `phone-s`: `change.size-phone-s.mp4` (`sizeFile` in sizes.ts).
 pub fn size_file(file: &str, id: &str) -> String {
@@ -836,6 +794,13 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     if !problems.is_empty() {
         outcome = "FAIL";
     }
+    // The untested-flag rule (`untestedFlags` in src/verify/verdict.ts), derived again from the merged flags: a real
+    // failure stays FAIL, otherwise a flag never switched on without a valid exception makes the run BLOCKED. Only
+    // when the runner applies the rule too (it writes `untestedFlags`): an older runner's result stays as it judged it.
+    let untested = sv.get("untestedFlags").filter(|u| u.is_array()).map(|_| untested_flags(flags.as_deref().unwrap_or_default()));
+    if outcome != "FAIL" && untested.as_ref().is_some_and(|u| !u.is_empty()) {
+        outcome = "BLOCKED";
+    }
     let s2 = sv["summary"].as_str().unwrap_or("").trim();
     let summary = if s2.contains(AFTER_FIX) {
         s2.to_string()
@@ -852,11 +817,42 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     if let Some(f) = flags {
         verdict["flags"] = Value::Array(f);
     }
+    if let Some(u) = untested {
+        verdict["untestedFlags"] = Value::Array(u);
+    }
     let mut judged = second.clone();
     judged["verdict"] = verdict;
     judged["outcome"] = Value::String(outcome.into());
     judged["problems"] = Value::Array(problems);
     judged
+}
+
+/// The flags that keep a run from passing (`untestedFlags` in src/verify/verdict.ts): not tested and without an
+/// exception. The runner keeps an entry's `exception` only when it quotes a line of the PR's diff, so its presence
+/// is the valid exception.
+fn untested_flags(flags: &[Value]) -> Vec<Value> {
+    flags
+        .iter()
+        .filter(|f| f["tested"] != true && f.get("exception").is_none_or(Value::is_null))
+        .filter_map(|f| f["flag"].as_str().filter(|k| !k.trim().is_empty()).map(|k| Value::String(k.into())))
+        .collect()
+}
+
+/// The published result of a second test with the flag notes of both tests: the second result replaces the
+/// first, but a switch the first test made (a service that exited while it ran) stays worth saying. The
+/// first test's notes say they are from it; each note appears once.
+pub fn with_flag_notes(first: Option<&Value>, second: Option<&Value>, mut result: Value) -> Value {
+    let notes = |j: Option<&Value>| -> Vec<String> { j.and_then(|j| j["flagNotes"].as_array()).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect() };
+    let mut all: Vec<String> = notes(first).into_iter().map(|n| format!("In the first test, before the copy was fixed: {n}")).collect();
+    for n in notes(second).into_iter().chain(notes(Some(&result))) {
+        if !all.contains(&n) {
+            all.push(n);
+        }
+    }
+    if !all.is_empty() && result.is_object() {
+        result["flagNotes"] = all.into_iter().map(Value::String).collect();
+    }
+    result
 }
 
 /// Prefix of the base test's proof files next to the PR's.
@@ -892,14 +888,18 @@ pub fn base_claims(j: Option<&Value>) -> Vec<Value> {
 /// test's proof files to keep, renamed with `BASE`.
 pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str) -> (Value, Vec<String>) {
     let mut judged = judged.clone();
-    let base_checks = base.and_then(|b| b["verdict"]["checks"].as_array().cloned()).unwrap_or_default();
+    let base_checks = base.filter(|b| clean(b)).and_then(|b| b["verdict"]["checks"].as_array().cloned()).unwrap_or_default();
     let mut carried: Vec<String> = vec![];
     let mut unconfirmed = 0;
     // Each base answer goes to the one claim with its text, never by its place: an answer about another
     // check (another heading, another screen size) must not confirm this one.
     let mut used = vec![false; base_checks.len()];
     // Why a claim without an answer of its own was not confirmed.
-    let why = if base.is_some() { "the test there gave no answer for this check" } else { why };
+    let why = match base {
+        Some(b) if !clean(b) => "the verdict on the base was rejected",
+        Some(_) => "the test there gave no answer for this check",
+        None => why,
+    };
     if let Some(checks) = judged["verdict"]["checks"].as_array_mut() {
         for c in checks.iter_mut().filter(|c| is_claim(c)) {
             let found = base_checks.iter().enumerate().position(|(j, b)| !used[j] && same_check(&b["expect"], &c["expect"])).map(|j| {
@@ -1068,12 +1068,7 @@ mod tests {
     }
 
     #[test]
-    fn the_mirrors_frames_are_cut_even_and_inside_the_recording() {
-        let raw = r#"{"screen":{"w":2667,"h":1297},"frames":[{"id":"phone-s","x":27,"y":233,"w":375,"h":667},{"id":"desktop","x":1201,"y":233,"w":1500,"h":1100},{"id":"tiny","x":10,"y":10,"w":9,"h":40},{"id":"../x","x":0,"y":0,"w":100,"h":100}]}"#;
-        let c = video_crops(Some(raw));
-        assert_eq!(c, vec![Crop { id: "phone-s".into(), x: 26, y: 232, w: 374, h: 666 }, Crop { id: "desktop".into(), x: 1200, y: 232, w: 1466, h: 1064 }]);
-        assert!(video_crops(Some("{")).is_empty());
-        assert!(video_crops(None).is_empty());
+    fn size_videos_keep_the_source_extension() {
         assert_eq!(size_file("change.mp4", "phone-s"), "change.size-phone-s.mp4");
         assert_eq!(size_file("recording.mp4", "desktop-l"), "recording.size-desktop-l.mp4");
     }
@@ -1353,6 +1348,159 @@ mod tests {
         assert_eq!((m["outcome"].as_str(), m["verdict"]["verdict"].as_str()), (Some("PASS"), Some("FAIL")));
     }
 
+    /// The sandbox runner's `judge` (src/verify/verdict.ts), run by Node: what the runner of this commit writes. `diff`
+    /// is the PR's changed lines (`diff-lines.json`), what a flag exception has to quote.
+    fn runner_judge(verdict: Value, flags: &[&str], settled: Option<&Value>) -> Value {
+        use std::io::Write;
+        let script = "import { judge } from './src/verify/verdict.ts'; let s = ''; for await (const c of process.stdin) s += c; \
+            const a = JSON.parse(s); process.stdout.write(JSON.stringify(judge(JSON.stringify(a.verdict), () => true, [], a.flags, [], [], { ...(a.settled ? { settled: a.settled } : {}), diff: a.diff })));";
+        let mut child = std::process::Command::new("node")
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
+            .args(["--input-type=module", "-e", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start node");
+        child.stdin.take().unwrap().write_all(json!({ "verdict": verdict, "flags": flags, "settled": settled, "diff": [REMOVED_LINE, SETTING_LINE] }).to_string().as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "node judge failed");
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    const REMOVED_LINE: &str = "return useFlag(\"cart\") ? <NewCart /> : <Cart />;";
+    const SETTING_LINE: &str = "if (process.env.CART_ENABLED === \"1\") enableAdminCart();";
+
+    fn home() -> Value {
+        json!({"id": "home", "expect": "the home page loads", "observed": "ok", "result": "pass", "proof": ["home.png"]})
+    }
+    fn seed() -> Value {
+        json!({"id": "orders", "expect": "the order list shows orders", "observed": "empty", "result": "blocked", "fix": "seed one order", "gap": "data"})
+    }
+    fn seeded() -> Value {
+        json!({"id": "orders", "expect": "the order list shows orders", "observed": "one order", "result": "pass", "proof": ["orders.png"]})
+    }
+    fn untested(why: &str) -> Value {
+        json!({"flag": "cart", "tested": false, "why": why})
+    }
+    fn off_check() -> Value {
+        json!({"id": "cart-off", "expect": "[cart off] the cart looks as before", "observed": "old cart", "result": "pass", "flag": "cart", "state": "off", "proof": ["off.png"]})
+    }
+    fn on_check(result: &str) -> Value {
+        json!({"id": "cart-on", "expect": "[cart on] the new cart opens", "observed": "new cart", "result": result, "flag": "cart", "state": "on", "proof": ["on.png"]})
+    }
+    fn first_test(kind: &str, checks: Value, flags: Value) -> Value {
+        runner_judge(json!({"verdict": kind, "summary": "s", "checks": checks, "flags": flags, "proof": ["home.png"]}), &["cart"], None)
+    }
+    /// A repair round as the worker runs it: settle the first test, the runner judges the second against it, the worker merges.
+    fn repair_round(first: &Value, kind: &str, checks: Value, flags: Value) -> Value {
+        assert!(!copy_gaps(Some(first)).is_empty(), "the first test asks for a repair: {first:#}");
+        let s = settle(first).unwrap();
+        let judged = runner_judge(json!({"verdict": kind, "summary": "s2", "checks": checks, "flags": flags, "proof": ["off.png", "on.png", "orders.png"]}), &["cart"], Some(&s.verdict));
+        let merged = merge_settled(&s.verdict, &judged);
+        assert_eq!(merged["outcome"], judged["outcome"], "the worker's merge agrees with the runner's: {merged:#} {judged:#}");
+        merged
+    }
+    fn outcome(j: &Value) -> (&str, Vec<&str>) {
+        (j["outcome"].as_str().unwrap_or(""), j["verdict"]["untestedFlags"].as_array().map(|u| u.iter().filter_map(Value::as_str).collect()).unwrap_or_default())
+    }
+
+    /// Decision table row 2 (PR text): a flag never switched on, no exception: BLOCKED. No check is added, so there is
+    /// nothing to repair for it and nothing a later merge must find: the worker publishes the runner's result.
+    #[test]
+    fn flag_rule_row_2_never_switched_on_is_blocked_without_a_derived_check() {
+        let first = first_test("PASS", json!([home()]), json!([untested("no switch")]));
+        assert_eq!(outcome(&first), ("BLOCKED", vec!["cart"]));
+        assert_eq!(first["verdict"]["checks"].as_array().map(Vec::len), Some(1));
+        assert!(copy_gaps(Some(&first)).is_empty());
+    }
+
+    /// Row 6: a real failure beside an untested flag stays FAIL, also when it stands from the first test.
+    #[test]
+    fn flag_rule_row_6_a_real_failure_stays_fail() {
+        let failed = json!({"id": "home", "expect": "the home page loads", "observed": "blank", "result": "fail", "proof": ["home.png"]});
+        assert_eq!(outcome(&first_test("FAIL", json!([failed]), json!([untested("no switch")]))), ("FAIL", vec!["cart"]));
+        let first = first_test("FAIL", json!([failed, seed()]), json!([untested("no switch")]));
+        assert_eq!(outcome(&repair_round(&first, "PASS", json!([seeded()]), json!([untested("no switch")]))), ("FAIL", vec!["cart"]));
+    }
+
+    /// Row 7 (batch-89 D1): the second test switches the flag on and reuses the blocked on-check's ID: PASS.
+    #[test]
+    fn flag_rule_row_7_a_repair_that_switches_the_flag_on_passes_whatever_the_id() {
+        let mut blocked_on = on_check("blocked");
+        blocked_on["fix"] = json!("a flags.switch command in the recipe that switches cart on the copy");
+        blocked_on["proof"] = json!([]);
+        let switched = json!([{"flag": "cart", "tested": true, "how": "flags.switch"}]);
+        let first = first_test("BLOCKED", json!([home(), off_check(), blocked_on]), switched.clone());
+        assert_eq!(outcome(&first), ("BLOCKED", vec![]));
+        let m = repair_round(&first, "PASS", json!([on_check("pass")]), switched);
+        assert_eq!((outcome(&m), m["problems"].as_array().map(Vec::len)), (("PASS", vec![]), Some(0)), "{m:#}");
+    }
+
+    /// Row 8: a repair round for another gap; the flag is still never switched on: BLOCKED, also when the second test
+    /// writes no entry for it.
+    #[test]
+    fn flag_rule_row_8_a_repair_for_another_gap_keeps_an_untested_flag_blocked() {
+        let first = first_test("BLOCKED", json!([home(), seed()]), json!([untested("no switch")]));
+        assert_eq!(outcome(&repair_round(&first, "PASS", json!([seeded()]), json!([untested("the switch still fails")]))), ("BLOCKED", vec!["cart"]));
+        assert_eq!(outcome(&repair_round(&first, "PASS", json!([seeded()]), json!([]))), ("BLOCKED", vec!["cart"]));
+    }
+
+    /// Row 9: a valid exception (a quoted line of the diff) passes through a repair round for another check.
+    #[test]
+    fn flag_rule_row_9_a_valid_exception_survives_a_repair_round() {
+        let exception = json!([{"flag": "cart", "tested": false, "exception": "operator_setting", "why": format!("`{SETTING_LINE}` is an admin opt-in")}]);
+        let first = first_test("BLOCKED", json!([home(), seed()]), exception.clone());
+        assert_eq!(outcome(&first), ("BLOCKED", vec![]));
+        assert_eq!(outcome(&repair_round(&first, "PASS", json!([seeded()]), exception)), ("PASS", vec![]));
+    }
+
+    /// Row 10: the repair round finds the flag's on state failing: FAIL.
+    #[test]
+    fn flag_rule_row_10_a_failing_on_state_after_the_repair_is_fail() {
+        let mut blocked_on = on_check("blocked");
+        blocked_on["fix"] = json!("a flags.switch command");
+        blocked_on["proof"] = json!([]);
+        let switched = json!([{"flag": "cart", "tested": true, "how": "flags.switch"}]);
+        let first = first_test("BLOCKED", json!([home(), off_check(), blocked_on]), switched.clone());
+        assert_eq!(outcome(&repair_round(&first, "FAIL", json!([on_check("fail")]), switched)), ("FAIL", vec![]));
+    }
+
+    /// Row 11 (the PR #215 case): the repair round finds a valid removal exception: PASS, and no first-test check is
+    /// answered "not applicable".
+    #[test]
+    fn flag_rule_row_11_a_removal_found_in_the_repair_round_passes() {
+        let first = first_test("BLOCKED", json!([home(), seed()]), json!([untested("no switch")]));
+        let removal = json!([{"flag": "cart", "tested": false, "exception": "removed", "why": format!("the PR deletes `{REMOVED_LINE}`")}]);
+        let m = repair_round(&first, "PASS", json!([seeded()]), removal);
+        assert_eq!(outcome(&m), ("PASS", vec![]));
+        assert!(!m["verdict"]["checks"].as_array().unwrap().iter().any(|c| c["result"] == "not_applicable"));
+    }
+
+    /// Old runner + this worker: a runner from before the rule writes no `untestedFlags`, and its exceptions are a
+    /// reason only. The merge leaves its result as main's worker would: PASS (batch-82 D2).
+    #[test]
+    fn flag_rule_an_older_runners_result_merges_as_on_main() {
+        let first = json!({"verdict": {"verdict": "BLOCKED", "summary": "s", "checks": [home(), seed()], "flags": [{"flag": "ALLOW_SIGNUPS", "tested": false, "why": "operator setting"}], "proof": ["home.png"]}, "outcome": "BLOCKED", "problems": []});
+        let s = settle(&first).unwrap();
+        let second = judged_of(json!({"verdict": "PASS", "summary": "s2", "checks": [seeded()], "flags": [{"flag": "ALLOW_SIGNUPS", "tested": false, "why": "operator setting"}], "proof": ["orders.png"]}));
+        let m = merge_settled(&s.verdict, &second);
+        assert_eq!(m["outcome"], "PASS");
+        assert!(m["verdict"].get("untestedFlags").is_none());
+    }
+
+    /// The flag notes of both tests reach the published result (batch-89 D5): the first test's marked as its own.
+    #[test]
+    fn flag_notes_of_the_first_test_survive_the_second() {
+        let first = json!({"outcome": "BLOCKED", "problems": [], "verdict": {}, "flagNotes": ["While the command switching the feature flag cart on ran, cache (started by gespann) exited or restarted, so the flag states may not have run against the same services."]});
+        let second = json!({"outcome": "PASS", "problems": [], "verdict": {}, "flagNotes": ["n2"]});
+        let merged = with_flag_notes(Some(&first), Some(&second), json!({"outcome": "PASS", "problems": [], "verdict": {}}));
+        assert_eq!(merged["flagNotes"], json!(["In the first test, before the copy was fixed: While the command switching the feature flag cart on ran, cache (started by gespann) exited or restarted, so the flag states may not have run against the same services.", "n2"]));
+        // Nothing to say: no field.
+        assert!(with_flag_notes(None, Some(&json!({})), json!({"outcome": "PASS"})).get("flagNotes").is_none());
+        // Notes already in the result appear once.
+        assert_eq!(with_flag_notes(None, Some(&second), second.clone())["flagNotes"], json!(["n2"]));
+    }
+
     #[test]
     fn the_same_text_in_two_flag_states_stays_two_checks() {
         let first = judged_of(json!({"verdict": "BLOCKED", "summary": "", "proof": ["off.png"], "checks": [
@@ -1541,6 +1689,15 @@ mod tests {
         assert_eq!(c["proof"], json!(["video.png", "base-video.png"]));
         assert_eq!(carried, vec!["video.png".to_string()]);
         assert_eq!(j["verdict"]["summary"], "It works.");
+    }
+
+    #[test]
+    fn a_rejected_verdict_on_the_base_cannot_confirm_a_claim() {
+        let mut base = on_base("fail", true);
+        base["problems"] = json!(["checks entry 1 needs nonempty text for observed"]);
+        let (j, carried) = confirm_on_base(&claimed("PASS"), Some(&base), "main", "");
+        assert_eq!(j["outcome"], "FAIL");
+        assert!(carried.is_empty());
     }
 
     #[test]

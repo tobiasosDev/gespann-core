@@ -48,3 +48,44 @@ A project's **Weekly report** (its page in the app, and a mail to its owner ever
 - **Gaps gespann fixed itself**: runs whose repair started (`repair.stage` in the job's journal), of those the ones whose copy was fixed so the tester ran again (`a2.reset`), how many of those ran on data set up for the run, and what they ended as.
 - **Merged PRs**: PRs merged in the week, as far as gespann heard.
 - **Acceptance time per PR** is not counted: gespann does not see how long someone tests a PR by hand.
+
+## Push to verdict
+
+The target is **five minutes from push to the first tester verdict**. The start is
+GitHub's repository activity placing the exact head SHA on the PR's head ref
+(push, force push, branch creation or merge). Its author and commit dates do not
+measure when the branch moved. The end is when GitHub acknowledges publication
+of the completed check with a tester PASS, FAIL, BLOCKED or SKIP. Queueing, CI,
+time before PR opening and waits across reruns all count. CI skips, human
+approvals, merge conflicts and failures without a tester verdict do not end the clock.
+
+The weekly report groups by project, PR, SHA and push timestamp. The first
+publication determines its UTC week. The median averages the two middle values
+for an even sample. P90 is nearest rank. The sample size excludes local runs,
+older uninstrumented runs, unavailable fork/ref activity and unpublished checks.
+Gespann looks for the latest matching push in the ref's 100 newest activities.
+Missing timestamps stay unknown. There is no historical backfill.
+
+Open the project's weekly report or query the authenticated
+`GET /api/projects/:id/report?week=YYYY-MM-DD`. The `timing` object returns
+`samples`, `median_ms`, `p90_ms` and the three phases with the greatest total
+measured milliseconds across runs finished that week. Overlapping and enclosing
+phases (for example, screenshots inside checks) are timed independently. Their
+sum is not wall time.
+
+Open **Run timeline** on a run, read `spans` in `GET /api/runs/:id` or use MCP
+`get_run`. Attempt 1 tests the PR, 2 repairs and retests it, 3 checks the base,
+and 0 covers final publication and artifact transfer. Endpoints are Unix
+milliseconds. A null end means the worker never recorded completion, including
+after takeover. Known failures and cancellations retain their outcome. The PR comment shows elapsed test time from start to finish.
+
+Timing uses bounded background writers. If a writer is busy, a sandbox read times out or
+a worker stops before its observations are complete, the timeline shows **Timing incomplete**.
+The verdict can arrive before the final observations. An older tester writing progress directly may finish between
+polls, leaving its check start unknown. The tester's `gespann progress WORK`
+command stamps updates at source. A recipe step can print exactly
+`gespann-cache: hit` or `gespann-cache: miss` on stdout when it knows the
+answer. Otherwise cache status is unknown.
+
+Operators can filter the UI server's JSON logs with
+`jq 'select(.event == "run_phase_totals") | {project, run, phase_ms}'`.

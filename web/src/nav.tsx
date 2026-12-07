@@ -1,9 +1,10 @@
 import type { ReactNode } from "react";
-import type { JobRow, Outcome, ProjectRow, RunRow } from "./api.ts";
+import type { JobRow, ProjectRow, RunRow } from "./api.ts";
 import { LOCKUP_MARK_TRANSFORM, LOCKUP_VIEWBOX, LOCKUP_WORDMARK_TRANSFORM, MARK_PATH, MARK_VIEWBOX, WORDMARK_PATH } from "./brand.ts";
 import { cn } from "./cn.ts";
-import { Badge } from "./components/ui.tsx";
+import { Badge, OutcomeBadge } from "./components/ui.tsx";
 import { navigate } from "./live.ts";
+import { outcomeOf } from "./outcome.ts";
 
 /** Projects whose setup or newest run still changes, so their list keeps reloading. */
 export function projectsBusy(d: { projects: ProjectRow[] }): boolean {
@@ -50,18 +51,9 @@ export function Lockup({ className }: { className?: string }) {
   );
 }
 
-const OUTCOME_TONE: Record<Outcome, "ok" | "bad" | "warn" | "muted"> = { PASS: "ok", FAIL: "bad", BLOCKED: "warn", SKIP: "muted" };
-
-export function RunStatus({ run }: { run: Pick<RunRow, "status" | "outcome" | "conflict"> }) {
-  if (run.status === "queued") return <Badge>queued</Badge>;
-  if (run.status === "running") return <Badge tone="info" dot>running</Badge>;
-  if (run.status === "cancelled") return <Badge>cancelled</Badge>;
-  // Not tested: the PR does not merge onto its base. Grey, the PR's agent updates the branch.
-  if (run.conflict) return <Badge>conflict</Badge>;
-  // gespann broke off the run before a verdict: not the PR's FAIL.
-  if (run.status === "failed") return <Badge>error</Badge>;
-  const o = run.outcome ?? "FAIL";
-  return <Badge tone={OUTCOME_TONE[o]}>{o}</Badge>;
+/** How a run stands, in the words of outcome.ts: Passed, Failed, Could not test, Merge conflict, Queued… */
+export function RunStatus({ run, verdict }: { run: Pick<RunRow, "status" | "outcome" | "conflict" | "waitingForChecks">; verdict?: boolean }) {
+  return <OutcomeBadge outcome={outcomeOf(run)} verdict={verdict} />;
 }
 
 export function ProjectStatus({ p }: { p: Pick<ProjectRow, "active" | "setup"> }) {
@@ -72,11 +64,9 @@ export function ProjectStatus({ p }: { p: Pick<ProjectRow, "active" | "setup"> }
   return <Badge>setup</Badge>;
 }
 
+/** A setup or release job. Waiting, running and stopped jobs use the run words; a finished job is Done or Failed. */
 export function JobStatus({ job }: { job: Pick<JobRow, "status"> }) {
-  const tone = { queued: "muted", running: "info", done: "ok", failed: "bad", cancelled: "muted" } as const;
-  return (
-    <Badge tone={tone[job.status]} dot={job.status === "running"}>
-      {job.status}
-    </Badge>
-  );
+  if (job.status === "done") return <Badge tone="ok">Done</Badge>;
+  if (job.status === "failed") return <Badge tone="bad">Failed</Badge>;
+  return <OutcomeBadge outcome={job.status} />;
 }

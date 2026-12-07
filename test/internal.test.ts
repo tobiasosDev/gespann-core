@@ -1,15 +1,17 @@
+import { drainRunPublications, publishRun } from "../src/server/jobs.ts";
+import { seal } from "../src/server/openrouter.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { createHash, createHmac, generateKeyPairSync } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createApp } from "../src/server/app.ts";
+import { createApp, drainWebhooks } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { ModuleJobEnd, ServerModule } from "../src/server/extension.ts";
-import type { Github, LinkedIssue, PullRequest } from "../src/server/github.ts";
+import { Github, GithubCiPageLimit, GithubError, type LinkedIssue, type PullRequest } from "../src/server/github.ts";
 import { hostSizeFor, internalToken, type OrchestratorState, unservedBy } from "../src/server/internal.ts";
 import { endJob, startJob } from "./jobs.ts";
 import { issuesText } from "../src/server/jobs.ts";
@@ -18,7 +20,8 @@ import { parseRecipe, recipeLine } from "../src/verify/recipe.ts";
 import { judge } from "../src/verify/verdict.ts";
 
 const SECRET = "internal-test-secret";
-const AUTH = { Authorization: `Bearer ${internalToken(SECRET)}` };
+const HOST = { Host: "localhost:3000" };
+const AUTH = { ...HOST, Authorization: `Bearer ${internalToken(SECRET)}` };
 
 function pull(over: Partial<PullRequest> = {}): PullRequest {
   return {
@@ -30,7 +33,7 @@ function pull(over: Partial<PullRequest> = {}): PullRequest {
     state: "open",
     merged: false,
     head: { sha: "a".repeat(40), ref: "f", repo: { full_name: "acme/shop" } },
-    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "acme/shop" } },
+    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "acme/shop", id: 1 } },
     labels: [],
     html_url: "",
     ...over,
@@ -43,7 +46,8 @@ class FakeGithub {
   issues: LinkedIssue[] | Error = [{ ref: "#2", title: "Checkout", body: "Users pay.", url: "https://github.com/acme/shop/issues/2" }];
   checks: { id: number; status: string; conclusion?: string; title?: string; summary?: string }[] = [];
   comments: string[] = [];
-  tokens: [number, boolean][] = [];
+  tokens: [number, number][] = [];
+  revoked: string[] = [];
   other = { pending: [] as string[], failed: [] as string[], passed: ["ci"], statuses: true };
   async otherChecks() {
     return this.other;
@@ -65,9 +69,12 @@ class FakeGithub {
   }
   async updateComment() {}
   async setDraft() {}
-  async installationToken(installationId: number, readOnly = false) {
-    this.tokens.push([installationId, readOnly]);
+  async checkoutToken(installationId: number, repoId: number) {
+    this.tokens.push([installationId, repoId]);
     return "ghs_token";
+  }
+  async revokeCheckoutToken(token: string) {
+    this.revoked.push(token);
   }
 }
 
@@ -88,11 +95,74 @@ function setup(over: { module?: ServerModule; env?: NodeJS.ProcessEnv } = {}) {
 
 test("internal API: 401 without the token or with a wrong one", async () => {
   const { server, run } = setup();
-  assert.equal((await server.request(`/internal/runs/${run}/pull`)).status, 401);
-  assert.equal((await server.request(`/internal/runs/${run}/pull`, { headers: { Authorization: `Bearer ${internalToken("other")}` } })).status, 401);
-  assert.equal((await server.request(`/internal/jobs/1/admit`, { method: "POST", headers: { Authorization: internalToken(SECRET) } })).status, 401, "the Bearer prefix is part of it");
+  assert.equal((await server.request(`/internal/runs/${run}/pull`, { headers: HOST })).status, 401);
+  assert.equal((await server.request(`/internal/runs/${run}/pull`, { headers: { ...HOST, Authorization: `Bearer ${internalToken("other")}` } })).status, 401);
+  assert.equal((await server.request(`/internal/jobs/1/admit`, { method: "POST", headers: { ...HOST, Authorization: internalToken(SECRET) } })).status, 401, "the Bearer prefix is part of it");
   assert.equal((await server.request(`/internal/runs/${run}/pull`, { headers: AUTH })).status, 200);
+  assert.equal((await server.request("/internal/git-token/revoke", { method: "POST" })).status, 401);
   assert.equal(internalToken("s"), createHash("sha256").update("gespann-internal:s").digest("hex"));
+});
+
+test("internal API hands the checkout credential back to GitHub for revocation", async () => {
+  const { gh, server } = setup();
+  const response = await server.request("/internal/git-token/revoke", {
+    method: "POST", headers: { ...AUTH, "Content-Type": "application/json" },
+    body: JSON.stringify({ token: "fixture-checkout-token" }),
+  });
+  assert.equal(response.status, 204);
+  assert.deepEqual(gh.revoked, ["fixture-checkout-token"]);
+});
+
+test("checkout token failures log the cause and retry only transient failures", async (t) => {
+  const { gh, p, call } = setup();
+  const log = t.mock.method(console, "error", () => {});
+  const cases = [
+    ...[401, 403, 404, 422].map(status => [new GithubError(status, "fixture GitHub refusal"), 409] as const),
+    [new GithubError(403, "fixture rate limit", undefined, true), 502],
+    [new GithubError(429, "fixture rate limit"), 502],
+    [new DOMException("fixture timed out", "TimeoutError"), 502],
+    [new GithubError(503, "fixture GitHub outage"), 502],
+    [new TypeError("fixture network failure"), 502],
+    [new Error("GitHub did not confirm repository-scoped read access"), 409],
+  ] as const;
+  for (const [error, expected] of cases) {
+    gh.checkoutToken = async () => { throw error; };
+    const { status, body } = await call("POST", `/internal/projects/${p}/git-token`);
+    assert.equal(status, expected, error.message);
+    assert.ok(String(log.mock.calls.at(-1)?.arguments[0]).includes(error.message));
+    assert.doesNotMatch(String(body.error), /fixture/);
+    if (error instanceof GithubError && expected === 409) {
+      assert.match(String(body.error), new RegExp(`GitHub ${error.status}`));
+    }
+  }
+});
+
+for (const nodeEnv of ["development", "production"]) {
+  test(`internal API accepts an internal hostname with an explicit secret in ${nodeEnv}`, async (t) => {
+    const { config, server, run } = setup({
+      env: { NODE_ENV: nodeEnv, BASE_URL: "https://gespann.example", SESSION_SECRET: SECRET.repeat(3) },
+    });
+    t.after(() => rmSync(config.dataDir, { recursive: true, force: true }));
+    const path = `/internal/runs/${run}/pull`;
+    const headers = { Host: "gespann:3000" };
+    const Authorization = `Bearer ${internalToken(config.sessionSecret)}`;
+    assert.equal((await server.request(path, { headers: { ...headers, Authorization } })).status, 200);
+    assert.equal((await server.request(path, { headers })).status, 401);
+  });
+}
+
+test("internal API requires a loopback Host with the generated secret", async (t) => {
+  for (const env of [{ SESSION_SECRET: undefined }, { SESSION_SECRET: undefined, LITE: "1" }]) {
+    const { config, server, run } = setup({ env });
+    t.after(() => rmSync(config.dataDir, { recursive: true, force: true }));
+    const path = `/internal/runs/${run}/pull`;
+    const headers = { Authorization: `Bearer ${internalToken(config.sessionSecret)}` };
+    assert.equal((await server.request(path, { headers: { ...headers, Host: "unlisted.example", "X-Forwarded-Host": "localhost" } })).status, 403);
+    assert.equal((await server.request(path, { headers })).status, 403);
+    for (const host of ["127.0.0.1:3000", "[::1]:3000", new URL(config.baseUrl).host]) {
+      assert.equal((await server.request(path, { headers: { ...headers, Host: host } })).status, 200);
+    }
+  }
 });
 
 test("internal API: pull, skip-closed, check, git-token and context ask GitHub", async () => {
@@ -117,10 +187,10 @@ test("internal API: pull, skip-closed, check, git-token and context ask GitHub",
   db.setHold(p, 4, { approved_by: null, approved_head: null });
 
   assert.deepEqual((await call("POST", `/internal/projects/${p}/git-token`)).body, { token: "ghs_token" });
-  assert.deepEqual(gh.tokens, [[9, true]], "read-only");
+  assert.deepEqual(gh.tokens, [[9, 1]], "only this project's repository");
 
   const ctx = (await call("GET", `/internal/runs/${run}/context`)).body;
-  assert.deepEqual(ctx, { prText: "# Add checkout\n\nFixes #2\n", issues: gh.issues, issuesMd: issuesText(gh.issues as LinkedIssue[]), references: [], unread: null });
+  assert.deepEqual(ctx, { prText: "# Add checkout\n\nFixes #2\n", issues: gh.issues, issuesMd: issuesText(gh.issues as LinkedIssue[]), references: [], unread: null, accessFormat: 2 });
   gh.issues = new Error("timeout");
   const unread = (await call("GET", `/internal/runs/${run}/context`)).body;
   assert.deepEqual([unread.issues, unread.issuesMd], [[], ""]);
@@ -140,46 +210,214 @@ test("internal API: pull, skip-closed, check, git-token and context ask GitHub",
   assert.deepEqual(gh.checks.at(-1), { id: 31, status: "completed", conclusion: "skipped", title: "Skipped: the PR was merged", summary: "The PR was merged before gespann started its test." });
 });
 
-test("internal API: await-checks lets a green PR go, puts a running CI back into the queue, and skips a red one", async () => {
+test("internal API: CI returns a decision without changing the job or verdict", async () => {
   const { db, p, run, gh, call } = setup();
-  const job = () => {
-    const id = db.enqueue(p, "run", run);
-    startJob(db, id);
-    return id;
-  };
-  const go = job();
-  assert.deepEqual((await call("POST", `/internal/runs/${run}/await-checks`, { jobId: go })).body, { step: "go" });
+  const jobId = db.enqueue(p, "run", run);
+  startJob(db, jobId);
+  db.updateRun(run, { check_run_id: 31 });
+  const path = `/internal/runs/${run}/ci-decision`;
+  assert.deepEqual((await call("POST", path, { jobId, protocol: 2 })).body, { kind: "go" });
   gh.other = { pending: ["ci"], failed: [], passed: [], statuses: true };
-  const later = job();
-  assert.deepEqual((await call("POST", `/internal/runs/${run}/await-checks`, { jobId: later })).body, { step: "later" });
-  const deferred = db.job(later);
-  assert.equal(deferred?.status, "queued");
-  assert.ok(deferred?.not_before, "back in the queue until its CI may have finished");
+  const wait = (await call("POST", path, { jobId, protocol: 2 })).body;
+  assert.equal(wait.kind, "wait");
+  assert.equal(wait.line, "waiting for the PR's other checks: ci");
+  assert.ok(typeof wait.ms === "number" && wait.ms >= 30_000 && wait.ms < 32_000);
+  assert.equal(gh.checks.at(-1)?.title, "Waiting for the other checks");
+  assert.match(gh.checks.at(-1)?.summary ?? "", /Waiting for the PR's other checks: ci/);
   gh.other = { pending: [], failed: ["ci"], passed: [], statuses: true };
-  const red = job();
-  assert.deepEqual((await call("POST", `/internal/runs/${run}/await-checks`, { jobId: red })).body, { step: "skipped" });
-  assert.equal(db.run_(run)?.outcome, "SKIP");
-  assert.equal((await call("POST", `/internal/runs/${run}/await-checks`, { jobId: 999 })).status, 404);
+  assert.deepEqual((await call("POST", path, { jobId, protocol: 2 })).body, { kind: "skip", reason: "the PR's other checks failed first (ci); gespann tests once they pass", failed: ["ci"] });
+  assert.equal(db.job(jobId)?.status, "running");
+  assert.equal(db.job(jobId)?.not_before, null);
+  assert.equal(db.run_(run)?.outcome, null);
+  assert.equal((await call("POST", path, { jobId: 999, protocol: 2 })).status, 404);
 });
 
-test("internal API: report completes the check and comments from the run as the database has it; log lines go to the job", async () => {
+test("internal API: a worker without the CI protocol gets a durable BLOCKED run from the legacy handler", async () => {
+  for (const route of ["ci-decision", "await-checks"]) {
+    const { db, p, run, gh, call } = setup();
+    const jobId = db.enqueue(p, "run", run);
+    db.updateRun(run, { check_run_id: 31 });
+    startJob(db, jobId);
+    gh.otherChecks = async () => { throw new GithubCiPageLimit("the PR's other checks exceed the 100-page limit"); };
+    const path = `/internal/runs/${run}/${route}`;
+    assert.deepEqual((await call("POST", path, { jobId })).body, { step: "skipped" }, route);
+    const saved = db.run_(run);
+    assert.equal(saved?.status, "done");
+    assert.equal(saved?.outcome, "BLOCKED");
+    assert.equal(saved?.error, "the PR's other checks exceed the 100-page limit");
+    assert.equal(db.job(jobId)?.status, "running", "the worker ends the job under its own claim");
+    // A retry after a lost answer replays the terminal result instead of asking GitHub again.
+    gh.otherChecks = async () => { throw new Error("GitHub must not be asked again"); };
+    assert.deepEqual((await call("POST", path, { jobId })).body, { step: "skipped" });
+    assert.equal(db.run_(run)?.outcome, "BLOCKED");
+  }
+
+  const { db, p, run, gh, call } = setup();
+  const jobId = db.enqueue(p, "run", run);
+  startJob(db, jobId);
+  gh.otherChecks = async () => { throw new GithubCiPageLimit("the PR's other checks exceed the 100-page limit"); };
+  const upgraded = (await call("POST", `/internal/runs/${run}/ci-decision`, { jobId, protocol: 2 })).body;
+  assert.deepEqual(upgraded, { kind: "skip", reason: "the PR's other checks exceed the 100-page limit", blocked: true });
+  assert.equal(db.run_(run)?.status, "queued", "protocol 2 leaves the skip to the worker");
+});
+
+test("internal API: a worker without the CI protocol gets a durable SKIP with the failed checks", async () => {
+  for (const route of ["ci-decision", "await-checks"]) {
+    const { db, p, run, gh, call } = setup();
+    const jobId = db.enqueue(p, "run", run);
+    db.updateRun(run, { check_run_id: 31 });
+    startJob(db, jobId);
+    gh.other = { pending: [], failed: ["build", "lint"], passed: [], statuses: true };
+    const path = `/internal/runs/${run}/${route}`;
+    assert.deepEqual((await call("POST", path, { jobId })).body, { step: "skipped" }, route);
+    const saved = db.run_(run);
+    assert.equal(saved?.status, "done");
+    assert.equal(saved?.outcome, "SKIP");
+    assert.deepEqual(JSON.parse(saved?.ci_failed ?? "null"), ["build", "lint"]);
+    assert.equal(gh.checks.at(-1)?.conclusion, "skipped");
+    gh.other = { pending: ["build"], failed: [], passed: [], statuses: true };
+    assert.deepEqual((await call("POST", path, { jobId })).body, { step: "skipped" }, "replay keeps the terminal result");
+    assert.deepEqual(JSON.parse(db.run_(run)?.ci_failed ?? "null"), ["build", "lint"]);
+  }
+
+  const { db, p, run, gh, call } = setup();
+  const jobId = db.enqueue(p, "run", run);
+  startJob(db, jobId);
+  gh.other = { pending: [], failed: ["build", "lint"], passed: [], statuses: true };
+  const upgraded = (await call("POST", `/internal/runs/${run}/ci-decision`, { jobId, protocol: 2 })).body;
+  assert.equal(upgraded.kind, "skip");
+  assert.deepEqual(upgraded.failed, ["build", "lint"]);
+  assert.equal(db.run_(run)?.ci_failed, null);
+});
+
+test("internal API: a worker without the CI protocol has its wait applied by the server", async () => {
+  const { db, p, run, gh, call } = setup();
+  const jobId = db.enqueue(p, "run", run);
+  startJob(db, jobId);
+  gh.other = { pending: ["ci"], failed: [], passed: [], statuses: true };
+  assert.deepEqual((await call("POST", `/internal/runs/${run}/ci-decision`, { jobId })).body, { step: "later" });
+  assert.equal(db.job(jobId)?.status, "queued");
+  assert.ok(db.job(jobId)?.not_before);
+});
+
+test("internal API: report publishes the saved verdict once", async (t) => {
   const { db, p, run, gh, call } = setup();
   const job = db.enqueue(p, "run", run);
   db.updateRun(run, { check_run_id: 31 });
   const judged = judge(JSON.stringify({ verdict: "PASS", summary: "Checkout works.", checks: [{ expect: "Pay", observed: "Paid", result: "pass", proof: ["a.png"] }], proof: ["a.png"] }), () => true);
   db.updateRun(run, { status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify(["a.png"]) });
+  const reads = t.mock.method(gh, "pull");
   assert.deepEqual((await call("POST", `/internal/runs/${run}/report`, { jobId: job, judged, files: ["a.png"] })).body, {});
+  assert.equal(reads.mock.callCount(), 1);
   assert.equal(gh.checks.length, 1);
   assert.equal(gh.checks[0]?.conclusion, "success");
-  assert.match(gh.checks[0]?.title ?? "", /^PASS: Checkout works\./);
+  assert.equal(gh.checks[0]?.title, "Passed: 1 check", "the check's title says the same as the comment's");
   assert.equal(gh.comments.length, 1);
   assert.equal(db.run_(run)?.comment_id, 77);
 
-  // A newer push: no comment, and the job log says why.
-  gh.current = pull({ head: { sha: "c".repeat(40), ref: "f", repo: { full_name: "acme/shop" } } });
-  await call("POST", `/internal/runs/${run}/report`, { jobId: job, judged, files: ["a.png"] });
+  await call("POST", `/internal/runs/${run}/report`, { jobId: job });
   assert.equal(gh.comments.length, 1);
-  assert.match(db.job(job)?.log ?? "", /the PR has a newer push: its comment stays with the newer run/);
+  assert.equal(gh.checks.length, 1, "a repeated report does not publish the verdict again");
+
+  gh.current = pull({ head: { sha: "c".repeat(40), ref: "f", repo: { full_name: "acme/shop" } } });
+  db.sql.prepare("insert into run_publications (run_id) values (?)").run(run);
+  await call("POST", `/internal/runs/${run}/report`, { jobId: job });
+  assert.equal(gh.comments.length, 1);
+  assert.match(db.job(job)?.log ?? "", /this result is no longer current/);
+});
+
+test("internal API: the PR check includes the full recipe validation error", async () => {
+  const { config, db, p, run, gh, call } = setup();
+  const file = join(config.dataDir, "verify.yml");
+  writeFileSync(file, "version: 2\nenv:\n  up: echo up\n  url: http://localhost\n");
+  const validated = JSON.parse(recipeLine(file)) as { ok: false; error: string };
+  assert.equal(validated.ok, false);
+  const job = db.enqueue(p, "run", run);
+  db.updateRun(run, { check_run_id: 31, status: "failed", outcome: "FAIL", error: validated.error });
+  assert.equal((await call("POST", `/internal/runs/${run}/report`, { jobId: job })).status, 200);
+  assert.equal(gh.checks[0]?.status, "completed");
+  assert.ok(gh.checks[0]?.summary?.includes(validated.error));
+});
+
+test("a superseded run with the same head never creates a check after its replacement", async () => {
+  const { config, db, p, run, gh, call } = setup();
+  const old = db.run_(run)!;
+  const { run: replacement } = db.queueRun({ ...old, automatic: !!old.automatic, fork: !!old.fork, base_ref: "release", token: "new" });
+  db.updateRun(replacement.id, { check_run_id: 42, status: "done", outcome: "BLOCKED" });
+  let lookedUp = 0;
+  Object.assign(gh, { findCheck: async () => { lookedUp++; return null; } });
+  await call("POST", `/internal/runs/${run}/report`, {});
+  await drainRunPublications({ config, db, github: () => gh as unknown as Github });
+  assert.equal(lookedUp, 1);
+  assert.deepEqual(gh.checks.map((check) => check.id), [42]);
+});
+
+test("late testing progress cannot reopen a superseded check", async () => {
+  const { db, p, run, gh, call } = setup();
+  db.updateRun(run, { check_run_id: 31 });
+  db.supersedeRuns(p, 4);
+  await call("POST", `/internal/runs/${run}/report`, {});
+  await call("POST", `/internal/runs/${run}/check`, { title: "Testing" });
+  assert.deepEqual(gh.checks.map((check) => [check.status, check.conclusion]), [["completed", "cancelled"]]);
+});
+
+for (const target of ["main", "release"]) {
+  test(`a saved PASS waits for GitHub to confirm the target, then sees ${target}`, async () => {
+    const { config, db, p, run, gh, call } = setup();
+    db.updateProject(p, { active: 1, setup: "ready", recipe: "version: 1\ntrigger:\n  paths: ['**']\nenv:\n  up: echo up\n  down: echo down\n  url: http://localhost:4000\n" });
+    Object.assign(gh, { matchChangedFiles: async () => "match", createCheck: async () => 42 });
+    const judged = judge(JSON.stringify({ verdict: "PASS", summary: "OK", checks: [{ expect: "Pay", observed: "Paid", result: "pass", proof: ["a.png"] }], proof: ["a.png"] }), () => true);
+    db.updateRun(run, { check_run_id: 31, status: "done", outcome: "PASS", verdict: JSON.stringify(judged) });
+    const snapshot = pull();
+    snapshot.base.ref = target;
+    let available = false;
+    gh.pull = async () => {
+      if (!available) throw new GithubError(503, "unavailable");
+      return snapshot;
+    };
+    await call("POST", `/internal/runs/${run}/report`, {});
+    assert.equal(db.run_(run)?.outcome, "PASS");
+    assert.deepEqual(gh.checks.map(c => c.status), ["in_progress"]);
+    assert.match(gh.checks[0]?.title ?? "", /confirm/i);
+    available = true;
+    db.sql.exec("update run_publications set due = ''");
+    const deps = { config, db, github: () => gh as unknown as Github };
+    await drainRunPublications(deps);
+    await drainRunPublications(deps);
+    assert.deepEqual(gh.checks.map(c => c.conclusion), [undefined, target === "main" ? "success" : "neutral"]);
+    assert.equal(gh.comments.length, target === "main" ? 1 : 0);
+    await drainWebhooks({ ...deps, githubReady: () => true });
+    assert.equal(db.run_(run)?.obsolete, target === "main" ? 0 : 1);
+    assert.deepEqual(db.runsOfPr(p, 4, 5).map(r => r.base_ref), target === "main" ? ["main"] : ["release", "main"]);
+  });
+}
+
+test("a final check that fails once is retried from the saved verdict", async () => {
+  const { config, db, run, gh, call } = setup();
+  db.updateRun(run, { check_run_id: 31 });
+  const update = gh.updateCheck.bind(gh);
+  gh.updateCheck = async () => { throw new Error("GitHub 502"); };
+  db.updateRun(run, { status: "done", outcome: "BLOCKED", error: "sandbox not ready" });
+  assert.equal((await call("POST", `/internal/runs/${run}/report`, {})).status, 200);
+  gh.updateCheck = update;
+  db.sql.exec("update run_publications set due = ''");
+  await drainRunPublications({ config, db, github: () => gh as unknown as Github });
+  assert.equal(gh.checks.at(-1)?.conclusion, "neutral");
+  assert.match(gh.checks.at(-1)?.summary ?? "", /sandbox not ready/);
+});
+
+test("internal API: an SSH cleanup failure names the host and the operator action on the PR check", async () => {
+  const { db, p, run, gh, call } = setup();
+  const jobId = db.enqueue(p, "run", run);
+  const error = "Sandbox cleanup on the Linux SSH host (SSH_HOST) failed after 3 attempts. Ask the operator to clear leftover processes, containers and occupied ports, and fix any failing recipe teardown.";
+  db.updateRun(run, { check_run_id: 31, status: "failed", outcome: "FAIL", error });
+
+  assert.equal((await call("POST", `/internal/runs/${run}/report`, { jobId })).status, 200);
+  const check = gh.checks.at(-1);
+  assert.equal(check?.status, "completed");
+  assert.equal(check?.conclusion, "neutral");
+  assert.ok(check?.title?.includes("Linux SSH host (SSH_HOST)"));
+  assert.ok(check?.summary?.includes(error));
 });
 
 test("internal API: a module's wait goes to the orchestrator; a job waiting for the module counts as waiting for a sandbox, not for CI", async () => {
@@ -232,10 +470,40 @@ test("publishJobCaps writes the module's priority next to its cap; a rise lets m
   assert.deepEqual([db.job(waits)?.not_before, db.job(ci)?.not_before, db.job(seen1)?.not_before, db.job(set1)?.not_before], [null, later, null, later]);
 });
 
+test("job end distinguishes a legacy sandbox process from a start that never got a sandbox", async () => {
+  const ends: ModuleJobEnd[] = [];
+  const ready: number[] = [];
+  const { db, p, run, call } = setup({ module: { name: "fixture", jobEnded: e => void ends.push(e), sandboxReady: (_, at) => void ready.push(at) } });
+  const unknown = db.enqueue(p, "suggest");
+  startJob(db, unknown);
+  endJob(db, unknown, "done");
+  await call("POST", `/internal/jobs/${unknown}/ended`);
+  assert.deepEqual(ends.at(-1)?.sandboxIntervals, [], "no evidence of sandbox use");
+  assert.equal(ends.at(-1)?.sandboxIntervalsKnown, true);
+  db.sql.exec("create table job_procs (job_id integer, started text); create table job_steps (job_id integer, key text, result text)");
+  db.updateRun(run, { finished: "2026-01-01T00:00:06Z" });
+  for (const mode of ["legacy", "legacy run", "takeover", "allocation failed", "interval worker"]) {
+    const job = mode === "legacy run" ? db.enqueue(p, "run", run) : db.enqueue(p, "suggest");
+    startJob(db, job);
+    const hasProcess = mode.startsWith("legacy") || mode === "takeover";
+    if (hasProcess) db.sql.prepare("insert into job_procs values (?, ?)").run(job, "2026-01-01T00:00:00Z");
+    db.sql.prepare("insert into job_steps values (?, 'admit', ?)").run(job, mode === "interval worker" ? '{"sandboxIntervals":true}' : "null");
+    endJob(db, job, mode.startsWith("legacy") ? "done" : "failed");
+    db.sql.prepare("update jobs set started = ?, finished = ?, restarts = ? where id = ?").run("2025-12-31T23:59:00Z", "2026-01-01T00:00:10Z", Number(mode === "takeover"), job);
+    await call("POST", `/internal/jobs/${job}/ended`);
+    const end = ends.at(-1)!;
+    if (hasProcess) assert.deepEqual(end.sandboxIntervals, [{ readyMs: Date.parse("2026-01-01T00:00:00Z"), elapsedMs: mode === "takeover" ? null : mode === "legacy run" ? 6000 : 10000 }]);
+    else assert.deepEqual(end.sandboxIntervals, []);
+    assert.equal(end.sandboxIntervalsKnown === true, !hasProcess);
+  }
+  assert.deepEqual(ready, Array(3).fill(Date.parse("2026-01-01T00:00:00Z")));
+});
+
 test("internal API: admit asks the server module; ended tells it once per job", async () => {
   const ends: ModuleJobEnd[] = [];
+  const ready: number[] = [];
   let answer: () => string | null = () => null;
-  const module: ServerModule = { name: "billing", admit: () => answer(), jobEnded: (e) => void ends.push(e) };
+  const module: ServerModule = { name: "billing", admit: () => answer(), sandboxReady: (_, at) => void ready.push(at), jobEnded: (e) => void ends.push(e) };
   const { db, p, call } = setup({ module });
   const job = db.enqueue(p, "suggest");
   assert.deepEqual((await call("POST", `/internal/jobs/${job}/admit`)).body, { refused: null });
@@ -253,10 +521,14 @@ test("internal API: admit asks the server module; ended tells it once per job", 
   assert.deepEqual((await call("POST", `/internal/jobs/${job}/ended`)).body, {});
   assert.equal(ends.length, 0);
   startJob(db, job);
+  db.sql.prepare("insert into sandbox_intervals (job_id, ready_ms, elapsed_ms) values (?, 1000, null), (?, 1500000, 180000)").run(job, job);
+  await call("POST", `/internal/jobs/${job}/sandbox-ready`);
+  assert.deepEqual(ready, [1000]);
   endJob(db, job, "done");
   await call("POST", `/internal/jobs/${job}/ended`);
   await call("POST", `/internal/jobs/${job}/ended`);
   assert.equal(ends.length, 1);
+  assert.deepEqual(ends[0]?.sandboxIntervals.map((i) => ({ ...i })), [{ readyMs: 1000, elapsedMs: null }, { readyMs: 1500000, elapsedMs: 180000 }]);
   assert.deepEqual([ends[0]?.jobId, ends[0]?.status, ends[0]?.owner.login], [job, "done", "tobi"]);
   assert.ok(db.job(job)?.ended_noted);
 
@@ -304,6 +576,7 @@ test("host size from settings.orchestrator, Codex sign-in only while the orchest
   const { db, u, server } = setup();
   db.createSession("s".repeat(64), u.id);
   const h = { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1" };
+  db.setRepos(u.id, []);
   const boxes = async () => (await (await server.request("/api/boxes", { headers: h })).json()) as { host: number | null };
   const login = () => server.request("/api/settings/codex/login", { method: "POST", headers: h });
   assert.equal((await boxes()).host, null);
@@ -375,4 +648,348 @@ test("CLI: verify recipe and verify prompt print exactly what the functions retu
     assert.equal(r.stdout, want, kind);
   }
   assert.notEqual(gespann(["verify", "prompt", "other", "--input", "x.json"], dir).status, 0);
+});
+
+test("internal API: dispatch skips a retarget or an automatic run on an author draft even if its webhook was missed", async () => {
+  for (const [draft, target, automatic, step] of [
+    [false, "develop", 0, "skipped"],
+    [true, "main", 1, "skipped"],
+    [true, "main", 0, "go"],
+  ] as const) {
+    const { db, p, run, gh, call } = setup();
+    db.updateRun(run, { check_run_id: 31, automatic });
+    const jobId = db.enqueue(p, "run", run);
+    startJob(db, jobId);
+    gh.current = { ...pull(), draft, base: { ...pull().base, ref: target } };
+    assert.deepEqual((await call("POST", `/internal/runs/${run}/await-checks`, { jobId })).body, { step });
+    assert.equal(db.run_(run)?.status, step === "go" ? "queued" : "cancelled");
+  }
+});
+
+test("internal API: a CI go decision cannot admit a retargeted PR", async () => {
+  const { db, p, run, gh, call } = setup();
+  db.updateRun(run, { check_run_id: 31, automatic: 1 });
+  const jobId = db.enqueue(p, "run", run);
+  startJob(db, jobId);
+  gh.current = { ...pull(), base: { ...pull().base, ref: "develop" } };
+  assert.deepEqual((await call("POST", `/internal/runs/${run}/ci-decision`, { jobId, protocol: 2 })).body,
+    { kind: "skip", reason: "the pull request changed or is outside automatic testing" });
+  assert.equal(db.run_(run)?.status, "cancelled");
+});
+
+
+test("tracker-backed GitHub reports show only the issue key and title unless the owner allows details", async () => {
+  const { db, u, p, run, config, gh, server, call } = setup();
+  const peer = db.upsertUser({ github_id: 2, login: "peer", name: null, avatar: null });
+  const repo = { role: "read" as const, repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: false, default_branch: "main" };
+  db.setRepos(u.id, [repo]);
+  db.setRepos(peer.id, [repo]);
+  db.createSession("s".repeat(64), u.id);
+  db.createSession("p".repeat(64), peer.id);
+  const publish = (sid: string) => server.request(`/api/projects/${p}/tracker-policy`, {
+    method: "POST", headers: { Cookie: `gs=${sid.repeat(64)}`, "x-gespann": "1", "Content-Type": "application/json" },
+    body: JSON.stringify({ linearTeams: ["eng"], jiraProjects: [], confluenceSpaces: [], publishDetails: true }),
+  });
+
+  const job = db.enqueue(p, "run", run);
+  const judged = judge(JSON.stringify({
+    verdict: "PASS", summary: "Private tracker description",
+    checks: [{ expect: "Pay", observed: "Private tracker observation", result: "pass", proof: ["a.png"] }], proof: ["a.png"],
+  }), () => true);
+  db.updateRun(run, {
+    check_run_id: 31, status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify(["a.png"]),
+    tracker_context: JSON.stringify([{ ref: "ENG-12", title: "Checkout" }]),
+  });
+  const dir = join(config.dataDir, "runs", String(run));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "a.png"), "image");
+  const proof = `/proof/${"0".repeat(32)}/a.png`;
+  await call("POST", `/internal/runs/${run}/report`, { jobId: job, judged, files: ["a.png"] });
+  assert.match(gh.comments[0] ?? "", /ENG-12.*Checkout/);
+  assert.doesNotMatch(JSON.stringify([gh.comments, gh.checks]), /Private tracker|\/proof\//);
+  assert.equal((await server.request(proof)).status, 404);
+  assert.equal((await server.request(proof, { headers: { Cookie: `gs=${"s".repeat(64)}` } })).status, 200);
+
+  assert.equal((await publish("p")).status, 403);
+  assert.equal((await publish("s")).status, 200);
+  assert.equal((JSON.parse(db.project(p)!.tracker_policy!) as { linearTeams: string[] }).linearTeams[0], "ENG");
+  db.sql.prepare("insert into run_publications (run_id) values (?)").run(run);
+  await call("POST", `/internal/runs/${run}/report`, { jobId: job });
+  assert.match(gh.checks.at(-1)?.summary ?? "", /Private tracker description/);
+  assert.equal((await server.request(proof)).status, 200);
+});
+
+test("a private repository's tracker-backed GitHub report includes details and proof by default", async () => {
+  const { db, p, run, config, gh, server, call } = setup();
+  db.setRepoPrivate(db.project(p)!.repo_id, true);
+  const judged = judge(JSON.stringify({
+    verdict: "PASS", summary: "The order was exported",
+    checks: [{ expect: "Export", observed: "Downloaded a CSV", result: "pass", proof: ["a.png"] }], proof: ["a.png"],
+  }), () => true);
+  const files = ["a.png", "recording.mp4"];
+  db.updateRun(run, {
+    check_run_id: 31, status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify(files),
+    tracker_context: JSON.stringify([{ ref: "ENG-12", title: "Export" }]),
+  });
+  const dir = join(config.dataDir, "runs", String(run));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "a.png"), "image");
+  assert.equal((await call("POST", `/internal/runs/${run}/report`, { judged, files })).status, 200);
+  for (const body of [gh.comments[0], gh.checks[0]?.summary]) {
+    assert.match(body ?? "", /The order was exported/);
+    assert.match(body ?? "", /Downloaded a CSV/);
+    assert.match(body ?? "", /\/proof\/[a-f0-9]+\/a\.png/);
+    assert.match(body ?? "", /\/proof\/[a-f0-9]+\/recording\.mp4/);
+  }
+  assert.equal((await server.request(`/proof/${"0".repeat(32)}/a.png`)).status, 200);
+  db.setRepoPrivate(db.project(p)!.repo_id, false);
+  assert.equal((await server.request(`/proof/${"0".repeat(32)}/a.png`)).status, 404);
+});
+
+test("permanent GitHub errors park a saved publication immediately", async () => {
+  for (const [status, message] of [[404, "Not Found"], [410, "Gone"], [403, "This issue is locked"]] as const) {
+    const { db, run, gh, call } = setup();
+    db.updateRun(run, { check_run_id: 31, status: "done", outcome: "BLOCKED" });
+    let calls = 0;
+    gh.updateCheck = async () => { calls++; throw new GithubError(status, message); };
+    assert.equal((await call("POST", `/internal/runs/${run}/report`, {})).status, 200);
+    assert.equal((await call("POST", `/internal/runs/${run}/report`, {})).status, 200);
+    assert.equal(calls, 1);
+    assert.deepEqual(db.dueRunPublications(), []);
+    assert.match(db.publicationError(run) ?? "", new RegExp(String(status)));
+  }
+});
+
+test("a transient GitHub error stops retrying after twelve attempts", async () => {
+  const { db, run, gh, call } = setup();
+  db.updateRun(run, { check_run_id: 31, status: "done", outcome: "BLOCKED" });
+  gh.updateCheck = async () => { throw new GithubError(502, "Bad Gateway"); };
+  for (let attempt = 1; attempt <= 12; attempt++) {
+    db.sql.prepare("update run_publications set due = '' where run_id = ?").run(run);
+    await call("POST", `/internal/runs/${run}/report`, {});
+    assert.equal(db.publicationError(run) !== null, attempt === 12);
+  }
+  assert.match(db.publicationError(run) ?? "", /12 attempts.*502/);
+});
+
+test("a finished run retries GitHub publication that stopped while queued", async (t) => {
+  for (const [status, message, attempts] of [[502, "Bad Gateway", 12], [404, "Not Found", 1]] as const) {
+    await t.test(`GitHub ${status}`, async () => {
+      const { config, db, run, gh } = setup();
+      const deps = { config, db, github: () => gh as unknown as Github };
+      db.updateRun(run, { check_run_id: 31 });
+      db.sql.prepare("insert into run_publications (run_id) values (?)").run(run);
+      const update = gh.updateCheck.bind(gh);
+      gh.updateCheck = async () => { throw new GithubError(status, message); };
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        db.sql.prepare("update run_publications set due = '' where run_id = ?").run(run);
+        await publishRun(deps, run);
+      }
+      assert.match(db.publicationError(run) ?? "", new RegExp(String(status)));
+      assert.deepEqual(db.dueRunPublications(), []);
+
+      db.updateRun(run, { status: "done", outcome: "BLOCKED" });
+      assert.deepEqual(db.dueRunPublications(), [run]);
+      assert.equal(db.publicationError(run), null);
+      gh.updateCheck = update;
+      await publishRun(deps, run);
+      assert.equal(gh.checks.at(-1)?.status, "completed");
+      assert.equal(gh.checks.at(-1)?.conclusion, "neutral");
+    });
+  }
+});
+
+test("comment recovery starts with the latest GitHub page", async () => {
+  const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+  const pages: number[] = [];
+  const request = (async (url: string, init?: RequestInit) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith("/access_tokens")) return Response.json({ token: "fixture", expires_at: "2099-01-01T00:00:00Z" });
+    assert.equal(init?.method, "GET", "the published comment must not be posted again");
+    assert.deepEqual([...u.searchParams.keys()].sort(), ["page", "per_page"]);
+    const page = Number(u.searchParams.get("page"));
+    pages.push(page);
+    if (page === 8) return Response.json([{ id: 754, body: "final verdict", user: { login: "fixture[bot]" } }]);
+    return Response.json([], { headers: { Link: `<${u.origin}${u.pathname}?per_page=100&page=2>; rel="next", <${u.origin}${u.pathname}?per_page=100&page=8>; rel="last"` } });
+  }) as typeof fetch;
+  const gh = new Github({ appId: "1", slug: "fixture", privateKey, webhookSecret: "w", clientId: "c", clientSecret: "s" }, request);
+  assert.equal(await gh.comment(9, "acme/shop", 4, "final verdict", true), 754);
+  assert.deepEqual(pages, [1, 8]);
+});
+
+test("internal API: an older worker can still wait for CI and skip a run", async () => {
+  const { db, p, run, gh, call } = setup();
+  const jobId = db.enqueue(p, "run", run);
+  db.updateRun(run, { check_run_id: 31 });
+  startJob(db, jobId);
+  const path = `/internal/runs/${run}/await-checks`;
+  assert.deepEqual((await call("POST", path, { jobId })).body, { step: "go" });
+  gh.other = { pending: ["ci"], failed: [], passed: [], statuses: true };
+  assert.deepEqual((await call("POST", path, { jobId })).body, { step: "later" });
+  assert.equal(db.job(jobId)?.status, "queued");
+  assert.ok(db.job(jobId)?.not_before);
+  assert.equal(gh.checks.at(-1)?.title, "Waiting for the other checks");
+
+  startJob(db, jobId);
+  gh.other = { pending: [], failed: ["ci"], passed: [], statuses: true };
+  assert.deepEqual((await call("POST", path, { jobId })).body, { step: "skipped" });
+  assert.equal(db.run_(run)?.outcome, "SKIP");
+  assert.equal(gh.checks.at(-1)?.conclusion, "skipped");
+});
+
+test("a CI skip queues its check write only under the worker's job lease", async () => {
+  const { config, db, p, run, gh, call } = setup();
+  const jobId = db.enqueue(p, "run", run);
+  db.updateRun(run, { check_run_id: 31 });
+  startJob(db, jobId);
+  const writes = () => (db.sql.prepare("select run_id, check_id from run_check_writes").all() as { run_id: number; check_id: number }[]).map((w) => ({ ...w }));
+  // Another worker takes the job over while GitHub answers: the stale skip is neither saved nor written.
+  gh.otherChecks = async () => {
+    db.sql.prepare("update jobs set restarts = restarts + 1 where id = ?").run(jobId);
+    return { pending: [], failed: ["ci"], passed: [], statuses: true };
+  };
+  assert.deepEqual((await call("POST", `/internal/runs/${run}/await-checks`, { jobId })).body, { step: "go" });
+  assert.equal(db.run_(run)?.status, "queued");
+  assert.deepEqual(writes(), []);
+  assert.equal(gh.checks.length, 0);
+  // The worker that holds the lease saves the skip itself (as the orchestrator's skip_ci does): the check write comes with it.
+  db.sql.prepare("update runs set status = 'done', outcome = 'SKIP', finished = ?, error = ?, ci_failed = ? where id = ? and status = 'queued'")
+    .run(new Date().toISOString(), "the PR's other checks failed first (ci); gespann tests once they pass", JSON.stringify(["ci"]), run);
+  assert.deepEqual(writes(), [{ run_id: run, check_id: 31 }]);
+  await drainRunPublications({ config, db, github: () => gh as unknown as Github });
+  assert.equal(gh.checks.at(-1)?.conclusion, "skipped");
+  assert.deepEqual(writes(), []);
+});
+
+test("a legacy CI response cannot defer a job adopted while GitHub answered", async () => {
+  const { db, p, run, gh, call } = setup();
+  const jobId = db.enqueue(p, "run", run);
+  startJob(db, jobId);
+  gh.otherChecks = async () => {
+    db.sql.prepare("update jobs set restarts = restarts + 1 where id = ?").run(jobId);
+    return { pending: ["ci"], failed: [], passed: [], statuses: true };
+  };
+  const result = await call("POST", `/internal/runs/${run}/await-checks`, { jobId });
+  assert.deepEqual(result.body, { step: "go" });
+  assert.equal(db.job(jobId)?.status, "running");
+  assert.equal(db.job(jobId)?.not_before, null);
+});
+
+test("internal credentials are split by purpose and legacy retirement is explicit during upgrade", async () => {
+  const control = "c".repeat(40);
+  const checkout = "x".repeat(40);
+  for (const legacy of [false, true]) {
+    const t = setup({ env: {
+      GESPANN_CONTROL_TOKEN: control, GESPANN_CHECKOUT_TOKEN: checkout, GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN: legacy ? "1" : "0",
+    } });
+    t.db.sql.exec("alter table jobs add column owner text");
+    const job = t.db.enqueue(t.p, "run", t.run);
+    t.db.sql.prepare("update jobs set owner='fixture', status='running', heartbeat=? where id=?").run(new Date().toISOString(), job);
+    const status = async (token: string, path: string, method = "GET", assignment = job) => {
+      const payload = Buffer.from(JSON.stringify([["job", assignment, "fixture", 0], Math.floor(Date.now()/1000)+30, method, path])).toString("base64url");
+      const tag = createHmac("sha256", SECRET).update(`gespann-request-v1:${token}:${payload}`).digest("hex");
+      return (await t.server.request(path, { method, headers: { Authorization: `Bearer ${token}`, "x-gespann-assignment": `${payload}.${tag}` } })).status;
+    };
+    const pull = `/internal/runs/${t.run}/pull`;
+    const git = `/internal/projects/${t.p}/git-token`;
+    assert.equal(await status(control, pull, "GET", job+1), 403);
+    assert.equal(await status(checkout, git, "POST", job+1), 403);
+    assert.equal(await status(control, pull), 200);
+    assert.equal(await status(checkout, pull), 401);
+    assert.equal(await status(checkout, git, "POST"), 200);
+    assert.equal(await status(control, git, "POST"), 401);
+    assert.equal(await status(control, git.replace("git-token", "%67it-token"), "POST"), 401);
+    assert.equal(await status(internalToken(SECRET), pull), legacy ? 200 : 401);
+    assert.equal(await status(internalToken(SECRET), git, "POST"), legacy ? 200 : 401);
+    t.db.sql.close();
+  }
+});
+
+test("an internal run request cannot use another run's job ID", async () => {
+  const t = setup();
+  const other = t.db.createRun({ project_id: t.p, pr: 5, title: "other", head: "1".repeat(40), base: "2".repeat(40), base_ref: "main", token: "3".repeat(32) });
+  const jobId = t.db.enqueue(t.p, "run", other);
+  for (const route of ["await-checks", "report"]) {
+    const response = await t.call("POST", `/internal/runs/${t.run}/${route}`, { jobId });
+    assert.equal(response.status, 404);
+  }
+  t.db.sql.close();
+});
+
+test("an old worker's stored evidence uses the owning project's current secret at publication", async () => {
+  const { db, p, run, config, gh, call, server } = setup();
+  const value = "synthetic opaque project credential";
+  db.setAccessKey(p, "TEST_SERVICE", seal(config.sessionSecret, value), "test");
+  db.updateRun(run, { check_run_id: 8, status: "running", error: value });
+  await call("POST", `/internal/runs/${run}/check`, { title: value, summary: value });
+  assert.ok(gh.checks.length);
+  assert.doesNotMatch(JSON.stringify(gh.checks), /synthetic opaque/);
+  const dir = join(config.dataDir, "runs", String(run));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "verdict.json"), JSON.stringify({ summary: value, verdict: "PASS" }));
+  db.updateRun(run, { files: JSON.stringify(["verdict.json", "private.png"]) });
+  const proof = `/proof/${"0".repeat(32)}`;
+  const text = await (await server.request(`${proof}/verdict.json`)).json();
+  assert.equal(text.verdict, "PASS");
+  assert.match(text.summary, /redacted run credential/);
+  assert.equal((await server.request(`${proof}/private.png`)).status, 404);
+});
+
+test("the proof link serves what the PR comment links without a session, as GitHub and Safari on iOS fetch it", async () => {
+  const { db, p, run, config, server } = setup();
+  const judged = judge(JSON.stringify({
+    verdict: "PASS", summary: "Works",
+    checks: [{ expect: "Pay", observed: "Paid", result: "pass", proof: ["a.png"] }], proof: ["a.png"],
+  }), () => true);
+  const open = ["change.mp4", "recording.mp4", "change-flag-off.mp4", "change-flag-on.mp4", "change.gif", "change.size-phone-s.mp4", "recording.size-phone-s.mp4", "a.png", "a.size-phone-s.png"];
+  const gated = ["b.png", "b.size-phone-s.png", "tester.mp4", "tester.size-phone-s.mp4"];
+  db.updateRun(run, { status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify([...open, ...gated]) });
+  const dir = join(config.dataDir, "runs", String(run));
+  mkdirSync(dir, { recursive: true });
+  for (const f of [...open, ...gated]) writeFileSync(join(dir, f), "0123456789");
+  const proof = `/proof/${"0".repeat(32)}`;
+  for (const f of open) assert.equal((await server.request(`${proof}/${f}`)).status, 200, f);
+  for (const f of gated) assert.equal((await server.request(`${proof}/${f}`)).status, 404, f);
+  // AVFoundation's first request asks for two bytes; a 200 with the whole file makes it give up.
+  const probe = await server.request(`${proof}/change.mp4`, { headers: { Range: "bytes=0-1" } });
+  assert.equal(probe.status, 206);
+  assert.equal(probe.headers.get("content-type"), "video/mp4");
+  assert.equal(probe.headers.get("content-range"), "bytes 0-1/10");
+  assert.equal(probe.headers.get("accept-ranges"), "bytes");
+  assert.equal(probe.headers.get("cache-control"), "private, no-cache");
+  assert.ok(probe.headers.get("etag"));
+  assert.ok(probe.headers.get("last-modified"));
+  assert.equal(await probe.text(), "01");
+  const head = await server.request(`${proof}/change.mp4`, { method: "HEAD" });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get("content-length"), "10");
+  // A run whose tracker details stay private keeps every file behind sign-in, videos included.
+  db.setRepoPrivate(db.project(p)!.repo_id, false);
+  db.updateRun(run, { tracker_context: JSON.stringify([{ ref: "ENG-12", title: "Checkout" }]) });
+  for (const f of [...open, ...gated]) assert.equal((await server.request(`${proof}/${f}`)).status, 404, f);
+});
+
+test("old proof names containing an issued value have a stable downloadable alias", async () => {
+  const { db, p, run, config, server } = setup();
+  const value = "synthetic-filename-value";
+  const file = value + ".json";
+  db.setAccessKey(p, "TEST_SERVICE", seal(config.sessionSecret, value), "test");
+  db.updateRun(run, { files: JSON.stringify([file]) });
+  const dir = join(config.dataDir, "runs", String(run));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, file), JSON.stringify({ summary: value }));
+  const alias = db.evidence(run)(file);
+  assert.match(alias, /^proof-[0-9a-f]{24}\.json$/);
+  const proof = `/proof/${"0".repeat(32)}`;
+  assert.equal((await server.request(`${proof}/${file}`)).status, 404);
+  const answer = await server.request(`${proof}/${alias}`);
+  assert.equal(answer.status, 200);
+  assert.doesNotMatch(await answer.text(), /synthetic-filename-value/);
+});
+
+test("provisioning scoped keys leaves a running legacy worker connected until retirement", async () => {
+  const credentials = { GESPANN_CONTROL_TOKEN: "control-".repeat(5), GESPANN_CHECKOUT_TOKEN: "checkout-".repeat(5) };
+  const t = setup({ env: credentials });
+  assert.equal((await t.call("GET", `/internal/runs/${t.run}/pull`)).status, 200);
+  assert.throws(() => loadConfig({ SESSION_SECRET: SECRET, GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN: "0" }), /Keep both scoped/);
 });
