@@ -115,6 +115,8 @@ The UI (`gespann serve`):
 | `JIRA_ALLOW_PRIVATE` | `1` lets users connect a Jira in your private network (`10.x`, `192.168.x`, `jira.internal`), also over http. Without it gespann calls Jira only over https at public addresses, so a user cannot point it at your internal services. Set it when your Jira Server or Data Center is reachable only inside your network |
 | `MEDIA_RETENTION_DAYS` | days after a PR is closed without merging until its finished runs' screenshots, recordings and reference images are deleted, including unpublished files; verdicts and checks stay. Default `10`, `off` keeps them |
 | `MEDIA_RETENTION_MERGED_DAYS` | the same for a merged PR, longer so release notes over a quarter still have its screenshots and videos. Default `90`, `off` keeps them. If you set `MEDIA_RETENTION_DAYS=off` before this setting existed, set this one to `off` too |
+| `SIGN_IN_STARTS_PER_HOUR` | how many agent sign-ins (Codex, Copilot, Grok) one user may start in an hour, all agents together. Each starts a short-lived sandbox. Over the limit Settings says when to try again. A sign-in still waiting for its code counts once. Default `5`, `0` turns the hourly limit off |
+| `SIGN_IN_STARTS_PER_DAY` | the same for 24 hours. Default `20`, `0` turns it off |
 | `SERVER_MODULE` | path of a module that adds pages, Settings sections and a say over jobs ([Server module](#server-module)); default: none |
 | `SMTP_URL` | the mail server for gespann's mail ([Mail](#mail)), e.g. `smtps://user:password@smtp.example.com:465`; default: none, mails only go to the log |
 | `MAIL_FROM` | sender of that mail, e.g. `gespann <noreply@example.com>`; required with `SMTP_URL` |
@@ -136,6 +138,8 @@ The orchestrator:
 | `MODEL_RELAY_BIND` | the address the relay listens on, when the default does not fit ([Tester model relay](#tester-model-relay)) |
 | `SANDBOX_TRUSTED_OWNER` | one GitHub login allowed to use shared SSH and custom Docker sandboxes, including sign-ins. A single explicit by-user route suffices when no shared provider is the default. The orchestrator remembers the login’s GitHub account ID the first time it serves that owner. Lite uses its local user |
 | `SANDBOX_ALLOW_UNSAFE_SHARING` | `1` allows multiple owners and fork PRs on shared providers. Use only on dedicated infrastructure with mutually trusted owners and code |
+| `RECIPE_MAX_MINUTES` | the longest a tester may run, whatever a recipe's `timeout` asks for; a larger recipe value is lowered to it and the run log says so. Default `120` ([Time limits](recipe.md#time-limits)) |
+| `JOB_MAX_MINUTES` | how long all prepare and agent steps of one job may take together, from the first of them; then the job stops testing and cleans up. Default `360` ([Time limits](recipe.md#time-limits)) |
 | `SSH_ALLOW_FORKS` | operator opt-in: `1` lets an `ssh` provider also test pull requests from forks. Off by default, because the `ssh` host keeps projects apart only by folder ([Pull requests from forks](#pull-requests-from-forks)) |
 
 Restarting or redeploying either service never loses a job. Every long step runs as a background process in the sandbox; when the orchestrator stops (a deploy, a crash), the next one picks each job up where it was and attaches to what still runs. While the UI is down, the orchestrator waits for it, up to 20 minutes per call; a longer outage can fail the job. A job taken over more than ten times fails instead of starting again.
@@ -648,7 +652,9 @@ An operator can immediately revoke a user’s browser sessions, MCP credentials 
    backup. The command checks every encrypted row with the active key before
    reporting completion. Restart the upgraded server and workers with the new
    key and remove the previous key. Check a stored tester login and GitHub App.
-5. Migration hashes existing and future browser session identifiers. To also
+5. Browser sessions are stored only as SHA-256 hashes of their cookie; every
+   start rewrites any stored in plain text by an older version, and they stay
+   signed in. To also
    revoke all browser sessions, OAuth codes, access tokens and refresh grants,
    set a fresh `BROWSER_SESSION_REVOCATION_ID` for the maintenance command.
    Personal API tokens remain valid and can be revoked individually in Settings.

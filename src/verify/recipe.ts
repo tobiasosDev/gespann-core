@@ -17,8 +17,10 @@ import { PRESETS, type ProxySpec } from "./proxy.ts";
 export interface Recipe {
   version: 1;
   trigger: Trigger;
-  /** Minutes for setup. The orchestrator also uses it as the base tester budget. */
+  /** Minutes for setup. The orchestrator also uses it as the base tester budget. At most `recipeMaxMinutes()`. */
   timeout: number;
+  /** What gespann changed in the recipe instead of refusing it, e.g. a timeout above the instance's maximum. */
+  notes?: string[];
   /** Building blocks from gespann's catalog (src/verify/kits.ts): started first, before `setup`, removed at the end. */
   uses: KitUse[];
   /** Runs in order before anything else: install, build images, fetch fixtures. */
@@ -401,8 +403,19 @@ export function parseAccess(text: string): { access: Access[]; ignored: { name: 
   return { access, ignored };
 }
 
-export function parseRecipe(text: string): Recipe {
+/** The default for `RECIPE_MAX_MINUTES`: the longest `timeout` a recipe may set. */
+export const RECIPE_MAX_MINUTES = 120;
+
+/** `RECIPE_MAX_MINUTES`: the longest `timeout` this instance allows, in minutes (default 120). */
+export function recipeMaxMinutes(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.RECIPE_MAX_MINUTES?.trim();
+  const n = raw ? Number(raw) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : RECIPE_MAX_MINUTES;
+}
+
+export function parseRecipe(text: string, maxMinutes = recipeMaxMinutes()): Recipe {
   const problems: string[] = [];
+  const notes: string[] = [];
   let raw: unknown;
   try {
     raw = parse(text);
@@ -477,6 +490,11 @@ export function parseRecipe(text: string): Recipe {
     access: top.list("access").map((a) => accessEntry(a, problems)),
     cleanup: top.list("cleanup").map((s) => step(s)),
   };
+  if (recipe.timeout > maxMinutes) {
+    notes.push(`timeout: ${recipe.timeout} minutes is more than this instance allows; gespann uses ${maxMinutes} (RECIPE_MAX_MINUTES)`);
+    recipe.timeout = maxMinutes;
+  }
+  if (notes.length) recipe.notes = notes;
   problems.push(...accessListProblems(recipe.access));
   const access = recipe.access.map((a) => a.name).filter(Boolean);
   const urls = recipe.access.flatMap((a) => (a.proxy?.url ? [a.proxy.url] : []));
@@ -516,13 +534,13 @@ export function loadRecipe(file: string): Recipe {
 }
 
 /**
- * `gespann verify recipe`: one JSON line for the orchestrator, the recipe's timeout (minutes) and
- * prompt addendum, or why the file is no valid recipe.
+ * `gespann verify recipe`: one JSON line for the orchestrator, the recipe's timeout (minutes, at most
+ * `RECIPE_MAX_MINUTES`), prompt addendum and what gespann changed (`notes`), or why the file is no valid recipe.
  */
 export function recipeLine(file: string): string {
   try {
     const r = loadRecipe(file);
-    return JSON.stringify({ ok: true, timeout: r.timeout, prompt: r.prompt ?? null });
+    return JSON.stringify({ ok: true, timeout: r.timeout, prompt: r.prompt ?? null, ...(r.notes ? { notes: r.notes } : {}) });
   } catch (err) {
     return JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) });
   }

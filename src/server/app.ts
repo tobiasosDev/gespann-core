@@ -23,9 +23,9 @@ import { accessPending, approvedSaved, managesAccess, savedAccess } from "./acce
 import { legacyWorker, LEGACY_WORKER } from "./worker-protocol.ts";
 import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
 import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches, targetBranches, targetsBase } from "./branches.ts";
-import type { Config, GithubApp } from "./config.ts";
+import { type Config, type GithubApp, SIGN_IN_LIMITS } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
-import { AGENT_PROVIDERS, type Db, type Project, type Release, REPO_MAX_AGE, REPO_READ_GRACE, type Run, SIGN_IN_AGENTS, type User } from "./db.ts";
+import { AGENT_PROVIDERS, type Db, type Project, type Release, REPO_MAX_AGE, REPO_READ_GRACE, type Run, SIGN_IN_AGENTS, type User, WEBHOOK_KEEP_DAYS } from "./db.ts";
 import { attention } from "./attention.ts";
 import { RECORDED } from "./comment.ts";
 import { sizeOfFile } from "../verify/sizes.ts";
@@ -609,11 +609,20 @@ export function createApp(d: AppDeps): Hono<Env> {
     return c.json({ ok: true });
   });
 
+  // Each sign-in starts a short-lived sandbox: a user may start a few an hour and a day (SIGN_IN_STARTS_PER_*).
+  const startSignIn = (c: Context<Env>, agent: "codex" | (typeof SIGN_IN_AGENTS)[number]) => {
+    const asked = db.requestDeviceLogin(me(c).id, agent, config.signInLimits ?? SIGN_IN_LIMITS);
+    if (asked.ok) return c.json({ ok: true });
+    const minutes = Math.max(1, Math.ceil((Date.parse(asked.retryAt) - Date.now()) / 60_000));
+    const wait = minutes < 90 ? `about ${minutes} minute${minutes === 1 ? "" : "s"}` : `about ${Math.round(minutes / 60)} hours`;
+    c.header("Retry-After", String(minutes * 60));
+    return c.json({ error: `You started ${asked.limit} sign-ins in the last ${asked.window === "hour" ? "hour" : "24 hours"}, the most this instance allows. Try again in ${wait}.` }, 429);
+  };
+
   app.post("/api/settings/codex/login", (c) => {
     if (!orchestratorPresent(db)) throw new HttpError(409, "the orchestrator is not running, and Codex sign-in needs it; try again in a minute");
     // The orchestrator runs the sign-in for every pending user; one already waiting keeps its sign-in.
-    db.requestDeviceLogin(me(c).id, "codex");
-    return c.json({ ok: true });
+    return startSignIn(c, "codex");
   });
 
   app.post("/api/settings/codex/logout", (c) => {
@@ -716,8 +725,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const agent = SIGN_IN_AGENTS.find((a) => a === c.req.param("agent"));
     if (!agent) throw new HttpError(404, "no sign-in for this agent");
     if (!orchestratorPresent(db)) throw new HttpError(409, "the orchestrator is not running, and the sign-in needs it; try again in a minute");
-    db.requestDeviceLogin(me(c).id, agent);
-    return c.json({ ok: true });
+    return startSignIn(c, agent);
   });
 
   app.post("/api/settings/agents/:agent/model", async (c) => {
@@ -1446,14 +1454,15 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!p) return c.text("Not found", 404);
     const path = join(config.dataDir, "runs", String(run.id), file);
     const text = /\.(?:jsonl?|txt|log|diff)$/i.test(file);
-    // The unguessable link is shareable for what the PR comment links: the proof the verdict names, the
-    // recorder's videos and GIF, and the cut-outs of either per screen size. GitHub and Safari on iOS
-    // fetch these without the session cookie. Other originals require a viewer who can read the project.
+    // The unguessable link is shareable for the media the PR comment embeds: the screenshots the verdict
+    // names, the recorder's videos and GIF, and the cut-outs of either per screen size. GitHub and Safari
+    // on iOS fetch these without the session cookie. Text files (verdict.json, logs, the recipe patch) are
+    // never embedded, so they and every other original require a viewer who can read the project.
     const published = judged?.verdict;
     const shown = (name: string) => RECORDED.has(name) || (!!published && [published.proof, ...published.checks.map((c) => c.proof), ...(published.goals ?? []).map((g) => g.proof), ...(published.references ?? []).map((r) => r.proof)].some((names) => names?.includes(name)));
     const cut = sizeOfFile(file);
-    const listed = shown(file) || (!!cut && shown(cut.from));
-    if ((!text && !listed) || trackerTitles(p, run, judged)) {
+    const listed = !text && (shown(file) || (!!cut && shown(cut.from)));
+    if (!listed || trackerTitles(p, run, judged)) {
       const user = c.get("user");
       if (!user || !db.canSee(user.id, p)) return c.text("Not found", 404);
     }
@@ -1502,7 +1511,18 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (typeof repository?.id === "number" && db.projectByRepoId(repository.id)
       && (event === "pull_request" || (event === "issue_comment" && issueCommentCommand(payload)))) {
       const id = c.req.header("x-github-delivery") ?? randomBytes(16).toString("hex");
-      db.storeWebhook(id, event, body);
+      // GitHub's signature has no time in it: the same signed body could come again under a new delivery ID.
+      // Deduplicate on the body itself, within WEBHOOK_KEEP_DAYS; an older event is refused by its own time.
+      const age = Date.now() - eventTime(event, payload);
+      if (age > WEBHOOK_KEEP_DAYS * 86_400_000) {
+        console.error(JSON.stringify({ level: "warn", at: "webhook too old", id, event, days: Math.floor(age / 86_400_000) }));
+        return c.json({ ok: true, ignored: "too old" }, 202);
+      }
+      const holder = db.storeWebhook(id, event, body, createHash("sha256").update(bytes).digest("hex"));
+      if (holder !== id) {
+        console.error(JSON.stringify({ level: "warn", at: "webhook replay ignored", id, first: holder, event }));
+        return c.json({ ok: true, ignored: "duplicate" }, 202);
+      }
       const task = processWebhook(d, id).catch((err: Error) => logError("webhook delivery", err));
       d.webhookTask?.(task);
     } else {
@@ -1823,6 +1843,13 @@ async function scanFork(d: AppDeps, p: Project, pr: PullRequest): Promise<ScanNo
 
 const wrongHead = (sha: string, pr: PullRequest) => `Your comment names \`${sha.slice(0, 12)}\`, but the PR's head is now \`${pr.head.sha.slice(0, 12)}\`.`;
 const commentSyntax = "Put the command on its own, with the full commit SHA.";
+
+/** When the event happened by its own payload (the PR's or comment's last update); NaN when it names none. */
+function eventTime(event: string | undefined, payload: Record<string, unknown>): number {
+  const item = (event === "pull_request" ? payload.pull_request : payload.comment) as { updated_at?: unknown; created_at?: unknown } | undefined;
+  const at = item?.updated_at ?? item?.created_at;
+  return typeof at === "string" ? Date.parse(at) : NaN;
+}
 
 function issueCommentCommand(payload: Record<string, unknown>): RegExpExecArray | null {
   const comment = payload.comment as { body?: unknown } | undefined;

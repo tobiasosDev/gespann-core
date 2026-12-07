@@ -10,6 +10,7 @@ use base64::Engine;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::{cut, never, tail, Cx};
 use crate::codex::{Agent, Provider};
@@ -379,6 +380,7 @@ pub(crate) fn prepare_limit(recipe_minutes: f64) -> Duration {
 /// `prepare_limit` of the recipe at `b.recipe` (an hour when the recipe cannot be read; prepare then says why).
 pub(crate) async fn long_prepare(cx: &Cx<'_>, b: &Sbx, key: &str, command: &str, run: &str, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<LongResult> {
     let timeout = recipe_check(cx, b, &b.recipe).await.map_or(Duration::from_secs(60 * 60), |r| prepare_limit(r.timeout));
+    let timeout = cx.within_job(key, timeout).await?;
     let done = |tail: &str| prepared(tail, run);
     let observe = crate::timing::prepare_observer(key, cx.jr.clone());
     let tick = |tail| { observe(tail); Box::pin(std::future::ready(())) as futures::future::BoxFuture<'_, ()> };
@@ -1253,6 +1255,8 @@ struct RecipeLine {
     #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
+    notes: Vec<String>,
+    #[serde(default)]
     error: Option<String>,
 }
 
@@ -1263,14 +1267,36 @@ pub(crate) struct Recipe {
     pub prompt: Option<String>,
 }
 
-/// Checks the recipe at `file` with the CLI (`parseRecipe`); its error says what is wrong.
+/// Checks the recipe at `file` with the CLI (`parseRecipe`); its error says what is wrong. The timeout is at most
+/// `RECIPE_MAX_MINUTES`: the CLI clamps it and says so, and the answer from the sandbox is clamped here again.
 pub(crate) async fn recipe_check(cx: &Cx<'_>, b: &Sbx, file: &str) -> Result<Recipe> {
-    let r = cx.sb().exec(&b.id, &with_env(b, &format!("gespann verify recipe --recipe {}", q(file))), 60).await?;
+    let max = cx.ctx.cfg.recipe_max_minutes();
+    let r = cx.sb().exec(&b.id, &with_env(b, &format!("RECIPE_MAX_MINUTES={} gespann verify recipe --recipe {}", js_num(max), q(file))), 60).await?;
     match last_json::<RecipeLine>(&r.stdout) {
-        Some(l) if l.ok => Ok(Recipe { timeout: l.timeout, prompt: l.prompt.filter(|p| !p.is_empty()) }),
+        Some(l) if l.ok => {
+            let (timeout, mut notes) = clamp_timeout(l.timeout, max);
+            notes.extend(l.notes);
+            for note in notes.iter().take(5) {
+                // Once per job: the recipe is checked again before each prepare and the tester.
+                cx.note(&format!("recipe.note.{}", hex::encode(&Sha256::digest(note.as_bytes())[..6])), &format!("recipe: {}", cut(note, 300))).await;
+            }
+            Ok(Recipe { timeout, prompt: l.prompt.filter(|p| !p.is_empty()) })
+        }
         Some(l) => Err(anyhow!(l.error.unwrap_or_else(|| "the recipe is not valid".into()))),
         None => Err(anyhow!("could not check the recipe: {}", tail(&format!("{}{}", r.stdout, r.stderr), 500))),
     }
+}
+
+/// The recipe's timeout as the tester gets it: at most `max` minutes. An older CLI in the sandbox, or one the
+/// recipe replaced, may answer more; the note says what happened.
+pub(crate) fn clamp_timeout(minutes: f64, max: f64) -> (f64, Vec<String>) {
+    if !minutes.is_finite() || minutes <= 0.0 {
+        return (max.min(25.0), vec![format!("timeout: not a positive number; gespann uses {}", js_num(max.min(25.0)))]);
+    }
+    if minutes > max {
+        return (max, vec![format!("timeout: {} minutes is more than this instance allows; gespann uses {} (RECIPE_MAX_MINUTES)", js_num(minutes), js_num(max))]);
+    }
+    (minutes, Vec::new())
 }
 
 /// A number as JavaScript prints it: `30`, `37.5`.

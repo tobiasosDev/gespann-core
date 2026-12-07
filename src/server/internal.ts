@@ -2,7 +2,7 @@ import { waitPhase } from "./timings.ts";
 import { outputFilter } from "../verify/output.ts";
 import { seal } from "./openrouter.ts";
 import { openStoredSecret } from "./rotate-secrets.ts";
-import { assignedRoute, workerAssignment } from "./assignment.ts";
+import { assignedRoute, bodyHash, workerAssignment } from "./assignment.ts";
 import { managesAccess, PolicyUnavailable, projectAccessPolicy } from "./access-policy.ts";
 import { noteWorker } from "./worker-protocol.ts";
 import { ACCESS_FORMAT, ACCESS_FORMAT_HEADER } from "../verify/access.ts";
@@ -319,7 +319,9 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     }
     const git = path === "/internal/git-token/revoke" || /^\/internal\/projects\/[^/]+\/(?:git-token|bundle)$/.test(path);
     if (matches(git ? checkout : control) && scoped) {
-      const assignment = workerAssignment(c.req.header("x-gespann-assignment"), config.sessionSecret, git ? scoped.checkout : scoped.control, c.req.method, path);
+      // Hono keeps the body it read here for the route's own `c.req.json()`.
+      const body = bodyHash(new Uint8Array(await c.req.arrayBuffer()));
+      const assignment = workerAssignment(c.req.header("x-gespann-assignment"), config.sessionSecret, git ? scoped.checkout : scoped.control, c.req.method, path, body);
       if (!assignedRoute(db, assignment, path)) return c.json({ error: "worker assignment expired or does not cover this request" }, 403);
     } else if (!(config.sessionSecret && (!scoped || scoped.allowLegacy) && matches(legacy))) {
       return c.json({ error: "unauthorized" }, 401);

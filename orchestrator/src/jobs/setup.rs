@@ -15,6 +15,9 @@ use rusqlite::types::Value;
 use crate::sandbox::scripts::q;
 use crate::sandbox::LongResult;
 
+/// The most the setup agent works on a recipe, in minutes; the job's clock (`JOB_MAX_MINUTES`) can end it sooner.
+const SETUP_AGENT_MINUTES: u64 = 120;
+
 /// Uses the default branch's committed recipe when it has one, otherwise an agent writes one.
 /// `pre` keeps the journal keys apart when a PR run prepares the environment again (`again`).
 /// Returns the path of the committed copy, which stays separate from the generated bundle.
@@ -100,6 +103,7 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
     let name = agent.provider.agent_name();
     cx.note(&k("log.codex"), &format!("{name} prepares the environment (this can take a while on the first build)")).await;
     let cancelled = || cx.stopped();
+    let limit = cx.within_job(&k("codex"), Duration::from_secs(SETUP_AGENT_MINUTES * 60)).await?;
     let r = agent_step(
         cx,
         b,
@@ -109,7 +113,7 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
         &k("codex"),
         [&prompt_file, &format!("{}/setup-last.txt", b.gespann), &format!("{}/setup.jsonl", b.gespann)],
         "high",
-        crate::journal::Long { timeout: Duration::from_secs(120 * 60), cancelled: &cancelled, on_tick: None, done: None },
+        crate::journal::Long { timeout: limit, cancelled: &cancelled, on_tick: None, done: None },
     )
     .await?;
     let last = sb.read_file(&b.id, &format!("{}/setup-last.txt", b.gespann)).await?.unwrap_or_default();
@@ -117,7 +121,7 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
         cx.log(&format!("{name}: {}", cut(&cx.public(&last), 4000)));
     }
     if r.exit_code != Some(0) {
-        bail!("{}", if r.timed_out { "setup took longer than 2 hours".to_string() } else { format!("{name} exited {}: {}", super::boxes::js_code(r.exit_code), tail(&r.tail, 800)) });
+        bail!("{}", if r.timed_out { format!("setup took longer than {} minutes", (limit.as_secs_f64() / 60.0).round()) } else { format!("{name} exited {}: {}", super::boxes::js_code(r.exit_code), tail(&r.tail, 800)) });
     }
     let recipe = sb.read_file(&b.id, &b.recipe).await?.filter(|r| !r.is_empty()).ok_or_else(|| anyhow!("{name} wrote no {}", b.recipe))?;
     recipe_check(cx, b, &b.recipe).await?;

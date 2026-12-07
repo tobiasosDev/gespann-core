@@ -2,6 +2,7 @@ import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Judged, Verdict } from "../verify/verdict.ts";
 import type { Db, Run } from "./db.ts";
+import { trackerTitles } from "./gate.ts";
 import { pageCss, type PageFonts, PAGE_TOKENS } from "./page-style.ts";
 
 /**
@@ -87,38 +88,45 @@ interface Planned {
   copies: { run: number; file: string; to: string }[];
 }
 
-/** What the notes contain, from the project's PRs merged in the range and their tests. Copies nothing. */
+/**
+ * What the notes contain, from the project's PRs merged in the range and their tests. Copies nothing. Text and
+ * file names pass the run's evidence filter, as on every other read path. A run whose tracker details stay
+ * private (`trackerTitles`) gives the notes nothing but its PR's title.
+ */
 export function planRelease(db: Db, projectId: number, repo: string, start: string, end: string): Planned {
   const { from, to } = rangeOf(start, end);
   const content: ReleaseContent = { title: `What's new in ${repo.split("/")[1] ?? repo}`, intro: "", features: [], others: [] };
   const copies: Planned["copies"] = [];
+  const project = db.project(projectId);
+  const shareable = (run: Run) => !!project && !trackerTitles(project, run, run.verdict ? JSON.parse(run.verdict) as Judged : null);
   for (const merged of db.mergedPrs(projectId, from, to)) {
     const pr = merged.pr;
     const runs = db.runsOfPr(projectId, pr, 1000);
     const title = featureTitle(merged.title ?? runs.find((r) => r.title)?.title ?? `Pull request #${pr}`);
-    const best = bestRun(runs.filter((r) => r.head === merged.merged_head && r.base_ref === merged.merged_base_ref));
+    const best = bestRun(runs.filter((r) => r.head === merged.merged_head && r.base_ref === merged.merged_base_ref && shareable(r)));
     if (!best || best.run.outcome === "SKIP") {
       content.others.push({ pr, title });
       continue;
     }
     const { run, v } = best;
+    const filter = db.evidence(run.id);
     const files = JSON.parse(run.files) as string[];
     const kept = (f: string) => files.includes(f) && !f.includes("/");
     const passed = v.checks.filter((c) => c.result === "pass");
     const captions = new Map<string, string>();
-    for (const c of passed) for (const f of c.proof ?? []) if (!captions.has(f)) captions.set(f, c.expect);
+    for (const c of passed) for (const f of c.proof ?? []) if (!captions.has(f)) captions.set(f, filter(c.expect));
     const images = [...new Set([...passed.flatMap((c) => c.proof ?? []), ...(v.proof ?? [])])].filter((f) => IMAGE.test(f) && kept(f)).slice(0, MAX_SHOTS);
     const clip = CLIPS.find(kept) ?? null;
-    const name = (f: string) => `${run.id}-${f}`;
+    const name = (f: string) => `${run.id}-${filter(f)}`;
     for (const f of [...images, ...(clip ? [clip] : [])]) copies.push({ run: run.id, file: f, to: name(f) });
     content.features.push({
       pr,
       title,
-      text: v.summary.trim(),
+      text: filter(v.summary).trim(),
       run: run.id,
       video: clip ? name(clip) : null,
       shots: images.map((f) => ({ file: name(f), caption: (captions.get(f) ?? "").slice(0, LIMITS.caption) })),
-      source: { summary: v.summary.trim(), checks: passed.map((c) => c.expect) },
+      source: { summary: filter(v.summary).trim(), checks: passed.map((c) => filter(c.expect)) },
     });
   }
   return { content, copies };

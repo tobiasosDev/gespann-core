@@ -43,7 +43,20 @@ export interface Config {
   codexEndpoint: boolean;
   /** Overrides for the GitHub App; otherwise they come from the settings table (manifest flow). */
   github: Partial<GithubApp>;
+  /**
+   * `SIGN_IN_STARTS_PER_HOUR` and `SIGN_IN_STARTS_PER_DAY`: how many agent sign-ins (each a short-lived sandbox) one
+   * user may start, across agents; 0 turns a window off. Defaults `SIGN_IN_LIMITS` when absent.
+   */
+  signInLimits?: SignInLimits;
 }
+
+export interface SignInLimits {
+  hour: number;
+  day: number;
+}
+
+/** Sign-ins one user may start across agents: 5 an hour, 20 in 24 hours. */
+export const SIGN_IN_LIMITS: SignInLimits = { hour: 5, day: 20 };
 
 export interface GithubApp {
   appId: string;
@@ -119,6 +132,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     // Lite only, as in the orchestrator: a hosted instance keeps every run on its owner's sign-in.
     codexEndpoint: lite && !!env.CODEX_BASE_URL?.trim(),
     github,
+    signInLimits: { hour: count(env, "SIGN_IN_STARTS_PER_HOUR", SIGN_IN_LIMITS.hour), day: count(env, "SIGN_IN_STARTS_PER_DAY", SIGN_IN_LIMITS.day) },
   };
 }
 
@@ -137,6 +151,14 @@ function isLoopbackUrl(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** A whole number from 0 to 9999; `fallback` when unset or empty. */
+function count(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const value = (env[name] ?? "").trim();
+  if (!value) return fallback;
+  if (!/^\d{1,4}$/.test(value)) throw new Error(`${name} ${value} is not a whole number (0 turns the limit off)`);
+  return Number(value);
 }
 
 /** A whole number of days, or null for `off`. */

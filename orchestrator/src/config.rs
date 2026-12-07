@@ -190,9 +190,40 @@ pub struct Config {
     /// How long a cancelled or superseded run on a remote provider may take to stop its tester and
     /// take its copy down before the job stops waiting for the sandbox. None: one minute. For tests.
     pub cancel_grace: Option<std::time::Duration>,
+    /// `RECIPE_MAX_MINUTES`: the longest tester time a recipe's `timeout` can ask for. None: `DEFAULT_RECIPE_MAX_MINUTES`.
+    pub recipe_max: Option<f64>,
+    /// `JOB_MAX_MINUTES`: the most a job's prepare and agent steps take together. None: `DEFAULT_JOB_MAX_MINUTES`.
+    pub job_max: Option<f64>,
+}
+
+/// The longest `timeout` a recipe may set, in minutes, unless `RECIPE_MAX_MINUTES` says otherwise.
+pub const DEFAULT_RECIPE_MAX_MINUTES: f64 = 120.0;
+/// How long one job's prepare and agent steps may take together, in minutes, unless `JOB_MAX_MINUTES` says otherwise.
+pub const DEFAULT_JOB_MAX_MINUTES: f64 = 360.0;
+
+/// A number of minutes from the environment: unset or empty is None, anything but a positive number an error.
+fn minutes(raw: &str, name: &str) -> Result<Option<f64>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    match raw.parse::<f64>() {
+        Ok(n) if n.is_finite() && n > 0.0 => Ok(Some(n)),
+        _ => bail!("{name} {raw} is not a positive number of minutes"),
+    }
 }
 
 impl Config {
+    /// Minutes: the longest a tester may run, whatever the recipe's `timeout` asks for.
+    pub fn recipe_max_minutes(&self) -> f64 {
+        self.recipe_max.unwrap_or(DEFAULT_RECIPE_MAX_MINUTES)
+    }
+
+    /// How long one job's prepare and agent steps may take together, from the first of them.
+    pub fn job_max(&self) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(self.job_max.unwrap_or(DEFAULT_JOB_MAX_MINUTES) * 60.0)
+    }
+
     pub fn open_stored_secret(&self, sealed: &str) -> Result<String> {
         crate::codex::open(&self.session_secret, sealed).or_else(|error| {
             let Some(previous) = &self.previous_session_secret else { return Err(error) };
@@ -397,6 +428,8 @@ impl Config {
             codex_token_url: nonempty("CODEX_REFRESH_TOKEN_URL_OVERRIDE"),
             xai_token_url: get("XAI_TOKEN_URL").trim().to_string(),
             cancel_grace: None,
+            recipe_max: minutes(&get("RECIPE_MAX_MINUTES"), "RECIPE_MAX_MINUTES")?,
+            job_max: minutes(&get("JOB_MAX_MINUTES"), "JOB_MAX_MINUTES")?,
         })
     }
 
@@ -563,6 +596,23 @@ mod tests {
         let dir = tempfile::tempdir()?;
         Config::from(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
             .or_else(|| (k == "DATA_DIR").then(|| dir.path().display().to_string())))
+    }
+
+    #[test]
+    fn recipe_and_job_time_limits_have_defaults_and_refuse_nonsense() {
+        let plain = cfg(&[]).unwrap();
+        assert_eq!(plain.recipe_max_minutes(), 120.0);
+        assert_eq!(plain.job_max(), std::time::Duration::from_secs(360 * 60));
+        let set = cfg(&[("RECIPE_MAX_MINUTES", "45"), ("JOB_MAX_MINUTES", "90.5")]).unwrap();
+        assert_eq!(set.recipe_max_minutes(), 45.0);
+        assert_eq!(set.job_max(), std::time::Duration::from_secs(5430));
+        for bad in ["0", "-1", "soon", "inf", "NaN"] {
+            let err = cfg(&[("RECIPE_MAX_MINUTES", bad)]).unwrap_err().to_string();
+            assert!(err.contains("RECIPE_MAX_MINUTES"), "{bad}: {err}");
+            let err = cfg(&[("JOB_MAX_MINUTES", bad)]).unwrap_err().to_string();
+            assert!(err.contains("JOB_MAX_MINUTES"), "{bad}: {err}");
+        }
+        assert_eq!(Config::default().recipe_max_minutes(), 120.0, "tests that build a Config keep the defaults");
     }
 
     #[test]

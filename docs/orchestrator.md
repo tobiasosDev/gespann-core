@@ -180,7 +180,7 @@ prepares the environment (`auto_setup` skips projects with a `source`). The UI a
 
 ## In-sandbox CLI used by the orchestrator
 
-- `gespann verify recipe --recipe <file>` prints one JSON line: `{"ok":true,"timeout":<minutes>,"prompt":<path|null>}` or `{"ok":false,"error":"…"}`. Exit 0 either way.
+- `gespann verify recipe --recipe <file>` prints one JSON line: `{"ok":true,"timeout":<minutes>,"prompt":<path|null>}` or `{"ok":false,"error":"…"}`. Exit 0 either way. The timeout is at most `RECIPE_MAX_MINUTES` (the orchestrator passes its own, default 120); a recipe that asks for more gets the maximum and a `"notes":["…"]` entry that the job log repeats. The orchestrator clamps the answer again, since it comes from the sandbox.
 - `gespann verify prompt <tester|base|setup|repair|suggest|release> --input <file.json>` prints the prompt. The input
   matches the corresponding prompt type in `src/verify/prompt.ts`. Tester input uses
   `recipeFile` instead of an inline `recipe`.
@@ -260,11 +260,13 @@ It returns 503 while the queue is waiting or draining. With Docker: [self-host.m
 
 The web service commits a queued run and its worker job together. After a restart it restores queued runs left without a job by older versions. For fresh legacy runs, GitHub check recovery gives the previous server two minutes to finish its request. Recovery finds checks by the run URL, then publishes any verdict or cancellation already saved.
 
-Webhook deliveries for connected projects are stored before acknowledgement. Ordinary PR comments are ignored. Failed deliveries are retried after a restart. The server discards payloads when a delivery succeeds or runs out of retries, and keeps IDs for up to seven days to recognize redeliveries.
+Webhook deliveries for connected projects are stored before acknowledgement. Ordinary PR comments are ignored. Failed deliveries are retried after a restart. The server discards payloads when a delivery succeeds or runs out of retries. It keeps each delivery's ID (for logs and GitHub's redeliveries) and the SHA-256 of its signed body for 30 days: the same signed body under another delivery ID is acknowledged and ignored. GitHub's signature carries no time, so a pull request or comment event whose own last update is older than those 30 days is ignored too; together they cover a replay at any age.
 
 A saved verdict queues publication to GitHub in the same SQLite transaction. The web service retries a failed check or PR update without holding a sandbox. The web service stops after 12 attempts or when GitHub permanently rejects the update. If publication stopped while the run was queued, finishing the run starts a fresh set of attempts for its verdict. The run page shows the error so an operator can resolve it and rerun the test.
 
-Scoped requests carry a 30-second proof of their route and assignment. A job
+Scoped requests carry a 30-second proof of their route, assignment and body (the SHA-256 of the exact body
+bytes as a fifth element; the server checks it when present and still accepts an older worker's proof
+without it). A job
 must still own the lease for the target project or run. Queued publication and
 billing events use their own outbox assignment. Server and worker keep the same
 instance key. During a rolling server upgrade, leave existing credentials in

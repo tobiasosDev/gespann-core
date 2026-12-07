@@ -822,7 +822,10 @@ test("MCP get_run exposes recipe_patch and blocked gap, and get_run_file serves 
   assert.equal(file.content[0].text, patch);
 
   const r = db.run_(run)!;
-  const httpRes = await server.request(`/proof/${r.token}/recipe-patch.diff`);
+  // The link needs a signed-in viewer of the project; agents read the patch with get_run_file above.
+  assert.equal((await server.request(`/proof/${r.token}/recipe-patch.diff`)).status, 404);
+  db.createSession("t".repeat(64), tobi.id);
+  const httpRes = await server.request(`/proof/${r.token}/recipe-patch.diff`, { headers: { Cookie: `gs=${"t".repeat(64)}` } });
   assert.equal(httpRes.status, 200);
   assert.match(httpRes.headers.get("content-type") ?? "", /^text\/plain/);
   assert.equal(await httpRes.text(), patch);
