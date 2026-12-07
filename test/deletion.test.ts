@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
-import { DELETED_REASON, purgeDeleted } from "../src/server/deletion.ts";
-import type { ServerModule } from "../src/server/extension.ts";
+import { DELETED_REASON, deleteAccount, purgeDeleted, runDeletionWork } from "../src/server/deletion.ts";
+import type { ModuleJobEnd, ServerModule } from "../src/server/extension.ts";
 import type { Github } from "../src/server/github.ts";
 import type { ProjectRole } from "../src/server/roles.ts";
 
@@ -20,15 +21,20 @@ create table slot_cleanup (slot_id integer not null, sandbox_id text not null, p
   teardown text, next_try text not null, attempts integer not null default 0, project_id integer, primary key (slot_id, sandbox_id));
 create table model_grants (job integer not null references jobs(id) on delete cascade, step text not null, sealed_token text not null, primary key (job, step));
 create table login_renewals (user_id integer not null, provider text not null, holder text not null, expires integer not null, primary key (user_id, provider));
+create table sandbox_creates (key text primary key, provider text not null, job_id integer, sandbox_id text, created text not null,
+  retired integer not null default 0, cleanup_tries integer not null default 0, cleanup_after text, project_id integer);
 `;
 
 const SEALED = "GESPANN_FIXTURE_SEALED_SECRET";
 
 function setup(t: TestContext, module?: ServerModule) {
   const dir = mkdtempSync(join(tmpdir(), "gespann-delete-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const db = new Db(join(dir, "gespann.sqlite"));
-  t.after(() => db.close());
+  // One teardown: the database is closed before its folder goes.
+  t.after(async () => {
+    await db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
   db.sql.exec(ORCHESTRATOR_TABLES);
   const config = loadConfig({ DATA_DIR: dir });
   const app = createApp({ db, config, githubReady: () => false, github: () => ({}) as unknown as Github, module });
@@ -282,8 +288,8 @@ test("the server module can refuse a deletion; nothing is deleted then", async (
   const seen: string[] = [];
   const module: ServerModule = {
     name: "billing",
-    deletingUser: (u) => { seen.push(`user ${u.login}`); return refuse; },
-    deletingProject: (p) => { seen.push(`project ${p.repo} of ${p.owner.login}`); return null; },
+    mayDeleteUser: (u) => { seen.push(`user ${u.login}`); return refuse; },
+    mayDeleteProject: (p) => { seen.push(`project ${p.repo} of ${p.owner.login}`); return null; },
   };
   const { dir, db, app } = setup(t, module);
   const owner = user(db, 1, "owner");
@@ -299,7 +305,7 @@ test("the server module can refuse a deletion; nothing is deleted then", async (
   assert.equal((await del()).status, 200);
   assert.deepEqual(seen, ["user owner", "user owner", "project org/a of owner"]);
 
-  const throwing: ServerModule = { name: "down", deletingProject: () => { throw new Error("store is down"); } };
+  const throwing: ServerModule = { name: "down", mayDeleteProject: () => { throw new Error("store is down"); } };
   const second = setup(t, throwing);
   const o = user(second.db, 1, "owner");
   const p = seedProject(second.db, second.dir, o.id, 11, "a");
@@ -308,4 +314,201 @@ test("the server module can refuse a deletion; nothing is deleted then", async (
   assert.equal(res.status, 409);
   assert.match(await res.text(), /Nothing was deleted/);
   assert.equal(second.db.project(p.id)?.deleted ?? null, null);
+});
+
+test("a deleted user's, project's, run's or job's id is never handed out again, also on a database from before deletion", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-ids-"));
+  const path = join(dir, "gespann.sqlite");
+  const old = new DatabaseSync(path);
+  old.exec(readFileSync(new URL("./fixtures/db-740df4aa.sql", import.meta.url), "utf8"));
+  old.close();
+  const db = new Db(path);
+  t.after(async () => {
+    await db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const config = loadConfig({ DATA_DIR: dir });
+  const deps = { db, config, github: () => ({}) as unknown as Github, githubReady: () => false };
+  // The newest user, project, run and job, then deleted with the account.
+  const gone = db.upsertUser({ github_id: 202, login: "gone", name: null, avatar: null });
+  const project = db.createProject({ owner_id: gone.id, installation_id: 9, repo: "org/gone", repo_id: 78, default_branch: "main" });
+  const run = db.createRun({ project_id: project, pr: 1, title: null, head: "h", base: "b", base_ref: "main", token: "g".repeat(32) });
+  const job = db.enqueue(project, "run", run);
+  await deleteAccount(deps, gone, [project]);
+  await purgeDeleted(deps, Date.now() + 2 * 3600_000);
+  assert.equal(db.user(gone.id), undefined);
+  assert.equal(db.run_(run), undefined);
+
+  const next = db.upsertUser({ github_id: 303, login: "next", name: null, avatar: null });
+  const nextProject = db.createProject({ owner_id: next.id, installation_id: 9, repo: "org/next", repo_id: 79, default_branch: "main" });
+  const nextRun = db.createRun({ project_id: nextProject, pr: 1, title: null, head: "h", base: "b", base_ref: "main", token: "n".repeat(32) });
+  const nextJob = db.enqueue(nextProject, "run", nextRun);
+  assert.ok(next.id > gone.id, `user ${next.id} is new`);
+  assert.ok(nextProject > project, `project ${nextProject} is new`);
+  assert.ok(nextRun > run, `run ${nextRun} is new`);
+  assert.ok(nextJob > job, `job ${nextJob} is new`);
+  // A build that still inserts without an id fails instead of reusing one.
+  db.sql.prepare("delete from jobs where id = ?").run(nextJob);
+  assert.throws(() => db.sql.prepare("insert into jobs (project_id, kind, status, created) values (?, 'setup', 'queued', 'now')").run(nextProject), /id already used/);
+  // The run queue repair takes new ids too.
+  db.sql.prepare("delete from jobs where run_id = ?").run(nextRun);
+  db.recoverRunQueue();
+  assert.ok((db.sql.prepare("select id from jobs where run_id = ?").get(nextRun) as { id: number }).id > nextJob);
+});
+
+test("the module only checks before; a project added meanwhile stops the whole deletion; its cleanup runs after and is retried", async (t) => {
+  const calls: string[] = [];
+  let addDuringCheck = false;
+  let cleanupFails = true;
+  const module: ServerModule = {
+    name: "billing",
+    mayDeleteUser: (u) => {
+      calls.push(`may user ${u.login}`);
+      if (addDuringCheck) {
+        const extra = { repo_id: 13, installation_id: 9, account: "org", full_name: "org/c", private: true, default_branch: "main" };
+        db.createProject({ owner_id: u.id, repo: extra.full_name, ...extra });
+      }
+      return null;
+    },
+    mayDeleteProject: (p) => { calls.push(`may project ${p.repo}`); return null; },
+    userDeleted: (u) => {
+      calls.push(`user deleted ${u.login}`);
+      if (cleanupFails) throw new Error("billing store is down");
+    },
+    projectDeleted: (p) => { calls.push(`project deleted ${p.repo}`); },
+  };
+  const { dir, db, config, app } = setup(t, module);
+  const owner = user(db, 1, "owner");
+  const a = seedProject(db, dir, owner.id, 11, "a");
+  const del = () => app.request("/api/account/delete", { method: "POST", headers: owner.headers, body: JSON.stringify({ confirm: "owner", projects: [a.id] }) });
+
+  addDuringCheck = true;
+  const changed = await del();
+  assert.equal(changed.status, 409);
+  assert.match(await changed.text(), /projects you own changed/);
+  assert.equal(db.project(a.id)?.deleted ?? null, null, "the projects that were checked stay");
+  assert.equal(db.user(owner.id)?.login, "owner");
+  assert.deepEqual(calls, ["may user owner", "may project org/a"], "no cleanup before the deletion committed");
+
+  addDuringCheck = false;
+  calls.length = 0;
+  const extra = db.ownedProjects(owner.id).find((p) => p.repo === "org/c")!;
+  const res = await app.request("/api/account/delete", { method: "POST", headers: owner.headers, body: JSON.stringify({ confirm: "owner", projects: [a.id, extra.id] }) });
+  assert.equal(res.status, 200, await res.text());
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(calls.includes("user deleted owner"));
+  assert.deepEqual(db.deletionWork("user").map((w) => [w.target, w.tries]), [[owner.id, 1]], "a failed cleanup stays");
+  cleanupFails = false;
+  await runDeletionWork({ db, config });
+  assert.deepEqual(db.deletionWork("user"), [], "and is done on the next try");
+  assert.deepEqual(db.deletionWork("project"), []);
+  assert.ok(calls.includes("project deleted org/a") && calls.includes("project deleted org/c"));
+});
+
+test("a project waits for a sandbox the orchestrator retired until the provider removed it, or seven days", async (t) => {
+  const { dir, db, config, app } = setup(t);
+  const owner = user(db, 1, "owner");
+  const a = seedProject(db, dir, owner.id, 11, "a");
+  db.setRepos(owner.id, [{ ...a.repo, role: "manage" }]);
+  db.sql.prepare("insert into sandbox_creates (key, provider, sandbox_id, created, retired, project_id) values ('k1', 'boat', 'sb-retired', 'now', 1, ?)").run(a.id);
+  assert.equal((await remove(app, a.id, owner.headers, "org/a")).status, 200);
+  assert.deepEqual(await purgeDeleted({ db, config }, Date.now() + 2 * 3600_000), [], "its data may still be in that sandbox");
+  assert.ok(db.project(a.id));
+  assert.deepEqual(await purgeDeleted({ db, config }, Date.now() + 8 * 86_400_000), [a.id], "after seven days the rows go and the log names it");
+  assert.ok(db.sql.prepare("select 1 from sandbox_creates where key = 'k1'").get(), "the orchestrator keeps trying to remove it");
+});
+
+test("folders are removed after the rows, only inside DATA_DIR, and a failed removal is retried", async (t) => {
+  const { dir, db, config, app } = setup(t);
+  const owner = user(db, 1, "owner");
+  const a = seedProject(db, dir, owner.id, 11, "a");
+  db.setRepos(owner.id, [{ ...a.repo, role: "manage" }]);
+  // DATA_DIR/runs points elsewhere: nothing there may be removed.
+  const outside = mkdtempSync(join(tmpdir(), "gespann-outside-"));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  mkdirSync(join(outside, String(a.run)));
+  writeFileSync(join(outside, String(a.run), "keep"), "x");
+  renameSync(join(dir, "runs"), join(dir, "runs-real"));
+  symlinkSync(outside, join(dir, "runs"));
+  assert.equal((await remove(app, a.id, owner.headers, "org/a")).status, 200);
+  assert.deepEqual(await purgeDeleted({ db, config }, Date.now() + 2 * 3600_000), [a.id]);
+  assert.ok(existsSync(join(outside, String(a.run), "keep")), "a symlinked folder is not followed");
+  assert.ok(!existsSync(join(dir, "projects", String(a.id))));
+  const left = db.deletionWork("files");
+  assert.deepEqual(left.map((w) => w.payload), [`runs/${a.run}`], "the folder it could not remove stays on the list");
+  assert.match(left[0]?.error ?? "", /not a folder inside DATA_DIR/);
+  rmSync(join(dir, "runs"));
+  renameSync(join(dir, "runs-real"), join(dir, "runs"));
+  await runDeletionWork({ db, config });
+  assert.ok(!existsSync(join(dir, "runs", String(a.run))));
+  assert.deepEqual(db.deletionWork("files"), []);
+});
+
+test("a fork head's waiting check is cancelled on GitHub, retried until GitHub took it", async (t) => {
+  const { dir, db, config, app } = setup(t);
+  const owner = user(db, 1, "owner");
+  const a = seedProject(db, dir, owner.id, 11, "a");
+  db.setRepos(owner.id, [{ ...a.repo, role: "manage" }]);
+  db.setHold(a.id, 7, { wait_head: "f".repeat(40), wait_check: 4242 });
+  assert.equal((await remove(app, a.id, owner.headers, "org/a")).status, 200);
+  let down = true;
+  const updated: number[] = [];
+  const github = () => ({ updateCheck: async (_i: number, _r: string, id: number) => { if (down) throw new Error("GitHub is down"); updated.push(id); } }) as unknown as Github;
+  await runDeletionWork({ db, config, github, githubReady: () => true });
+  assert.equal(db.deletionWork("wait_check").length, 1, "kept while GitHub fails");
+  assert.deepEqual(await purgeDeleted({ db, config, github, githubReady: () => true }, Date.now() + 30 * 60_000), [], "and it holds the purge");
+  down = false;
+  await runDeletionWork({ db, config, github, githubReady: () => true });
+  assert.deepEqual(updated, [4242]);
+  assert.deepEqual(db.deletionWork("wait_check"), []);
+});
+
+test("a job end the server module has not heard survives the purge until the module took it", async (t) => {
+  const told: ModuleJobEnd[] = [];
+  let down = true;
+  const module: ServerModule = { name: "billing", jobEnded: (end) => { if (down) throw new Error("billing is down"); told.push(end); } };
+  const { dir, db, config, app } = setup(t, module);
+  const owner = user(db, 1, "owner");
+  const a = seedProject(db, dir, owner.id, 11, "a");
+  db.setRepos(owner.id, [{ ...a.repo, role: "manage" }]);
+  db.sql.prepare("update jobs set ended_noted = null where id = ?").run(a.job);
+  assert.equal((await remove(app, a.id, owner.headers, "org/a")).status, 200);
+  assert.deepEqual(await purgeDeleted({ db, config, module }, Date.now() + 61 * 60_000), [a.id], "the rows go after an hour");
+  assert.equal(db.deletionWork("job_end").length, 1, "the job end stays while the module fails");
+  down = false;
+  await runDeletionWork({ db, config, module });
+  assert.deepEqual(told.map((e) => [e.jobId, e.projectId, e.seconds, e.sandboxIntervals]), [[a.job, a.id, 60, [{ readyMs: 1, elapsedMs: 2 }]]]);
+  assert.deepEqual(db.deletionWork("job_end"), []);
+});
+
+test("a deleted account stays empty: late key checks, token refreshes and repository syncs write nothing back", async (t) => {
+  const { dir, db } = setup(t);
+  const owner = user(db, 1, "owner");
+  const a = seedProject(db, dir, owner.id, 11, "a");
+  db.markProjectDeleted(a.id, DELETED_REASON);
+  assert.ok(db.deleteUser(owner.id));
+  db.setKeyAgent(owner.id, "claude", { key: SEALED });
+  db.setGithubToken(owner.id, SEALED);
+  db.setLinear(owner.id, SEALED, "{}");
+  db.setRepos(owner.id, [{ ...a.repo, role: "manage" }]);
+  db.createSession("z".repeat(64), owner.id);
+  assert.equal(db.updateProfile(owner.id, 1, { login: "owner", name: "Owner", avatar: null }), false);
+  assert.equal(db.userByGithubId(1), undefined, "the account is not made again");
+  assert.ok(!JSON.stringify(db.sql.prepare("select * from users").all()).includes(SEALED));
+  assert.equal(db.user(owner.id)?.login, "deleted");
+  for (const table of ["user_repos", "sessions"]) assert.equal(db.sql.prepare(`select count(*) n from ${table} where user_id = ?`).get(owner.id)?.n, 0, table);
+});
+
+test("periodic work skips a deleted project while it waits for the purge: no weekly report, PR poll or CI restart", (t) => {
+  const { dir, db } = setup(t);
+  const owner = user(db, 1, "owner");
+  const a = seedProject(db, dir, owner.id, 11, "a");
+  const week = ["2025-12-29T00:00:00.000Z", "2026-01-05T00:00:00.000Z"] as const;
+  assert.deepEqual(db.projectsActiveIn(...week), [a.id]);
+  assert.ok(db.prsToSync().some((x) => x.project_id === a.id));
+  db.markProjectDeleted(a.id, DELETED_REASON);
+  assert.deepEqual(db.projectsActiveIn(...week), [], "no report, even with its report_mails still there");
+  assert.equal(db.sql.prepare("select count(*) n from report_mails where project_id = ?").get(a.id)?.n, 1);
+  assert.deepEqual(db.prsToSync().filter((x) => x.project_id === a.id), []);
+  assert.deepEqual(db.ciRecoveryCandidates(0, 10).filter((r) => r.project_id === a.id), []);
 });

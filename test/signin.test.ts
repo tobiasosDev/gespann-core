@@ -459,3 +459,22 @@ test("an installation denial stays removed during a later outage", async () => {
   assert.equal((await server.request("/api/repos", { headers })).status, 200);
   assert.deepEqual(db.repos(1).map(r => r.repo_id), [2]);
 });
+
+test("a GitHub read still running when the account is deleted does not make the account again", async () => {
+  const { db, gh, server, viaProvider, viaGithub } = setup();
+  const session = cookies(await viaGithub(`; gs_link=${cookies(await viaProvider()).gs_link}`)).gs;
+  const user = db.identityUser("sso", "user_1")!;
+  db.sql.prepare("update users set repos_dirty = 'changed' where id = ?").run(user.id);
+  let release = () => {};
+  const paused = new Promise<void>((r) => (release = r));
+  const who = gh.who;
+  gh.user = async () => { await paused; return who; };
+  const late = server.request("/api/projects", { headers: { Cookie: `gs=${session}`, "x-gespann": "1" } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(db.deleteUser(user.id));
+  release();
+  await late;
+  assert.equal(db.userByGithubId(7), undefined, "no account with that GitHub user");
+  assert.equal(db.sql.prepare("select count(*) n from users").get()?.n, 0);
+  assert.equal(db.sql.prepare("select count(*) n from user_repos").get()?.n, 0);
+});

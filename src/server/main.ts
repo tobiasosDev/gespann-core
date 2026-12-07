@@ -61,8 +61,9 @@ export async function serve(): Promise<void> {
   publish();
   setInterval(publish, 10_000).unref();
   startWeeklyReports({ db, baseUrl: config.baseUrl, mailer });
-  // Deleted projects and accounts: their rows and files go once their jobs ended and sandboxes are gone.
-  startDeletionSweep({ db, config });
+  // Deleted projects and accounts: their rows and files go once their jobs ended and sandboxes are gone; what a deletion
+  // still owes (the module's cleanup, GitHub checks, job ends) is retried every minute.
+  startDeletionSweep(deps);
   if (!config.lite) startGateReconciliation({ db, github, baseUrl: config.baseUrl }, () => !!githubApp(config, db));
   if (!config.lite) startMediaSweep({ db, github, dataDir: config.dataDir, days: config.mediaRetentionDays, mergedDays: config.mediaRetentionMergedDays });
   const server = listen({ fetch: app.fetch, port: config.port, hostname: config.bindHost }, (info) => {

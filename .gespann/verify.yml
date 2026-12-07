@@ -119,8 +119,8 @@ setup:
     run: |
       deletion=0
       if [ -n "$SERVER_MODULE" ] &&
-         grep -Fq 'deletingProject?' src/server/extension.ts 2>/dev/null &&
-         grep -Fq 'deletingUser?' src/server/extension.ts 2>/dev/null; then deletion=1; fi
+         grep -Fq 'mayDeleteProject?' src/server/extension.ts 2>/dev/null &&
+         grep -Fq 'mayDeleteUser?' src/server/extension.ts 2>/dev/null; then deletion=1; fi
       printf 'ACCEPTANCE_MODULE_DELETION=%s\n' "$deletion" >> "$GESPANN_ENV"
   - name: Detect module sign-in support
     run: |

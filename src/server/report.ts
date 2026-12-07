@@ -250,7 +250,8 @@ export async function sendWeeklyReports(d: WeeklyDeps): Promise<number[]> {
   for (const id of d.db.projectsActiveIn(from, to)) {
     const p = d.db.project(id);
     const owner = p ? d.db.user(p.owner_id) : undefined;
-    if (!p || !owner?.email) continue;
+    // A deleted project gets no report, also while its rows wait for the purge (its report_mails stay until then).
+    if (!p || p.deleted || !owner?.email) continue;
     if (!alertRules(d.db, owner.id).find((r) => r.id === "weekly")?.on) continue;
     if (!d.db.markReportMailed(p.id, week)) continue;
     try {

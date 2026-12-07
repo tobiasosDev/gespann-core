@@ -70,7 +70,8 @@ export interface AlertDeps {
 export async function alertJobEnded(d: AlertDeps, jobId: number): Promise<void> {
   const job = d.db.job(jobId);
   const p = job ? d.db.project(job.project_id) : undefined;
-  if (!job || !p) return;
+  // A deleted project's last job ends with no mail and no new streak.
+  if (!job || !p || p.deleted) return;
   const run = job.run_id ? (d.db.run_(job.run_id) ?? null) : null;
   const c = classify(job, run);
   if (!c) return;

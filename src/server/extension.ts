@@ -151,15 +151,22 @@ export interface ServerModule {
    */
   priority?(owner: ModuleUser): number;
   /**
-   * Before a project is deleted, alone or with its owner's account. A non-empty string refuses with that message, and so
-   * does an error; nothing is deleted then. After it answers, the project's runs, recipes, keys and files go for good.
+   * Before a project is deleted, alone or with its owner's account: may it go? Read-only, change nothing here. A non-empty
+   * string refuses with that message, and so does an error; nothing is deleted then.
    */
-  deletingProject?(project: ModuleProject): Promise<string | null | void> | string | null | void;
+  mayDeleteProject?(project: ModuleProject): Promise<string | null | void> | string | null | void;
   /**
-   * Before a user's account is deleted, asked before the hooks of the projects they own. A non-empty string refuses with
-   * that message (e.g. "Cancel your plan first"), and so does an error; nothing is deleted then.
+   * Before a user's account is deleted, asked before `mayDeleteProject` of the projects they own. Read-only, like
+   * `mayDeleteProject`: a non-empty string (e.g. "Cancel your plan first") or an error refuses; nothing is deleted then.
    */
-  deletingUser?(user: ModuleUser): Promise<string | null | void> | string | null | void;
+  mayDeleteUser?(user: ModuleUser): Promise<string | null | void> | string | null | void;
+  /**
+   * After a project's deletion committed: free what the module keeps for it. Called again every minute until it returns
+   * without an error, also after a restart, so it must be safe to repeat.
+   */
+  projectDeleted?(project: ModuleProject): Promise<void> | void;
+  /** After an account's deletion committed: remove the module's records of the user. Retried like `projectDeleted`. */
+  userDeleted?(user: ModuleUser): Promise<void> | void;
 }
 
 /** `admit`'s answer for a job that may start, but not yet. */

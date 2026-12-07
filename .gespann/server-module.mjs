@@ -84,8 +84,8 @@ export default function acceptanceServerModule(env) {
     },
     priority: queueSupported ? (owner) => state.priorities?.[owner.login] ?? 0 : undefined,
     jobCap: capSupported ? (owner) => owner.login === "acceptance-tester" && state.capEnabled !== false ? testerCap : null : undefined,
-    deletingProject: deletionSupported ? () => state.refuseDeletion?.project ? deletionReasons.project : null : undefined,
-    deletingUser: deletionSupported ? () => state.refuseDeletion?.account ? deletionReasons.account : null : undefined,
+    mayDeleteProject: deletionSupported ? () => state.refuseDeletion?.project ? deletionReasons.project : null : undefined,
+    mayDeleteUser: deletionSupported ? () => state.refuseDeletion?.account ? deletionReasons.account : null : undefined,
     jobEnded: (end) => save({ ...state, jobs: [...state.jobs, end] }),
     routes(app, { user }) {
       app.post("/api/fixture-plan/:action", async (c) => {

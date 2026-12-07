@@ -185,7 +185,8 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
       }
       u ??= await gh.user(token.access, signal);
       if (u.id !== githubId) throw new GithubError(401, "unexpected GitHub account");
-      db.upsertUser({ github_id: u.id, login: u.login, name: u.name, avatar: u.avatar_url });
+      // Only onto the account as it still is: one deleted meanwhile is not made again (deletion.ts).
+      if (!db.updateProfile(userId, u.id, { login: u.login, name: u.name, avatar: u.avatar_url })) return "relink";
       if (db.githubToken(userId) !== sealed) return "failed";
       await syncRepos(db, gh, token.access, userId, signal);
       return "ok";

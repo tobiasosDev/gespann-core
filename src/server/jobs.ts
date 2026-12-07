@@ -5,7 +5,7 @@ import { alertJobEnded } from "./alerts.ts";
 import { checkTitle, conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
 import { type Db, type Job, MAX_PUBLICATION_ATTEMPTS, type Project, type Run } from "./db.ts";
-import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
+import { type AdmitWait, isWait, type ModuleJobEnd, type ServerModule } from "./extension.ts";
 import { acceptanceHistory, applyGate, approvedCheck, approvedHead, automaticTestAllowed, ciPageLimitBlocked, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, publishFailedCheck, runComment, trackerTitles, upsertComment, withPrLock } from "./gate.ts";
 import { GithubCiPageLimit, GithubError, GithubRateLimited, type CheckIdentity, type Github, isRateLimit, type LinkedIssue, type OtherChecks, rateLimitUntil } from "./github.ts";
 import type { Mailer } from "./mail.ts";
@@ -648,7 +648,7 @@ export type ModuleDeps = Pick<JobDeps, "db" | "module"> & Partial<Pick<JobDeps, 
 /** The token and the repository lookup together, well inside the orchestrator's 120 s for an admission. */
 const VISIBILITY_MS = 10_000;
 
-function moduleJob(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project, isPrivate = p.private !== 0) {
+function moduleJob(d: Pick<ModuleDeps, "db">, job: Pick<Job, "id" | "kind">, p: Project, isPrivate = p.private !== 0) {
   const owner = d.db.user(p.owner_id);
   return { jobId: job.id, kind: job.kind, projectId: p.id, owner: { id: p.owner_id, login: owner?.login ?? "" }, platform: p.platform === "macos" ? ("macos" as const) : ("linux" as const), repo: p.repo, private: isPrivate };
 }
@@ -704,17 +704,56 @@ export async function refusal(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: P
 // eslint-disable-next-line no-restricted-syntax -- lock: a retry while the first call still runs must not bill twice; after a restart the flag decides
 const ending = new Map<number, Promise<void>>();
 
-export async function ended(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project): Promise<void> {
-  // One call per job at a time, the flag read inside: the orchestrator's retry may arrive while a slow call still runs.
-  const before = ending.get(job.id) ?? Promise.resolve();
-  const mine = before.catch(() => undefined).then(() => endOnce(d, job, p));
+/** Runs `fn` alone for this job: a job end is told by one caller at a time (the orchestrator's retry, deletion.ts). */
+export async function oneJobEndAtATime(jobId: number, fn: () => Promise<void>): Promise<void> {
+  const before = ending.get(jobId) ?? Promise.resolve();
+  const mine = before.catch(() => undefined).then(fn);
   const tail = mine.catch(() => undefined);
-  ending.set(job.id, tail);
+  ending.set(jobId, tail);
   try {
     await mine;
   } finally {
-    if (ending.get(job.id) === tail) ending.delete(job.id);
+    if (ending.get(jobId) === tail) ending.delete(jobId);
   }
+}
+
+export async function ended(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project): Promise<void> {
+  // One call per job at a time, the flag read inside: the orchestrator's retry may arrive while a slow call still runs.
+  await oneJobEndAtATime(job.id, () => endOnce(d, job, p));
+}
+
+/**
+ * What the server module hears when a job ended, built from the job's rows; `legacyReadyMs` is a legacy worker's first
+ * journaled process, which the module hears as `sandboxReady` first. A purge keeps this until the module took it.
+ */
+export function jobEndEvent(d: Pick<ModuleDeps, "db">, j: Job, p: Project): { event: ModuleJobEnd; legacyReadyMs?: number } {
+  const started_ = j.started as string;
+  const finished = j.finished as string;
+  const seconds = Math.max(0, (Date.parse(finished) - Date.parse(started_)) / 1000);
+  const sandboxIntervals = d.db.sql.prepare("select ready_ms as readyMs, elapsed_ms as elapsedMs from sandbox_intervals where job_id = ? order by id")
+    .all(j.id) as { readyMs: number; elapsedMs: number | null }[];
+  // A takeover can finish an interval-aware admission on a legacy worker.
+  const announced = !sandboxIntervals.length && !j.restarts
+    && d.db.sql.prepare("select 1 from sqlite_schema where name = 'job_steps'").get()
+    && d.db.sql.prepare("select 1 from job_steps where job_id = ? and key = 'admit' and result = ?").get(j.id, '{"sandboxIntervals":true}');
+  // Legacy workers journal the first install process after the provider confirmed
+  // readiness. Its timestamp proves use, but cannot measure the interval to stop.
+  const journal = !sandboxIntervals.length && !announced && d.db.sql.prepare("select 1 from sqlite_schema where name = 'job_procs'").get();
+  const started = journal ? d.db.sql.prepare("select started from job_procs where job_id = ? order by started limit 1").get(j.id)?.started : undefined;
+  let legacyReadyMs: number | undefined;
+  if (started) {
+    const readyMs = Date.parse(String(started));
+    const runFinish = j.run_id == null ? null : d.db.run_(j.run_id)?.finished;
+    const endMs = Math.min(Date.parse(finished), Date.parse(runFinish ?? finished));
+    const elapsedMs = Math.min(seconds * 1000, Math.max(0, endMs - readyMs));
+    sandboxIntervals.push({ readyMs, elapsedMs: j.restarts ? null : elapsedMs });
+    legacyReadyMs = readyMs;
+  }
+  const event: ModuleJobEnd = {
+    ...moduleJob(d, j, p), status: j.status, started: started_, finished, seconds,
+    sandboxIntervals, ...(!sandboxIntervals.length && { sandboxIntervalsKnown: true }),
+  };
+  return { event, legacyReadyMs };
 }
 
 async function endOnce(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project): Promise<void> {
@@ -723,38 +762,22 @@ async function endOnce(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project)
   // A manager's first setup: its access list is the approved one from now on (docs/access.md#who-approves-the-list).
   if (j.kind === "setup") d.db.settleFirstSetup(p.id);
   if (d.module?.jobEnded) {
-    const seconds = Math.max(0, (Date.parse(j.finished) - Date.parse(j.started)) / 1000);
-    const sandboxIntervals = d.db.sql.prepare("select ready_ms as readyMs, elapsed_ms as elapsedMs from sandbox_intervals where job_id = ? order by id")
-      .all(job.id) as { readyMs: number; elapsedMs: number | null }[];
     try {
-      // A takeover can finish an interval-aware admission on a legacy worker.
-      const announced = !sandboxIntervals.length && !j.restarts
-        && d.db.sql.prepare("select 1 from sqlite_schema where name = 'job_steps'").get()
-        && d.db.sql.prepare("select 1 from job_steps where job_id = ? and key = 'admit' and result = ?").get(job.id, '{"sandboxIntervals":true}');
-      // Legacy workers journal the first install process after the provider confirmed
-      // readiness. Its timestamp proves use, but cannot measure the interval to stop.
-      const journal = !sandboxIntervals.length && !announced && d.db.sql.prepare("select 1 from sqlite_schema where name = 'job_procs'").get();
-      const started = journal ? d.db.sql.prepare("select started from job_procs where job_id = ? order by started limit 1").get(job.id)?.started : undefined;
-      if (started) {
-        const readyMs = Date.parse(String(started));
-        const runFinish = j.run_id == null ? null : d.db.run_(j.run_id)?.finished;
-        const endMs = Math.min(Date.parse(j.finished), Date.parse(runFinish ?? j.finished));
-        const elapsedMs = Math.min(seconds * 1000, Math.max(0, endMs - readyMs));
-        sandboxIntervals.push({ readyMs, elapsedMs: j.restarts ? null : elapsedMs });
-        await d.module.sandboxReady?.(job.id, readyMs);
-      }
-      await d.module.jobEnded({
-        ...moduleJob(d, job, p), status: j.status, started: j.started, finished: j.finished, seconds,
-        sandboxIntervals, ...(!sandboxIntervals.length && { sandboxIntervalsKnown: true }),
-      });
+      const { event, legacyReadyMs } = jobEndEvent(d, j, p);
+      if (legacyReadyMs !== undefined) await d.module.sandboxReady?.(job.id, legacyReadyMs);
+      await d.module.jobEnded(event);
     } catch (err) {
       console.error(JSON.stringify({ level: "error", at: `${d.module.name} jobEnded`, job: job.id, message: errText(err) }));
       // The orchestrator asks again.
       throw err;
     }
   }
-  // Noted once the module took it: a call that failed is asked again, one that went through never.
-  if (!d.db.noteEnded(job.id)) return;
+  // Noted once the module took it: a call that failed is asked again, one that went through never. A deleted project's
+  // purge may have removed the job meanwhile and kept its end for the module (deletion.ts): that copy is not told again.
+  if (!d.db.noteEnded(job.id)) {
+    d.db.forgetJobEnd(job.id);
+    return;
+  }
   if (j.run_id && (p.source || d.db.run_(j.run_id)?.status !== "failed")) logTimings(d.db, j.run_id);
   if (!d.mailer || !d.config) return;
   // Once per job, after the note. The orchestrator does not wait for the mail server.
