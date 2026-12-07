@@ -2254,6 +2254,22 @@ export class Db {
     return this.all<Run>("select * from runs where project_id = ? and status in ('done', 'failed') and finished >= ? and finished < ? order by id", projectId, from, to);
   }
 
+  /**
+   * Every run (not cancelled) of the PRs of these projects that have a run which ended in [from, to), oldest
+   * first: the ended runs and the PRs' earlier and later runs, in one query (the overview, overview.ts).
+   */
+  runsOfPrsEndedIn(projectIds: number[], from: string, to: string): Run[] {
+    if (!projectIds.length) return [];
+    const ids = projectIds.map(() => "?").join(", ");
+    return this.all<Run>(
+      `select * from runs where project_id in (${ids}) and status != 'cancelled' and (project_id, pr) in (select project_id, pr from runs where project_id in (${ids}) and status in ('done', 'failed') and finished >= ? and finished < ?) order by id`,
+      ...projectIds,
+      ...projectIds,
+      from,
+      to,
+    );
+  }
+
   /** Every run of these PRs, oldest first. */
   runsOfPrs(projectId: number, prs: number[]): Run[] {
     if (!prs.length) return [];

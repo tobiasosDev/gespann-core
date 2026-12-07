@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { expect, test as base } from "@playwright/test";
 import axe from "axe-core";
 import { parseAllowlist } from "./allowlist.mjs";
-import { blockedTitle, mergedDay, releaseTitle, releaseToken, runTitle, startDemoServer } from "./demo-server.mjs";
+import { blockedTitle, bugTitle, mergedDay, releaseTitle, releaseToken, runTitle, startDemoServer } from "./demo-server.mjs";
 
 const test = base.extend({
   demo: [async ({}, use) => {
@@ -89,6 +89,7 @@ const screens = [
   { name: "sandboxes", path: () => "/settings#sandboxes", ready: "Sandboxes" },
   { name: "releases", path: ({ projectId }) => `/projects/${projectId}/releases`, ready: /^What.s new in gespann-demo /, role: "link" },
   { name: "release", path: ({ releaseId }) => `/releases/${releaseId}`, ready: "Title", role: "textbox" },
+  { name: "overview", path: () => "/overview", ready: "Overview" },
   { name: "report", path: ({ projectId }) => `/projects/${projectId}/report?week=${mergedDay}`, ready: "Weekly report" },
   { name: "mail", path: () => "/settings#mail", ready: "Mail" },
   { name: "public-notes", path: () => `/notes/${releaseToken}`, ready: releaseTitle, public: true, server: true },
@@ -155,6 +156,10 @@ for (const screen of screens) {
             await expect(timeline).toContainText("Longest: Test the change");
             await timeline.evaluate((summary) => { summary.closest("details").open = true; });
             await expect(page.getByText("Test the change", { exact: true })).toBeVisible();
+          }
+          if (screen.name === "overview") {
+            await expect(page.getByRole("link", { name: new RegExp(bugTitle) })).toBeVisible();
+            await expect(page.getByRole("heading", { name: "By project" })).toBeVisible();
           }
           if (screen.name === "report") {
             await expect(page.getByText("Most time spent: Test the change (1m 0s)")).toBeVisible();

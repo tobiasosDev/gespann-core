@@ -49,6 +49,8 @@ A project's **Weekly report** (its page in the app, and a mail to its owner ever
 - **Merged PRs**: PRs merged in the week, as far as gespann heard.
 - **Acceptance time per PR** is not counted: gespann does not see how long someone tests a PR by hand.
 
+The **Overview** page adds the same counts up across every project the user can see, per week, for the last 4, 12 or 26 weeks. The MCP tool `get_stats` and `GET /api/overview?weeks=` return the same numbers. A FAIL verdict with a failed check, goal or target image, where no later run of the PR passed yet, counts as *still failing*. It is not counted as a real bug until a later commit passes.
+
 ## Push to verdict
 
 The target is **five minutes from push to the first tester verdict**. The start is

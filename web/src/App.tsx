@@ -8,6 +8,7 @@ import { focusPage, usePath, useResource, useSearch } from "./live.ts";
 import { landing, Lockup, Logo, projectsBusy } from "./nav.tsx";
 import { LiteNewProject, NewProject } from "./pages/NewProject.tsx";
 import { Project } from "./pages/Project.tsx";
+import { Overview } from "./pages/Overview.tsx";
 import { Projects } from "./pages/Projects.tsx";
 import { Release, Releases } from "./pages/Releases.tsx";
 import { Report } from "./pages/Report.tsx";
@@ -104,6 +105,10 @@ function Signed({ me, path }: { me: Me; path: string }) {
     section = runProject ? { kind: "project", id: runProject, tab: "runs" } : { kind: "projects" };
     page = <Run key={m[1]} id={Number(m[1])} />;
     title = runStatus === 404 ? NOT_FOUND : pageTitle(run ? [changeLabel(run), run.title].filter(Boolean).join(" ") : `Run ${m[1]}`, run?.project.repo);
+  } else if (path === "/overview") {
+    section = { kind: "overview" };
+    page = <Overview weeks={new URLSearchParams(search).get("weeks")} />;
+    title = pageTitle("Overview");
   } else if (path === "/settings") {
     section = { kind: "settings" };
     page = <SettingsPage />;

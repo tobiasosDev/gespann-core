@@ -14,7 +14,7 @@ import type { Mail, Mailer } from "./mail.ts";
 export type Cause = "real_bug" | "environment_gap" | "false_alarm" | "other" | "unclear";
 export const CAUSES: readonly Cause[] = ["real_bug", "environment_gap", "false_alarm", "other", "unclear"];
 export type Outcome = "PASS" | "FAIL" | "BLOCKED" | "SKIP";
-const OUTCOMES: readonly Outcome[] = ["PASS", "FAIL", "BLOCKED", "SKIP"];
+export const OUTCOMES: readonly Outcome[] = ["PASS", "FAIL", "BLOCKED", "SKIP"];
 
 /** One FAIL or BLOCKED verdict of the week, with its cause and what shows it. */
 export interface Classified {
@@ -75,7 +75,7 @@ export function validWeek(s: unknown): s is string {
   return typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(`${s}T00:00:00Z`)) && day(Date.parse(`${s}T00:00:00Z`)) === s;
 }
 
-function judgedOf(run: Pick<Run, "verdict">): Judged | null {
+export function judgedOf(run: Pick<Run, "verdict">): Judged | null {
   try {
     return run.verdict ? (JSON.parse(run.verdict) as Judged) : null;
   } catch {
@@ -84,7 +84,7 @@ function judgedOf(run: Pick<Run, "verdict">): Judged | null {
 }
 
 /** The run gave the PR a verdict; otherwise it could not test (error) or tested nothing (conflict). */
-function endedAs(r: Pick<Run, "status" | "outcome" | "conflict">): Outcome | "error" | "conflict" {
+export function endedAs(r: Pick<Run, "status" | "outcome" | "conflict">): Outcome | "error" | "conflict" {
   if (r.conflict) return "conflict";
   if (r.status === "done" && r.outcome) return r.outcome;
   return "error";
@@ -121,7 +121,7 @@ function firstLine(s: string, max = 160): string {
   return t.length > max ? `${t.slice(0, max)}…` : t;
 }
 
-const zero = <K extends string>(keys: readonly K[]) => Object.fromEntries(keys.map((k) => [k, 0])) as Record<K, number>;
+export const zero = <K extends string>(keys: readonly K[]) => Object.fromEntries(keys.map((k) => [k, 0])) as Record<K, number>;
 
 /** The report of the week starting `week` (a Monday; any day counts as its week). `now` decides whether the week is over. */
 export function weeklyReport(db: Db, p: Pick<Project, "id" | "repo">, week: string, now = Date.now()): WeeklyReport {

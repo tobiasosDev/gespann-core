@@ -87,6 +87,8 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 | `VerdictMark` | A verdict in a small space (lists, the gallery). The only place capitals are used. |
 | `OutcomeIcon` | The outcome's glyph in its tone, e.g. in front of each check. |
 | `Card`, `CardHeader` | A bordered surface for one thing (a setup step, a report). Not for every block. |
+| `StatTile` | One number in a report's head, with its label and a line of context; `of` shows a share as a count with its total (`3 / 20`). |
+| `PairTrend` | Two counts per week side by side (real bugs against environment gaps): solid against striped, so they differ in shape, not only colour. Screen readers get a table. |
 | `PageHeader` | The top of every page: the only `h1` (in `font-display`), a line of context, the page's actions (they wrap on phones). |
 | `Section` | A titled part of a page (`level` 2) or of a part (`level` 3), with an optional description and action. |
 | `Toolbar` | The row above a list: filters left, actions right; wraps on phones. |

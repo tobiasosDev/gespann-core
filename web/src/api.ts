@@ -39,6 +39,28 @@ export interface MailKind {
 
 export type Cause = "real_bug" | "environment_gap" | "false_alarm" | "other" | "unclear";
 
+/** Counts of one week, one project or the whole period in the overview (src/server/overview.ts). */
+export interface OverviewCounts {
+  prs: number;
+  verdicts: Record<Outcome, number> & { total: number };
+  causes: Record<Cause, number>;
+  /** FAIL verdicts no later run of the PR passed yet, and their PRs. */
+  still_failing: { verdicts: number; prs: number };
+}
+
+/** What gespann found across the user's projects over the last weeks (src/server/overview.ts). */
+export interface Overview {
+  weeks: number;
+  from: string;
+  to: string;
+  projects_counted: number;
+  runs: number;
+  totals: OverviewCounts;
+  by_week: (OverviewCounts & { week: string })[];
+  by_project: (OverviewCounts & { id: number; repo: string })[];
+  latest_bugs: { run: number; project: { id: number; repo: string }; pr: number; title: string | null; expected: string; at: string; fixed_by?: number; url: string }[];
+}
+
 /** A project's weekly report (src/server/report.ts). */
 export interface WeeklyReport {
   timing: { samples:number; median_ms:number | null; p90_ms:number | null; slowest:{ phase:string; ms:number }[] };
