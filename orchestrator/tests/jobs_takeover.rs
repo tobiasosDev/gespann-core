@@ -276,9 +276,8 @@ impl Sandboxes for FakeSandboxes {
             }
         } else if (command.contains("test -f") && (command.contains("state.json") || (command.contains("/project/verify.yml") && self.state(|s| s.missing_saved_recipe))))
             || (command.contains("merge-base --is-ancestor") && self.state(|s| s.target_rewritten))
+            || (command.contains("diff -rq -x NOTES.md") && self.state(|s| s.repair_diff.is_some()))
         {
-            CommandResult { exit_code: Some(1), ..ok("") }
-        } else if command.contains("diff -rq -x NOTES.md") && self.state(|s| s.repair_diff.is_some()) {
             CommandResult { exit_code: Some(1), ..ok("") }
         } else if command.contains("git diff --no-index") {
             match self.state(|s| s.repair_diff.clone()) {
