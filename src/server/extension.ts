@@ -2,6 +2,19 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Context, Hono } from "hono";
 
+/** What a module's routes get from the server to see who asks and what they may change. */
+export interface ModuleHelpers {
+  user(c: Context): ModuleUser | null;
+  /**
+   * The project with this id when the signed-in user holds `role` on it ("manage" unless set), checked like the
+   * server's own project routes: fresh repository grants, failing closed for changes. Otherwise throws an error
+   * the server answers with 401, 403, 404 or 503.
+   */
+  project(c: Context, id: string | number, role?: "read" | "run" | "manage"): Promise<{ id: number; repo: string }>;
+  /** The projects the user holds `role` on ("manage" unless set), by their current repository grants, e.g. for a Settings list. */
+  projects(userId: number, role?: "read" | "run" | "manage"): { id: number; repo: string }[];
+}
+
 /** A user as a server module sees it: the signed-in user, or the owner of a job's project. */
 export interface ModuleUser {
   id: number;
@@ -36,16 +49,13 @@ export interface ModuleJobEnd extends ModuleJob {
    * For a legacy worker the interval spans the first journaled process to job end.
    * Null duration waives interrupted work. */
   sandboxIntervals: { readyMs: number; elapsedMs: number | null }[];
-  /**
-   * For a PR run that ended with a verdict: what the tester decided, for a module that notifies people (chat,
-   * tickets). Absent for setups, for runs without a verdict (gespann broke off, merge conflict, cancelled) and
-   * from servers before this field.
-   */
-  run?: ModuleRunResult;
 }
 
-/** A finished run's verdict as `jobEnded` gives it to a module; the same summary a project webhook sends (docs/webhooks.md). */
-export interface ModuleRunResult {
+/** A finished run's outcome as `runEnded` gives it to a module; the same summary a project webhook sends (docs/webhooks.md). */
+export interface ModuleRunEnd {
+  projectId: number;
+  /** The project's repository, `owner/name`. */
+  repo: string;
   runId: number;
   outcome: "PASS" | "FAIL" | "BLOCKED" | "SKIP";
   pr: { number: number; title: string | null; url: string | null };
@@ -140,7 +150,7 @@ export interface ServerModule {
   readonly name: string;
   /** Mounts the module's routes. They come before the web app, so they win over its client routes. */
   // The module brings its own route types.
-  routes?(app: Hono<any>, helpers: { user(c: Context): ModuleUser | null }): void;
+  routes?(app: Hono<any>, helpers: ModuleHelpers): void;
   /** Links in the sidebar, for signed-in users. A link to a page the module serves opens in the same tab. */
   readonly links?: { label: string; href: string }[];
   /** Cards on the Settings page for the signed-in user, above the instance's own. */
@@ -156,6 +166,12 @@ export interface ServerModule {
   sandboxReady?(jobId: number, readyMs: number): Promise<void> | void;
   /** After a job ended and gave its sandbox back. Errors are logged, never fail the job. */
   jobEnded?(end: ModuleJobEnd): Promise<void> | void;
+  /**
+   * Once per run that ended with an outcome (PASS, FAIL, BLOCKED, SKIP), for a module that notifies people (chat,
+   * tickets); also a run the PR's CI ended before any job ran. Not for runs without one (gespann broke off, merge
+   * conflict, cancelled). Not awaited by anything; errors are logged.
+   */
+  runEnded?(end: ModuleRunEnd): Promise<void> | void;
   /**
    * At most this many jobs of the owner's projects run at once; null for no cap. Asked while the worker
    * picks the next job, so it must answer right away (no network). A job over the cap waits in the queue.

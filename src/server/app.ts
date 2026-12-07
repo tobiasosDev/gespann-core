@@ -211,8 +211,8 @@ function mcpDenied(c: Context, baseUrl: string, message: string, tokenSent: bool
 }
 
 class HttpError extends Error {
-  readonly status: 400 | 401 | 403 | 404 | 409;
-  constructor(status: 400 | 401 | 403 | 404 | 409, message: string) {
+  readonly status: 400 | 401 | 403 | 404 | 409 | 503;
+  constructor(status: 400 | 401 | 403 | 404 | 409 | 503, message: string) {
     super(message);
     this.status = status;
   }
@@ -300,6 +300,13 @@ export function createApp(d: AppDeps): Hono<Env> {
     return until ? `GitHub is limiting your account right now; try again after ${new Date(until).toISOString()}.` : GRANT_CHECK_MESSAGE;
   };
 
+  const requireAccess = async (user: User, write: boolean) => {
+    if (liteUser) return;
+    const result = await access(user, write);
+    if (result === "relink") throw new HttpError(401, "Sign in with GitHub again to check repository access.");
+    if (result !== "ok") throw new HttpError(503, grantCheckMessage(user.id));
+  };
+
   const setupAccessibleProjects = async (user: User) => {
     if (liteUser || await access(user, true) === "ok") db.autoSetup(user.id);
   };
@@ -310,11 +317,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (c.req.method !== "GET" && c.req.header("x-gespann") !== "1") throw new HttpError(403, "missing x-gespann header");
     const user = c.get("user");
     if (!user) throw new HttpError(401, "sign in first");
-    if (!liteUser && /^\/api\/(projects|repos|runs|releases|boxes)(?:\/|$)/.test(c.req.path)) {
-      const result = await access(user, c.req.method !== "GET");
-      if (result === "relink") throw new HttpError(401, "Sign in with GitHub again to check repository access.");
-      if (result !== "ok") return c.json({ error: grantCheckMessage(user.id) }, 503);
-    }
+    if (/^\/api\/(projects|repos|runs|releases|boxes)(?:\/|$)/.test(c.req.path)) await requireAccess(user, c.req.method !== "GET");
     return apiBody(c, next);
   });
   const me = (c: Context<Env>) => c.get("user") as User;
@@ -1553,6 +1556,15 @@ export function createApp(d: AppDeps): Hono<Env> {
       const u = (c as Context<Env>).get("user");
       return u ? { id: u.id, login: u.login } : null;
     },
+    // The same checks as the project routes above: the /api/* access refresh, then the project's role.
+    project: async (c, id, role = "manage") => {
+      const u = (c as Context<Env>).get("user");
+      if (!u) throw new HttpError(401, "sign in first");
+      await requireAccess(u, role !== "read" || c.req.method !== "GET");
+      const p = await project(c as Context<Env>, role, String(id));
+      return { id: p.id, repo: p.repo };
+    },
+    projects: (userId, role = "manage") => db.projects(userId).filter((p) => permits(db.projectRole(userId, p), role)).map((p) => ({ id: p.id, repo: p.repo })),
   });
 
   // The React app: static assets, and index.html for every other GET so client routes work on reload.

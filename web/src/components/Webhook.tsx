@@ -26,19 +26,18 @@ export function WebhookCard({ projectId, webhook, own, open, onChange }: { proje
   const [busy, setBusy] = useState<null | "save" | "test" | "remove" | "secret">(null);
   const [error, setError] = useState<string | null>(null);
   const [secret, setSecret] = useState<string | null>(null);
-  const [test, setTest] = useState<WebhookDelivery | null>(null);
   const [outcomes, setOutcomes] = useState<WebhookOutcome[] | null>(null);
   const [editing, setEditing] = useState(false);
   const chosen = outcomes ?? webhook?.outcomes ?? ["FAIL", "BLOCKED"];
-  const last = test ?? webhook?.last ?? null;
+  // The reload after every action brings the newest delivery, a test's too.
+  const last = webhook?.last ?? null;
 
   const act = async (kind: NonNullable<typeof busy>, path: string, body: unknown) => {
     setBusy(kind);
     setError(null);
     try {
-      const res = await api<{ secret?: string; result?: WebhookDelivery | null }>(`/projects/${projectId}/webhook${path}`, body);
+      const res = await api<{ secret?: string }>(`/projects/${projectId}/webhook${path}`, body);
       if (res.secret) setSecret(res.secret);
-      if (res.result) setTest(res.result);
       await onChange();
       return true;
     } catch (err) {

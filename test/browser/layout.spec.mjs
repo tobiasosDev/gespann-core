@@ -76,34 +76,23 @@ test("release titles wrap on a phone and stay on one line with their date on a l
   }
 });
 
-test("the webhook part of Setup fits every width and theme and reads its last delivery", async ({ page, context, demo }, info) => {
+test("the webhook part of Setup reads its last delivery from the server and never shows its address or secret", async ({ page, context, demo }) => {
   await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
   await page.goto(`${demo.baseURL}/projects/${demo.projectId}/setup#webhook`);
   const part = page.locator("#webhook");
   await expect(part.getByText("https://hooks.example.com/…", { exact: true })).toBeVisible();
-  await expect(part.getByText(/^Last delivery .*: delivered, the receiver answered 204\.$/)).toBeVisible();
-  await expect(part.getByRole("button", { name: "Send test" })).toBeVisible();
+  const delivered = part.getByText(/^Last delivery .*: delivered, the receiver answered 204\.$/);
+  await expect(delivered).toBeVisible();
   await expect(part.getByRole("button", { name: "Failed", pressed: true })).toBeVisible();
   await expect(part.getByRole("button", { name: "Passed", pressed: false })).toBeVisible();
   // Neither the URL's path nor the secret reaches the page.
   expect(await page.content()).not.toMatch(/browser-fixture|whsec_/);
-  for (const width of [375, 768, 1280, 1920]) {
-    for (const theme of ["light", "dark"]) {
-      await page.setViewportSize({ width, height: width === 375 ? 812 : width === 768 ? 1024 : 1080 });
-      await page.emulateMedia({ colorScheme: theme });
-      // A fresh load per theme, as the page-wide checks below do: colours that transition would be measured midway.
-      await page.goto(`${demo.baseURL}/projects/${demo.projectId}/setup#webhook`);
-      await expect(part.getByRole("button", { name: "Send test" })).toBeVisible();
-      await page.evaluate(() => document.fonts.ready);
-      await part.scrollIntoViewIfNeeded();
-      // The screenshot with animations disabled also ends running colour transitions before axe measures.
-      await part.screenshot({ path: info.outputPath(`setup-webhook-${width}-${theme}.png`), animations: "disabled" });
-      expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
-      await page.evaluate(axe.source);
-      const { violations } = await page.evaluate(() => window.axe.run("#webhook"));
-      expect(violations.filter((v) => ["serious", "critical"].includes(v.impact)).flatMap((v) => v.nodes.map((n) => `${v.id} ${n.target} ${n.failureSummary}`)), `${width} ${theme}`).toEqual([]);
-    }
-  }
+  // "Send test" answers with its result, but the card shows what the reload says: the server's last delivery.
+  await page.route("**/webhook/test", (route) => route.fulfill({ json: { result: { at: new Date().toISOString(), event: "webhook.test", status: 500, ok: false, attempts: 1, error: "the receiver answered 500" } } }));
+  await part.getByRole("button", { name: "Send test" }).click();
+  await expect(part.getByRole("button", { name: "Send test" })).toBeEnabled();
+  await expect(delivered).toBeVisible();
+  await expect(part.getByText(/^Test /)).toHaveCount(0);
 });
 
 const widths = [375, 768, 1280, 1920];
@@ -112,7 +101,8 @@ const screens = [
   { name: "sign-in", path: () => "/", ready: "Sign in", public: true },
   { name: "projects", path: () => "/projects", ready: /^acceptance-fixture\/gespann-demo /, role: "link" },
   { name: "new-project", path: () => "/projects/new", ready: "Add", role: "button" },
-  { name: "project", path: ({ projectId }) => `/projects/${projectId}/setup`, ready: "acceptance-fixture/gespann-demo" },
+  // Opens the Webhook part too, so its layout and contrast are checked with the rest of Setup.
+  { name: "project", path: ({ projectId }) => `/projects/${projectId}/setup#webhook`, ready: "acceptance-fixture/gespann-demo" },
   { name: "project-runs", path: ({ projectId }) => `/projects/${projectId}/runs`, ready: new RegExp(runTitle), role: "link" },
   { name: "run", path: ({ runId }) => `/runs/${runId}`, ready: `#41 ${runTitle}` },
   { name: "settings", path: () => "/settings", ready: "Agent" },

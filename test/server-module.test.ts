@@ -43,6 +43,43 @@ test("the module's routes see the signed-in user and come before the web app; it
   assert.deepEqual((await (await plain.request("/api/me", { headers: cookie })).json()).links, []);
 });
 
+test("a module checks project rights like the server: a stale or revoked grant is refused", async () => {
+  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-module-")) });
+  const db = new Db(":memory:");
+  const owner = db.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null });
+  const member = db.upsertUser({ github_id: 2, login: "member", name: null, avatar: null });
+  const repo = { repo_id: 11, installation_id: 9, account: "org", full_name: "org/demo", private: true, default_branch: "main" };
+  const id = db.createProject({ owner_id: owner.id, repo: repo.full_name, ...repo });
+  db.createSession("m".repeat(64), member.id);
+  let helpers!: Parameters<NonNullable<ServerModule["routes"]>>[1];
+  const module: ServerModule = {
+    name: "test",
+    routes: (app, h) => {
+      helpers = h;
+      app.post("/api/mod/:pid", async (c) => c.json(await h.project(c, c.req.param("pid"))));
+    },
+  };
+  const server = createApp({ config, db, github: () => { throw new Error("no github"); }, githubReady: () => false, module });
+  const change = () => server.request(`/api/mod/${id}`, { method: "POST", headers: { Cookie: `gs=${"m".repeat(64)}`, "x-gespann": "1" } });
+
+  db.setRepos(member.id, [{ ...repo, role: "manage" }]);
+  assert.equal((await change()).status, 200, "a manager with a fresh grant may change it");
+  assert.deepEqual(helpers.projects(member.id), [{ id, repo: "org/demo" }]);
+
+  // The grant row still says manage, but it is two minutes old and GitHub cannot confirm it (no token): refused.
+  db.sql.prepare("update users set repos_synced = ? where id = ?").run(new Date(Date.now() - 120_000).toISOString(), member.id);
+  assert.equal((await change()).status, 401, "a stale manage grant cannot change the project");
+  db.sql.prepare("update users set repos_synced = ? where id = ?").run(new Date(Date.now() - 2 * 3_600_000).toISOString(), member.id);
+  assert.deepEqual(helpers.projects(member.id), [], "an expired grant lists nothing");
+
+  db.setRepos(member.id, [{ ...repo, role: "read" }]);
+  assert.equal((await change()).status, 403, "a reader may not change it");
+  assert.deepEqual(helpers.projects(member.id), []);
+  assert.deepEqual(helpers.projects(member.id, "read"), [{ id, repo: "org/demo" }]);
+  db.setRepos(member.id, []);
+  assert.equal((await change()).status, 404, "a revoked member does not see it");
+});
+
 test("the module's Settings cards come from /api/settings/sections for the signed-in user; a failing module costs only its cards", async () => {
   const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-module-")) });
   const db = new Db(":memory:");

@@ -90,7 +90,7 @@ export async function reachable(url: string, net: WebhookNet): Promise<void> {
   if (!addrs.length || addrs.some(isPrivate)) throw new WebhookError(`${host} is in a private network, which gespann does not send to`);
 }
 
-/** What a finished run tells a receiver, and what a server module hears in `jobEnded` (extension.ts ModuleRunResult). */
+/** What a finished run tells a receiver, and what a server module hears in `runEnded` (extension.ts ModuleRunEnd). */
 export interface RunSummary {
   outcome: WebhookOutcome;
   repo: string;
@@ -172,18 +172,20 @@ export interface DeliveryResult {
 const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /**
- * POSTs one event, up to MAX_ATTEMPTS times while the receiver is down, answers 408, 429 or 5xx. A redirect is
- * not followed: the next hop would skip the address check. Never throws.
+ * POSTs one event, up to MAX_ATTEMPTS times while the receiver is down or its name does not resolve, answers 408,
+ * 429 or 5xx. A redirect is not followed: the next hop would skip the address check. Never throws.
  */
 export async function deliver(url: string, secret: string, event: WebhookEvent, s: RunSummary, net: WebhookNet = {}): Promise<DeliveryResult> {
   const now = net.now ?? Date.now;
   const delivery = randomUUID();
   const body = webhookBody(event, delivery, new Date(now()).toISOString(), s);
   const done = (status: number, ok: boolean, attempts: number, error: string | null): DeliveryResult => ({ at: new Date(now()).toISOString(), event, status, ok, attempts, error });
-  try {
-    await reachable(url, net);
-  } catch (err) {
-    return done(0, false, 0, (err as Error).message);
+  // A literal address is checked here: the guarded transport resolves (and checks) host names only, inside each timed attempt.
+  if (!net.allowPrivate) {
+    const u = new URL(url);
+    const host = u.hostname.replace(/^\[|\]$/g, "");
+    if (u.protocol !== "https:") return done(0, false, 0, "gespann sends webhooks over https only");
+    if (isIP(host) && isPrivate(host)) return done(0, false, 0, `${host} is in a private network, which gespann does not send to`);
   }
   const send = net.fetchImpl ?? (net.allowPrivate ? fetch : publicFetch);
   let status = 0;
@@ -279,14 +281,27 @@ function opened(d: WebhookDeps, w: StoredWebhook): { url: string; secret: string
   }
 }
 
+/** Deliveries this process may have under way at once; one more is dropped, not queued. */
+export const MAX_OUTSTANDING = 32;
+let outstanding = 0;
+
 /** Sends one event to the project's webhook and records the result. Never throws. */
 export async function sendWebhook(d: WebhookDeps, projectId: number, event: WebhookEvent, s: RunSummary, attempts?: number): Promise<DeliveryResult | null> {
   const w = d.db.webhook(projectId);
   if (!w) return null;
   const o = opened(d, w);
-  const result = o
-    ? await deliver(o.url, o.secret, event, s, { ...netOf(d), attempts })
-    : { at: new Date().toISOString(), event, status: 0, ok: false, attempts: 0, error: "the webhook cannot be opened with this SESSION_SECRET; add it again" };
+  const failed = (error: string): DeliveryResult => ({ at: new Date().toISOString(), event, status: 0, ok: false, attempts: 0, error });
+  let result: DeliveryResult;
+  if (!o) result = failed("the webhook cannot be opened with this SESSION_SECRET; add it again");
+  else if (outstanding >= MAX_OUTSTANDING) result = failed("not sent: too many webhook deliveries were under way at once");
+  else {
+    outstanding++;
+    try {
+      result = await deliver(o.url, o.secret, event, s, { ...netOf(d), attempts });
+    } finally {
+      outstanding--;
+    }
+  }
   d.db.noteWebhookDelivery(projectId, JSON.stringify(result));
   if (!result.ok) console.error(JSON.stringify({ level: "error", at: "webhook", project: projectId, event, status: result.status, attempts: result.attempts, message: result.error }));
   return result;

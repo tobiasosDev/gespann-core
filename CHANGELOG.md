@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- A project can send a signed webhook when a run ends, and server modules get the verdict in `jobEnded`. ([docs/webhooks.md](docs/webhooks.md))
+- A project can send a signed webhook when a run ends, also when CI ended it first. Server modules get the verdict in `runEnded` and check project rights with `project` and `projects`. ([docs/webhooks.md](docs/webhooks.md))
 - Lite tests local branches over MCP, without a GitHub App. ([#100](https://github.com/tobiasosDev/gespann-core/pull/100))
 - Recipes can use building blocks for databases, Redis, mail and OAuth. ([#102](https://github.com/tobiasosDev/gespann-core/pull/102))
 - A committed `.gespann/` recipe is tested at the PR's revision. ([#104](https://github.com/tobiasosDev/gespann-core/pull/104))

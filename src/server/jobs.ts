@@ -5,7 +5,7 @@ import { alertJobEnded } from "./alerts.ts";
 import { checkTitle, conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
 import { type Db, type Job, MAX_PUBLICATION_ATTEMPTS, type Project, type Run } from "./db.ts";
-import { type AdmitWait, isWait, type ModuleRunResult, type ServerModule } from "./extension.ts";
+import { type AdmitWait, isWait, type ModuleRunEnd, type ServerModule } from "./extension.ts";
 import { acceptanceHistory, applyGate, approvedCheck, approvedHead, automaticTestAllowed, ciPageLimitBlocked, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, publishFailedCheck, runComment, trackerTitles, upsertComment, withPrLock } from "./gate.ts";
 import { GithubCiPageLimit, GithubError, GithubRateLimited, type CheckIdentity, type Github, isRateLimit, type LinkedIssue, type OtherChecks, rateLimitUntil } from "./github.ts";
 import type { Mailer } from "./mail.ts";
@@ -18,8 +18,7 @@ import { sweepSupersededMedia } from "./retention.ts";
 import { isRuntimeFile } from "../verify/plan.ts";
 import { parseRecipe } from "../verify/recipe.ts";
 import type { Judged } from "../verify/verdict.ts";
-import { runSummary, runWebhook } from "./webhooks.ts";
-import type { Lookup } from "./jira.ts";
+import { runSummary, runWebhook, type WebhookDeps } from "./webhooks.ts";
 
 /**
  * The parts of a job that talk to GitHub or the server module. The orchestrator runs every job
@@ -643,25 +642,12 @@ export async function publishCiWait(d: ReportDeps, job: Job, p: Project, run: Ru
 
 /** What the server module's calls need. */
 export type ModuleDeps = Pick<JobDeps, "db" | "module"> & Partial<Pick<JobDeps, "config" | "mailer" | "github">> & {
-  /** For project webhooks (webhooks.ts); tests pass fakes. */
-  fetch?: typeof fetch;
-  lookup?: Lookup;
   /** How long the visibility lookup before `admit` may take; VISIBILITY_MS unless a test shortens it. */
   visibilityMs?: number;
 };
 
 /** The token and the repository lookup together, well inside the orchestrator's 120 s for an admission. */
 const VISIBILITY_MS = 10_000;
-
-/** The verdict of a PR run for `jobEnded`; undefined for other jobs and runs without one. */
-function moduleRun(d: ModuleDeps, j: Pick<Job, "kind" | "run_id">, p: Project): ModuleRunResult | undefined {
-  if (j.kind !== "run" || !j.run_id || !d.config) return undefined;
-  const run = d.db.run_(j.run_id);
-  const s = run && runSummary(run, p, d.config.baseUrl);
-  if (!run || !s) return undefined;
-  const { passed, failed, blocked, not_applicable: notApplicable } = s.checks;
-  return { runId: run.id, outcome: s.outcome, pr: s.pr, head: s.head, baseRef: s.base_ref, checks: { passed, failed, blocked, notApplicable }, issues: s.issues, runUrl: s.run_url };
-}
 
 function moduleJob(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project, isPrivate = p.private !== 0) {
   const owner = d.db.user(p.owner_id);
@@ -715,6 +701,27 @@ export async function refusal(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: P
   }
 }
 
+/**
+ * Announces each run that ended with an outcome to the project webhook and the server module, once per run: from
+ * the outcome the database committed (trigger queue_run_notice), so a run CI ended before any job ran counts too.
+ * Neither waits for the other or holds up the caller.
+ */
+export function drainRunNotices(d: WebhookDeps & { module?: ServerModule | null }): void {
+  for (const id of d.db.takeRunNotices()) {
+    const run = d.db.run_(id);
+    const p = run && d.db.project(run.project_id);
+    const s = run && p && runSummary(run, p, d.config.baseUrl);
+    if (!run || !p || !s) continue;
+    const fail = (at: string) => (err: unknown) => console.error(JSON.stringify({ level: "error", at, run: id, message: errText(err) }));
+    void runWebhook(d, p, run).catch(fail("webhook"));
+    if (d.module?.runEnded) {
+      const { passed, failed, blocked, not_applicable: notApplicable } = s.checks;
+      const end: ModuleRunEnd = { projectId: p.id, repo: p.repo, runId: run.id, outcome: s.outcome, pr: s.pr, head: s.head, baseRef: s.base_ref, checks: { passed, failed, blocked, notApplicable }, issues: s.issues, runUrl: s.run_url };
+      void Promise.resolve().then(() => d.module!.runEnded!(end)).catch(fail(`${d.module.name} runEnded`));
+    }
+  }
+}
+
 /** Tells the server module a job ended, with its sandbox time; once per job. */
 // eslint-disable-next-line no-restricted-syntax -- lock: a retry while the first call still runs must not bill twice; after a restart the flag decides
 const ending = new Map<number, Promise<void>>();
@@ -758,10 +765,9 @@ async function endOnce(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project)
         sandboxIntervals.push({ readyMs, elapsedMs: j.restarts ? null : elapsedMs });
         await d.module.sandboxReady?.(job.id, readyMs);
       }
-      const run = moduleRun(d, j, p);
       await d.module.jobEnded({
         ...moduleJob(d, job, p), status: j.status, started: j.started, finished: j.finished, seconds,
-        sandboxIntervals, ...(!sandboxIntervals.length && { sandboxIntervalsKnown: true }), ...(run && { run }),
+        sandboxIntervals, ...(!sandboxIntervals.length && { sandboxIntervalsKnown: true }),
       });
     } catch (err) {
       console.error(JSON.stringify({ level: "error", at: `${d.module.name} jobEnded`, job: job.id, message: errText(err) }));
@@ -772,12 +778,6 @@ async function endOnce(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: Project)
   // Noted once the module took it: a call that failed is asked again, one that went through never.
   if (!d.db.noteEnded(job.id)) return;
   if (j.run_id && (p.source || d.db.run_(j.run_id)?.status !== "failed")) logTimings(d.db, j.run_id);
-  // Once per job, after the note, like the mail below: a receiver that is down never holds up the orchestrator.
-  const ran = j.kind === "run" && j.run_id ? d.db.run_(j.run_id) : undefined;
-  if (ran && d.config) {
-    const config = d.config;
-    void runWebhook({ db: d.db, config, fetch: d.fetch, lookup: d.lookup }, p, ran).catch((err: unknown) => console.error(JSON.stringify({ level: "error", at: "webhook", job: job.id, message: errText(err) })));
-  }
   if (!d.mailer || !d.config) return;
   // Once per job, after the note. The orchestrator does not wait for the mail server.
   void alertJobEnded({ db: d.db, config: d.config, mailer: d.mailer }, job.id).catch((err: unknown) => console.error(JSON.stringify({ level: "error", at: "alerts", job: job.id, message: errText(err) })));

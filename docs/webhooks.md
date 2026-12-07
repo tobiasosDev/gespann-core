@@ -74,8 +74,9 @@ createServer((req, res) => {
     const ts = req.headers["x-gespann-timestamp"] ?? "";
     const expected = `v1=${createHmac("sha256", SECRET).update(`${ts}.${body}`).digest("hex")}`;
     const given = String(req.headers["x-gespann-signature"] ?? "");
-    const fresh = Math.abs(Date.now() / 1000 - Number(ts)) < 300;
-    const valid = given.length === expected.length && timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+    const fresh = /^\d+$/.test(ts) && Math.abs(Date.now() / 1000 - Number(ts)) < 300;
+    // Check the format first: equal lengths in bytes, so timingSafeEqual cannot throw.
+    const valid = /^v1=[0-9a-f]{64}$/.test(given) && timingSafeEqual(Buffer.from(given), Buffer.from(expected));
     if (!fresh || !valid) return res.writeHead(401).end();
     const event = JSON.parse(body);
     console.log(event.outcome, event.repo, `#${event.pr.number}`, event.run_url);
@@ -94,4 +95,4 @@ createServer((req, res) => {
 
 ## For server modules
 
-A [server module](self-host.md#server-module) gets the same summary in `jobEnded(end)` as `end.run` (camel case: `runId`, `outcome`, `pr`, `head`, `baseRef`, `checks`, `issues`, `runUrl`). It is there for PR runs with a verdict, whatever outcomes the project webhook sends.
+A [server module](self-host.md#server-module) gets the same summary in `runEnded(end)`, with `projectId` and `repo` (camel case: `runId`, `outcome`, `pr`, `head`, `baseRef`, `checks`, `issues`, `runUrl`). It comes once per run that ended with an outcome, also when the PR's CI ended the run before any job ran, whatever outcomes the project webhook sends.

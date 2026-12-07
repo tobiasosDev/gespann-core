@@ -394,6 +394,8 @@ create trigger if not exists ignore_duplicate_run_job before insert on jobs
   when new.kind = 'run' and new.run_id is not null
     and exists (select 1 from jobs where run_id = new.run_id and kind = 'run')
   begin select raise(ignore); end;
+-- A run that ended with an outcome, not yet announced to the project webhook and the server module (jobs.ts drainRunNotices).
+create table if not exists run_notices (run_id integer primary key references runs(id) on delete cascade);
 create table if not exists run_publications (
   run_id integer primary key references runs(id) on delete cascade,
   tries integer not null default 0, due text not null default '', error text);
@@ -746,6 +748,14 @@ export class Db {
             tries = case when due = '9999' then 0 else tries end,
             error = case when due = '9999' then null else error end,
             due = case when due = '9999' then '' else due end;
+      end`);
+    // Every run that ends with an outcome is announced once, whoever ended it: a finished job, or CI before any job ran.
+    this.sql.exec(`
+      drop trigger if exists queue_run_notice;
+      create trigger queue_run_notice after update of status on runs
+      when old.status != new.status and new.status = 'done' and new.outcome is not null
+      begin
+        insert into run_notices (run_id) values (new.id) on conflict do nothing;
       end`);
     // A CI skip's check gets its own check-only write, queued in the transaction that ends the run, whoever ends it:
     // the server for an older worker, or the worker under its job lease. A stale worker changes no run, so queues nothing.
@@ -1798,6 +1808,11 @@ export class Db {
         select project_id, id, 'run', 'queued', created from runs r
         where status = 'queued' and not exists (select 1 from jobs where run_id = r.id)`);
     });
+  }
+
+  /** Takes the runs waiting to be announced; each is taken by one caller only. */
+  takeRunNotices(): number[] {
+    return this.all<{ run_id: number }>("delete from run_notices where run_id in (select run_id from run_notices order by run_id limit 20) returning run_id").map((row) => row.run_id);
   }
 
   dueRunPublications(): number[] {
