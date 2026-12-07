@@ -7,9 +7,10 @@ import { Badge, Button, cn, Input, LinkButton } from "./ui.tsx";
 /** What a module action answers: leave for a URL (a checkout, a billing portal), show an error, or reload. */
 type ActionResult = { redirect?: string; error?: string };
 
-type Run = (action: string, body: unknown) => void;
+/** Runs a module action; true when it went through (no error). */
+type Run = (action: string, body: unknown) => Promise<boolean>;
 /** The lines that share one bordered box. */
-type BoxRow = Extract<SettingsRow, { kind: "text" | "meter" | "button" | "number" }>;
+type BoxRow = Extract<SettingsRow, { kind: "text" | "meter" | "button" | "number" | "field" }>;
 
 /** A summary's or a table's button: it POSTs to its action, or opens its link (https: or mailto: only; anything else is not shown). */
 function ActionButton({ b, busy, run }: { b: SettingsButton; busy: boolean; run: Run }) {
@@ -17,7 +18,7 @@ function ActionButton({ b, busy, run }: { b: SettingsButton; busy: boolean; run:
   if (b.action) {
     const action = b.action;
     return (
-      <Button variant={variant} disabled={busy} onClick={() => run(action, {})}>
+      <Button variant={variant} disabled={busy} onClick={() => void run(action, {})}>
         {b.label}
       </Button>
     );
@@ -122,7 +123,7 @@ function Table({ row, busy, run }: { row: Extract<SettingsRow, { kind: "table" }
 function groups(rows: SettingsRow[]): (Exclude<SettingsRow, BoxRow> | BoxRow[])[] {
   const out: (Exclude<SettingsRow, BoxRow> | BoxRow[])[] = [];
   for (const row of rows) {
-    if (row.kind === "text" || row.kind === "meter" || row.kind === "button" || row.kind === "number") {
+    if (row.kind === "text" || row.kind === "meter" || row.kind === "button" || row.kind === "number" || row.kind === "field") {
       const last = out.at(-1);
       if (Array.isArray(last)) last.push(row);
       else out.push([row]);
@@ -152,17 +153,35 @@ function Row({ row, busy, run }: { row: BoxRow; busy: boolean; run: Run }) {
   if (row.kind === "button")
     return (
       <div>
-        <Button variant={row.primary ? "default" : row.danger ? "danger" : "outline"} disabled={busy} onClick={() => run(row.action, {})}>
+        <Button variant={row.primary ? "default" : row.danger ? "danger" : "outline"} disabled={busy} onClick={() => void run(row.action, {})}>
           {row.label}
         </Button>
       </div>
+    );
+  if (row.kind === "field")
+    return (
+      <form
+        className="flex flex-wrap items-end gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void run(row.action, { [row.name]: value.trim() }).then((ok) => ok && setValue(""));
+        }}
+      >
+        <label className="grid min-w-0 flex-1 basis-64 gap-1.5 text-body">
+          <span className="text-muted-foreground">{row.label}</span>
+          <Input type={row.type ?? "text"} autoComplete="off" spellCheck={false} placeholder={row.placeholder} value={value} onChange={(e) => setValue(e.target.value)} required />
+        </label>
+        <Button type="submit" variant="outline" disabled={busy || !value.trim()}>
+          {row.button}
+        </Button>
+      </form>
     );
   return (
     <form
       className="flex flex-wrap items-center gap-2"
       onSubmit={(e) => {
         e.preventDefault();
-        run(row.action, { [row.name]: Number(value) });
+        void run(row.action, { [row.name]: Number(value) });
       }}
     >
       <label className="flex items-center gap-2 text-body">
@@ -181,27 +200,31 @@ function Row({ row, busy, run }: { row: BoxRow; busy: boolean; run: Run }) {
 export function ModuleSection({ s, reload }: { s: SettingsSection; reload: () => Promise<void> }) {
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
-  const run = async (action: string, body: unknown) => {
+  const run = async (action: string, body: unknown): Promise<boolean> => {
     // A module may only point its actions at the API: the same CSRF header and sign-in check guard them.
-    if (!action.startsWith("/api/")) return setFailed(`not an API path: ${action}`);
+    if (!action.startsWith("/api/")) {
+      setFailed(`not an API path: ${action}`);
+      return false;
+    }
     setBusy(true);
     setFailed(null);
     try {
       const r = await api<ActionResult>(action.slice(4), body);
       if (r.redirect) {
         location.href = r.redirect;
-        return;
+        return true;
       }
       // On an error the section stays as it is, so a value typed into a field can be corrected.
       if (r.error) setFailed(r.error);
       else await reload();
       setBusy(false);
+      return !r.error;
     } catch (err) {
       setFailed((err as Error).message);
       setBusy(false);
+      return false;
     }
   };
-  const run_ = (a: string, b: unknown) => void run(a, b);
   const parts = groups(s.rows);
   return (
     <SettingsPane title={s.title} lead={s.description} action={s.badge && <Badge tone={s.badge.tone}>{s.badge.text}</Badge>}>
@@ -216,7 +239,7 @@ export function ModuleSection({ s, reload }: { s: SettingsSection; reload: () =>
               <Rows key={key} className={gap}>
                 <div className="space-y-3 px-4 py-4">
                   {part.map((row, j) => (
-                    <Row key={`${key}-${j}`} row={row} busy={busy} run={run_} />
+                    <Row key={`${key}-${j}`} row={row} busy={busy} run={run} />
                   ))}
                 </div>
               </Rows>
@@ -224,13 +247,13 @@ export function ModuleSection({ s, reload }: { s: SettingsSection; reload: () =>
           if (part.kind === "summary")
             return (
               <div key={key} className={gap}>
-                <Summary row={part} busy={busy} run={run_} />
+                <Summary row={part} busy={busy} run={run} />
               </div>
             );
           if (part.kind === "table")
             return (
               <div key={key} className={gap}>
-                <Table row={part} busy={busy} run={run_} />
+                <Table row={part} busy={busy} run={run} />
               </div>
             );
           if (part.kind === "heading")

@@ -23,6 +23,19 @@ export interface Me {
   askEmail?: boolean;
   /** Other ways to sign in, from a server module of this instance: `/auth/with/<id>`. */
   signIn?: { id: string; label: string }[];
+  /** Where users of this instance write for help; absent on an instance that set none. */
+  support?: string;
+}
+
+/** A step a server module adds to the first-run checklist, e.g. choosing a plan. */
+export interface ModuleStep {
+  id: string;
+  title: string;
+  text: string;
+  done: boolean;
+  doneText?: string;
+  /** A path on this instance or an https: link. */
+  action?: { label: string; href: string };
 }
 
 /** One kind of mail in Settings → Mail, with the user's choice. */
@@ -38,6 +51,28 @@ export interface MailKind {
 }
 
 export type Cause = "real_bug" | "environment_gap" | "false_alarm" | "other" | "unclear";
+
+/** Counts of one week, one project or the whole period in the overview (src/server/overview.ts). */
+export interface OverviewCounts {
+  prs: number;
+  verdicts: Record<Outcome, number> & { total: number };
+  causes: Record<Cause, number>;
+  /** FAIL verdicts no later run of the PR passed yet, and their PRs. */
+  still_failing: { verdicts: number; prs: number };
+}
+
+/** What gespann found across the user's projects over the last weeks (src/server/overview.ts). */
+export interface Overview {
+  weeks: number;
+  from: string;
+  to: string;
+  projects_counted: number;
+  runs: number;
+  totals: OverviewCounts;
+  by_week: (OverviewCounts & { week: string })[];
+  by_project: (OverviewCounts & { id: number; repo: string })[];
+  latest_bugs: { run: number; project: { id: number; repo: string }; pr: number; title: string | null; expected: string; at: string; fixed_by?: number; url: string }[];
+}
 
 /** A project's weekly report (src/server/report.ts). */
 export interface WeeklyReport {
@@ -180,6 +215,7 @@ export type SettingsRow =
   | { kind: "meter"; label: string; value: number; max: number }
   | { kind: "button"; label: string; action: string; primary?: boolean; danger?: boolean }
   | { kind: "number"; label: string; name: string; value: number; min?: number; max?: number; step?: number; prefix?: string; button: string; action: string }
+  | { kind: "field"; label: string; name: string; placeholder?: string; type?: "text" | "url"; button: string; action: string }
   | { kind: "summary"; title: string; text?: string; tone?: "warn" | "bad"; button?: SettingsButton; meter?: { value: number; max: number; label: string; aside?: string } }
   | { kind: "table"; columns: { label: string; align?: "right" }[]; rows: { cells: string[]; tag?: string; current?: boolean; button?: SettingsButton }[] }
   | { kind: "heading"; text: string }
@@ -383,8 +419,29 @@ export type ProjectRole = "read" | "run" | "manage";
 
 export const canRun = (role: ProjectRole) => role === "run" || role === "manage";
 
+export type WebhookOutcome = "PASS" | "FAIL" | "BLOCKED" | "SKIP";
+
+/** One delivery of the project webhook (src/server/webhooks.ts DeliveryResult). */
+export interface WebhookDelivery {
+  at: string;
+  event: "run.finished" | "webhook.test";
+  status: number;
+  ok: boolean;
+  attempts: number;
+  error: string | null;
+}
+
+/** The project webhook as the server shows it: the address's origin only, never the secret. */
+export interface WebhookInfo {
+  url_hint: string;
+  outcomes: WebhookOutcome[];
+  created: string;
+  last: WebhookDelivery | null;
+}
+
 export interface ProjectDetail extends ProjectRow {
   role: ProjectRole;
+  webhook: WebhookInfo | null;
   /** Merge gate: a FAIL fails the check, and PRs with the label gespann stay drafts until they pass. */
   gate: number;
   /** Target images: images of the intended result in the PR or its issues are compared with the copy. */

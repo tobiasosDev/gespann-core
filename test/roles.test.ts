@@ -13,7 +13,7 @@ import { grantResolver, githubRole, type ProjectRole } from "../src/server/roles
 
 const projectWrites = {
   manage: [
-    "/api/projects", ...["suggest", "suggestion/dismiss", "criteria", "viewports", "platform", "access/:name", "access/:name/remove", "branches", "setup", "active", "kits", "target-images", "gate"].map((action) => `/api/projects/:id/${action}`),
+    "/api/projects", ...["suggest", "suggestion/dismiss", "criteria", "viewports", "platform", "access/:name", "access/:name/remove", "branches", "setup", "active", "kits", "target-images", "gate", "webhook", "webhook/remove", "webhook/test"].map((action) => `/api/projects/:id/${action}`),
     "/api/releases/:rid/delete",
   ],
   run: ["/api/projects/:id/runs", "/api/runs/:id/rerun", "/api/projects/:id/releases", "/api/releases/:rid", "/api/releases/:rid/write", "/api/releases/:rid/publish"],

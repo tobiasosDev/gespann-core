@@ -1,5 +1,5 @@
 import { Copy, ExternalLink, Loader2 } from "lucide-react";
-import { type ReactNode, useRef, useState } from "react";
+import { Fragment, type ReactNode, useRef, useState } from "react";
 import { type AgentProvider, ago, api, type Boxes, type CodexModel, type KeyAgent, type MailSettings, type OpenRouterModel, type Settings, type SettingsSection, type Tokens } from "../api.ts";
 import { ModuleSection } from "../components/ModuleSection.tsx";
 import { Block, Connected, Rows, SettingsPane } from "../components/settings.tsx";
@@ -554,19 +554,24 @@ function AgentSection({ d, reload }: { d: Settings; reload: () => Promise<void> 
 
 /* --------------------------------------------------------- Agent access */
 
-/** Commands for Claude Code and Codex, each under its name. */
-function Commands({ claude, codex }: { claude: string; codex: string }) {
+/** How to add gespann to each coding agent, each under its name. */
+function Commands({ items }: { items: { name: string; text: string }[] }) {
   return (
     <div className="space-y-1">
-      <span className="text-small text-muted-foreground">Claude Code</span>
-      <Log text={claude} />
-      <span className="text-small text-muted-foreground">Codex</span>
-      <Log text={codex} />
+      {items.map((i) => (
+        <Fragment key={i.name}>
+          <span className="text-small text-muted-foreground">{i.name}</span>
+          <Log text={i.text} />
+        </Fragment>
+      ))}
     </div>
   );
 }
 
-/** Agent sign-ins and personal tokens for the MCP endpoint, and how to connect Claude Code or Codex. */
+/** Cursor reads remote MCP servers from .cursor/mcp.json (one project) or ~/.cursor/mcp.json (every project). */
+const cursorJson = (url: string, headers?: Record<string, string>) => JSON.stringify({ mcpServers: { gespann: { url, ...(headers ? { headers } : {}) } } }, null, 2);
+
+/** Agent sign-ins and personal tokens for the MCP endpoint, and how to connect Claude Code, Codex, Cursor or another MCP client. */
 function AgentAccess() {
   const { data, reload } = useResource<Tokens>("/tokens");
   const [name, setName] = useState("");
@@ -587,22 +592,35 @@ function AgentAccess() {
     }
   };
   const token = fresh ?? "<token>";
-  const claude = `claude mcp add --transport http gespann ${data.mcpUrl}\n\n# then in Claude Code: /mcp → gespann → Authenticate`;
-  const codex = `codex mcp add gespann --url ${data.mcpUrl}\ncodex mcp login gespann`;
-  const claudeToken = `claude mcp add --transport http gespann ${data.mcpUrl} --header "Authorization: Bearer ${token}"`;
-  const codexToken = `export GESPANN_TOKEN=${token}\n\n# ~/.codex/config.toml\n[mcp_servers.gespann]\nurl = "${data.mcpUrl}"\nbearer_token_env_var = "GESPANN_TOKEN"`;
+  const signIn = [
+    { name: "Claude Code", text: `claude mcp add --transport http gespann ${data.mcpUrl}\n\n# then in Claude Code: /mcp → gespann → Authenticate` },
+    { name: "Codex", text: `codex mcp add gespann --url ${data.mcpUrl}\ncodex mcp login gespann` },
+    { name: "Cursor: .cursor/mcp.json in your project, or ~/.cursor/mcp.json", text: cursorJson(data.mcpUrl) },
+  ];
+  const withToken = [
+    { name: "Claude Code", text: `claude mcp add --transport http gespann ${data.mcpUrl} --header "Authorization: Bearer ${token}"` },
+    { name: "Codex", text: `export GESPANN_TOKEN=${token}\n\n# ~/.codex/config.toml\n[mcp_servers.gespann]\nurl = "${data.mcpUrl}"\nbearer_token_env_var = "GESPANN_TOKEN"` },
+    { name: "Cursor (set GESPANN_TOKEN in your shell first)", text: cursorJson(data.mcpUrl, { Authorization: "Bearer ${env:GESPANN_TOKEN}" }) },
+    { name: "Any other MCP client", text: `URL:    ${data.mcpUrl}\nHeader: Authorization: Bearer ${token}` },
+  ];
   if (data.lite)
     return (
       <SettingsPane title="Agent access" lead="gespann lite answers only on this machine, so the MCP endpoint needs no sign-in and no token. Your agent calls verify to test a branch and reads the result with get_run.">
         <Block title="Connect your coding agent">
-          <Commands claude={`claude mcp add --transport http gespann ${data.mcpUrl}`} codex={`codex mcp add gespann --url ${data.mcpUrl}`} />
+          <Commands
+            items={[
+              { name: "Claude Code", text: `claude mcp add --transport http gespann ${data.mcpUrl}` },
+              { name: "Codex", text: `codex mcp add gespann --url ${data.mcpUrl}` },
+              { name: "Cursor: .cursor/mcp.json in your project, or ~/.cursor/mcp.json", text: cursorJson(data.mcpUrl) },
+            ]}
+          />
         </Block>
       </SettingsPane>
     );
   return (
     <SettingsPane
       title="Agent access"
-      lead="Lets Claude Code or Codex read your runs over MCP, rerun a pull request and set gespann up for you."
+      lead="Lets your coding agent (Claude Code, Codex, Cursor or any MCP client) read each verdict, fix what the tester found, rerun a pull request and set gespann up for you."
       moreTitle="What a connected agent can do"
       more={
         <>
@@ -638,8 +656,8 @@ function AgentAccess() {
       )}
       {failed && <Notice tone="bad">{failed}</Notice>}
       <Block title="Add gespann to your agent">
-        <p className="mb-3 text-body text-muted-foreground">It opens this site in your browser; you allow it once and are connected, no token to copy.</p>
-        <Commands claude={claude} codex={codex} />
+        <p className="mb-3 text-body text-muted-foreground">It opens this site in your browser; you allow it once and are connected, no token to copy. Any other client that speaks MCP over HTTP with OAuth connects to {data.mcpUrl} the same way.</p>
+        <Commands items={signIn} />
       </Block>
       <Fold title="Use a token instead (CI, scripts, agents without OAuth)" open={fresh ? true : undefined}>
         <div className="space-y-3 px-4 py-4">
@@ -670,7 +688,7 @@ function AgentAccess() {
               </Button>
             </div>
           )}
-          <Commands claude={claudeToken} codex={codexToken} />
+          <Commands items={withToken} />
         </div>
       </Fold>
     </SettingsPane>

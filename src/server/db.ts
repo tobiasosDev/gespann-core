@@ -17,6 +17,13 @@ export type CodexState = "none" | "pending" | "connected" | "failed";
  */
 export type AgentProvider = "codex" | "openrouter" | KeyAgent;
 export const AGENT_PROVIDERS: readonly AgentProvider[] = ["codex", "openrouter", ...KEY_AGENTS];
+/** Each tester's name as users see it. */
+export const TESTER_NAMES: Record<AgentProvider, string> = { codex: "Codex (ChatGPT plan)", openrouter: "Codex on OpenRouter", claude: "Claude Code", copilot: "GitHub Copilot", grok: "Grok" };
+/** Every tester by name: "A, B or C". */
+export const testerList = () => {
+  const names = AGENT_PROVIDERS.map((p) => TESTER_NAMES[p]);
+  return `${names.slice(0, -1).join(", ")} or ${names.at(-1)}`;
+};
 
 /** SQL over `users`: the agent can run, on the provider the user chose. The orchestrator's db.rs has the same. */
 export const AGENT_READY =
@@ -208,6 +215,21 @@ export interface Slot {
  */
 export type AccessOrigin = "manager" | "first-setup" | "carried" | "carried-setup" | "carried-repair";
 
+export interface StoredWebhook {
+  project_id: number;
+  /** Sealed with SESSION_SECRET: the path often carries a token. */
+  url: string;
+  /** The URL's origin, shown on the Setup page. */
+  url_hint: string;
+  /** Sealed signing secret. */
+  secret: string;
+  /** JSON list of the outcomes that fire. */
+  outcomes: string;
+  created: string;
+  /** JSON (webhooks.ts DeliveryResult) of the last delivery; null before the first. */
+  last: string | null;
+}
+
 export interface Run {
   id: number;
   project_id: number;
@@ -268,6 +290,9 @@ export interface Run {
   /** Lite: the calling agent's summary of the change, which the tester reads as the PR text. */
   summary: string | null;
 }
+
+/** A run as the overview reads it (Db.runsOfPrsEndedIn): `verdict` only when the run ended in the period. */
+export type OverviewRun = Pick<Run, "id" | "project_id" | "pr" | "title" | "head" | "status" | "outcome" | "conflict" | "finished" | "verdict">;
 
 /** Release notes of a project (releases.ts); `content` is JSON ReleaseContent. */
 export interface Release {
@@ -366,6 +391,8 @@ create index if not exists runs_project on runs(project_id, id);
 -- Partial, so they stay small, and the sidebar's poll does not scan every run of every project.
 create index if not exists runs_open on runs(project_id, pr, id) where status != 'cancelled';
 create index if not exists runs_active on runs(status) where status in ('queued', 'running');
+-- Runs that ended in a period (weekly report, overview), without reading every run of a project.
+create index if not exists runs_finished on runs(project_id, finished);
 create table if not exists jobs (
   id integer primary key, project_id integer not null references projects(id), kind text not null,
   status text not null, run_id integer references runs(id),
@@ -379,6 +406,8 @@ create trigger if not exists ignore_duplicate_run_job before insert on jobs
   when new.kind = 'run' and new.run_id is not null
     and exists (select 1 from jobs where run_id = new.run_id and kind = 'run')
   begin select raise(ignore); end;
+-- A run that ended with an outcome, not yet announced to the project webhook and the server module (jobs.ts drainRunNotices).
+create table if not exists run_notices (run_id integer primary key references runs(id) on delete cascade);
 create table if not exists run_publications (
   run_id integer primary key references runs(id) on delete cascade,
   tries integer not null default 0, due text not null default '', error text);
@@ -441,6 +470,9 @@ create table if not exists identities (
 create table if not exists project_access (
   project_id integer not null references projects(id), name text not null,
   sealed text not null, hint text not null, updated text not null, primary key (project_id, name));
+create table if not exists project_webhooks (
+  project_id integer primary key references projects(id), url text not null, url_hint text not null,
+  secret text not null, outcomes text not null, created text not null, last text);
 create table if not exists releases (
   id integer primary key autoincrement, project_id integer not null references projects(id), token text not null unique,
   start_day text not null, end_day text not null, instructions text not null default '', content text not null,
@@ -728,6 +760,14 @@ export class Db {
             tries = case when due = '9999' then 0 else tries end,
             error = case when due = '9999' then null else error end,
             due = case when due = '9999' then '' else due end;
+      end`);
+    // Every run that ends with an outcome is announced once, whoever ended it: a finished job, or CI before any job ran.
+    this.sql.exec(`
+      drop trigger if exists queue_run_notice;
+      create trigger queue_run_notice after update of status on runs
+      when old.status != new.status and new.status = 'done' and new.outcome is not null
+      begin
+        insert into run_notices (run_id) values (new.id) on conflict do nothing;
       end`);
     // A CI skip's check gets its own check-only write, queued in the transaction that ends the run, whoever ends it:
     // the server for an older worker, or the worker under its job lease. A stale worker changes no run, so queues nothing.
@@ -1032,6 +1072,27 @@ export class Db {
   /** Forgets one key; true when there was one. */
   deleteAccessKey(projectId: number, name: string): boolean {
     return this.run("delete from project_access where project_id = ? and name = ?", projectId, name) > 0;
+  }
+
+  /** The project's outgoing webhook (webhooks.ts): URL and secret sealed, outcomes and the last delivery as JSON. */
+  webhook(projectId: number): StoredWebhook | undefined {
+    return this.one<StoredWebhook>("select * from project_webhooks where project_id = ?", projectId);
+  }
+
+  setWebhook(projectId: number, w: Pick<StoredWebhook, "url" | "url_hint" | "secret" | "outcomes">): void {
+    this.run(
+      `insert into project_webhooks (project_id, url, url_hint, secret, outcomes, created) values (?, ?, ?, ?, ?, ?)
+       on conflict(project_id) do update set url = excluded.url, url_hint = excluded.url_hint, secret = excluded.secret, outcomes = excluded.outcomes`,
+      projectId, w.url, w.url_hint, w.secret, w.outcomes, now(),
+    );
+  }
+
+  deleteWebhook(projectId: number): boolean {
+    return this.run("delete from project_webhooks where project_id = ?", projectId) > 0;
+  }
+
+  noteWebhookDelivery(projectId: number, last: string): void {
+    this.run("update project_webhooks set last = ? where project_id = ?", last, projectId);
   }
 
   /** Claims the mail with the negated job id, distinct from the old mailed flag (1). */
@@ -1761,6 +1822,25 @@ export class Db {
     });
   }
 
+  /** The oldest runs waiting to be announced, without the ones in `skip` (under way); they stay queued until `doneRunNotice`. */
+  pendingRunNotices(limit: number, skip: ReadonlySet<number> = new Set()): number[] {
+    if (limit <= 0) return [];
+    return this.all<{ run_id: number }>("select run_id from run_notices order by run_id limit ?", limit + skip.size)
+      .map((row) => row.run_id)
+      .filter((id) => !skip.has(id))
+      .slice(0, limit);
+  }
+
+  /** The run was announced (or given up on): it leaves the queue. */
+  doneRunNotice(runId: number): void {
+    this.sql.prepare("delete from run_notices where run_id = ?").run(runId);
+  }
+
+  /** Keeps the newest `max` notices and drops the older ones; returns how many it dropped. */
+  trimRunNotices(max: number): number {
+    return this.all<{ run_id: number }>("delete from run_notices where run_id not in (select run_id from run_notices order by run_id desc limit ?) returning run_id", max).length;
+  }
+
   dueRunPublications(): number[] {
     return this.all<{ run_id: number }>("select run_id from run_publications where due <= ? order by due, run_id limit 20", now()).map((row) => row.run_id);
   }
@@ -1941,6 +2021,17 @@ export class Db {
   }
 
   /** How often this PR head was tested or queued, superseded runs not counted. */
+  /** Minutes from queued to finished of the project's last `limit` finished runs, newest first. */
+  runMinutes(projectId: number, limit = 20): number[] {
+    return this.all<{ m: number }>(
+      "select (julianday(finished) - julianday(created)) * 1440 m from runs where project_id = ? and status = 'done' and finished is not null order by id desc limit ?",
+      projectId,
+      limit,
+    )
+      .map((r) => Number(r.m))
+      .filter((m) => Number.isFinite(m) && m >= 0);
+  }
+
   runsAtHead(projectId: number, pr: number, head: string): number {
     return this.one<{ n: number }>("select count(*) n from runs where project_id = ? and pr = ? and head = ? and status != 'cancelled'", projectId, pr, head)?.n ?? 0;
   }
@@ -2252,6 +2343,25 @@ export class Db {
   /** Runs of the project that ended (with a verdict or without) in [from, to), oldest first. */
   endedRuns(projectId: number, from: string, to: string): Run[] {
     return this.all<Run>("select * from runs where project_id = ? and status in ('done', 'failed') and finished >= ? and finished < ? order by id", projectId, from, to);
+  }
+
+  /**
+   * Every run (not cancelled) of the PRs of these projects that have a run which ended in [from, to), oldest
+   * first: the ended runs and the PRs' earlier and later runs, in one query (the overview, overview.ts).
+   * Only what the overview counts with; the verdict only of runs that ended in the period.
+   */
+  runsOfPrsEndedIn(projectIds: number[], from: string, to: string): OverviewRun[] {
+    if (!projectIds.length) return [];
+    const ids = projectIds.map(() => "?").join(", ");
+    return this.all<OverviewRun>(
+      `select id, project_id, pr, title, head, status, outcome, conflict, finished, case when finished >= ? and finished < ? then verdict end as verdict from runs where project_id in (${ids}) and status != 'cancelled' and (project_id, pr) in (select project_id, pr from runs where project_id in (${ids}) and status in ('done', 'failed') and finished >= ? and finished < ?) order by id`,
+      from,
+      to,
+      ...projectIds,
+      ...projectIds,
+      from,
+      to,
+    );
   }
 
   /** Every run of these PRs, oldest first. */

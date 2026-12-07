@@ -7,6 +7,8 @@ import { test } from "node:test";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
+import { waitHint } from "../src/server/mcp.ts";
+import { SKILL_MD } from "../src/server/skill.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
 
 const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cfc0f01f0005000201a5f3d2b50000000049454e44ae426082", "hex");
@@ -103,7 +105,7 @@ test("MCP: handshake and tool list; only rerun and the setup tools change state"
   const note = await server.request("/mcp", { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) });
   assert.equal(note.status, 202);
   const tools = (await rpc(token, "tools/list")).body?.result.tools as { name: string; annotations: { readOnlyHint: boolean; destructiveHint: boolean } }[];
-  assert.deepEqual(tools.map((t) => t.name), ["list_projects", "list_runs", "get_run", "get_review", "get_run_file", "get_run_log", "rerun", "setup_status", "list_repos", "add_project", "connect_tester", "prepare_project", "start_pr_testing"]);
+  assert.deepEqual(tools.map((t) => t.name), ["list_projects", "list_runs", "get_stats", "get_run", "get_review", "get_run_file", "get_run_log", "rerun", "setup_status", "list_repos", "add_project", "connect_tester", "prepare_project", "start_pr_testing"]);
   assert.ok(tools.every((t) => !t.annotations.destructiveHint));
   assert.deepEqual(tools.filter((t) => !t.annotations.readOnlyHint).map((t) => t.name), ["rerun", "add_project", "connect_tester", "prepare_project", "start_pr_testing"]);
   assert.equal((await rpc(token, "tools/call", { name: "cancel", arguments: {} })).body?.error?.code, -32602);
@@ -244,11 +246,16 @@ test("MCP: a user never reads runs of projects they cannot see", async () => {
     ["get_run_log", { run_id: foreign }],
     ["get_run_file", { run_id: foreign, file: "x.png" }],
     ["list_runs", { project: "evil/other" }],
+    ["get_stats", { project: "evil/other" }],
   ] as const) {
     const res = await call(token, name, args);
     assert.equal(res.isError, true, name);
     assert.doesNotMatch(JSON.stringify(res), /secret/);
   }
+  // Without a project, the stats count only the projects the user can see.
+  const stats = (await call(token, "get_stats")).structuredContent;
+  assert.equal(stats.projects_counted, 1);
+  assert.ok(stats.by_project.every((p: { repo: string }) => p.repo === "acme/shop"));
 });
 
 test("API: tokens are created, listed without the secret, and revoked only by their owner", async () => {
@@ -829,4 +836,21 @@ test("MCP get_run exposes recipe_patch and blocked gap, and get_run_file serves 
   assert.equal(httpRes.status, 200);
   assert.match(httpRes.headers.get("content-type") ?? "", /^text\/plain/);
   assert.equal(await httpRes.text(), patch);
+});
+
+test("get_run's wait: this project's usual run time and when to ask again, without gh", () => {
+  const now = Date.parse("2026-12-07T12:00:00Z");
+  const created = new Date(now - 10 * 60_000).toISOString();
+  assert.equal(waitHint([20], { status: "done", created }, now), null, "only while queued or running");
+  const none = waitHint([], { status: "running", created }, now)!;
+  assert.deepEqual([none.usual_minutes, none.elapsed_minutes, none.ask_again_in_minutes], [null, 10, 5]);
+  assert.match(none.how, /usually take 15 to 40 minutes/);
+  const known = waitHint([30, 25, 35, 28], { status: "running", created }, now)!;
+  assert.deepEqual([known.usual_minutes, known.ask_again_in_minutes], [29, 10], "median 29, 19 left: ask again in at most 10");
+  assert.equal(waitHint([12, 12, 12], { status: "running", created }, now)!.ask_again_in_minutes, 3, "nearly done: at least 3");
+  assert.equal(waitHint([18], { status: "running", created }, now)!.usual_minutes, 18, "one finished run is enough for an estimate");
+  assert.match(waitHint([], { status: "running", created }, now, "get_run with run_id 7", false)!.how, /^Runs usually take 15 to 40 minutes\. Wait 5 minutes, then call get_run with run_id 7 once\./, "lite publishes no PR check to watch");
+  assert.doesNotMatch(known.how, /gh /);
+  assert.doesNotMatch(SKILL_MD, /gh pr checks/);
+  assert.match(SKILL_MD, /ask_again_in_minutes/);
 });

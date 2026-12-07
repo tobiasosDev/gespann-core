@@ -115,6 +115,12 @@ setup:
       printf 'ACCEPTANCE_RICH_SETTINGS=%s\n' "$rich" >> "$GESPANN_ENV"
   - name: Configure the server module on supported revisions
     run: '"$GESPANN_PROJECT/copy.sh" server-module'
+  - name: Detect module Settings text fields
+    run: |
+      field=0
+      if grep -Fq 'kind: "field"' src/server/extension.ts 2>/dev/null &&
+         grep -Fq 'row.kind === "field"' web/src/components/ModuleSection.tsx 2>/dev/null; then field=1; fi
+      printf 'ACCEPTANCE_SETTINGS_FIELD=%s\n' "$field" >> "$GESPANN_ENV"
   - name: Detect module sign-in support
     run: |
       signin=0
@@ -225,6 +231,12 @@ services:
     ready: 'test -s "$GESPANN_WORK/transport/ready"'
 flags:
   run: |
+    if [ -f src/server/webhooks.ts ]; then
+      printf '%s\n' 'Use Default fixture. Open /fixture/restart for the loopback receiver URL and the separate WEBHOOK_ALLOW_PRIVATE=1 configuration. Check signed sample and finished-run deliveries at /fixture/webhook-receiver and runEnded records at /fixture/server-module. See NOTES.md.'
+    fi
+    if [ "$ACCEPTANCE_SETTINGS_FIELD" = 1 ] && [ -n "$SERVER_MODULE" ]; then
+      printf '%s\n' 'Save an invented Fixture note at /settings#fixture-plan and check that the input clears. Confirm the submitted value at /fixture/server-module.'
+    fi
     if [ "$ACCEPTANCE_LITE" = 1 ]; then
       printf '%s\n' 'Choose Lite at /fixture/profiles or /fixture/restart. The profile page lists the token-free MCP URL and the demo path and branches. See NOTES.md.'
     fi
@@ -308,6 +320,11 @@ flags:
       printf '%s\n' 'Open /settings#fixture-plan and check the Fixture plan account section and its content.'
     else
       printf '%s\n' 'Skip the server module Settings section check on this revision.'
+    fi
+    if [ "$ACCEPTANCE_MODULE_FIRST_RUN" = 1 ]; then
+      printf '%s\n' 'For Projects onboarding, follow the profile and account instructions in NOTES.md. Use extra-demo and the Onboarding steps controls on /fixture/server-module.'
+    else
+      printf '%s\n' 'Skip the server module onboarding checks on this revision.'
     fi
     if [ "$ACCEPTANCE_CAPTURE_PROFILES" = 1 ]; then
       printf '%s\n' 'Open /fixture/profiles to switch to Built-in SSH or Built-in Docker at this acceptance URL. Run demo PR #42 in each and play the recording. Use the SSH isolation control to test a sandbox with only the shared display available.'

@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 import { isAbsolute, join, resolve } from "node:path";
+import { supportEmail } from "./extension.ts";
 import { mailSettings } from "./mail.ts";
 import { localSessionSecret } from "./session-secret.ts";
 
@@ -15,6 +16,8 @@ export interface Config {
   internalTokens?: { control: string; checkout: string; allowLegacy: boolean };
   /** Startup allows a generated secret only for a loopback development instance. */
   usesGeneratedSessionSecret: boolean;
+  /** `SUPPORT_EMAIL`: where users write for help, shown in the sidebar and on error pages; null shows nothing. */
+  supportEmail?: string | null;
   /** `SERVER_MODULE`: path of a module that adds pages and a say over jobs; "" for none. */
   serverModule: string;
   /** Days after a PR closes unmerged until its runs' screenshots and recordings are deleted; null keeps them. */
@@ -28,6 +31,8 @@ export interface Config {
   production: boolean;
   /** `JIRA_ALLOW_PRIVATE=1`: Jira may sit in a private network and answer over http (a self-hosted instance inside that network). */
   jiraAllowPrivate: boolean;
+  /** `WEBHOOK_ALLOW_PRIVATE=1`: project webhooks may go to a private network, also over http (a self-hosted instance inside that network). */
+  webhookAllowPrivate?: boolean;
   /** `PARALLEL_CI=1`: start runs in parallel with pending CI checks (still skips immediately if another check already failed). */
   parallelCi: boolean;
   /** `SMTP_URL` and `MAIL_FROM`; an empty `smtpUrl` sends no mail (mail.ts). */
@@ -118,6 +123,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     browserSessionRevocationId: env.BROWSER_SESSION_REVOCATION_ID?.trim() || undefined,
     usesGeneratedSessionSecret,
     internalTokens: control ? { control, checkout, allowLegacy: retirement !== "0" } : undefined,
+    supportEmail: support(env.SUPPORT_EMAIL),
     serverModule: (env.SERVER_MODULE ?? "").trim(),
     mediaRetentionDays,
     mediaRetentionMergedDays,
@@ -125,6 +131,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowedUsers,
     production,
     jiraAllowPrivate: /^(1|true|yes)$/i.test((env.JIRA_ALLOW_PRIVATE ?? "").trim()),
+    webhookAllowPrivate: /^(1|true|yes)$/i.test((env.WEBHOOK_ALLOW_PRIVATE ?? "").trim()),
     parallelCi: /^(1|true|yes)$/i.test((env.PARALLEL_CI ?? "").trim()),
     mail: mailSettings(env),
     lite,
@@ -151,6 +158,15 @@ function isLoopbackUrl(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** `SUPPORT_EMAIL`: a plain address or unset. */
+function support(value: string | undefined): string | null {
+  const v = (value ?? "").trim();
+  if (!v) return null;
+  const email = supportEmail(v);
+  if (!email) throw new Error(`SUPPORT_EMAIL ${v} is not an email address`);
+  return email;
 }
 
 /** A whole number from 0 to 9999; `fallback` when unset or empty. */

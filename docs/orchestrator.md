@@ -189,6 +189,7 @@ prepares the environment (`auto_setup` skips projects with a `source`). The UI a
 ## Health and readiness
 
 - The UI's `GET /healthz` shows that the UI is serving requests.
+- The UI's `GET /readyz` answers 200 when its database answers, an orchestrator heartbeat is under a minute old and no running job's lease is more than 5 minutes old, otherwise 503. In Lite it checks the local orchestrator instead.
 - The orchestrator's `GET /healthz` shows that its HTTP listener is up.
 - The orchestrator's `GET /readyz` answers 200 (`ready`) after a successful queue tick with the scheduler lock held and at least one connected sandbox provider. It answers 503 while waiting for the queue or a provider, and during shutdown. Check the orchestrator log and provider availability in the heartbeat when diagnosing a provider outage. Keep the health port private.
 - With Docker, use `docker image inspect` against the orchestrator's engine to verify the configured sandbox image. A complete sandbox run also checks provisioning, runtime tools and tester sign-in.

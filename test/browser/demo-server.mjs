@@ -44,6 +44,7 @@ export const releaseToken = "0".repeat(32);
 export const mergedDay = "2026-11-20";
 export const runTitle = "Show a welcome heading";
 export const blockedTitle = "Greet signed-in users by name";
+export const bugTitle = "Apply coupons to the cart total";
 export const releaseTitle = "What's new in gespann-demo";
 
 /**
@@ -124,6 +125,9 @@ export async function startDemoServer({ role = "manage", extraProjects = 0, seed
     // Sealed with the instance key, as the Setup page stores a key (app.ts); the server opens them to keep them out of run evidence.
     db.setAccessKey(projectId, "OPENAI_API_KEY", seal(config.sessionSecret, "sk-browser-fixture-openai-f1x7"), "…f1x7");
     db.setAccessKey(projectId, "MAPS_API_KEY", seal(config.sessionSecret, "browser-fixture-maps-key-m4p5"), "…m4p5");
+    // A webhook with one delivery, so the Setup page's Webhook part shows its full state.
+    db.setWebhook(projectId, { url: seal(config.sessionSecret, "https://hooks.example.com/in/browser-fixture"), url_hint: "https://hooks.example.com/…", secret: seal(config.sessionSecret, "whsec_browser_fixture"), outcomes: JSON.stringify(["FAIL", "BLOCKED"]) });
+    db.noteWebhookDelivery(projectId, JSON.stringify({ at: new Date(Date.now() - 5 * 60_000).toISOString(), event: "run.finished", status: 204, ok: true, attempts: 1, error: null }));
     const at = `${mergedDay}T12:00:00.000Z`;
     const summary = "The demo page now shows a clear welcome heading.";
     const verdict = {
@@ -151,6 +155,16 @@ export async function startDemoServer({ role = "manage", extraProjects = 0, seed
     db.sql.prepare(
       "insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished) values (?, 42, ?, ?, ?, 'main', 'done', 'BLOCKED', ?, ?, '[]', ?, ?, ?)",
     ).run(projectId, blockedTitle, head, base, JSON.stringify(blocked), randomUUID().replaceAll("-", ""), later, later, later);
+    // A real bug for the overview: a FAIL that the PR's next commit fixed. Dated from today, so the
+    // overview's period (the last weeks up to now) always holds it.
+    const daysAgo = (n) => new Date(Date.now() - n * 86_400_000).toISOString();
+    const failed = {
+      verdict: { verdict: "FAIL", summary: "The total ignores the coupon.", checks: [{ expect: "The cart total includes the coupon.", observed: "The total stayed at 40.00 after the coupon.", result: "fail", proof: [] }], proof: [] },
+      outcome: "FAIL", problems: [],
+    };
+    const insertRun = db.sql.prepare("insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished) values (?, 43, ?, ?, ?, 'main', 'done', ?, ?, ?, '[]', ?, ?, ?)");
+    insertRun.run(projectId, bugTitle, "c".repeat(40), base, "FAIL", JSON.stringify(failed), randomUUID().replaceAll("-", ""), daysAgo(3), daysAgo(3), daysAgo(3));
+    insertRun.run(projectId, bugTitle, "d".repeat(40), base, "PASS", JSON.stringify({ ...verdict, decision: undefined }), randomUUID().replaceAll("-", ""), daysAgo(2), daysAgo(2), daysAgo(2));
     const proofDir = join(dataDir, "runs", String(runId));
     mkdirSync(proofDir, { recursive: true });
     copyFileSync(new URL("reference-target.png", fixtureDir), join(proofDir, "welcome.png"));
@@ -162,14 +176,32 @@ export async function startDemoServer({ role = "manage", extraProjects = 0, seed
     });
     db.sql.prepare("update releases set created = ? where id = ?").run(at, releaseId);
     db.updateRelease(releaseId, { content: JSON.stringify(copyMedia(dataDir, releaseId, plan)), published: at });
+    // A newcomer whose first repository is still being set up: the first-run checklist with a module's plan step
+    // and the coding-agent step open.
+    const newcomer = db.upsertUser({ github_id: 7_000_001, login: "newcomer", name: null, avatar: null });
+    const firstRepo = { repo_id: 95_000, installation_id: repo.installation_id, account: "newcomer", full_name: "newcomer/first-app", private: true, default_branch: "main" };
+    db.setRepos(newcomer.id, [{ ...firstRepo, role }]);
+    db.setCodex(newcomer.id, { codex_state: "connected", codex_account: "Local Codex fixture" });
+    db.setPendingEmail(newcomer.id, "newcomer@example.test");
+    db.confirmEmail(newcomer.id, "newcomer@example.test");
+    const firstProject = db.createProject({ owner_id: newcomer.id, installation_id: firstRepo.installation_id, repo: firstRepo.full_name, repo_id: firstRepo.repo_id, default_branch: "main" });
+    db.updateProject(firstProject, { setup: "running" });
+    const newcomerSession = randomUUID();
+    db.createSession(newcomerSession, newcomer.id);
     const seeded = seed ? await seed({ db, projectId, dataDir, fixtureDir, proofDir: (id) => join(dataDir, "runs", String(id)) }) : undefined;
     const app = createApp({
       config, db, github: () => github, githubReady: () => true,
       mailer: { sends: true, send: async () => { throw new Error("Mail is unavailable in the browser fixture"); } },
       fetch: async () => { throw new Error("External requests are unavailable in the browser fixture"); },
+      // What a hosted module adds: a plan step for users without one, and a support address.
+      module: {
+        name: "demo",
+        support: "help@example.test",
+        firstRun: (u) => u.login === "newcomer" ? [{ id: "plan", title: "Choose a plan", text: "Private repositories need a plan or its free trial. Public repositories are free.", done: false, action: { label: "Choose a plan", href: "/settings#plan" } }] : [],
+      },
     });
     server.on("request", getRequestListener(app.fetch));
-    return { baseURL, session, projectId, runId, releaseId, seeded, close };
+    return { baseURL, session, newcomerSession, projectId, runId, releaseId, seeded, close };
   } catch (error) {
     await close();
     throw error;
