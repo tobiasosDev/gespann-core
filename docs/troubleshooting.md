@@ -59,7 +59,7 @@ These runs end BLOCKED with "Could not test: …". The PR comment says gespann c
 | "Could not test: the tester stopped before it finished" | The tester agent stopped: a sign-in, quota or provider problem, or a time limit. | Read the reason on the run page. Sign-in and quota problems: see [below](#tester-sign-in-and-keys). Otherwise use **Rerun**. |
 | "Could not test: the tester wrote no usable report" | The tester ended without a valid `verdict.json`. | Use **Rerun**. If it happens again, the run log shows why. |
 | "Could not test: the test did not finish" | The run ended before the tester reported. | Use **Rerun**. |
-| The run log says the job reached its time limit | All prepare and tester steps of one job together reached `JOB_MAX_MINUTES` (default 360, set by the operator). | Find the slow step in the run log and make it faster. The recipe's `timeout` bounds each prepare and tester step, not the whole job: [time limits](recipe.md#time-limits). |
+| The run log says the job reached its time limit | One job's whole time from its start, with repairs and the time between steps, reached `JOB_MAX_MINUTES` (default 360, set by the operator). | Find the slow step in the run log and make it faster. The recipe's `timeout` bounds each prepare and tester step, not the whole job: [time limits](recipe.md#time-limits). |
 
 **Rerun** is on the run page. Your coding agent can call `rerun` over MCP. It does nothing while a run of the PR is queued or running, and stops after 3 runs of the same commit.
 

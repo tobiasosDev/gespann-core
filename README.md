@@ -41,7 +41,7 @@ Once a project tests PRs, you rarely need to open the app.
 | What arrives | Where |
 |---|---|
 | The verdict PASS, FAIL, BLOCKED or SKIP | the check `gespann/verify` on the PR |
-| What the tester checked, with screenshots and a short video or GIF | a comment on the PR, updated for each new head. On a public repository, a run with tracker issue goals shows only the outcome and issue titles there by default; open the run page for the proof. |
+| What the tester checked, with screenshots and a short video or GIF | a comment on the PR, updated for each new head. On a public repository, a run with tracker issue goals shows only the outcome and the linked issues' keys and titles there by default; open the run page for the proof. |
 | The result for your coding agent, to fix and show you | MCP (`get_run`), when the agent follows the `gespann` skill |
 | Mail when the setup fails or PRs repeatedly cannot be tested | your inbox; choose which mails in **Settings** |
 | The weekly report: PRs tested, verdicts, why runs failed or were blocked | the project's **Weekly report** page, and a Monday mail to the project owner for projects with tests or merged PRs that week (on by default, off in **Settings**) |

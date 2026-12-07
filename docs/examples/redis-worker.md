@@ -28,5 +28,5 @@ gespann recipe
 
 It lists Postgres and Redis, the setup steps, both services and the environment. Commit the recipe and `verify.md` on your default branch.
 
-- If the worker exits before it is ready or before the test starts, the run says which service exited and shows its last log lines. gespann does not watch for exits during the test.
+- If the worker is killed or exits with an error before it is ready or before the test starts, the run says which service exited and shows its last log lines. A clean exit (code 0) is not reported, and gespann does not watch for exits during the test.
 - A worker that needs an outside API (mail, payments, a model) gets a fake or an `access` entry: [service access](../access.md).

@@ -18,6 +18,12 @@ Save [oauth-mail.yml](oauth-mail.yml) as `.gespann/verify.yml`. The `web` servic
 | `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SECRET` | `AUTH_OIDC_ID`, `AUTH_OIDC_SECRET` |
 | `SMTP_URL` | `EMAIL_SERVER` |
 
+Auth.js reads the sign-in variables by itself. The mail provider needs its server passed in, and it reads it when the app is built too, so the recipe sets `EMAIL_SERVER` and `EMAIL_FROM` for the build step and for the service:
+
+```ts
+Nodemailer({ server: process.env.EMAIL_SERVER, from: process.env.EMAIL_FROM })
+```
+
 Your app must let the provider be configured by its issuer URL. An app that only knows a hard-wired provider (for example "Sign in with Google" without a custom issuer) needs a test-only provider switch first.
 
 Check the recipe from the repository root:

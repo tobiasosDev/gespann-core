@@ -16,7 +16,8 @@ setup:
   - name: migrate
     run: npm run db:migrate
   - name: build
-    run: npm run build
+    # The mail provider reads its server when the app is built, so the build gets the same names.
+    run: EMAIL_SERVER="$SMTP_URL" EMAIL_FROM=app@example.test npm run build
 
 services:
   - name: web
