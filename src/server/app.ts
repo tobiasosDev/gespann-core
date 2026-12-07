@@ -36,7 +36,7 @@ import { legacyJiraProjects, parseTrackerPolicy, readTrackerPolicy } from "./tra
 import { appManifest, CHECK_NAME, convertManifest, Github, githubUnavailable, type CheckIdentity, type OtherChecks, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, type ServerModule } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
-import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, readBeats, sandboxPlacement, servesMacos, unservedBy } from "./internal.ts";
+import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, readBeats, sandboxPlacement, serverReadiness, servesMacos, unservedBy } from "./internal.ts";
 import { completeRead, publishRun, unreadCiSkip } from "./jobs.ts";
 import { linearWorkspace } from "./linear.ts";
 import { LiteError, queueLite, rereadTarget } from "./local.ts";
@@ -345,6 +345,14 @@ export function createApp(d: AppDeps): Hono<Env> {
     app.get("/readyz", (c) => {
       const ready = orchestratorPresent(db, Date.now(), started) && hostSizeFor(orchestratorState(db), liteUser.login) !== null;
       return c.json({ ok: ready, startId }, ready ? 200 : 503);
+    });
+  } else {
+    // Readiness for monitors and load balancers: database, orchestrator heartbeat, no dead job lease. Only
+    // booleans, so it is safe to leave public. /healthz stays the liveness probe.
+    app.get("/readyz", (c) => {
+      const r = serverReadiness(db);
+      c.header("Cache-Control", "no-store");
+      return c.json(r, r.ok ? 200 : 503);
     });
   }
 
