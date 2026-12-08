@@ -18,7 +18,8 @@ async function seed({ db, projectId, fixtureDir, proofDir }) {
     const files = JSON.parse(row.files);
     if (files.length) {
       mkdirSync(proofDir(id), { recursive: true });
-      for (const f of files) copyFileSync(new URL("reference-target.png", fixtureDir), `${proofDir(id)}/${f}`);
+      // The base branch's picture (`base-…`) differs from the PR's, as before and after do.
+      for (const f of files) copyFileSync(new URL(f.startsWith("base-") ? "reference-before.png" : "reference-target.png", fixtureDir), `${proofDir(id)}/${f}`);
     }
     return id;
   };
@@ -41,6 +42,12 @@ async function seed({ db, projectId, fixtureDir, proofDir }) {
     superseded: insert(508, { status: "cancelled", error: "superseded by a newer push" }),
     rejected: insert(510, { outcome: "FAIL", verdict: judged("PASS", [{ expect: "It works", observed: "It does.", result: "pass", proof: [] }], { outcome: "FAIL", problems: ["A passed check has no screenshot."] }) }),
   };
+  // A passed focus check with its before picture from main (`before`, orchestrator/src/verify.rs).
+  ids.beforeAfter = insert(512, {
+    outcome: "PASS",
+    files: '["shot.png","base-shot.png"]',
+    verdict: judged("PASS", [{ expect: "The heading reads Welcome", observed: "It reads Welcome.", result: "pass", focus: true, compare: true, proof: ["shot.png"], before: { observed: "It reads Hello.", proof: ["base-shot.png"] } }]),
+  });
   ids.newer = insert(508, { head: "d".repeat(40), outcome: "PASS", verdict: judged("PASS", []) });
   ids.falseAlarm = insert(509, { outcome: "FAIL", verdict: judged("FAIL", [{ expect: "Widget shows", observed: "Not within 10 s.", result: "fail" }]) });
   ids.retest = insert(509, { outcome: "PASS", verdict: judged("PASS", [{ expect: "Widget shows", observed: "After 0.4 s.", result: "pass" }]) });
@@ -254,7 +261,20 @@ for (const theme of ["light", "dark"]) {
 
 // Screenshots for review: the band of a passed, a failed, a blocked, a "could not test" and a flag-blocked run
 // at every width and theme. Nothing may scroll sideways.
-for (const state of ["pass", "fail", "blocked", "error", "flagBlocked"]) {
+test("a passed check shows the base branch before and the PR after, side by side", async ({ page, context, demo }) => {
+  for (const width of [375, 1280]) {
+    await open(page, context, demo, `/runs/${demo.seeded.beforeAfter}`, width);
+    const passed = page.locator("#check-1");
+    if (!(await passed.isVisible())) await page.getByText(/passed check/i).first().click();
+    await expect(passed.getByText("Before: main")).toBeVisible();
+    await expect(passed.getByText("After: this PR")).toBeVisible();
+    const shots = await passed.locator("img").evaluateAll((imgs) => imgs.map((i) => i.getAttribute("src") ?? ""));
+    expect(shots.some((s) => s.includes("base-shot.png")), "the base's screenshot").toBe(true);
+    expect(shots.some((s) => s.includes("shot.png") && !s.includes("base-")), "the PR's screenshot").toBe(true);
+  }
+});
+
+for (const state of ["pass", "fail", "blocked", "error", "flagBlocked", "beforeAfter"]) {
   test(`the ${state} run page at every width and theme`, async ({ page, context, demo }, info) => {
     for (const width of [375, 768, 1280, 1920]) {
       for (const theme of ["light", "dark"]) {

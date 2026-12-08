@@ -28,12 +28,28 @@ export interface Check {
   focus?: boolean;
   /** Written by the tester of the base branch (basePrompt): the check failed there the way the PR's tester saw it. */
   same?: boolean;
+  /**
+   * A passed focus check whose change shows on screen: the tester asks for the same steps on the base
+   * branch, so a reviewer sees before and after side by side. Kept on at most `COMPARE_MAX` checks.
+   */
+  compare?: boolean;
+  /** Added by the orchestrator (`confirm_on_base`): what the same steps showed on the base branch, without the PR. */
+  before?: Before;
   /** For a check of a feature flag the PR touches: the flag's key, and the state the copy ran it in. */
   flag?: string;
   state?: FlagState;
 }
 
 export type FlagState = "off" | "on";
+
+/** A compared check on the base branch: what its tester saw there and its screenshots (named `base-…`). */
+export interface Before {
+  observed: string;
+  proof?: string[];
+}
+
+/** At most this many checks get a before picture: each one is a step the base tester takes. */
+export const COMPARE_MAX = 2;
 export type GapKind = "setup" | "data";
 
 /**
@@ -263,7 +279,7 @@ function validateEntries(v: Entry, problems: string[]): void {
         for (const field of ["flag", "state"]) {
           if (e[field] != null) requiredText(e, name, [field]);
         }
-        for (const field of ["focus", "same"]) {
+        for (const field of ["focus", "same", "compare"]) {
           if (e[field] !== undefined && typeof e[field] !== "boolean") problems.push(`${name} ${field} must be true or false`);
         }
       } else if (key === "goals") {
@@ -423,6 +439,8 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     if (gap !== undefined && !GAPS.has(gap)) problems.push(`check gap ${JSON.stringify(gap)} is not setup or data`);
     const isFocus = c.focus === true || focused.has(sameCheck(string(c.expect)));
     const base = result === "fail" && !isFocus && typeof c.pre_existing === "string" && c.pre_existing.trim() ? c.pre_existing.trim() : undefined;
+    // Before and after only for a change that passed: on a failure the PR's own screenshot is what counts.
+    const compare = c.compare === true && isFocus && result === "pass" && !!proof?.some((x) => IMAGE.test(x)) && checks.filter((x) => x.compare).length < COMPARE_MAX;
     const flag = typeof c.flag === "string" && c.flag.trim() ? c.flag.trim() : undefined;
     const state = c.state === undefined || c.state === null ? undefined : string(c.state);
     if (state !== undefined && !STATES.has(state)) problems.push(`check state ${JSON.stringify(state)} is not off or on`);
@@ -438,6 +456,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
       ...(base ? { pre_existing: base } : {}),
       ...(isFocus ? { focus: true } : {}),
       ...(typeof c.same === "boolean" ? { same: c.same } : {}),
+      ...(compare ? { compare: true } : {}),
       ...(flag && state && STATES.has(state) ? { flag, state: state as FlagState } : {}),
     });
   }

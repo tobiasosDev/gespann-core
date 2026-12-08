@@ -252,7 +252,7 @@ export function Run({ id }: { id: number }) {
     }))
     .filter((f) => f.states.some((st) => st.files.length));
   // Screenshots no check, goal or target names still show, each on its own.
-  const named = new Set([...checks.flatMap((c) => c.proof ?? []), ...goals.flatMap((g) => g.proof ?? []), ...targets.flatMap((x) => x.proof ?? [])]);
+  const named = new Set([...checks.flatMap((c) => [...(c.proof ?? []), ...(c.before?.proof ?? [])]), ...goals.flatMap((g) => g.proof ?? []), ...targets.flatMap((x) => x.proof ?? [])]);
   const loose = images.filter((f) => !named.has(f));
   const fromLabel = (x: Reference) => (!x.from || x.from === "PR" ? "the PR text" : x.from);
 
@@ -393,6 +393,9 @@ export function Run({ id }: { id: number }) {
     </>
   );
 
+  /** Before and after: the same steps on the base branch without the PR, shown next to the PR's screenshot. */
+  const beforeOf = (it: Item) => (shotsOf(it).length ? it.check?.before?.proof?.find((f) => has(f)) : undefined);
+
   /** The proof beside an item: its screenshot on the mat, or a frame that says why there is none. */
   const proofOf = (it: Item, compact = false) => {
     const shots = shotsOf(it);
@@ -409,6 +412,21 @@ export function Run({ id }: { id: number }) {
           <div className="min-w-0">
             <p className="mb-1.5 text-small font-medium">The copy</p>
             {shots.length ? <ProofPreview shots={shots} files={r.files} src={src} named={named} short={many} /> : <MissingProof>{missingText(it)}</MissingProof>}
+          </div>
+        </div>
+      );
+    }
+    const before = beforeOf(it);
+    if (!compact && before && shots.length) {
+      return (
+        <div className="grid grid-cols-2 gap-3">
+          <div className="min-w-0">
+            <p className="mb-1.5 text-small font-medium">Before: {r.base_ref}</p>
+            <ProofPreview shots={[{ file: before, caption: `Before, on ${r.base_ref}: ${it.check?.before?.observed ?? ""}` }]} files={r.files} src={src} named={named} short={many} />
+          </div>
+          <div className="min-w-0">
+            <p className="mb-1.5 text-small font-medium">After: this PR</p>
+            <ProofPreview shots={shots} files={r.files} src={src} named={named} short={many} />
           </div>
         </div>
       );
@@ -617,7 +635,11 @@ export function Run({ id }: { id: number }) {
               )}
               {it.result !== "pass" && it.observed && <p className="mt-0.5 text-small break-words text-muted-foreground">{it.observed}</p>}
             </div>
-            <div className="col-start-2 row-start-2 w-32 sm:col-start-3 sm:row-start-1 sm:w-auto">{proofOf(it, true)}</div>
+            {beforeOf(it) ? (
+              <div className="col-start-2 col-end-4 row-start-2 sm:col-end-5">{proofOf(it)}</div>
+            ) : (
+              <div className="col-start-2 row-start-2 w-32 sm:col-start-3 sm:row-start-1 sm:w-auto">{proofOf(it, true)}</div>
+            )}
             <div className="col-start-3 row-start-1 sm:col-start-4">{copyLink(it)}</div>
           </li>
         ))}

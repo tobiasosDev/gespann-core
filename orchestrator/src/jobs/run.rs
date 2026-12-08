@@ -620,7 +620,8 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     // A tested feature flag too: its off and on screenshots often differ in one button and are shown side by side.
     let sizes = viewports_of(&web_viewports(&db.project(p.id)?.unwrap_or_else(|| p.clone()))).len();
     let out = format!("{dir}/out");
-    let dedupe = sizes < 2 && !tests_a_flag(a.judged.as_ref());
+    // Before and after too: a changed heading or label can look the same on a thumbnail.
+    let dedupe = sizes < 2 && !tests_a_flag(a.judged.as_ref()) && !has_before(a.judged.as_ref());
     let first_out = format!("{first_dir}/out");
     let (col, collection_note): (Collected, Option<String>) = cx
         .jr
@@ -815,7 +816,8 @@ fn decision_files(cx: &Cx<'_>, run: &Run, judged: &Value, mut files: Vec<String>
 
 /// A failed check the tester put down to the base branch (`pre_existing`) is believed only after it ran
 /// there: the base without the PR comes up as a copy, a tester runs just those checks, and a mark stays
-/// only when its check failed the same way (`confirm_on_base`). Skipped when the run fails anyway.
+/// only when its check failed the same way (`confirm_on_base`). The same copy and tester take the before
+/// picture of the checks marked `compare`, so this stage runs for them too. Skipped when the run fails anyway.
 #[allow(clippy::too_many_arguments)]
 async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &Context, data: Option<&str>, a: Attempt) -> Result<Attempt> {
     // A required alongside check can fail the run while the verdict itself passed: it fails anyway.
@@ -828,12 +830,22 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     let (gid, bdir) = (base_id(run), format!("{}/runs/{}", b.gespann, base_id(run)));
     let compared = async {
         let unavailable = if a.clean {
-            cx.note(
-                "base.log",
-                &format!("{} failed {} put down to {on}: running {} there, without this PR", claims.len(), if claims.len() == 1 { "check is" } else { "checks are" }, if claims.len() == 1 { "it" } else { "them" }),
-            )
-            .await;
-            check(cx, run, "check.base", "Testing on the base branch", &format!("A failed check looks like it is already on {}. The agent runs it there, without this PR, before it believes that.", run.base_ref)).await;
+            let compares = claims.iter().filter(|c| c["compare"] == true).count();
+            let failures = claims.len() - compares;
+            let mut said = vec![];
+            if failures > 0 {
+                said.push(format!("{failures} failed {} put down to {on}", if failures == 1 { "check is" } else { "checks are" }));
+            }
+            if compares > 0 {
+                said.push(format!("{compares} {} a before picture", if compares == 1 { "check asks for" } else { "checks ask for" }));
+            }
+            cx.note("base.log", &format!("{}: running {} on {on}, without this PR", said.join(", "), if claims.len() == 1 { "it" } else { "them" })).await;
+            let why = if failures > 0 {
+                format!("A failed check looks like it is already on {}. The agent runs it there, without this PR, before it believes that.", run.base_ref)
+            } else {
+                format!("The agent takes the same steps on {}, without this PR, so the comment shows before and after.", run.base_ref)
+            };
+            check(cx, run, "check.base", "Testing on the base branch", &why).await;
             // The checkout holds the PR merged onto the base: back to the base alone. Once: after a takeover it holds the base copy's build.
             cx.jr
                 .step("base.checkout", || async move {
@@ -865,7 +877,11 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     let why = unavailable.or_else(|| tested.as_ref().and_then(|t| t.error.clone())).unwrap_or_else(|| "the test there wrote no verdict".into());
     let (judged, carried) = confirm_on_base(judged, base, on, &why);
     let outcome = judged["outcome"].as_str().unwrap_or("FAIL").to_string();
-    let message = if !a.clean {
+    let failures = claims.iter().any(|c| c["compare"] != true);
+    let pictures = judged["verdict"]["checks"].as_array().map_or(0, |c| c.iter().filter(|c| c.get("before").is_some()).count());
+    let message = if !failures {
+        format!("before pictures from {on}: {pictures} of {}; the verdict stays {outcome}", claims.len())
+    } else if !a.clean {
         format!("verdict: FAIL, {why}, so failed checks put down to {on} count against this PR")
     } else if outcome == "FAIL" {
         format!("verdict: FAIL, a failed check did not fail the same way on {on}")
@@ -1981,6 +1997,10 @@ const REPLAY_OUTRO: &[u8] = include_bytes!("../../assets/replay/replay-outro.png
 /// The verdict tested a feature flag off and on.
 fn tests_a_flag(judged: Option<&Value>) -> bool {
     judged.and_then(|j| j["verdict"]["flags"].as_array()).is_some_and(|f| f.iter().any(|e| e["tested"] == true))
+}
+
+fn has_before(judged: Option<&Value>) -> bool {
+    judged.and_then(|j| j["verdict"]["checks"].as_array()).is_some_and(|c| c.iter().any(|e| e.get("before").is_some()))
 }
 
 /// The part of the recording with the PR's feature flags in one state ("off" or "on"); the run page

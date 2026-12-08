@@ -1505,11 +1505,11 @@ export function createApp(d: AppDeps): Hono<Env> {
     const path = join(config.dataDir, "runs", String(run.id), file);
     const text = /\.(?:jsonl?|txt|log|diff)$/i.test(file);
     // The unguessable link is shareable for the media the PR comment embeds: the screenshots the verdict
-    // names, the recorder's videos and GIF, and the cut-outs of either per screen size. GitHub and Safari
+    // names (a check's before picture from the base branch too), the recorder's videos and GIF, and the cut-outs of either per screen size. GitHub and Safari
     // on iOS fetch these without the session cookie. Text files (verdict.json, logs, the recipe patch) are
     // never embedded, so they and every other original require a viewer who can read the project.
     const published = judged?.verdict;
-    const shown = (name: string) => RECORDED.has(name) || (!!published && [published.proof, ...published.checks.map((c) => c.proof), ...(published.goals ?? []).map((g) => g.proof), ...(published.references ?? []).map((r) => r.proof)].some((names) => names?.includes(name)));
+    const shown = (name: string) => RECORDED.has(name) || (!!published && [published.proof, ...published.checks.flatMap((c) => [c.proof, c.before?.proof]), ...(published.goals ?? []).map((g) => g.proof), ...(published.references ?? []).map((r) => r.proof)].some((names) => names?.includes(name)));
     const cut = sizeOfFile(file);
     const listed = !text && (shown(file) || (!!cut && shown(cut.from)));
     if (!listed || trackerTitles(p, run, judged)) {

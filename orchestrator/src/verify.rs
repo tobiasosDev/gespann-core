@@ -438,6 +438,10 @@ pub fn with_aliases(j: &Value, alias: &BTreeMap<String, String>) -> Value {
                 if c.get("proof").is_some_and(|p| !p.is_null()) {
                     c["proof"] = map(&c["proof"]);
                 }
+                // The base's picture of a compared check: a screenshot equal to the PR's is kept once too.
+                if c.pointer("/before/proof").is_some_and(|p| !p.is_null()) {
+                    c["before"]["proof"] = map(&c["before"]["proof"]);
+                }
             }
         }
     }
@@ -868,23 +872,31 @@ fn is_claim(c: &Value) -> bool {
     c["result"] == "fail" && c.get("pre_existing").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
 }
 
-/// The failed checks the tester put down to the base branch (`pre_existing`), as the base tester gets
-/// them. Empty when there are none, or when the run fails anyway: then the mark changes nothing.
+/// At most this many checks get a before picture (`COMPARE_MAX` in src/verify/verdict.ts).
+const COMPARE_MAX: usize = 2;
+
+/// A passed focus check the tester marked `compare`: its change shows on screen, so the base tester
+/// takes the same steps for a before picture. It changes no outcome.
+fn is_compare(c: &Value) -> bool {
+    c["compare"] == true && c["focus"] == true && c["result"] == "pass"
+}
+
+/// The checks the base tester runs, as it gets them: the failed checks the tester put down to the base
+/// branch (`pre_existing`), then at most `COMPARE_MAX` checks marked `compare`. Empty when there are
+/// none, or when the run fails anyway: then the mark changes nothing, and a reviewer looks at the failure.
 pub fn base_claims(j: Option<&Value>) -> Vec<Value> {
     let Some(j) = j.filter(|j| j["outcome"] != "FAIL") else { return vec![] };
-    j["verdict"]["checks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| is_claim(c))
-        .map(|c| serde_json::json!({ "expect": c["expect"], "observed": c["observed"], "pre_existing": c["pre_existing"] }))
-        .collect()
+    let checks = j["verdict"]["checks"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let claims = checks.iter().filter(|c| is_claim(c)).map(|c| serde_json::json!({ "expect": c["expect"], "observed": c["observed"], "pre_existing": c["pre_existing"] }));
+    let compares = checks.iter().filter(|c| is_compare(c)).take(COMPARE_MAX).map(|c| serde_json::json!({ "expect": c["expect"], "observed": c["observed"], "compare": true }));
+    claims.chain(compares).collect()
 }
 
 /// The PR's result once its `pre_existing` checks ran on a copy of the base without the PR (`base`, the
 /// base test's judged result; None when it produced none, `why` says why). A mark stays only when that
 /// check failed there the same way, with the base's observation and proof; every other one counts
-/// against the PR and the run fails. `on` names the base (`main at 0d742738`). The list names the base
+/// against the PR and the run fails. A check marked `compare` gets the base's observation and screenshots
+/// as `before`, and its outcome stays. `on` names the base (`main at 0d742738`). The list names the base
 /// test's proof files to keep, renamed with `BASE`.
 pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str) -> (Value, Vec<String>) {
     let mut judged = judged.clone();
@@ -935,6 +947,25 @@ pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
             };
             let observed = c["observed"].as_str().unwrap_or("").trim().to_string();
             c["observed"] = Value::String(format!("{observed} Not confirmed on {on} without this PR: {what}"));
+        }
+        // Before and after: the base's screenshot goes next to the PR's, never into the check's own proof.
+        // An answer that is missing or has no screenshot leaves the check as it was.
+        for c in checks.iter_mut().filter(|c| is_compare(c)).take(COMPARE_MAX) {
+            let Some(j) = base_checks.iter().enumerate().position(|(j, b)| !used[j] && same_check(&b["expect"], &c["expect"])) else { continue };
+            used[j] = true;
+            let b = &base_checks[j];
+            let proof: Vec<String> = b["proof"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+            // The base lacks the change, so its tester may call that a failure: a picture is a picture.
+            if !matches!(b["result"].as_str(), Some("pass" | "fail")) || proof.is_empty() {
+                continue;
+            }
+            for f in &proof {
+                if !carried.contains(f) {
+                    carried.push(f.clone());
+                }
+            }
+            let seen = b["observed"].as_str().unwrap_or("").trim();
+            c["before"] = serde_json::json!({ "observed": seen, "proof": proof.iter().map(|f| format!("{BASE}{f}")).collect::<Vec<_>>() });
         }
     }
     if unconfirmed > 0 {
@@ -1729,6 +1760,54 @@ mod tests {
         assert_eq!(j["outcome"], "FAIL", "the phone claim got no answer of its own");
         assert!(j["verdict"]["checks"][1]["pre_existing"].as_str().unwrap().starts_with("Ran on main"));
         assert!(j["verdict"]["checks"][2].get("pre_existing").is_none());
+    }
+
+    fn compared(outcome: &str) -> Value {
+        json!({ "outcome": outcome, "problems": [], "verdict": { "verdict": outcome, "summary": "", "checks": [
+            {"expect": "The page shows the new heading", "observed": "Demo PR #42", "result": "pass", "focus": true, "compare": true, "proof": ["after.png"]},
+            {"expect": "Not focus", "observed": "ok", "result": "pass", "compare": true, "proof": ["b.png"]},
+            {"expect": "Second", "observed": "ok", "result": "pass", "focus": true, "compare": true, "proof": ["c.png"]},
+            {"expect": "Third", "observed": "ok", "result": "pass", "focus": true, "compare": true, "proof": ["d.png"]}
+        ], "proof": ["after.png"] } })
+    }
+
+    #[test]
+    fn passed_focus_checks_marked_compare_go_to_the_base_for_a_before_picture_at_most_two() {
+        let claims = base_claims(Some(&compared("PASS")));
+        assert_eq!(claims, vec![
+            json!({"expect": "The page shows the new heading", "observed": "Demo PR #42", "compare": true}),
+            json!({"expect": "Second", "observed": "ok", "compare": true}),
+        ], "a check that is not focus is skipped, and a third waits");
+        assert!(base_claims(Some(&compared("FAIL"))).is_empty(), "a failed run gets no before picture");
+        // Failures to confirm come first, then the pictures.
+        let mut both = claimed("PASS");
+        both["verdict"]["checks"][0] = compared("PASS")["verdict"]["checks"][0].clone();
+        let claims = base_claims(Some(&both));
+        assert_eq!(claims.len(), 2);
+        assert!(claims[0].get("pre_existing").is_some());
+        assert_eq!(claims[1]["compare"], true);
+    }
+
+    #[test]
+    fn the_base_picture_goes_next_to_the_check_and_never_changes_the_outcome() {
+        let base = json!({ "outcome": "PASS", "problems": [], "verdict": { "verdict": "PASS", "summary": "", "checks": [
+            {"expect": "the page shows the new  heading", "observed": "Demo main branch", "result": "pass", "proof": ["before.png"]},
+            {"expect": "Second", "observed": "could not open it", "result": "blocked"}
+        ], "proof": ["before.png"] } });
+        let (j, carried) = confirm_on_base(&compared("PASS"), Some(&base), "main at 0d742738", "");
+        assert_eq!(j["outcome"], "PASS");
+        let c = &j["verdict"]["checks"][0];
+        assert_eq!(c["before"], json!({"observed": "Demo main branch", "proof": ["base-before.png"]}));
+        assert_eq!(c["proof"], json!(["after.png"]), "the PR's own proof stays its own");
+        assert!(j["verdict"]["checks"][2].get("before").is_none(), "blocked on the base: no picture");
+        assert_eq!(carried, vec!["before.png".to_string()]);
+        // No base answer at all: nothing changes.
+        let (none, carried) = confirm_on_base(&compared("PASS"), None, "main at 0d742738", "the copy did not come up");
+        assert_eq!(none, compared("PASS"));
+        assert!(carried.is_empty());
+        // A kept duplicate is named once, also in the before picture.
+        let alias: BTreeMap<String, String> = [("base-before.png".to_string(), "after.png".to_string())].into();
+        assert_eq!(with_aliases(&j, &alias)["verdict"]["checks"][0]["before"]["proof"], json!(["after.png"]));
     }
 
     #[test]

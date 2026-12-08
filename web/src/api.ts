@@ -519,6 +519,8 @@ export interface Check {
   /** A check of a feature flag the PR touches: its key, and the state the copy ran it in. */
   flag?: string;
   state?: "off" | "on";
+  /** The same steps on the base branch without the PR (newer runs): what its tester saw and its screenshot. */
+  before?: { observed: string; proof?: string[] };
 }
 
 /** A feature flag the PR touches: tested off and on, or why not. */

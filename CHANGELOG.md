@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- When a PR changes what a person sees, the PR comment, the run page and MCP `get_run` show up to two checks before and after: the same steps on the base branch next to the PR.
 - A reviewer comments `/gespann prove <goal>` on a PR: gespann replies at once with the run's link and the tester checks that goal next to the diff and the PR text.
 - gespann records the tokens each Codex step of a run used. `get_run` shows them per run, `get_stats` and the overview API add them up per week and project.
 - gespann lite reads the Jira issues a local run names (branch name, summary, `Fixes RAP-123`) with the Jira from Settings, including Jira Server and Data Center inside a company network.

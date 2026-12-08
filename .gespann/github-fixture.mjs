@@ -9,7 +9,7 @@ import { mediaPulls } from "./fixture-media.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
 import { redisDemo } from "./fixture-setup.mjs";
 import { performancePr } from "./fixture-goal.mjs";
-import { checkoutModes } from "./fixture-checkout.mjs";
+import { beforeAfterMode, checkoutModes } from "./fixture-checkout.mjs";
 import { quoteScenarios } from "./fixture-quote.mjs";
 import { mixedRepairPr, repoRecipeRepairPr, setupRepairPr } from "./fixture-repair.mjs";
 import { cloudEnabled, cloudIssue, cloudPath, cloudSite } from "./jira-cloud-fixture.mjs";
@@ -111,6 +111,10 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   const supportsApproval = process.env.ACCEPTANCE_COMMIT_APPROVAL === "1" || supportsFork;
   const supportsPreExisting = process.env.ACCEPTANCE_PRE_EXISTING === "1";
   const supportsBaseRetest = process.env.ACCEPTANCE_BASE_RETEST === "1";
+  // Before and after pictures reuse the base retest: the built runner keeps `compare` on a check.
+  const supportsBeforeAfter = supportsBaseRetest && (() => {
+    try { return readFileSync("/app/dist/verify/verdict.js", "utf8").includes("COMPARE_MAX"); } catch { return false; }
+  })();
   const supportsBranches = existsSync("/app/dist/server/branches.js");
   const supportsBaseTip = process.env.ACCEPTANCE_BASE_TIP === "1";
   const supportsReferences = existsSync("/app/dist/server/references.js") && existsSync("/app/dist/verify/verdict.js");
@@ -655,6 +659,10 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
           description: "Focused checkout failure with a pre-existing claim", button: "Use focused checkout failure",
         },
       );
+      if (hasPreExistingControl && supportsBeforeAfter) testModes.push({
+        action: beforeAfterMode, mode: beforeAfterMode,
+        description: "Heading check with a before picture from main", button: "Use before and after heading",
+      });
       const hasTestControl = testModes.length > 0;
       const hasBranchControl = supportsBranches && pull === demoPull;
       const hasBaseControl = supportsBaseTip && pull === demoPull;

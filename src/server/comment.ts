@@ -294,6 +294,34 @@ function flagShots(v: Verdict, c: CommentInput): { lines: string[]; shown: Set<s
   return { lines, shown };
 }
 
+/**
+ * Before and after, per check the tester marked `compare`: the same steps on the base branch without the PR
+ * (`before`, orchestrator/src/verify.rs) next to the PR's screenshot, kept files only.
+ */
+export function beforeAfter(checks: Check[], files: string[]): { check: Check; before: string; after: string }[] {
+  const kept = (list: string[] | undefined) => (list ?? []).find((f) => IMAGE.test(f) && files.includes(f));
+  return checks.flatMap((check) => {
+    const before = kept(check.before?.proof);
+    const after = kept(check.proof);
+    return before && after ? [{ check, before, after }] : [];
+  });
+}
+
+/** The before and after pairs, always in the open: they show at a glance what the PR changes. */
+function beforeAfterShots(v: Verdict, c: CommentInput): { lines: string[]; shown: Set<string> } {
+  const lines: string[] = [];
+  const shown = new Set<string>();
+  const td = (f: string, alt: string) => `<td width="50%" valign="top"><a href="${esc(c.fileUrl(f))}"><img src="${esc(c.fileUrl(f))}" width="100%" alt="${esc(alt)}"></a></td>`;
+  for (const { check, before, after } of beforeAfter(v.checks, c.files)) {
+    if (!lines.length) lines.push("", "<table>", `<tr><th>Before: <code>${esc(c.baseRef)}</code></th><th>After: this PR</th></tr>`);
+    const text = checkText(check, 120).replace(/\\\|/g, "|");
+    lines.push(`<tr>${td(before, `Before: ${text}`)}${td(after, `After: ${text}`)}</tr>`, `<tr><td colspan="2"><b>${esc(text)}</b><br><sub>Before: ${esc(cell(check.before?.observed ?? "", 160).replace(/\\\|/g, "|"))} · After: ${esc(cell(check.observed, 160).replace(/\\\|/g, "|"))}</sub></td></tr>`);
+    shown.add(before).add(after);
+  }
+  if (lines.length) lines.push("</table>");
+  return { lines, shown };
+}
+
 /** Why a fork run faked every outside service, for the PR comment, the run page and MCP. */
 export const FORK_FAKES = "the PR comes from a fork, and gespann never hands the project's keys to code from a fork";
 
@@ -523,6 +551,8 @@ export function renderComment(c: CommentInput): string {
   if (v?.goals?.length) top.push("", "<h3>Issue goals</h3>", "", ...goalTable(base, v.goals, c.runUrl));
   const compared = v ? referenceLines(v, c) : { lines: [], shown: new Set<string>() };
   top.push(...compared.lines);
+  const pairs = v ? beforeAfterShots(v, c) : { lines: [], shown: new Set<string>() };
+  top.push(...pairs.lines);
   const sideBySide = v ? flagShots(v, c) : { lines: [], shown: new Set<string>() };
   if (v?.flags?.length) top.push("", ...flagLines(base, v), ...sideBySide.lines);
   // Neutral notes about the flags (a failed scan, a switch that restarted services): they change no outcome.
@@ -557,7 +587,7 @@ export function renderComment(c: CommentInput): string {
   parts.push({ lines: media });
 
   // Screenshots already side by side above are not repeated here.
-  const proofs = [...new Set([...checks.flatMap((x) => x.proof ?? []), ...(v?.goals ?? []).flatMap((g) => g.proof ?? []), ...(v?.proof ?? [])])].filter((f) => IMAGE.test(f) && c.files.includes(f) && !sideBySide.shown.has(f) && !compared.shown.has(f));
+  const proofs = [...new Set([...checks.flatMap((x) => x.proof ?? []), ...(v?.goals ?? []).flatMap((g) => g.proof ?? []), ...(v?.proof ?? [])])].filter((f) => IMAGE.test(f) && c.files.includes(f) && !sideBySide.shown.has(f) && !compared.shown.has(f) && !pairs.shown.has(f));
   const caption = (f: string, max = 48) => {
     const check = checks.find((x) => x.proof?.includes(f));
     return esc(cell(check ? splitTag(check).text : (v?.goals?.find((g) => g.proof?.includes(f))?.goal ?? f), max).replace(/\\\|/g, "|"));
