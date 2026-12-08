@@ -159,7 +159,7 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
             if n == 0 {
                 db.update_project(p.id, &[("sandbox_id", crate::db::text(id.clone()))])?;
             }
-            let more = if n > 0 { format!(", the project's sandbox number {}: the others are busy", n + 1) } else { String::new() };
+            let more = if n > 0 { ", an extra sandbox for parallel work: it is deleted when the job ends" } else { "" };
             cx.log(&format!("created sandbox {id} ({}){more}", sb.kind()));
             s
         }
@@ -962,6 +962,10 @@ pub(crate) async fn stop_sandbox(cx: &Cx<'_>, b: &Sbx) {
 
 pub(crate) async fn retire_fork(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
     retire(cx, slot, true, "it was this fork run's alone").await
+}
+
+pub(crate) async fn retire_overflow(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
+    retire(cx, slot, true, "it was an extra sandbox for parallel work").await
 }
 
 /// A sandbox whose state this job can no longer vouch for goes, unstopped and unbilled: deleted now

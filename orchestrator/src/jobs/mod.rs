@@ -544,6 +544,10 @@ async fn release_slots(cx: &Cx<'_>) -> bool {
                 if !db.slot_needs_teardown(s.id, &s.sandbox_id)? {
                     boxes::retire_fork(cx, &s).await?;
                 }
+            } else if db.primary_slot_id(cx.job.project_id, &scope)?.is_some_and(|primary| primary != s.id) {
+                if !db.slot_needs_teardown(s.id, &s.sandbox_id)? {
+                    boxes::retire_overflow(cx, &s).await?;
+                }
             } else {
                 boxes::stop_slot(cx, &s).await?;
             }
