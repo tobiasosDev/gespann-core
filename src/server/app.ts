@@ -42,7 +42,7 @@ import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorS
 import { completeRead, publishRun, unreadCiSkip } from "./jobs.ts";
 import { linearWorkspace } from "./linear.ts";
 import { LiteError, queueLite, rereadTarget } from "./local.ts";
-import { mcpRespond, type McpDeps, type Viewer } from "./mcp.ts";
+import { MAX_RUNS_PER_HEAD, mcpRespond, type McpDeps, type Viewer } from "./mcp.ts";
 import { mountOAuth } from "./oauth.ts";
 import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INFO, KEY_AGENTS } from "./agentkeys.ts";
 import { DEFAULT_OUTCOMES, reachable, saveWebhook, testWebhook, WebhookBusy, WebhookError, type WebhookOutcome, webhookOutcomes, webhookUrl, webhookView } from "./webhooks.ts";
@@ -1692,6 +1692,11 @@ async function queueCurrentRun(d: AppDeps, p: Project, pr: number, userId?: numb
 }
 
 async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = false, locked = false, delivery?: string, userId?: number): Promise<number> {
+  return (await startRun(d, p, pr, automatic, locked, delivery, userId)).id;
+}
+
+/** queueRun, and whether the start joined a run of the head that was already queued or running. */
+async function startRun(d: AppDeps, p: Project, pr: PullRequest, automatic = false, locked = false, delivery?: string, userId?: number, goal?: string): Promise<{ id: number; joined: boolean }> {
   // Every start (webhook, comment, Test PR, Rerun, MCP) fetched the PR by the project's stored name:
   // only one of the project's own repository, by id, is tested.
   if (!sameRepository(p, pr)) throw new HttpError(409, `${p.repo}#${pr.number} is not in the project's repository: it was renamed or replaced since gespann connected it`);
@@ -1701,7 +1706,7 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = fal
   if (fork.refused) throw new HttpError(409, fork.refused);
   const { run, joined, superseded } = d.db.queueRun({
     project_id: p.id, pr: pr.number, title: pr.title.slice(0, 300), head: pr.head.sha,
-    base: pr.base.sha, base_ref: pr.base.ref, token: randomBytes(16).toString("hex"), fork: fork.fork, automatic,
+    base: pr.base.sha, base_ref: pr.base.ref, token: randomBytes(16).toString("hex"), fork: fork.fork, automatic, goal: goal ?? null,
   }, delivery, () => {
     checkRunSnapshot(d.db, p.id, pr);
     if (userId !== undefined && !d.db.canSee(userId, p)) throw new HttpError(404, "project not found");
@@ -1712,7 +1717,7 @@ async function queueRun(d: AppDeps, p: Project, pr: PullRequest, automatic = fal
     await cancelChecks(d, superseded, locked);
     await publishRun(d, run.id, locked);
   }
-  return run.id;
+  return { id: run.id, joined };
 }
 
 const ACTIONS = new Set(["opened", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled", "edited", "converted_to_draft"]);
@@ -1921,7 +1926,7 @@ function eventTime(event: string | undefined, payload: Record<string, unknown>):
 function issueCommentCommand(payload: Record<string, unknown>): RegExpExecArray | null {
   const comment = payload.comment as { body?: unknown } | undefined;
   const body = comment?.body;
-  return typeof body === "string" ? /^\s*\/gespann\s+(approve|test)\b/i.exec(body) : null;
+  return typeof body === "string" ? /^\s*\/gespann\s+(approve|test|prove)\b/i.exec(body) : null;
 }
 
 async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, delivery: string): Promise<void> {
@@ -1955,6 +1960,10 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, deli
         return;
       }
       await approve({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr, sender.login);
+      return;
+    }
+    if (command[1]?.toLowerCase() === "prove") {
+      await proveOnRequest(d, p, pr, body, reply, delivery);
       return;
     }
     const access = /^\s*\/gespann\s+test\s+([0-9a-f]{40})\s+with access\s*$/i.exec(body);
@@ -2038,6 +2047,54 @@ async function testOnRequest(d: AppDeps, p: Project, pr: RunSnapshot, login: str
     return;
   }
   await queueRun(d, p, pr, false, true, delivery);
+}
+
+const PROVE = /^\s*\/gespann\s+prove\b/i;
+const MAX_GOAL = 1000;
+
+/**
+ * `/gespann prove [goal]` by someone with access to the repository: like `/gespann test`, tests the PR's
+ * head as it is now, and the tester checks the goal next to the diff and the PR text. gespann answers at
+ * once with the run's link. A fork's head needs a maintainer's `/gespann test <commit>` first (the scan and
+ * the per-commit approval), and one head is tested at most MAX_RUNS_PER_HEAD times. Call inside withPrLock.
+ */
+async function proveOnRequest(d: AppDeps, p: Project, pr: RunSnapshot, body: string, reply: (text: string) => Promise<void>, delivery: string): Promise<void> {
+  if (p.setup !== "ready" || !p.recipe) {
+    await reply("gespann did not start. Finish setting up this project before requesting a test.");
+    return;
+  }
+  const goal = body.replace(PROVE, "").trim();
+  const head = `\`${pr.head.sha.slice(0, 12)}\``;
+  if (goal.length > MAX_GOAL) {
+    await reply(`gespann did not start. Say what to prove in at most ${MAX_GOAL} characters.`);
+    return;
+  }
+  if (isFork(pr) && !approvedToTest(d.db, p, pr)) {
+    await reply(`gespann did not start: a PR from a fork is approved per commit. Read the change and comment \`${testCommand(pr)}\`. Once that test is done, repeat your \`/gespann prove\` comment.`);
+    return;
+  }
+  const live = d.db.liveRunForHead(p.id, pr.number, pr.head.sha);
+  const tested = d.db.runsAtHead(p.id, pr.number, pr.head.sha);
+  if (!live && tested >= MAX_RUNS_PER_HEAD) {
+    await reply(`gespann did not start: it already tested ${head} ${tested} times. Push a change, or use Rerun on the run page.`);
+    return;
+  }
+  let started: { id: number; joined: boolean };
+  try {
+    started = await startRun(d, p, pr, false, true, delivery, undefined, goal || undefined);
+  } catch (err) {
+    if (!(err instanceof HttpError)) throw err;
+    await reply(`gespann did not start: ${err.message}.`);
+    return;
+  }
+  const url = `${d.config.baseUrl}/runs/${started.id}`;
+  if (!started.joined) {
+    await reply(`Testing ${head} now: ${url}${goal ? `\n\nGoal: ${goal.replace(/\s+/g, " ")}` : ""}`);
+  } else if (live) {
+    // One run per head at a time: a goal cannot join a run that started without it. Without `live`, it is a redelivery.
+    const missed = goal && live.goal !== goal ? " That run does not check your goal: comment again once it is done." : "";
+    await reply(`gespann is already testing ${head}: ${url}${missed}`);
+  }
 }
 
 async function matchesAutomaticTrigger(d: AppDeps, p: Project, pr: PullRequest, trigger: Trigger): Promise<boolean> {

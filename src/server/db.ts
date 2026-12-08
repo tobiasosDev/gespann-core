@@ -289,6 +289,8 @@ export interface Run {
   branch: string | null;
   /** Lite: the calling agent's summary of the change, which the tester reads as the PR text. */
   summary: string | null;
+  /** What a reviewer asked gespann to prove with `/gespann prove <goal>`; the tester reads it after the PR text. */
+  goal?: string | null;
 }
 
 /** Tokens the Codex steps of a run's jobs used (agent_usage). `input` includes `cached`; `steps` counts the steps that reported. */
@@ -756,6 +758,7 @@ export class Db {
     if (!ucols.has("merged_base_ref")) this.sql.exec("alter table pulls add column merged_base_ref text");
     if (!rcols.has("branch")) this.sql.exec("alter table runs add column branch text");
     if (!rcols.has("summary")) this.sql.exec("alter table runs add column summary text");
+    if (!rcols.has("goal")) this.sql.exec("alter table runs add column goal text");
     const pubCols = this.all<{ name: string }>("pragma table_info(run_publications)");
     if (!pubCols.some((c) => c.name === "revision")) this.sql.exec("alter table run_publications add column revision integer not null default 0");
     // Both the Rust worker and the web process write terminal states. The publication intent
@@ -1952,10 +1955,10 @@ export class Db {
     return this.run_(runId)?.access_base ?? target;
   }
 
-  createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; automatic?: boolean; branch?: string | null; summary?: string | null }): number {
+  createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; automatic?: boolean; branch?: string | null; summary?: string | null; goal?: string | null }): number {
     const id = this.run(
       // `access_base` is the server's own record of the target the keys are decided against; the worker may move `base` on.
-      "insert into runs (project_id, pr, title, head, base, access_base, base_ref, status, token, created, fork, automatic, branch, summary) values (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+      "insert into runs (project_id, pr, title, head, base, access_base, base_ref, status, token, created, fork, automatic, branch, summary, goal) values (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
       r.project_id,
       r.pr,
       r.title,
@@ -1969,6 +1972,7 @@ export class Db {
       r.automatic ? 1 : 0,
       r.branch ?? null,
       r.summary ?? null,
+      r.goal ?? null,
     );
     waitPhase(this,id,"Queue wait");
     return id;

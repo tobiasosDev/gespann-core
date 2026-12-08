@@ -192,6 +192,10 @@ test("internal API: pull, skip-closed, check, git-token and context ask GitHub",
 
   const ctx = (await call("GET", `/internal/runs/${run}/context`)).body;
   assert.deepEqual(ctx, { prText: "# Add checkout\n\nFixes #2\n", issues: gh.issues, issuesMd: issuesText(gh.issues as LinkedIssue[]), references: [], unread: null, accessFormat: 2 });
+  // A reviewer's `/gespann prove <goal>` reaches the tester as the last section of the PR text.
+  db.updateRun(run, { goal: "the toast stays below the title" });
+  assert.equal((await call("GET", `/internal/runs/${run}/context`)).body.prText, "# Add checkout\n\nFixes #2\n\n## gespann prove: the reviewer's goal\n\nthe toast stays below the title\n");
+  db.updateRun(run, { goal: null });
   gh.issues = new Error("timeout");
   const unread = (await call("GET", `/internal/runs/${run}/context`)).body;
   assert.deepEqual([unread.issues, unread.issuesMd], [[], ""]);

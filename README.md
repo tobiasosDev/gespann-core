@@ -43,6 +43,7 @@ Once a project tests PRs, you rarely need to open the app.
 | The verdict PASS, FAIL, BLOCKED or SKIP | the check `gespann/verify` on the PR |
 | What the tester checked, with screenshots and a short video or GIF | a comment on the PR, updated for each new head. On a public repository, a run with tracker issue goals shows only the outcome and the linked issues' keys and titles there by default; open the run page for the proof. |
 | The result for your coding agent, to fix and show you | MCP (`get_run`), when the agent follows the `gespann` skill |
+| A test you ask for, with a goal in your words | comment `/gespann prove <what to prove>` on the PR; gespann answers at once with the run's link, and the tester checks your goal next to the diff and the PR text |
 | Mail when the setup fails or PRs repeatedly cannot be tested | your inbox; choose which mails in **Settings** |
 | The weekly report: PRs tested, verdicts, why runs failed or were blocked | the project's **Weekly report** page, and a Monday mail to the project owner for projects with tests or merged PRs that week (on by default, off in **Settings**) |
 
@@ -143,6 +144,7 @@ Post each command as its own comment.
 | Command | What it does |
 |---|---|
 | `/gespann test` | On a branch in the same repository: tests the current head, no SHA needed |
+| `/gespann prove <goal>` | Tests the current head and checks the goal (optional, one sentence) next to the diff and PR text; replies at once with the run's link. At most 3 runs per head; a fork's head needs `/gespann test <full commit SHA>` first |
 | `/gespann test <full commit SHA>` | Approves exactly that commit of a fork PR for testing |
 | `/gespann approve <full commit SHA>` | Merge override; always needs the SHA |
 
