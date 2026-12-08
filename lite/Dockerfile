@@ -58,9 +58,10 @@ COPY --from=orchestrator /licenses /usr/local/share/doc/gespann-orchestrator/thi
 COPY lite/start.sh /usr/local/bin/gespann-lite-start
 # No NODE_ENV=production: that demands an https BASE_URL, and lite answers on http://localhost only.
 # Root, because the host's docker socket belongs to root (or a group whose id differs per machine).
+# One local user: their Jira may sit inside the company network (JIRA_ALLOW_PRIVATE).
 ENV LITE=1 BIND_HOST=0.0.0.0 DATA_DIR=/data PORT=3000 BASE_URL=http://localhost:3737 UI_URL=http://127.0.0.1:3000 \
   SANDBOX_PROVIDER=docker SANDBOX_IMAGE=gespann-lite-sandbox SANDBOX_DOCKER_ARGS="--privileged --add-host=host.docker.internal:host-gateway" SANDBOX_USER=user \
-  MAX_PARALLEL_JOBS=1 HEALTH_PORT=3001
+  MAX_PARALLEL_JOBS=1 HEALTH_PORT=3001 JIRA_ALLOW_PRIVATE=1
 RUN mkdir -p /data
 VOLUME /data
 EXPOSE 3000

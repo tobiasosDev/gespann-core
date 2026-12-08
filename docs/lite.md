@@ -74,10 +74,15 @@ For a service running on your machine, use `host.docker.internal` in the sandbox
 
 Set `GESPANN_REF` when starting Lite to run a different version of the runner. Jobs fetch the requested ref from GitHub and may install npm dependencies. Older or custom sandbox images without the bundled runner receive the runner bundled in the worker unless an explicit Git override is set.
 
+## Jira
+
+Connect Jira once in Settings → Jira: Jira Cloud (email + API token) or Jira Server / Data Center (a personal access token, or a username with password), also inside your company network. Each local run then reads the issues it names, like a pull request does: a key in the branch name (`feature/RAP-123-pay`), in the first line of the `verify` summary, or after a closing word further down (`Fixes RAP-123`). A bare mention (`see RAP-123`) does not count. The tester checks the branch against each issue's description and its images; on Jira Cloud also against up to three Confluence pages the issue links. Every Jira project and Confluence space the connected account can read counts, as nothing is published. When Jira does not answer, the run goes on with the summary alone and says why.
+
 ## What lite does not have
 
 - No pull request check and no PR comment: results are in MCP and the local web app only. No merge gate, no waiting for CI.
 - No team: one local user, no roles, no SSO, no shared history.
+- No Linear: a local run reads Jira issues only.
 - No setup tools over MCP (`setup_status`, `add_project`, `connect_tester`, …): `verify` creates the project and prepares it on its first run, and the ChatGPT sign-in is in Settings.
 - One test at a time, and no pre-warmed sandboxes: the first run of a repository builds its sandbox.
 - No recipe templates learned across repositories.

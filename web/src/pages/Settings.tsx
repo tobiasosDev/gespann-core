@@ -1,6 +1,6 @@
 import { Copy, ExternalLink, Loader2 } from "lucide-react";
 import { Fragment, type ReactNode, useRef, useState } from "react";
-import { type AgentProvider, ago, api, type Boxes, type CodexModel, type KeyAgent, type MailSettings, type OpenRouterModel, type Settings, type SettingsSection, type Tokens } from "../api.ts";
+import { type AgentProvider, ago, api, type Boxes, type CodexModel, type KeyAgent, type MailSettings, type Me, type OpenRouterModel, type Settings, type SettingsSection, type Tokens } from "../api.ts";
 import { ModuleSection } from "../components/ModuleSection.tsx";
 import { Block, Connected, Rows, SettingsPane } from "../components/settings.tsx";
 import { setHash, useHash, useResource, useTick } from "../live.ts";
@@ -701,7 +701,7 @@ function AgentAccess() {
 const TRACKER_GOAL = "The goal of each issue appears in the PR comment, which is public on a public repository. Used for all your projects.";
 
 /** Linear: issues a PR names (branch, title, "Fixes ENG-123") set its goal like GitHub issues do. */
-function LinearSection({ linear, reload }: { linear: Settings["linear"]; reload: () => Promise<void> }) {
+function LinearSection({ linear, lite, reload }: { linear: Settings["linear"]; lite: boolean; reload: () => Promise<void> }) {
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
@@ -722,7 +722,7 @@ function LinearSection({ linear, reload }: { linear: Settings["linear"]; reload:
   return (
     <SettingsPane
       title="Linear"
-      lead="The tester reads the Linear issue a pull request names and checks that the PR does what it asks."
+      lead={lite ? "gespann lite does not read Linear issues yet: a local run reads Jira issues only. Linear works for pull requests on the hosted service." : "The tester reads the Linear issue a pull request names and checks that the PR does what it asks."}
       action={w ? <Badge tone="ok">connected</Badge> : <Badge>off</Badge>}
       more={
         <>
@@ -771,7 +771,7 @@ function LinearSection({ linear, reload }: { linear: Settings["linear"]; reload:
 }
 
 /** Jira, in the cloud or self-hosted: issues a PR names (branch, title, "Fixes ENG-123") set its goal like GitHub issues do. */
-function JiraSection({ jira, reload }: { jira: Settings["jira"]; reload: () => Promise<void> }) {
+function JiraSection({ jira, lite, reload }: { jira: Settings["jira"]; lite: boolean; reload: () => Promise<void> }) {
   const [url, setUrl] = useState("");
   const [user, setUser] = useState("");
   const [token, setToken] = useState("");
@@ -795,13 +795,21 @@ function JiraSection({ jira, reload }: { jira: Settings["jira"]; reload: () => P
   return (
     <SettingsPane
       title="Jira"
-      lead="The tester reads the Jira issue a pull request names and checks that the PR does what it asks. Jira Cloud and self-hosted Jira both work."
+      lead={
+        lite
+          ? "The tester reads the Jira issue a branch names and checks that the change does what it asks. Jira Cloud and self-hosted Jira both work."
+          : "The tester reads the Jira issue a pull request names and checks that the PR does what it asks. Jira Cloud and self-hosted Jira both work."
+      }
       action={s ? <Badge tone="ok">connected</Badge> : <Badge>off</Badge>}
       more={
-        <>
-          <p>A PR names an issue with ENG-123 in its branch or title, or Fixes ENG-123 in its description, as for GitHub issues. Self-hosted means Jira Server or Data Center. On Jira Cloud, a Confluence page the issue links counts too: the tester reads it as the issue's spec.</p>
-          <p>{TRACKER_GOAL}</p>
-        </>
+        lite ? (
+          <p>A local run names an issue with ENG-123 in its branch name or in the first line of the verify summary, or with Fixes ENG-123 further down the summary. Every Jira project this account can read counts; nothing leaves this machine except to the tester. Self-hosted means Jira Server or Data Center, also inside your company network. On Jira Cloud, a Confluence page the issue links counts too: the tester reads it as the issue's spec.</p>
+        ) : (
+          <>
+            <p>A PR names an issue with ENG-123 in its branch or title, or Fixes ENG-123 in its description, as for GitHub issues. Self-hosted means Jira Server or Data Center. On Jira Cloud, a Confluence page the issue links counts too: the tester reads it as the issue's spec.</p>
+            <p>{TRACKER_GOAL}</p>
+          </>
+        )
       }
     >
       <Block title="Site">
@@ -827,13 +835,13 @@ function JiraSection({ jira, reload }: { jira: Settings["jira"]; reload: () => P
               void act("/settings/jira", { url, user, token });
             }}
           >
-            <Field label="Jira address" hint="Must be reachable from the internet over https, or run gespann yourself inside your network.">
+            <Field label="Jira address" hint={lite ? "Must be reachable from this machine." : "Must be reachable from the internet over https, or run gespann yourself inside your network."}>
               <Input autoComplete="off" className="font-mono" placeholder="https://acme.atlassian.net or https://jira.acme.com" value={url} onChange={(e) => setUrl(e.target.value)} />
             </Field>
             <Field label="Jira user" hint={cloud ? "The email of your Atlassian account." : "Leave it empty for a personal access token (Profile → Personal Access Tokens), or give a username with its password."}>
               <Input autoComplete="off" placeholder={cloud ? "Email of your Atlassian account" : "Username (leave empty for a personal access token)"} value={user} onChange={(e) => setUser(e.target.value)} />
             </Field>
-            <Field label="Jira token" hint="Read access is enough. gespann keeps it encrypted and only reads the issues a PR names and the Confluence pages they link.">
+            <Field label="Jira token" hint={`Read access is enough. gespann keeps it encrypted and only reads the issues ${lite ? "a branch" : "a PR"} names and the Confluence pages they link.`}>
               <Input type="password" autoComplete="off" className="font-mono" placeholder={cloud ? "API token" : "Personal access token or password"} value={token} onChange={(e) => setToken(e.target.value)} />
             </Field>
             <div className="flex flex-wrap items-center gap-2">
@@ -910,6 +918,7 @@ export function SettingsPage() {
   const modules = useResource<{ sections: SettingsSection[]; error?: string }>("/settings/sections");
   const boxes = useResource<Boxes>("/boxes", boxesLive, 5000).data;
   const tokens = useResource<Tokens>("/tokens").data;
+  const lite = !!useResource<Me>("/me").data?.lite;
   const mail = useResource<MailSettings>("/settings/mail").data;
   if (!data) return <PageState path="/settings" what="your settings" />;
   const sections = modules.data?.sections ?? [];
@@ -989,9 +998,9 @@ export function SettingsPage() {
           ) : current === "access" ? (
             <AgentAccess />
           ) : current === "linear" ? (
-            <LinearSection linear={data.linear} reload={reload} />
+            <LinearSection linear={data.linear} lite={lite} reload={reload} />
           ) : current === "jira" ? (
-            <JiraSection jira={data.jira} reload={reload} />
+            <JiraSection jira={data.jira} lite={lite} reload={reload} />
           ) : current === "mail" ? (
             <MailSection />
           ) : module ? (

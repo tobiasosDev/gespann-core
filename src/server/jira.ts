@@ -415,7 +415,7 @@ export function storageText(xml: string): string {
 type Page = { spaceId?: string; title?: string; body?: { storage?: { value?: string } }; _links?: { webui?: string } };
 
 /** One Confluence page, read with the Jira credentials (Atlassian Cloud: one account for both). A page it cannot read says why. */
-async function confluencePage(a: JiraAccess, ref: PageRef, net: JiraNet, spaces: string[], unread?: string[]): Promise<LinkedPage | null> {
+async function confluencePage(a: JiraAccess, ref: PageRef, net: JiraNet, spaces: string[] | "any", unread?: string[]): Promise<LinkedPage | null> {
   const fallback = `${a.url}/wiki/pages/viewpage.action?pageId=${ref.id}`;
   try {
     const skip = () => {
@@ -431,7 +431,7 @@ async function confluencePage(a: JiraAccess, ref: PageRef, net: JiraNet, spaces:
     const spaceId = meta.json.spaceId;
     if (!spaceId || !/^\d+$/.test(spaceId)) return skip();
     const space = await call<{ key?: string }>(a, `/wiki/api/v2/spaces/${spaceId}`, net);
-    if (space.status !== 200 || !spaces.includes(space.json?.key?.toUpperCase() ?? "")) return skip();
+    if (space.status !== 200 || (spaces !== "any" && !spaces.includes(space.json?.key?.toUpperCase() ?? ""))) return skip();
     const r = await call<Page>(a, `${path(kind)}?body-format=storage`, net);
     if (r.status !== 200 || !r.json) throw failure(r, "Confluence");
     if (r.json.spaceId !== spaceId) return skip();
@@ -444,7 +444,7 @@ async function confluencePage(a: JiraAccess, ref: PageRef, net: JiraNet, spaces:
 }
 
 /** The Confluence pages an issue links, from its description first, then from Jira's links. */
-async function issuePages(a: JiraAccess, description: string, links: RemoteLink[], net: JiraNet, spaces: string[], unread?: string[]): Promise<LinkedPage[]> {
+async function issuePages(a: JiraAccess, description: string, links: RemoteLink[], net: JiraNet, spaces: string[] | "any", unread?: string[]): Promise<LinkedPage[]> {
   // Confluence Cloud shares the Jira Cloud site and account.
   if (!new URL(a.url).hostname.toLowerCase().endsWith(".atlassian.net")) return [];
   const refs = confluenceRefs(a, description);
@@ -460,15 +460,17 @@ async function issuePages(a: JiraAccess, description: string, links: RemoteLink[
  * The Jira issues a PR resolves, in the order it names them. Keys Jira does not know (or does not
  * show these credentials) are left out. Throws when Jira does not answer or refuses the credentials,
  * so the run can say it judged without them. A PR that names no key costs no request.
+ * `scope.local`: gespann lite, where the one local user tests their own branch and nothing is
+ * published, so every Jira project and Confluence space the connected account sees counts.
  */
 export async function jiraIssues(
   a: JiraAccess, pull: Pick<PullRequest, "title" | "body" | "head">, net: JiraNet = {},
-  scope: { projects?: string[]; spaces?: string[]; githubPaths?: string[]; unread?: string[]; onProjectNotAllowed?: () => void } = {},
+  scope: { projects?: string[]; spaces?: string[]; githubPaths?: string[]; unread?: string[]; onProjectNotAllowed?: () => void; local?: boolean } = {},
 ): Promise<LinkedIssue[]> {
   const paths = new Set(scope.githubPaths);
   const issuePath = (id: string) => `/rest/api/2/issue/${encodeURIComponent(id)}`;
   const candidates = await Promise.all(jiraRefs(pull, a.url).map(async (ref) => {
-    const allowedKey = scope.projects?.includes(ref.split("-")[0]!);
+    const allowedKey = scope.local || scope.projects?.includes(ref.split("-")[0]!);
     const links = await remoteLinks(a, ref, net);
     const linked = linkedToGithub(links, paths);
     const skip = () => {
@@ -486,7 +488,7 @@ export async function jiraIssues(
     const { id, key, fields } = meta.json;
     if (!id || !/^\d+$/.test(id) || !key) return skip();
     const project = fields?.project?.key;
-    const allowedProject = allowedKey && scope.projects?.includes(project?.toUpperCase() ?? "");
+    const allowedProject = scope.local || (allowedKey && scope.projects?.includes(project?.toUpperCase() ?? ""));
     if (!linked && !allowedProject) return notAllowed();
     return { id, key, project, links };
   }));
@@ -506,7 +508,7 @@ export async function jiraIssues(
     }
     const body = typeof fields?.description === "string" ? fields.description : "";
     const images = jiraImages(a, body, Array.isArray(fields?.attachment) ? fields.attachment : [], key);
-    const pages = await issuePages(a, body, links, net, scope.spaces ?? [], scope.unread);
+    const pages = await issuePages(a, body, links, net, scope.local ? "any" : scope.spaces ?? [], scope.unread);
     return { ref: key, title: fields?.summary ?? "", body, url: `${a.url}/browse/${key}`, ...(images.length ? { images } : {}), ...(pages.length ? { pages } : {}) };
   }))).filter((i) => i !== null);
 }
