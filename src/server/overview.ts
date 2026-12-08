@@ -21,6 +21,8 @@ export interface Counts {
   causes: Record<Cause, number>;
   /** FAIL verdicts no later run of the PR passed yet, and the PRs they belong to. */
   still_failing: { verdicts: number; prs: number };
+  /** Tokens of the runs that ended (also without a verdict) and recorded any: `input` includes `cached`. */
+  tokens: { runs: number; input: number; cached: number; output: number };
 }
 
 export interface FoundBug {
@@ -56,7 +58,7 @@ export interface Overview {
   latest_bugs: FoundBug[];
 }
 
-const blank = (): Counts => ({ prs: 0, verdicts: { ...zero(OUTCOMES), total: 0 }, causes: zero(CAUSES), still_failing: { verdicts: 0, prs: 0 } });
+const blank = (): Counts => ({ prs: 0, verdicts: { ...zero(OUTCOMES), total: 0 }, causes: zero(CAUSES), still_failing: { verdicts: 0, prs: 0 }, tokens: { runs: 0, input: 0, cached: 0, output: 0 } });
 
 /** What the tester expected and did not see, as `causeOf` counts a failure; null when nothing failed with the change. */
 export function failedExpectation(run: Pick<Run, "verdict">): string | null {
@@ -110,16 +112,26 @@ export function overview(db: Db, projects: Pick<Project, "id" | "repo">[], weeks
   };
   const bugs: (FoundBug & { id: number })[] = [];
   let runs = 0;
+  const ended = (r: OverviewRun) => (r.status === "done" || r.status === "failed") && !!r.finished && r.finished >= fromIso && r.finished < toIso;
+  const tokens = db.tokensOfRuns(all.filter(ended).map((r) => r.id));
 
   for (const r of all) {
-    if ((r.status !== "done" && r.status !== "failed") || !r.finished || r.finished < fromIso || r.finished >= toIso) continue;
+    if (!ended(r) || !r.finished) continue;
     runs++;
-    const as = endedAs(r);
-    if (as === "error" || as === "conflict") continue;
     const w = weekRows[Math.floor((Date.parse(r.finished) - start) / (7 * DAY))];
     const p = projectRows.get(r.project_id);
     if (!p) continue;
     const rows = [totals, p, ...(w ? [w] : [])];
+    const t = tokens.get(r.id);
+    if (t)
+      for (const c of rows) {
+        c.tokens.runs++;
+        c.tokens.input += t.input;
+        c.tokens.cached += t.cached;
+        c.tokens.output += t.output;
+      }
+    const as = endedAs(r);
+    if (as === "error" || as === "conflict") continue;
     const k = `${r.project_id}:${r.pr}`;
     for (const c of rows) {
       c.verdicts[as]++;

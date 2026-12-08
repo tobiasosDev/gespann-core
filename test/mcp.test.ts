@@ -142,9 +142,12 @@ test("MCP: serves the gespann skill over the skills extension and as a plain res
 test("MCP: an agent reads the newest run of its PR: status, issues, review, screenshot, recording and log", async () => {
   const { db, tobi, run, call } = setup();
   const { token } = db.createToken(tobi.id, "x");
+  const job = (db.sql.prepare("select id from jobs where run_id = ? order by id limit 1").get(run) as { id: number }).id;
+  db.sql.prepare("insert into agent_usage (job_id, step, provider, model, input, cached, output, created) values (?, 'tester', 'codex', 'gpt-6.1-terra', 400000, 360000, 2700, '')").run(job);
 
   const r = (await call(token, "get_run", { repo: "acme/shop", pr: 7 })).structuredContent;
   assert.equal(r.run_id, run, "the newest run of the PR");
+  assert.deepEqual(r.tokens, { input: 400000, cached: 360000, output: 2700, steps: 1 });
   assert.equal(r.spans[0]?.phase, "Queue wait");
   assert.equal(r.status, "done");
   assert.equal(r.outcome, "FAIL");

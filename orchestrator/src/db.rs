@@ -172,6 +172,17 @@ pub const AGENT_COLUMNS: [&str; 14] = [
     "grok_auth text",
 ];
 
+/// Tokens one agent step used, as Codex reports them in its `turn.completed` line. `input` includes `cached`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct Usage {
+    #[serde(rename = "input_tokens", default)]
+    pub input: i64,
+    #[serde(rename = "cached_input_tokens", default)]
+    pub cached: i64,
+    #[serde(rename = "output_tokens", default)]
+    pub output: i64,
+}
+
 /// The owner's agent provider from Settings, with that provider's model (Codex: the Codex model) and,
 /// for OpenRouter, the model's context size. Keys stay in the database (`Db::agent_key`).
 #[derive(Debug, Clone, Default)]
@@ -246,6 +257,12 @@ create table if not exists sandbox_intervals (
 create index if not exists sandbox_intervals_job on sandbox_intervals(job_id);
 create table if not exists ci_check_changes (
   repo_id integer not null, head text not null, revision integer not null, primary key (repo_id, head));
+-- The tokens one Codex step used (its `turn.completed` line), keyed by the step so a takeover records it once.
+-- `input` includes `cached`. Steps of other agents (Claude Code, Copilot, Grok) record nothing.
+create table if not exists agent_usage (
+  job_id integer not null references jobs(id) on delete cascade, step text not null,
+  provider text not null, model text, input integer not null, cached integer not null, output integer not null,
+  created text not null, primary key (job_id, step));
 create table if not exists job_steps (job_id integer not null, key text not null, result text not null, primary key (job_id, key));
 create table if not exists job_procs (job_id integer not null, key text not null, sandbox_id text not null, pid integer not null, started text not null, acked integer not null default 1, primary key (job_id, key));
 create table if not exists outbox (id integer primary key, kind text not null, payload text not null, created text not null, tries integer not null default 0, next_try text, done text);
@@ -825,6 +842,14 @@ impl Db {
         self.with(|c| c.query_row("select log from jobs where id = ?", [id], |r| r.get(0)).optional())
     }
     /// `appendLog`: `HH:MM:SS line\n`, the log kept to its last 200,000 characters.
+    /// The tokens one agent step of the job used. A replayed step overwrites its own row.
+    pub fn record_usage(&self, job_id: i64, step: &str, provider: &str, model: Option<&str>, u: &Usage) -> Result<()> {
+        self.with(|c| c.execute(
+            "insert into agent_usage (job_id, step, provider, model, input, cached, output, created) values (?, ?, ?, ?, ?, ?, ?, ?)
+             on conflict(job_id, step) do update set input = excluded.input, cached = excluded.cached, output = excluded.output",
+            rusqlite::params![job_id, step, provider, model, u.input, u.cached, u.output, now()],
+        ).map(|_| ()))
+    }
     pub fn append_log(&self, id: i64, line: &str) -> Result<()> {
         self.with(|c| c.execute("update jobs set log = substr(log || ?, -200000) where id = ?", rusqlite::params![log_line(line), id]).map(|_| ()))
     }

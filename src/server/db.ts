@@ -291,6 +291,14 @@ export interface Run {
   summary: string | null;
 }
 
+/** Tokens the Codex steps of a run's jobs used (agent_usage). `input` includes `cached`; `steps` counts the steps that reported. */
+export interface Tokens {
+  input: number;
+  cached: number;
+  output: number;
+  steps: number;
+}
+
 /** A run as the overview reads it (Db.runsOfPrsEndedIn): `verdict` only when the run ended in the period. */
 export type OverviewRun = Pick<Run, "id" | "project_id" | "pr" | "title" | "head" | "status" | "outcome" | "conflict" | "finished" | "verdict">;
 
@@ -438,6 +446,11 @@ create table if not exists pulls (
   project_id integer not null references projects(id), pr integer not null,
   closed text not null, merged integer not null default 0,
   primary key (project_id, pr));
+-- The tokens each Codex step of a job used (orchestrator/src/db.rs writes it). input includes cached.
+create table if not exists agent_usage (
+  job_id integer not null references jobs(id) on delete cascade, step text not null,
+  provider text not null, model text, input integer not null, cached integer not null, output integer not null,
+  created text not null, primary key (job_id, step));
 create table if not exists sandbox_intervals (
   id integer primary key, job_id integer not null references jobs(id) on delete cascade,
   ready_ms integer not null, elapsed_ms integer
@@ -2362,6 +2375,21 @@ export class Db {
       from,
       to,
     );
+  }
+
+  /** Tokens per run, for the runs that recorded any. */
+  tokensOfRuns(runIds: number[]): Map<number, Tokens> {
+    const out = new Map<number, Tokens>();
+    for (let i = 0; i < runIds.length; i += 500) {
+      const ids = runIds.slice(i, i + 500);
+      const rows = this.all<Tokens & { run_id: number }>(
+        `select j.run_id, sum(u.input) as input, sum(u.cached) as cached, sum(u.output) as output, count(*) as steps
+         from agent_usage u join jobs j on j.id = u.job_id where j.run_id in (${ids.map(() => "?").join(", ")}) group by j.run_id`,
+        ...ids,
+      );
+      for (const { run_id, ...t } of rows) out.set(run_id, t);
+    }
+    return out;
   }
 
   /** Every run of these PRs, oldest first. */
