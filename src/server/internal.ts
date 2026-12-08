@@ -22,6 +22,7 @@ import { awaitChecks, CI_DECISION_PROTOCOL, ciDecision, ended, issuesText, pendi
 import { type JiraAccess, jiraAuth, jiraIssues, type JiraNet, onJira } from "./jira.ts";
 import { type ImageNet, type SavedImage, saveImages } from "./references.ts";
 import { liteContext, writeBundle } from "./local.ts";
+import { withGoal } from "../verify/prompt.ts";
 import { removeTrackerInputs } from "./retention.ts";
 
 /**
@@ -605,7 +606,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
       // Saved next to the run's screenshots; the orchestrator hands them to the tester.
       const saved = await saveImages(join(config.dataDir, "runs", String(found.run.id)), ctx.images, imageNet(d, linear, jira), (u) => isOwnProof(config.baseUrl, u), !found.p.private);
       const unread = [ctx.unread, ...saved.failed.map((f) => `could not read ${f}`)].filter(Boolean).join("; ") || null;
-      return c.json({ prText, issues, issuesMd: issuesText(issues), references: saved.images, unread, accessFormat: ACCESS_FORMAT });
+      return c.json({ prText: withGoal(prText, found.run.goal), issues, issuesMd: issuesText(issues), references: saved.images, unread, accessFormat: ACCESS_FORMAT });
     } catch (err) {
       return upstream(c, err);
     }

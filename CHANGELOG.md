@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A reviewer comments `/gespann prove <goal>` on a PR: gespann replies at once with the run's link and the tester checks that goal next to the diff and the PR text.
 - gespann records the tokens each Codex step of a run used. `get_run` shows them per run, `get_stats` and the overview API add them up per week and project.
 - gespann lite reads the Jira issues a local run names (branch name, summary, `Fixes RAP-123`) with the Jira from Settings, including Jira Server and Data Center inside a company network.
 - A checklist on the Projects page leads a new user from sign-in to the first verdict. ([#193](https://github.com/tobiasosDev/gespann-core/pull/193))
