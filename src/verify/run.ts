@@ -15,6 +15,7 @@ import { DIFF_LINES, FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
 import { adjustedKind, judge, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
 import { KITS_FILE, type KitUse } from "./kits.ts";
+import { readMeasured } from "./measure.ts";
 import { httpUrl, probe, probeUrl, tcpUrl, READINESS_MS, type PrepareFailure, type ProbeMode } from "./readiness.ts";
 import { stepFileName, type Access, type Recipe, type Service, type Step } from "./recipe.ts";
 import { PLACEHOLDER, type ProxyConfig, readStats } from "./proxy.ts";
@@ -1314,6 +1315,12 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
   }
   const data = readDataStates(join(ctx.work, DATA_FILE));
   if (data.length) judged.data = data;
+  const measured = readMeasured(ctx.out);
+  if (measured) {
+    const origin = (u: string | undefined) => { try { return u ? new URL(u).origin : undefined; } catch { return undefined; } };
+    const other = !!state?.url && origin(state.url) !== origin(measured.url);
+    judged.measured = { ...measured, ...(other ? { otherOrigin: true } : {}) };
+  }
   const result: Finished = { judged, alongside, outcome, teardownErrors };
   saveResult(result, raw === null ? "none" : !judged.verdict ? "unreadable" : rule.length ? "rejected" : "valid", rule);
   return result;

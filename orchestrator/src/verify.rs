@@ -982,6 +982,123 @@ pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
     (judged, carried)
 }
 
+/// The speed claim the PR's tester measured on its copy (`measured`, written by `gespann measure`, src/verify/measure.ts),
+/// to be measured on the base too. None without one, or when the run fails anyway.
+pub fn base_measure(j: Option<&Value>) -> Option<Value> {
+    let j = j.filter(|j| j["outcome"] != "FAIL")?;
+    side(&j["measured"])?;
+    Some(j["measured"].clone())
+}
+
+/// The base test asks: the claimed checks, and the speed claim as `{"measure": …}` after them.
+pub fn base_asks(claims: Vec<Value>, measure: Option<Value>) -> Vec<Value> {
+    claims.into_iter().chain(measure.map(|m| serde_json::json!({ "measure": m }))).collect()
+}
+
+/// The base test's input from its asks: the checks for `claims`, the speed claim for `measure`.
+pub fn split_asks(asks: &[Value]) -> (Vec<Value>, Option<Value>) {
+    let measure = asks.iter().find_map(|a| a.get("measure").cloned());
+    (asks.iter().filter(|a| a.get("measure").is_none()).cloned().collect(), measure)
+}
+
+/// One side's numbers: p50 and p99 in ms, successes and requests.
+fn side(m: &Value) -> Option<(f64, f64, u64, u64)> {
+    let s = (m["p50"].as_f64()?, m["p99"].as_f64()?, m["ok"].as_u64()?, m["total"].as_u64()?);
+    (s.0 >= 0.0 && s.1 >= 0.0 && s.3 > 0 && s.2 <= s.3).then_some(s)
+}
+
+/// `1,786 ms`, `254 ms`, `4.2 ms`.
+pub fn ms(v: f64) -> String {
+    if v < 100.0 {
+        let t = format!("{:.1}", (v * 10.0).round() / 10.0);
+        return format!("{} ms", t.strip_suffix(".0").unwrap_or(&t));
+    }
+    let digits = (v.round() as u64).to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("{out} ms")
+}
+
+/// p50 needs to fall by this much for a claim of faster; a claim of not slower allows this much more.
+const MARGIN: f64 = 0.10;
+
+/// The PR's speed claim compared with the base (`base`: the base test's `measured`; None when it has none, `why`
+/// says why). The comparison is the same call only: method, path, requests and concurrency. Adds `measure` with
+/// both sides and one line for the PR comment's title (`decide`), and a check `gespann:measure`: pass when the
+/// numbers support the claim, fail when they do not (the run fails), blocked when the base has no numbers.
+pub fn compare_measure(judged: &Value, base: Option<&Value>, base_ref: &str, why: &str) -> Value {
+    let mut judged = judged.clone();
+    let m = judged["measured"].clone();
+    let Some((p50, p99, ok, total)) = side(&m) else { return judged };
+    let same = |b: &&Value| ["method", "path", "data", "otherOrigin", "requests", "concurrency"].iter().all(|k| b[*k] == m[*k]);
+    // A base where no request succeeded (the path is new, the sign-in was missing) has no time to compare with.
+    let b = base.filter(same).and_then(|b| side(b).map(|s| (b, s))).filter(|(_, s)| s.2 > 0);
+    let what = m["what"].as_str().unwrap_or("").trim().chars().take(60).collect::<String>();
+    let what = if what.is_empty() { format!("{} {}", m["method"].as_str().unwrap_or(""), m["path"].as_str().unwrap_or("")) } else { what };
+    let faster = m["expect"] == "faster";
+    let pr = serde_json::json!({ "p50": p50, "p99": p99, "ok": ok, "total": total });
+    let mut out = serde_json::json!({ "what": what, "expect": m["expect"], "method": m["method"], "path": m["path"], "requests": m["requests"], "concurrency": m["concurrency"], "pr": pr });
+    let (line, supported, reason) = match b {
+        Some((_, (b50, b99, bok, btotal))) => {
+            let moved = |from: f64, to: f64| if to < from { "fell" } else if to > from { "rose" } else { "stayed" };
+            let (v50, v99) = (moved(b50, p50), moved(b99, p99));
+            let first = if v50 == "stayed" { format!("p50 stayed at {}", ms(p50)) } else { format!("p50 {v50} from {} to {}", ms(b50), ms(p50)) };
+            let second = if v99 == "stayed" { format!("p99 stayed at {}", ms(p99)) } else if v99 == v50 { format!("p99 from {} to {}", ms(b99), ms(p99)) } else { format!("p99 {v99} from {} to {}", ms(b99), ms(p99)) };
+            let ok_line = if bok == btotal && ok == total && btotal == total { format!("{total} of {total} requests succeeded on each side") } else { format!("{bok} of {btotal} requests succeeded on {base_ref}, {ok} of {total} on this PR") };
+            out["base"] = serde_json::json!({ "p50": b50, "p99": b99, "ok": bok, "total": btotal });
+            let supported = ok == total && if faster { p50 <= b50 * (1.0 - MARGIN) } else { p50 <= b50 * (1.0 + MARGIN) };
+            let reason = if ok < total {
+                format!("{} of {total} requests failed on this PR.", total - ok)
+            } else if faster {
+                format!("The PR says this request gets faster: p50 has to fall by at least {} %.", (MARGIN * 100.0) as u32)
+            } else {
+                format!("The PR says its change costs no speed: p50 may rise by at most {} %.", (MARGIN * 100.0) as u32)
+            };
+            (format!("{what}: {first} and {second}; {ok_line}"), Some(supported), reason)
+        }
+        None => {
+            let why = match base {
+                Some(b) if !same(&b) => "it timed another request there".to_string(),
+                Some(_) => "no request succeeded there".to_string(),
+                None => why.trim().trim_end_matches('.').to_string(),
+            };
+            out["why"] = Value::String(why.clone());
+            (format!("{what}: p50 {} and p99 {} on this PR, {ok} of {total} requests succeeded; not measured on {base_ref}: {why}", ms(p50), ms(p99)), None, String::new())
+        }
+    };
+    out["supported"] = supported.map_or(Value::Null, Value::Bool);
+    out["line"] = Value::String(line.clone());
+    let n = m["requests"].as_u64().unwrap_or(total);
+    let c = m["concurrency"].as_u64().unwrap_or(1);
+    let expect = format!("{what} answers {} on {base_ref} ({n} requests, {c} at a time)", if faster { "faster than" } else { "no slower than" });
+    let (result, observed) = match supported {
+        Some(true) => ("pass", format!("{line}.")),
+        Some(false) => ("fail", format!("{line}. {reason}")),
+        None => ("blocked", format!("{line}.")),
+    };
+    if let Some(checks) = judged["verdict"]["checks"].as_array_mut() {
+        checks.retain(|c| c["id"] != "gespann:measure");
+        checks.push(serde_json::json!({ "id": "gespann:measure", "expect": expect, "observed": observed, "result": result }));
+        let outcome = judged["outcome"].as_str().unwrap_or("FAIL").to_string();
+        let next = match (result, outcome.as_str()) {
+            ("fail", _) => "FAIL",
+            ("blocked", "PASS" | "SKIP") => "BLOCKED",
+            // A measured claim is tested, never skipped.
+            ("pass", "SKIP") => "PASS",
+            (_, o) => if o == "PASS" { "PASS" } else if o == "BLOCKED" { "BLOCKED" } else { "FAIL" },
+        };
+        judged["outcome"] = next.into();
+        judged["verdict"]["verdict"] = next.into();
+    }
+    judged["measure"] = out;
+    judged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1827,5 +1944,98 @@ mod tests {
         assert_eq!(j["outcome"], "FAIL");
         assert!(carried.is_empty(), "its screenshot is no proof for this check");
         assert_eq!(j["verdict"]["checks"][1]["observed"], "the right side is black Not confirmed on main at 0d742738 without this PR: it could not be run there (the test there gave no answer for this check)");
+    }
+}
+
+#[cfg(test)]
+mod measure_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn measured(p50: f64, p99: f64, ok: u64, expect: &str) -> Value {
+        json!({"what": "sidebar session list", "expect": expect, "method": "GET", "url": "http://127.0.0.1:3000/api/sessions", "path": "/api/sessions", "headers": ["Cookie"], "requests": 100, "concurrency": 4, "p50": p50, "p99": p99, "ok": ok, "total": 100})
+    }
+
+    fn passed(pr: Value) -> Value {
+        json!({"outcome": "PASS", "verdict": {"verdict": "PASS", "summary": "s", "checks": [{"id": "check-1", "expect": "e", "observed": "o", "result": "pass", "proof": ["a.png"]}], "proof": ["a.png"]}, "problems": [], "measured": pr})
+    }
+
+    #[test]
+    fn milliseconds_read_like_the_comment() {
+        assert_eq!(ms(1786.4), "1,786 ms");
+        assert_eq!(ms(254.0), "254 ms");
+        assert_eq!(ms(4.24), "4.2 ms");
+        assert_eq!(ms(12.0), "12 ms");
+        assert_eq!(ms(1_234_567.0), "1,234,567 ms");
+    }
+
+    #[test]
+    fn a_supported_speed_up_passes_with_both_sides_in_one_line() {
+        let j = compare_measure(&passed(measured(254.0, 264.0, 100, "faster")), Some(&measured(1786.0, 1802.0, 100, "faster")), "main", "");
+        assert_eq!(j["measure"]["line"], "sidebar session list: p50 fell from 1,786 ms to 254 ms and p99 from 1,802 ms to 264 ms; 100 of 100 requests succeeded on each side");
+        assert_eq!(j["measure"]["supported"], true);
+        assert_eq!(j["measure"]["base"]["p50"], 1786.0);
+        assert_eq!(j["outcome"], "PASS");
+        let c = &j["verdict"]["checks"][1];
+        assert_eq!((c["id"].as_str(), c["result"].as_str()), (Some("gespann:measure"), Some("pass")));
+        assert_eq!(c["expect"], "sidebar session list answers faster than on main (100 requests, 4 at a time)");
+    }
+
+    #[test]
+    fn numbers_that_do_not_support_the_claim_fail_the_run() {
+        // 5 % faster is noise, not the speed-up the PR claims.
+        let j = compare_measure(&passed(measured(237.5, 300.0, 100, "faster")), Some(&measured(250.0, 290.0, 100, "faster")), "main", "");
+        assert_eq!(j["outcome"], "FAIL");
+        assert_eq!(j["verdict"]["verdict"], "FAIL");
+        assert_eq!(j["measure"]["supported"], false);
+        assert_eq!(j["measure"]["line"], "sidebar session list: p50 fell from 250 ms to 238 ms and p99 rose from 290 ms to 300 ms; 100 of 100 requests succeeded on each side");
+        assert!(j["verdict"]["checks"][1]["observed"].as_str().unwrap().ends_with("p50 has to fall by at least 10 %."));
+        // Faster but with failed requests is no speed-up either.
+        let j = compare_measure(&passed(measured(100.0, 120.0, 97, "faster")), Some(&measured(250.0, 290.0, 100, "faster")), "main", "");
+        assert_eq!(j["outcome"], "FAIL");
+        assert!(j["measure"]["line"].as_str().unwrap().ends_with("100 of 100 requests succeeded on main, 97 of 100 on this PR"));
+        // Not slower allows 10 % either way.
+        let j = compare_measure(&passed(measured(270.0, 300.0, 100, "not_slower")), Some(&measured(250.0, 290.0, 100, "not_slower")), "main", "");
+        assert_eq!(j["outcome"], "PASS");
+        let j = compare_measure(&passed(measured(280.0, 300.0, 100, "not_slower")), Some(&measured(250.0, 290.0, 100, "not_slower")), "main", "");
+        assert_eq!(j["outcome"], "FAIL");
+    }
+
+    #[test]
+    fn without_numbers_from_the_base_the_claim_is_blocked() {
+        let j = compare_measure(&passed(measured(254.0, 264.0, 100, "faster")), None, "main", "the copy of the base did not come up.");
+        assert_eq!(j["outcome"], "BLOCKED");
+        assert_eq!(j["measure"]["supported"], Value::Null);
+        assert_eq!(j["measure"]["line"], "sidebar session list: p50 254 ms and p99 264 ms on this PR, 100 of 100 requests succeeded; not measured on main: the copy of the base did not come up");
+        // Another request on the base compares nothing.
+        let mut other = measured(1786.0, 1802.0, 100, "faster");
+        other["path"] = json!("/api/other");
+        let j = compare_measure(&passed(measured(254.0, 264.0, 100, "faster")), Some(&other), "main", "");
+        assert_eq!(j["measure"]["why"], "it timed another request there");
+        assert_eq!(j["outcome"], "BLOCKED");
+        // 100 answers of 404 on the base are no time to compare with.
+        let j = compare_measure(&passed(measured(254.0, 264.0, 100, "faster")), Some(&measured(3.0, 4.0, 0, "faster")), "main", "");
+        assert_eq!(j["measure"]["why"], "no request succeeded there");
+        assert_eq!(j["outcome"], "BLOCKED");
+        // The API's /search on the PR and the frontend's /search on the base are two requests.
+        let mut api = measured(254.0, 264.0, 100, "faster");
+        api["otherOrigin"] = json!(true);
+        let j = compare_measure(&passed(api), Some(&measured(1786.0, 1802.0, 100, "faster")), "main", "");
+        assert_eq!(j["measure"]["why"], "it timed another request there");
+    }
+
+    #[test]
+    fn the_base_is_asked_only_for_a_run_that_did_not_fail() {
+        let j = passed(measured(254.0, 264.0, 100, "faster"));
+        assert!(base_measure(Some(&j)).is_some());
+        let mut failed = j.clone();
+        failed["outcome"] = json!("FAIL");
+        assert!(base_measure(Some(&failed)).is_none());
+        let mut broken = j;
+        broken["measured"]["ok"] = json!(101);
+        assert!(base_measure(Some(&broken)).is_none());
+        let asks = base_asks(vec![json!({"expect": "e"})], Some(json!({"p50": 1})));
+        let (claims, m) = split_asks(&asks);
+        assert_eq!((claims, m), (vec![json!({"expect": "e"})], Some(json!({"p50": 1}))));
     }
 }

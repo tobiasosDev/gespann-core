@@ -24,7 +24,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, base_claims, confirm_on_base, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, base_asks, base_claims, base_measure, compare_measure, confirm_on_base, split_asks, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -341,9 +341,14 @@ fn fallback_input(attempts: &[Facts], j: Journaled, base_ref: &str, note: String
             add_partial(&mut judged["verdict"], &second.judged["verdict"]);
         }
     }
+    let measure = counts && outcome != "FAIL" && base_measure(Some(&judged)).is_some();
     if counts && outcome != "FAIL" && !base_claims(Some(&judged)).is_empty() {
         let compared = attempts.iter().find(|a| a.n == ON_BASE && a.counts() && j.checkout).map(|a| &a.judged);
         judged = confirm_on_base(&judged, compared, base_ref, &note).0;
+    }
+    if measure {
+        let measured = attempts.iter().find(|a| a.n == ON_BASE && j.checkout).map(|a| &a.judged["measured"]).filter(|m| m.is_object());
+        judged = compare_measure(&judged, measured, base_ref, &note);
     }
     let (col, uncollected, notes) = match (j.collected, j.legacy) {
         (Some((col, why)), _) => (col, why, vec![note]),
@@ -585,6 +590,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
         }
     }
     let first_outcome = a.outcome.clone();
+    let timed = base_measure(a.judged.as_ref()).is_some();
     let first_media = async {
         if let Some(w) = first_videos.as_ref().filter(|_| dir == first_dir && !cancelled()) {
             if first_outcome == "SKIP" {
@@ -605,8 +611,14 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
             Ok(a)
         }
     };
-    let (compared, ()) = tokio::join!(comparison, first_media);
-    let a = compared?;
+    // A speed claim is timed on the base in this sandbox: the videos must not take its CPU meanwhile.
+    let a = if timed {
+        first_media.await;
+        comparison.await?
+    } else {
+        let (compared, ()) = tokio::join!(comparison, first_media);
+        compared?
+    };
     if cancelled() {
         return stop(cx, b, run).await;
     }
@@ -822,7 +834,11 @@ fn decision_files(cx: &Cx<'_>, run: &Run, judged: &Value, mut files: Vec<String>
 async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &Context, data: Option<&str>, a: Attempt) -> Result<Attempt> {
     // A required alongside check can fail the run while the verdict itself passed: it fails anyway.
     let claims = if !a.counts || a.outcome == "FAIL" { vec![] } else { base_claims(a.judged.as_ref()) };
-    let Some(judged) = a.judged.as_ref().filter(|_| !claims.is_empty()) else { return Ok(a) };
+    // A speed claim the PR's tester measured is timed on the base too, in this sandbox (`compare_measure`).
+    let measure = if !a.counts || a.outcome == "FAIL" { None } else { base_measure(a.judged.as_ref()) };
+    let Some(judged) = a.judged.as_ref().filter(|_| !claims.is_empty() || measure.is_some()) else { return Ok(a) };
+    let measured = measure.is_some();
+    let asks = base_asks(claims.clone(), measure);
     let sb = cx.sb();
     crate::timing::boundary(ON_BASE, "Base comparison", None);
     let on = format!("{} at {}", run.base_ref, cut(&run.base, 12));
@@ -830,22 +846,27 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     let (gid, bdir) = (base_id(run), format!("{}/runs/{}", b.gespann, base_id(run)));
     let compared = async {
         let unavailable = if a.clean {
-            let compares = claims.iter().filter(|c| c["compare"] == true).count();
-            let failures = claims.len() - compares;
-            let mut said = vec![];
-            if failures > 0 {
-                said.push(format!("{failures} failed {} put down to {on}", if failures == 1 { "check is" } else { "checks are" }));
-            }
-            if compares > 0 {
-                said.push(format!("{compares} {} a before picture", if compares == 1 { "check asks for" } else { "checks ask for" }));
-            }
-            cx.note("base.log", &format!("{}: running {} on {on}, without this PR", said.join(", "), if claims.len() == 1 { "it" } else { "them" })).await;
-            let why = if failures > 0 {
-                format!("A failed check looks like it is already on {}. The agent runs it there, without this PR, before it believes that.", run.base_ref)
+            if claims.is_empty() {
+                cx.note("base.log", &format!("the PR claims a speed change: timing the same request on {on}, without this PR")).await;
+                check(cx, run, "check.base", "Measuring on the base branch", &format!("The PR claims a speed change. The agent times the same request on {}, without this PR, to compare.", run.base_ref)).await;
             } else {
-                format!("The agent takes the same steps on {}, without this PR, so the comment shows before and after.", run.base_ref)
-            };
-            check(cx, run, "check.base", "Testing on the base branch", &why).await;
+                let compares = claims.iter().filter(|c| c["compare"] == true).count();
+                let failures = claims.len() - compares;
+                let mut said = vec![];
+                if failures > 0 {
+                    said.push(format!("{failures} failed {} put down to {on}", if failures == 1 { "check is" } else { "checks are" }));
+                }
+                if compares > 0 {
+                    said.push(format!("{compares} {} a before picture", if compares == 1 { "check asks for" } else { "checks ask for" }));
+                }
+                cx.note("base.log", &format!("{}: running {} on {on}, without this PR", said.join(", "), if claims.len() == 1 { "it" } else { "them" })).await;
+                let why = if failures > 0 {
+                    format!("A failed check looks like it is already on {}. The agent runs it there, without this PR, before it believes that.", run.base_ref)
+                } else {
+                    format!("The agent takes the same steps on {}, without this PR, so the comment shows before and after.", run.base_ref)
+                };
+                check(cx, run, "check.base", "Testing on the base branch", &why).await;
+            }
             // The checkout holds the PR merged onto the base: back to the base alone. Once: after a takeover it holds the base copy's build.
             cx.jr
                 .step("base.checkout", || async move {
@@ -862,7 +883,7 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
         // prepare and finish see the base as head too: nothing in the copy is the PR's.
         let base_run = Run { head: run.base.clone(), ..run.clone() };
         let tested = match &unavailable {
-            None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some(&claims), None).await?),
+            None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some(&asks), None).await?),
             Some(_) => None,
         };
         Ok::<_, anyhow::Error>((unavailable, tested))
@@ -875,11 +896,20 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     let base = tested.as_ref().filter(|t|t.counts).and_then(|t| t.judged.as_ref()).filter(|j| has_verdict(Some(j)));
     crate::timing::boundary(ON_BASE, "Base comparison", Some(if base.is_some() { "ok" } else { "error" }));
     let why = unavailable.or_else(|| tested.as_ref().and_then(|t| t.error.clone())).unwrap_or_else(|| "the test there wrote no verdict".into());
-    let (judged, carried) = confirm_on_base(judged, base, on, &why);
+    let (judged, carried) = if claims.is_empty() { (judged.clone(), vec![]) } else { confirm_on_base(judged, base, on, &why) };
+    // The base's numbers count also when its verdict does not: gespann measure wrote them, not the tester.
+    let judged = if measured {
+        let numbers = tested.as_ref().and_then(|t| t.judged.as_ref()).map(|j| &j["measured"]).filter(|m| m.is_object());
+        compare_measure(&judged, numbers, &run.base_ref, &why)
+    } else {
+        judged
+    };
     let outcome = judged["outcome"].as_str().unwrap_or("FAIL").to_string();
     let failures = claims.iter().any(|c| c["compare"] != true);
     let pictures = judged["verdict"]["checks"].as_array().map_or(0, |c| c.iter().filter(|c| c.get("before").is_some()).count());
-    let message = if !failures {
+    let message = if measured && claims.is_empty() {
+        format!("{}; the verdict is {outcome}", judged["measure"]["line"].as_str().unwrap_or("the speed claim was compared"))
+    } else if !failures {
         format!("before pictures from {on}: {pictures} of {}; the verdict stays {outcome}", claims.len())
     } else if !a.clean {
         format!("verdict: FAIL, {why}, so failed checks put down to {on} count against this PR")
@@ -1877,8 +1907,12 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             if let Some(note) = sb.tester_note() {
                 input["testerNote"] = json!(note);
             }
-            if let Some(claims) = claims {
+            if let Some(asks) = claims {
+                let (claims, measure) = split_asks(asks);
                 input["claims"] = json!(claims);
+                if let Some(m) = measure {
+                    input["measure"] = m;
+                }
             }
             if let Some((s, _)) = settled.filter(|_| retest) {
                 input["retest"] = s.retest.clone();

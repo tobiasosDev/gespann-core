@@ -181,6 +181,20 @@ fn label(e: &Value) -> String {
     format!("\"{}\"", name.trim().chars().take(120).collect::<String>())
 }
 
+/// A measured speed claim (`compare_measure` in verify.rs) leads the title with its numbers: alone when it decides
+/// the outcome, after the title's own count when other checks do.
+fn with_measure(judged: &Value, id: &str, headline: String) -> String {
+    let Some(line) = judged["measure"]["line"].as_str().filter(|l| !l.trim().is_empty()) else { return headline };
+    let open: Vec<&Value> = observations(&judged["verdict"]).filter(|e| failure(e) || e["result"] == "blocked").collect();
+    let only = !open.is_empty() && open.iter().all(|c| c["id"] == "gespann:measure");
+    match id {
+        "D-14" => format!("Passed: {line}"),
+        "D-1" if only => format!("Failed: {line}"),
+        "D-12" if only => format!("Blocked: {line}"),
+        _ => format!("{headline}; {line}"),
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Saved {
     pub judged: Value,
@@ -329,6 +343,7 @@ pub(super) fn decide(attempts: &[Facts], mut judged: Value, base: &str, notes: &
         format!("Passed: {}", count(checks.len(), "check"))
     };
     let (id, outcome, headline, fix) = winner.unwrap_or_else(|| ("D-14".into(), "PASS".into(), passed, String::new()));
+    let headline = with_measure(&judged, &id, headline);
     lines.extend(repaired_required(attempts));
     let mut history = vec![];
     for a in attempts {
@@ -435,6 +450,32 @@ mod tests {
     fn req(a: &mut Facts, code: Option<i32>) {
         a.required.push(Required { name: "tests".into(), exit: code });
     }
+    #[test]
+    fn a_measured_speed_claim_leads_the_title_with_its_numbers() {
+        let line = "sidebar: p50 fell from 1,786 ms to 254 ms and p99 from 1,802 ms to 264 ms; 100 of 100 requests succeeded on each side";
+        let measure = |a: &mut Facts, result: &str| {
+            a.judged["measure"] = json!({ "line": line });
+            a.judged["verdict"]["checks"].as_array_mut().unwrap().push(json!({"id":"gespann:measure","expect":"sidebar answers faster than on main","observed":"o","result":result}));
+        };
+        let mut a = first();
+        measure(&mut a, "pass");
+        assert_eq!(result(&a)["decision"]["headline"], format!("Passed: {line}"));
+        let mut a = first();
+        measure(&mut a, "fail");
+        a.judged["verdict"]["verdict"] = "FAIL".into();
+        assert_eq!(result(&a)["decision"]["headline"], format!("Failed: {line}"));
+        let mut a = first();
+        measure(&mut a, "blocked");
+        assert_eq!(result(&a)["decision"]["headline"], format!("Blocked: {line}"));
+        // Another failed check keeps its count first.
+        let mut a = first();
+        measure(&mut a, "pass");
+        failed_check(&mut a);
+        assert_eq!(result(&a)["decision"]["headline"], format!("Failed: 1 of 2 checks; {line}"));
+        // Without a measurement the title is unchanged.
+        assert_eq!(result(&first())["decision"]["headline"], "Passed: 1 check");
+    }
+
     /// One test per row: the row that wins, its outcome and headline, and that the stored outcome is the decision's.
     macro_rules! decision_row {
         ($name:ident, $id:literal, $outcome:literal, $headline:literal, $setup:expr) => {

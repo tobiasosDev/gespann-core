@@ -184,6 +184,24 @@ It switches the flag with `flags.switch` (it calls `gespann verify flag <key> on
 
 An untested flag in the PR check and over MCP (`flag_untested`): [troubleshooting](troubleshooting.md#a-run-is-blocked).
 
+## Speed claims
+
+When a PR says it makes a request faster (or that a saving such as fewer queries costs no speed), the tester
+times that request on the copy with `gespann measure`: 100 requests, 4 at a time, after a few warm-up requests
+that do not count. gespann then brings up a copy of the base branch in the same sandbox, sends the same request
+the same number of times and compares. The PR comment's first line states both sides, e.g. "Passed: sidebar
+session list: p50 fell from 1,786 ms to 254 ms and p99 from 1,802 ms to 264 ms; 100 of 100 requests succeeded
+on each side".
+
+- A request succeeds with a 2xx answer; a redirect to a sign-in page does not count.
+- `faster` holds when p50 falls by at least 10 % and every request on the PR succeeds.
+- `not_slower` holds when p50 rises by at most 10 % and every request on the PR succeeds.
+- A claim the numbers do not support fails the run, with the numbers. When the base gives no numbers (its copy
+  did not come up, the request does not exist there), the claim is blocked.
+
+This is no load test: it shows whether the request a user waits on got faster on the same machine, not how the
+app behaves under production traffic. Header values (a session cookie) are used for the requests and never stored.
+
 ## Commands
 
 Every command runs with `sh -c` in the repo root. These variables are set:
