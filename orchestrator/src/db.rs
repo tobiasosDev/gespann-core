@@ -1723,7 +1723,8 @@ impl Db {
 
     pub(crate) fn release_recipe_source(&self, job: &Job) -> Result<()> {
         let mut conn = self.conn.lock().expect("db lock");
-        let tx = conn.transaction()?;
+        // Immediate: it reads before it writes, and SQLite's busy timeout does not cover a read turning into a write.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let owned: bool = tx.query_row("select exists(select 1 from jobs where id=? and owner is ? and restarts=?)",
             rusqlite::params![job.id, job.owner, job.restarts], |r| r.get(0))?;
         if owned {
@@ -2416,6 +2417,29 @@ mod tests {
         assert!(db.take_slot(p, job.id + 1).unwrap().is_none());
         db.release_recipe_source(&job).unwrap();
         assert_eq!(db.take_slot(p, job.id + 1).unwrap().unwrap().id, slot.id);
+    }
+
+    #[test]
+    fn a_restarted_worker_waits_for_the_write_lock_to_release_its_recipe_source() {
+        // The server or another worker holds the write lock for a moment. A transaction that reads before it
+        // writes is not retried by SQLite's busy timeout: it failed at once with "database is locked".
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.sqlite");
+        let path = path.to_str().unwrap();
+        rusqlite::Connection::open(path).unwrap().execute_batch(UI_SCHEMA).unwrap();
+        let db = Db::open(path).unwrap();
+        let (_, p, _) = owner(&db, 1, "tester");
+        let job = db.enqueue(p, "run", None).unwrap();
+        db.claim_job(job, "worker").unwrap();
+        let job = db.job(job).unwrap().unwrap();
+        let other = rusqlite::Connection::open(path).unwrap();
+        other.execute_batch("begin immediate").unwrap();
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other.execute_batch("commit").unwrap();
+        });
+        db.release_recipe_source(&job).expect("waits for the lock instead of failing");
+        held.join().unwrap();
     }
 
     #[test]
