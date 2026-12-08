@@ -19,11 +19,12 @@ struct Fake {
     kills: Mutex<Vec<u64>>,
     calls: Mutex<usize>,
     hang_status: bool,
+    min_poll: Duration,
 }
 
 impl Fake {
     fn new(answers: Vec<Answer>) -> Fake {
-        Fake { answers: Mutex::new(answers.into()), kills: Mutex::new(vec![]), calls: Mutex::new(0), hang_status: false }
+        Fake { answers: Mutex::new(answers.into()), kills: Mutex::new(vec![]), calls: Mutex::new(0), hang_status: false, min_poll: Duration::ZERO }
     }
 
     fn killed(&self) -> Vec<u64> {
@@ -101,6 +102,9 @@ impl Sandboxes for Fake {
     }
     async fn stop_recording(&self, _: &str) -> Result<()> {
         Ok(())
+    }
+    fn min_poll(&self) -> Duration {
+        self.min_poll
     }
 }
 
@@ -214,4 +218,45 @@ async fn cancellation_interrupts_a_progress_callback_that_never_answers() {
         .await.expect("a stuck progress callback blocked cancellation").unwrap();
     assert!(r.timed_out);
     assert_eq!(fake.killed(), vec![7]);
+}
+
+/// The default 2 s interval with a process that is already done: the first status poll comes after 25 ms.
+#[tokio::test(start_paused = true)]
+async fn a_process_that_ends_at_once_is_noticed_before_the_first_interval() {
+    let fake = Fake::new(vec![st(ProcState::Exited, Some(0), "done", "")]);
+    let mut o = opts(&never, 60);
+    o.poll = Duration::from_secs(2);
+    let started = tokio::time::Instant::now();
+    let r = wait_long(&fake, "box", 7, o).await.unwrap();
+    assert_eq!(r.exit_code, Some(0));
+    assert_eq!(started.elapsed(), Duration::from_millis(25));
+    assert_eq!(*fake.calls.lock().unwrap(), 1);
+}
+
+/// Polls double from 25 ms up to the interval and stay there.
+#[tokio::test(start_paused = true)]
+async fn polls_double_up_to_the_interval() {
+    let mut answers = vec![st(ProcState::Running, None, "", ""); 8];
+    answers.push(st(ProcState::Exited, Some(0), "", ""));
+    let fake = Fake::new(answers);
+    let mut o = opts(&never, 60);
+    o.poll = Duration::from_secs(2);
+    let started = tokio::time::Instant::now();
+    wait_long(&fake, "box", 7, o).await.unwrap();
+    // 25 + 50 + 100 + 200 + 400 + 800 + 1600 + 2000 + 2000 ms
+    assert_eq!(started.elapsed(), Duration::from_millis(7175));
+    assert_eq!(*fake.calls.lock().unwrap(), 9);
+}
+
+/// A provider's minimum interval (the hosted service asks for 3 s) holds from the first poll on.
+#[tokio::test(start_paused = true)]
+async fn a_providers_minimum_interval_holds_from_the_first_poll() {
+    let mut fake = Fake::new(vec![st(ProcState::Running, None, "", ""), st(ProcState::Exited, Some(0), "", "")]);
+    fake.min_poll = Duration::from_secs(3);
+    let mut o = opts(&never, 60);
+    o.poll = Duration::from_secs(2);
+    let started = tokio::time::Instant::now();
+    wait_long(&fake, "box", 7, o).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::from_secs(6));
+    assert_eq!(*fake.calls.lock().unwrap(), 2);
 }
