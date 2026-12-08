@@ -128,7 +128,7 @@ export function Projects() {
                         <span className="text-right text-body whitespace-nowrap text-muted-foreground">{ago(p.last.started ?? p.last.created)}</span>
                       </>
                     ) : (
-                      <span className="col-span-3 text-body text-muted-foreground">No runs yet</span>
+                      <span className="col-span-3 text-body text-muted-foreground">No runs yet.</span>
                     )}
                   </Link>
                 ))}
