@@ -17,6 +17,7 @@ import { PROMPT_KINDS, type PromptKind, promptFor } from "./verify/prompt.ts";
 import { loadRecipe, RECIPE_PATH, recipeLine } from "./verify/recipe.ts";
 import { startMirror } from "./verify/mirror.ts";
 import { PRESETS, type ProxyConfig, startProxy } from "./verify/proxy.ts";
+import { measure, measureLine, parseMeasureArgs } from "./verify/measure.ts";
 import { contextOf, FACTS, finish, prepare, type RunContext, screenshot, switchFlag } from "./verify/run.ts";
 import { VIEWPORTS, viewportsOf } from "./verify/viewports.ts";
 
@@ -289,6 +290,9 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
                                          (used by the orchestrator)
   shot <file.png>                        save a screenshot of the desktop (for the tester)
   progress <work>                        timestamp and save tester progress from JSON on stdin
+  measure <out> --url u --what text --expect faster|not_slower [--method m] [-H "Name: value"]... [--data body] [-n 100] [-c 4]
+                                         time one request n times, c at a time, on the copy; writes
+                                         p50, p99 and successes to <out>/measure.json (for the tester)
   repair-github-secret <field>           replace an overridden GitHub App field on the current key
   rotate-secrets                         migrate stored credentials with the services stopped
   serve                                  run the gespann web service (see docs/self-host.md)
@@ -305,6 +309,7 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
 Agents call: gespann hook <claude|codex> stop`;
 
 export async function main(argv: string[]): Promise<void> {
+  if (argv[0] === "measure") return say(measureLine(await measure(parseMeasureArgs(argv.slice(1)))));
   const args = parseArgs(argv);
   const cmd = args._[0];
   if (args.flags.version || cmd === "version") return say(VERSION);

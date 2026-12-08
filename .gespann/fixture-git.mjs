@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { performancePr } from "./fixture-goal.mjs";
+import { requestSpeedBaseDelay, requestSpeedFile, requestSpeedPulls, requestSpeedSource, requestSpeedSupported } from "./fixture-request-speed.mjs";
 import { smokeFiles } from "./fixture-ci.mjs";
 import { mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repoRecipeRepairPr, setupReleaseFile, setupRepairPr, setupRepairSupported } from "./fixture-repair.mjs";
 import { quoteProxySupported, quoteRecordingDir, quoteScenarioFile, quoteScenarios } from "./fixture-quote.mjs";
@@ -156,6 +157,17 @@ function seedQuotePulls(base) {
   }));
 }
 
+function seedRequestSpeedBase(base) {
+  if (!requestSpeedSupported) return base;
+  const args = ["--git-dir", demo];
+  if (git([...args, "ls-tree", base, "--", requestSpeedFile])) return base;
+  const blob = git([...args, "hash-object", "-w", "--stdin"], requestSpeedSource(requestSpeedBaseDelay));
+  const tree = git([...args, "mktree"], `${git([...args, "ls-tree", base])}\n100644 blob ${blob}\t${requestSpeedFile}\n`);
+  const seeded = git([...args, "commit-tree", tree, "-p", base], "Seed the release summary request on main\n");
+  git([...args, "update-ref", "refs/heads/main", seeded, base]);
+  return seeded;
+}
+
 function seedScenarioPulls(base, dataHead) {
   const args = ["--git-dir", demo];
   const scenarios = [];
@@ -182,7 +194,8 @@ function seedScenarioPulls(base, dataHead) {
     });
   }
   scenarios.push(performancePr);
-  const root = git([...args, "ls-tree", base]);
+  if (requestSpeedSupported) scenarios.push(...requestSpeedPulls);
+  const root = git([...args, "ls-tree", base]).split("\n");
   return Object.fromEntries(scenarios.map(({ number, title, files }) => {
     const ref = `refs/pull/${number}/head`;
     if (existsSync(join(demo, ref))) return [number, git([...args, "rev-parse", ref])];
@@ -205,7 +218,9 @@ function seedScenarioPulls(base, dataHead) {
       const subTree = git([...args, "mktree"], [...entries, ""].join("\n"));
       added.push(`040000 tree ${subTree}\t${dir}`);
     }
-    const tree = git([...args, "mktree"], [root, ...added, ""].join("\n"));
+    const replaced = new Set(added.map((entry) => entry.split("\t")[1]));
+    const retained = root.filter((entry) => !replaced.has(entry.split("\t")[1]));
+    const tree = git([...args, "mktree"], [...retained, ...added, ""].join("\n"));
     const head = git([...args, "commit-tree", tree, "-p", base], title + "\n");
     git([...args, "update-ref", `refs/heads/demo-pr-${number}`, head]);
     git([...args, "update-ref", ref, head]);
@@ -220,7 +235,7 @@ export function createFixtureRepos() {
   if (existsSync(gitConfig)) {
     git(["--git-dir", demo, "update-ref", "refs/pull/42/head", git(["--git-dir", demo, "rev-parse", "refs/heads/demo-pr-42"])]);
     if (!existsSync(join(demo, "refs/heads/release"))) git(["--git-dir", demo, "update-ref", "refs/heads/release", demoMain()]);
-    const base = demoMain();
+    const base = seedRequestSpeedBase(demoMain());
     const dataHead = git(["--git-dir", demo, "rev-parse", "refs/pull/47/head"]);
     return {
       base,
@@ -257,7 +272,10 @@ export function createFixtureRepos() {
       if (featureEnabled('new-welcome')) document.getElementById('welcome').textContent = 'Welcome to the new demo experience!';</script>` : ''}</main></body></html>`;
     const blob = git([...args, "hash-object", "-w", "--stdin"], html);
     const catalog = smoke ? { "smoke/catalog.json": git([...args, "hash-object", "-w", "--stdin"], JSON.stringify({ edition: parent ? "PR #42 edition" : "Main edition" })) } : {};
-    const tree = writeTree(args, { ...files, ...catalog, "index.html": blob, "checkout.html": checkout, "provider-client.mjs": client });
+    const speed = requestSpeedSupported
+      ? { [requestSpeedFile]: git([...args, "hash-object", "-w", "--stdin"], requestSpeedSource(requestSpeedBaseDelay)) }
+      : {};
+    const tree = writeTree(args, { ...files, ...catalog, ...speed, "index.html": blob, "checkout.html": checkout, "provider-client.mjs": client });
     return git([...args, "commit-tree", tree, ...(parent ? ["-p", parent] : [])], heading + "\n");
   };
   const base = commit("Demo main branch");

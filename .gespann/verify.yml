@@ -246,6 +246,9 @@ flags:
       printf '%s\n' 'Skip the CI smoke scope fixture on this revision.'
     fi
     printf '%s\n' 'For goal-summary changes, test demo PR #42 for an observable goal and PR #53 for a production speed goal. Compare each verdict with its local PR comment. See NOTES.md.'
+    if [ -f src/verify/measure.ts ]; then
+      printf '%s\n' 'Test demo PRs #57 and #58 for supported and unsupported request speed claims. Compare the local PR comment and GitHub check headline with MCP get_run. See NOTES.md.'
+    fi
     if grep -Fq 'An operator setting is no feature flag' src/verify/prompt.ts 2>/dev/null; then
       printf '%s\n' 'Test demo PR #46 for the operator setting default and inspect its run log and verdict. See NOTES.md.'
     else

@@ -1,3 +1,5 @@
+import type { Measured } from "./measure.ts";
+
 export type VerdictKind = "PASS" | "FAIL" | "BLOCKED" | "SKIP";
 export type CheckResult = "pass" | "fail" | "blocked" | "not_applicable";
 export type GoalResult = "met" | "missed" | "blocked";
@@ -225,6 +227,30 @@ export interface Judged {
   access?: AccessUse[];
   /** Data the repair set up for this run; absent when it set up none. */
   data?: DataState[];
+  /** One side of a speed claim, as `gespann measure` wrote it on this copy (`finish` in run.ts). */
+  measured?: Measured;
+  /**
+   * The speed claim compared: the same request on the copy of the base and of the PR, in the same sandbox
+   * (`measure` in orchestrator/src/verify.rs). `line` leads the PR comment's title.
+   */
+  measure?: MeasureResult;
+}
+
+type Side = Pick<Measured, "p50" | "p99" | "ok" | "total">;
+export interface MeasureResult {
+  what: string;
+  expect: Measured["expect"];
+  method: string;
+  path: string;
+  requests: number;
+  concurrency: number;
+  pr: Side;
+  /** Absent when the base could not be measured (`why`). */
+  base?: Side;
+  why?: string;
+  /** null: not compared, the base has no numbers. */
+  supported: boolean | null;
+  line: string;
 }
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;

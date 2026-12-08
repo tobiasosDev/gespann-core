@@ -8,6 +8,6 @@ test("the tester's summary leads with the PR's goal and says plainly when the co
   const prompt = testerPrompt({ repo: "acme/shop", pr: 4, head: "h", base: "b", url: "http://localhost:1", out: "/o", work: "/w", criteria: "", recipe });
   assert.match(prompt, /what the PR sets out to achieve \(its goal\), and whether the copy can show it/);
   assert.match(prompt, /"summary" is for a reviewer who has not read the diff/);
-  assert.match(prompt, /Not tested: whether runs got faster/);
+  assert.match(prompt, /Not tested: whether the monthly bill falls/);
   assert.match(prompt, /a goal the copy cannot show is no blocked check/);
 });

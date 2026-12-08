@@ -325,6 +325,12 @@ Test demo PR #42 from **Runs** with the default checks or with just the heading 
 
 Test demo PR #53, **Shorten production runs**, and open `/fixture/github/acceptance-fixture/gespann-demo/pull/53` for its comment. The PR serves a pre-rendered run-details page at `/run-details`. The tester checks that the page shows a completed run and reports production speed as untested because the copy has no production workload. Both goal scenarios return **BLOCKED** if the prompt or PR data does not let the fixture exercise the scenario. A missing expected heading or run status returns **FAIL**. The copy always seeds PR #53, so removing the tester prompt instructions cannot hide the scenario.
 
+### Request speed claims
+
+In the Default fixture, turn **Merge gate** On in demo **Setup**, then test [PR #57](/fixture/github/acceptance-fixture/gespann-demo/pull/57) and [PR #58](/fixture/github/acceptance-fixture/gespann-demo/pull/58) from demo **Runs**. Both PRs claim a faster `GET /release-status`. Main and both PRs serve the same published release with independently timed local response delays. The fixture tester checks the page at the selected sizes and runs `gespann measure` once per revision for 100 requests at concurrency 4. PR #57 reduces the delay and should pass. PR #58 increases the delay and should fail even though its page check passes.
+
+Each local PR page shows the `gespann/verify` headline and PR comment with p50, p99 and the success counts. In Settings → Agent access, create a token for `/mcp`, then call `get_run` with `repo: acceptance-fixture/gespann-demo` and `pr: 57` or `pr: 58`. Compare `measure.base` and `measure.pr` (each with `p50`, `p99`, `ok` and `total`) and `measure.supported` with the headline and verdict. Turn **Merge gate** Off again after testing. The recipe skips these two PRs on revisions that lack request measurement.
+
 ### Coverage of changes to Gespann itself
 
 The seeded demo PR verifies the paths that its scenario exercises. To accept a Gespann change, exercise that change in the outer copy and attach its own evidence. A scripted run on a PR outside the supported demo scenarios reports **BLOCKED**.

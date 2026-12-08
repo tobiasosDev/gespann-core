@@ -9,6 +9,7 @@ import { mediaPulls } from "./fixture-media.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
 import { redisDemo } from "./fixture-setup.mjs";
 import { performancePr } from "./fixture-goal.mjs";
+import { requestSpeedPulls } from "./fixture-request-speed.mjs";
 import { beforeAfterMode, checkoutModes } from "./fixture-checkout.mjs";
 import { quoteScenarios } from "./fixture-quote.mjs";
 import { mixedRepairPr, repoRecipeRepairPr, setupRepairPr } from "./fixture-repair.mjs";
@@ -159,7 +160,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   });
   const [demoPull, ...otherPulls] = pulls;
   const quotePulls = new Map(quoteScenarios.filter(({ number }) => commits.quoteHeads[number]).map((scenario) => [scenario.number, scenario]));
-  const scenarioPulls = new Map([mixedRepairPr, setupRepairPr, repoRecipeRepairPr, performancePr].filter(({ number }) => commits.scenarioHeads[number]).map((scenario) => [scenario.number, scenario]));
+  const scenarioPulls = new Map([mixedRepairPr, setupRepairPr, repoRecipeRepairPr, performancePr, ...requestSpeedPulls].filter(({ number }) => commits.scenarioHeads[number]).map((scenario) => [scenario.number, scenario]));
   for (const { id, pr } of pulls) {
     ci.remember(id, commits.base);
     ci.remember(id, pr.base.sha);
@@ -495,7 +496,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
       const comments = [...demoPull.comments.values()].filter((comment) => comment.pr === number);
       return html(`Fixture pull request #${number}`, `<h1>#${number} ${escape(title)}</h1>${renderCommentMarkdown(body)}
         <p><a href="/projects/1/runs">Test PR #${number} in Runs</a></p><h2>Checks</h2>
-        ${checks.map((check) => `<p>${escape(check.name)}: ${escape(check.conclusion ?? check.status ?? "pending")}</p>`).join("") || "<p>No checks yet.</p>"}
+        ${checks.map((check) => `<p>${escape(check.name)}: ${escape(check.conclusion ?? check.status ?? "pending")}</p>${check.output?.title ? `<p>${escape(check.output.title)}</p>` : ""}`).join("") || "<p>No checks yet.</p>"}
         <h2>Comments</h2>${comments.map(({ body }) => `<div class="comment">${renderCommentMarkdown(body)}</div>`).join("") || "<p>No comments yet.</p>"}`);
     }
     const quotePull = pathname.startsWith(`${prefix}/${demoPull.repo}/pull/`) && quotePulls.get(Number(pathname.split("/").at(-1)));
