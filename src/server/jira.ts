@@ -471,10 +471,13 @@ export async function jiraIssues(
   const issuePath = (id: string) => `/rest/api/2/issue/${encodeURIComponent(id)}`;
   const candidates = await Promise.all(jiraRefs(pull, a.url).map(async (ref) => {
     const allowedKey = scope.local || scope.projects?.includes(ref.split("-")[0]!);
-    const links = await remoteLinks(a, ref, net);
+    // Lite needs no link to GitHub; the links only add Confluence pages, so a Jira that refuses them costs no issue.
+    const links = scope.local ? await remoteLinks(a, ref, net).catch(() => []) : await remoteLinks(a, ref, net);
     const linked = linkedToGithub(links, paths);
     const skip = () => {
-      scope.unread?.push(`Jira issue goal ${ref} not read. Link the issue to this PR or repository in Jira, or allow its project in project Setup.`);
+      scope.unread?.push(scope.local
+        ? `Jira issue goal ${ref} not read. Check the key and whether the connected account can read it.`
+        : `Jira issue goal ${ref} not read. Link the issue to this PR or repository in Jira, or allow its project in project Setup.`);
       return null;
     };
     const notAllowed = () => {

@@ -646,7 +646,7 @@ test("a lite run reads the Jira issues its branch and summary name, with the Jir
     if (down) throw new Error("connect ETIMEDOUT");
     const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
     const path = url.slice(site.length);
-    if (/\/remotelink$/.test(path)) return json([]);
+    if (/\/remotelink$/.test(path)) return json({ errorMessages: ["Issue linking is disabled"] }, 403);
     const m = /^\/rest\/api\/2\/issue\/([^?]+)\?fields=/.exec(path);
     const key = m && Object.keys(issues).find((k) => k === m[1] || issues[k]!.id === m[1]);
     if (!key) return json({ errorMessages: ["Issue does not exist"] }, 404);
@@ -670,11 +670,11 @@ test("a lite run reads the Jira issues its branch and summary name, with the Jir
   assert.equal(calls.length, 0);
 
   db.setJira(db.liteUser().id, { url: site, user: "", token: seal(config.sessionSecret, "PAT-secret"), site: "{}" });
-  const ctx = await context("Add pay button\n\nFixes OPS-3. See OPS-9.");
-  assert.deepEqual(ctx.issues.map((i: { ref: string }) => i.ref), ["RAP-12", "OPS-3"], "the branch's key and the summary's closing word; a bare mention does not count");
+  const ctx = await context("Add pay button\n\nFixes OPS-3, fixes NOPE-1. See OPS-9.");
+  assert.deepEqual(ctx.issues.map((i: { ref: string }) => i.ref), ["RAP-12", "OPS-3"], "the branch's key and the summary's closing word; a bare mention does not count; a Jira without remote links still answers");
   assert.match(ctx.issuesMd, /# RAP-12: Pay button\n\nhttps:\/\/jira\.acme\.com\/jira\/browse\/RAP-12\n\nThe cart shows a Pay button\./);
   assert.match(ctx.issuesMd, /Paying sends a receipt\./);
-  assert.equal(ctx.unread, null);
+  assert.equal(ctx.unread, "Jira issue goal NOPE-1 not read. Check the key and whether the connected account can read it.");
   assert.ok(calls.every((c) => c.startsWith("Bearer PAT-secret ")), "a personal access token goes as Bearer");
 
   down = true;
