@@ -8,7 +8,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { sizeOfFile } from "../verify/sizes.ts";
 import { parseRecipe } from "../verify/recipe.ts";
-import { preExisting, type Judged } from "../verify/verdict.ts";
+import { preExisting, type Before, type Judged } from "../verify/verdict.ts";
 import { conflictOf, issuesOf } from "./issues.ts";
 import { CLIP, conflictNote, FORK_FAKES, RECIPE_PATCH } from "./comment.ts";
 import { type AgentProvider, type Db, type Project, type Run, SIGN_IN_AGENTS, TESTER_NAMES } from "./db.ts";
@@ -159,19 +159,22 @@ const SHOW_SCREENSHOTS = 3;
 function showUser(d: McpDeps, run: Run, judged: Judged | null) {
   const files = filesOf(run);
   const v = judged?.verdict;
-  const items = [
+  const items: { check: string; result: string; observed: string; proof?: string[] | undefined; before?: Before | undefined }[] = [
     ...(v?.checks ?? []).filter((c) => (c.result === "fail" || c.result === "blocked") && !preExisting(c)).map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof })),
+    // A passed check with its before picture from the base branch comes next: the pair shows the change.
+    ...(v?.checks ?? []).filter((c) => c.result === "pass" && c.before).map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof, before: c.before })),
     ...(v?.goals ?? []).map((g) => ({ check: `${g.issue}: ${g.goal}`, result: g.result as string, observed: g.observed, proof: g.proof })),
     ...(v?.references ?? []).filter((r) => r.target).map((r) => ({ check: `Looks like the target image from ${r.from || "the PR"}`, result: (r.result ?? "blocked") as string, observed: r.observed, proof: r.proof })),
-    ...(v?.checks ?? []).filter((c) => c.result === "pass").map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof })),
+    ...(v?.checks ?? []).filter((c) => c.result === "pass" && !c.before).map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof })),
   ];
   const seen = new Set<string>();
-  const screenshots: { url: string; check: string; result: string; observed: string }[] = [];
+  const screenshots: { url: string; check: string; result: string; observed: string; before?: { url: string; observed: string } }[] = [];
   for (const it of items) {
     const file = (it.proof ?? []).find((f) => kindOf(f) === "image" && files.includes(f) && !seen.has(f));
     if (!file) continue;
     seen.add(file);
-    screenshots.push({ url: fileUrl(d, run, file), check: it.check, result: it.result, observed: it.observed });
+    const before = it.before?.proof?.find((f) => kindOf(f) === "image" && files.includes(f));
+    screenshots.push({ url: fileUrl(d, run, file), check: it.check, result: it.result, observed: it.observed, ...(before ? { before: { url: fileUrl(d, run, before), observed: it.before?.observed ?? "" } } : {}) });
     if (screenshots.length === SHOW_SCREENSHOTS) break;
   }
   // A video cut to one screen size (`change.size-phone-s.mp4`) is not the run's video.
@@ -385,7 +388,7 @@ const TOOLS: Tool[] = [
     name: "get_run",
     title: "Get run",
     description:
-      "Status, verdict, summary, every check (expected, observed, result, proof files, suggested fix), per linked issue (GitHub, or Linear or Jira when connected) whether its goal was met or missed, which outside services ran as fakes (access: real false) or with the project's key, the tokens its Codex steps used (tokens: input includes cached), which records gespann's repair wrote straight into the copy for the test (data_set_up: what and where its shape comes from), the issues to act on, wait while it is queued or running (how long this project's runs usually take and when to ask again), and show_user: up to three screenshot URLs with what the tester saw, the video and the run page, to show the user. Give run_id, or repo and pr for the newest run of that pull request.",
+      "Status, verdict, summary, every check (expected, observed, result, proof files, suggested fix), per linked issue (GitHub, or Linear or Jira when connected) whether its goal was met or missed, which outside services ran as fakes (access: real false) or with the project's key, the tokens its Codex steps used (tokens: input includes cached), which records gespann's repair wrote straight into the copy for the test (data_set_up: what and where its shape comes from), the issues to act on, wait while it is queued or running (how long this project's runs usually take and when to ask again), and show_user: up to three screenshot URLs with what the tester saw (with before: the same view on the base branch without the PR, to show next to it), the video and the run page, to show the user. Give run_id, or repo and pr for the newest run of that pull request.",
     inputSchema: {
       type: "object",
       properties: { run_id: { type: "integer" }, repo: { type: "string", description: "owner/repo or project id" }, pr: { type: "integer", minimum: 1 } },

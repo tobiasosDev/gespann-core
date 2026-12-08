@@ -150,7 +150,7 @@ Every step of a run has an upper bound, so no recipe holds a sandbox for long:
 | setup agent (writing a recipe) | 120 minutes |
 | every prepare and agent step of one job together | `JOB_MAX_MINUTES` (default 360), counted from the job's first prepare or agent step |
 
-A run tests the PR at most twice (once more after a repair) and the base branch once, so without the job limit it could take three prepares, three testers and a repair. The job limit ends that sooner: once it is reached, a running step is stopped, no further one starts, and the run log says the job reached its time limit. Taking the copy down, collecting the results and making the videos still run after that, each with a limit of its own (up to 30 minutes to finish a test, 20 to stop a sandbox, 20 for the videos). The instance operator sets both values on the orchestrator ([self-host.md](self-host.md#run)).
+A run tests the PR at most twice (once more after a repair) and the base branch once (for failures the tester put down to the base, and for the before screenshots of up to two checks it marked `compare`), so without the job limit it could take three prepares, three testers and a repair. The job limit ends that sooner: once it is reached, a running step is stopped, no further one starts, and the run log says the job reached its time limit. Taking the copy down, collecting the results and making the videos still run after that, each with a limit of its own (up to 30 minutes to finish a test, 20 to stop a sandbox, 20 for the videos). The instance operator sets both values on the orchestrator ([self-host.md](self-host.md#run)).
 
 ## When the copy lacks something
 

@@ -174,6 +174,14 @@ When the PR text or a linked GitHub, Linear or Jira issue shows how the result s
 - Other images (a bug's screenshot, the author's own screenshots) are named but do not count.
 - On by default. Turn it off with *Target images* on the project page.
 
+### Before and after
+
+When the PR changes what a person sees, the PR comment and the run page show up to two checks before and after: the base branch without the PR next to the PR.
+
+- The tester picks the checks (passed focus checks whose change shows on screen). The base copy then takes the same steps and screenshots the same place.
+- It reuses the base-branch stage that confirms failures already on the base: one more prepare and a short tester run, only for a run that did not fail and only when the tester asked for a picture. It never changes the verdict.
+- MCP `get_run` returns it as `before` on the check and in `show_user.screenshots`.
+
 ### Feature flags
 
 Feature flags the PR touches are tested off and on.

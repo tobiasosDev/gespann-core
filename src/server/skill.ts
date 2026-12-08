@@ -62,6 +62,8 @@ Then show the screenshots from \`show_user.screenshots\` of the newest run, at m
 <observed>
 \`\`\`
 
+When a screenshot has \`before\` (the same view on the base branch without the PR), show that image first with "Before:", then the PR's with "After:".
+
 Use the URLs as they are: they are public behind an unguessable token and render in chat apps and on GitHub. Do not download them. End with the video (\`show_user.video\`, when it is not null) and the run page (\`show_user.run\`) as links. Without screenshots, say so; \`media_deleted\` says when they were deleted after the PR closed.
 `;
 

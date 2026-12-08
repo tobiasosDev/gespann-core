@@ -440,6 +440,9 @@ flags:
     if [ "$ACCEPTANCE_BASE_RETEST" = 1 ]; then
       printf '%s\n' 'For the matching checkout failure, confirm the base retest and both screenshots. Then try Use checkout failure that passes on main and Use focused checkout failure. Both runs fail, and only the former runs on main. See NOTES.md.'
     fi
+    if [ "$ACCEPTANCE_BASE_RETEST" = 1 ] && grep -Fq 'export const COMPARE_MAX' src/verify/verdict.ts 2>/dev/null; then
+      printf '%s\n' 'Select Use before and after heading on local PR #42 and test it from Runs. Check the Before (main) / After (this PR) screenshots in the local PR comment, on the run page and in MCP get_run. See NOTES.md.'
+    fi
     if [ "$ACCEPTANCE_SILENT_PREPARE" = 1 ]; then
       printf '%s\n' 'Use /fixture/restart to arm a silent exit or lost process, then rerun extra-demo Setup and inspect its recipe check error. See NOTES.md.'
     else

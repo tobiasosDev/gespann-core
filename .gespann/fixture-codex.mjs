@@ -14,7 +14,7 @@ import { captureMirror, captureViewport, displayWindow, requestedScreens } from 
 import { fixtureRecipe } from "./fixture-access.mjs";
 import { redisDemo, setupKitNames } from "./fixture-setup.mjs";
 import { blockedFixture, goalPromptGap, performancePr, readHeadingGoal, readPerformanceGoal, testsDemoPr, testsHeadingFixture } from "./fixture-goal.mjs";
-import { checkoutExpect, checkoutModes, observeCheckout } from "./fixture-checkout.mjs";
+import { beforeAfterMode, checkoutExpect, checkoutModes, observeCheckout } from "./fixture-checkout.mjs";
 import { cloudIssue } from "./jira-cloud-fixture.mjs";
 import { requestOpenRouterAction } from "./openrouter-fixture.mjs";
 import { quoteEntries, quoteProxySupported, quoteScenarios } from "./fixture-quote.mjs";
@@ -181,12 +181,26 @@ async function checkQuote(scenario, url, work, out) {
 
 async function retestCheckoutOnBase(prompt, url, mirror, out) {
   const claimText = prompt.split("\nThe checks, as the PR's tester wrote them:\n")[1]?.split("\n\nSteps:")[0] ?? "";
-  const claims = [...claimText.matchAll(/^\d+\. Expected: (.+)\n   The PR's tester saw: (.+)\n   Why it believes the base fails the same way: .+$/gm)];
+  const claims = [...claimText.matchAll(/^\d+\. Expected: (.+)\n   The PR's tester saw: (.+)\n   (Why it believes the base fails the same way|Before and after): .+$/gm)];
   if (!claims.length) throw new Error("Missing claims in the demo base tester prompt");
   const { viewports, canvas } = requestedScreens(prompt, mirror);
   const checkoutUrl = new URL("/checkout", url);
   const checks = [];
-  for (const [, expect, prObserved] of claims) {
+  for (const [, expect, prObserved, kind] of claims) {
+    if (kind === "Before and after") {
+      // The heading check of demo PR #42: main shows its own heading, which is the before picture.
+      const viewport = viewports.find(({ label }) => expect.startsWith(`[${label}] `));
+      if (!expect.endsWith("The demo page displays Demo PR #42.")) throw new Error(`Unsupported fixture before check: ${expect}`);
+      const screenshot = `demo-main-heading${canvas ? "-mirror" : viewport ? `-${viewport.slug}` : ""}.png`;
+      const file = join(out, screenshot);
+      if (canvas) await captureMirror(mirror, "/", file, canvas, viewports);
+      else if (viewport) await captureViewport(url, file, viewport);
+      else capture(url, file);
+      const page = await (await fetch(url)).text();
+      const shown = page.match(/<h1>([^<]*)<\/h1>/)?.[1] ?? "no heading";
+      checks.push({ expect, observed: `The demo page on main displays ${shown}.`, result: "pass", proof: [screenshot] });
+      continue;
+    }
     const viewport = viewports.find(({ label }) => expect === `[${label}] ${checkoutExpect}`);
     if (expect !== checkoutExpect && !viewport) throw new Error(`Unsupported fixture base check: ${expect}`);
     const observation = await observeCheckout(checkoutUrl);
@@ -380,7 +394,8 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     const out = join(dirname(work), "out");
     if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(url)) throw new Error("Expected the local demo URL");
     const prompt = readFileSync(0, "utf8");
-    if (prompt.startsWith("You check whether failures are already on the base branch of acceptance-fixture/gespann-demo. The tester of pull request #42 ")) {
+    if (prompt.startsWith("You check whether failures are already on the base branch of acceptance-fixture/gespann-demo. The tester of pull request #42 ") ||
+        prompt.startsWith("You show how the base branch of acceptance-fixture/gespann-demo looked before pull request #42.")) {
       const verdict = await retestCheckoutOnBase(prompt, url, mirror, out);
       writeFileSync(join(out, "verdict.json"), JSON.stringify(verdict) + "\n");
       writeFileSync(last, verdict.summary + "\n");
@@ -557,6 +572,8 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
         observed: observed + display,
         result: passed ? "pass" : "fail",
         proof: canvas || viewport || passed ? [screenshot] : [],
+        // Before and after: gespann takes the same view on main and shows it next to this one.
+        ...(passed && testMode === beforeAfterMode ? { focus: true, compare: true } : {}),
       };
       headings.push(heading);
       checks.push(heading);
