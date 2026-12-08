@@ -59,6 +59,7 @@ export interface OverviewCounts {
   causes: Record<Cause, number>;
   /** FAIL verdicts no later run of the PR passed yet, and their PRs. */
   still_failing: { verdicts: number; prs: number };
+  tokens: { runs: number; input: number; cached: number; output: number };
 }
 
 /** What gespann found across the user's projects over the last weeks (src/server/overview.ts). */

@@ -334,7 +334,8 @@ impl Sandboxes for FakeSandboxes {
             } else if is_tester(&command) {
                 s.tester_polls += 1;
                 if s.tester_done && !(s.hold_second && command.contains("cdef01234567")) {
-                    exited("")
+                    // What Codex's step prints after it: its `turn.completed` line (boxes::agent_command).
+                    exited(if command.contains("codex exec") { r#"{"type":"turn.completed","usage":{"input_tokens":1200,"cached_input_tokens":1000,"output_tokens":30}}"# } else { "" })
                 } else {
                     ProcessStatus { state: ProcState::Running, exit_code: None, stdout: String::new(), stderr: String::new() }
                 }
@@ -2270,6 +2271,18 @@ async fn cancellation_during_key_file_creation_stops_the_write() {
 }
 
 #[tokio::test]
+async fn the_tester_records_the_tokens_codex_reported() {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.tester_done = true);
+    process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
+    let rows = w.ctx.db.with(|c| c.query_row("select count(*), sum(input), sum(cached), sum(output), min(provider) from agent_usage where job_id = 1",
+        [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?)))).unwrap();
+    assert!(rows.0 >= 1, "one row per Codex step: {rows:?}");
+    assert_eq!((rows.1 / rows.0, rows.2 / rows.0, rows.3 / rows.0, rows.4.as_str()), (1200, 1000, 30, "codex"));
+}
+
+#[tokio::test]
 async fn the_tester_passes_dev_null_directly_for_last_message_instead_of_a_symlink() {
     let w = world("run", None).await;
     w.sb.state(|s| s.tester_done = true);
@@ -2279,7 +2292,7 @@ async fn the_tester_passes_dev_null_directly_for_last_message_instead_of_a_symli
     assert_eq!(w.sb.started("codex exec"), w.sb.started("-o '/dev/null'"), "codex exec -o opens with O_NOFOLLOW and fails on a symlink to /dev/null");
     let commands = w.sb.state(|s| s.execs.clone());
     assert!(!commands.iter().any(|c| c.contains("ln -sf /dev/null") && c.contains("last.txt")), "must not symlink last.txt to /dev/null");
-    assert!(commands.iter().any(|c| c.contains("ln -sf /dev/null") && c.contains("codex.jsonl")), "codex.jsonl stays symlinked under work/");
+    assert!(commands.iter().any(|c| c.starts_with("rm -f ") && c.contains("work/codex.jsonl")), "codex.jsonl starts empty under work/");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

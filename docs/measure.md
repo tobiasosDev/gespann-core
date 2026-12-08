@@ -49,7 +49,7 @@ A project's **Weekly report** (its page in the app, and a mail to its owner ever
 - **Merged PRs**: PRs merged in the week, as far as gespann heard.
 - **Acceptance time per PR** is not counted: gespann does not see how long someone tests a PR by hand.
 
-The **Overview** page adds the same counts up across every project the user can see, per week, for the last 4, 12 or 26 weeks. The MCP tool `get_stats` and `GET /api/overview?weeks=` return the same numbers. A FAIL verdict where no later run of the PR passed yet counts as *still failing*. The table per project lists every project the user can see, also those without a test in the period. It is not counted as a real bug until a later commit passes.
+The **Overview** page adds the same counts up across every project the user can see, per week, for the last 4, 12 or 26 weeks. The MCP tool `get_stats` and `GET /api/overview?weeks=` return the same numbers. They also add up `tokens`: what the Codex steps of the runs that ended used (tester, repair, base test), as Codex reports them at the end of each step. `input` includes `cached`. Steps of Claude Code, Copilot and Grok, cancelled runs and steps that ran out of time record no tokens. A FAIL verdict where no later run of the PR passed yet counts as *still failing*. The table per project lists every project the user can see, also those without a test in the period. It is not counted as a real bug until a later commit passes.
 
 ## Push to verdict
 

@@ -366,7 +366,7 @@ const TOOLS: Tool[] = [
     name: "get_stats",
     title: "Get stats",
     description:
-      "What gespann found over the last weeks (default 12, at most 52), for one project or all projects you can see: per week and per project the PRs tested, verdicts (PASS, FAIL, BLOCKED, SKIP), the cause of each FAIL and BLOCKED (real_bug: a later commit of the PR passed; environment_gap: the test copy lacked data, a service or a key; false_alarm: the same head passed on a rerun; other: the run broke; unclear: no evidence yet), FAIL verdicts no later run passed yet (still_failing), and the latest real bugs with their run. Use it to answer \"what did gespann find this month\". Report each share with its total (3 / 20) and the period, never as a bare percentage.",
+      "What gespann found over the last weeks (default 12, at most 52), for one project or all projects you can see: per week and per project the PRs tested, verdicts (PASS, FAIL, BLOCKED, SKIP), the cause of each FAIL and BLOCKED (real_bug: a later commit of the PR passed; environment_gap: the test copy lacked data, a service or a key; false_alarm: the same head passed on a rerun; other: the run broke; unclear: no evidence yet), FAIL verdicts no later run passed yet (still_failing), the tokens the runs' Codex steps used (tokens: input includes cached), and the latest real bugs with their run. Use it to answer \"what did gespann find this month\". Report each share with its total (3 / 20) and the period, never as a bare percentage.",
     inputSchema: {
       type: "object",
       properties: {
@@ -385,7 +385,7 @@ const TOOLS: Tool[] = [
     name: "get_run",
     title: "Get run",
     description:
-      "Status, verdict, summary, every check (expected, observed, result, proof files, suggested fix), per linked issue (GitHub, or Linear or Jira when connected) whether its goal was met or missed, which outside services ran as fakes (access: real false) or with the project's key, which records gespann's repair wrote straight into the copy for the test (data_set_up: what and where its shape comes from), the issues to act on, wait while it is queued or running (how long this project's runs usually take and when to ask again), and show_user: up to three screenshot URLs with what the tester saw, the video and the run page, to show the user. Give run_id, or repo and pr for the newest run of that pull request.",
+      "Status, verdict, summary, every check (expected, observed, result, proof files, suggested fix), per linked issue (GitHub, or Linear or Jira when connected) whether its goal was met or missed, which outside services ran as fakes (access: real false) or with the project's key, the tokens its Codex steps used (tokens: input includes cached), which records gespann's repair wrote straight into the copy for the test (data_set_up: what and where its shape comes from), the issues to act on, wait while it is queued or running (how long this project's runs usually take and when to ask again), and show_user: up to three screenshot URLs with what the tester saw, the video and the run page, to show the user. Give run_id, or repo and pr for the newest run of that pull request.",
     inputSchema: {
       type: "object",
       properties: { run_id: { type: "integer" }, repo: { type: "string", description: "owner/repo or project id" }, pr: { type: "integer", minimum: 1 } },
@@ -401,6 +401,8 @@ const TOOLS: Tool[] = [
         started: run.started,
         ...(run.status === "queued" || run.status === "running" ? { wait: waitHint(d.db.runMinutes(project.id), run, Date.now(), d.lite ? `get_run with run_id ${run.id}` : "get_run", !d.lite) } : {}),
         spans: runSpans(d.db, run.id),
+        // Tokens the run's Codex steps used (tester, repair, base test); null before any reported.
+        tokens: d.db.tokensOfRuns([run.id]).get(run.id) ?? null,
         merge_gate: mergeGate(d, project, run),
         verdict_written: judged?.verdict?.verdict ?? null,
         summary: judged?.verdict?.summary ?? null,

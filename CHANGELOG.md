@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- gespann records the tokens each Codex step of a run used. `get_run` shows them per run, `get_stats` and the overview API add them up per week and project.
 - gespann lite reads the Jira issues a local run names (branch name, summary, `Fixes RAP-123`) with the Jira from Settings, including Jira Server and Data Center inside a company network.
 - A checklist on the Projects page leads a new user from sign-in to the first verdict. ([#193](https://github.com/tobiasosDev/gespann-core/pull/193))
 - The app follows the system theme. Lists stay fast with hundreds of repositories and thousands of runs. Every page has clear loading, error and sign-in screens and works with the keyboard. Setup and Settings are grouped into calm sections. ([#219](https://github.com/tobiasosDev/gespann-core/pull/219), [#183](https://github.com/tobiasosDev/gespann-core/pull/183), [#190](https://github.com/tobiasosDev/gespann-core/pull/190), [#242](https://github.com/tobiasosDev/gespann-core/pull/242), [#241](https://github.com/tobiasosDev/gespann-core/pull/241))

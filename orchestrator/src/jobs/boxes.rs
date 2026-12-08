@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use super::{cut, never, tail, Cx};
 use crate::codex::{Agent, Provider};
 use crate::config::{CheckoutTransport, CodexApi, CODEX_KEY_VAR};
-use crate::db::{AgentRow, Db, LateConfirmation, Project, Slot, SlotCleanup};
+use crate::db::{AgentRow, Db, LateConfirmation, Project, Slot, SlotCleanup, Usage};
 use crate::journal::Long;
 use crate::sandbox::scripts::{install_script, q};
 use crate::sandbox::{CreateOpts, LongResult, Purpose, SharedCleanup};
@@ -444,6 +444,42 @@ struct AgentFiles<'a> {
 /// result and never the key instead.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn agent_step(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, signin: &str, launch: &str, files: [&str; 3], effort: &str, wait: Long<'_>) -> Result<LongResult> {
+    let result = agent_step_inner(cx, b, owner, agent, signin, launch, files, effort, wait).await;
+    let Ok(mut r) = result else { return result };
+    let (usage, tail) = take_usage(&r.tail);
+    if let Some(u) = usage {
+        r.tail = tail;
+        let provider = serde_json::to_value(agent.provider).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        if let Err(e) = cx.ctx.db.record_usage(cx.jr.job_id, launch, &provider, agent.model.as_deref(), &u) {
+            cx.log(&format!("✗ could not record the step's tokens: {e:#}"));
+        }
+    }
+    Ok(r)
+}
+
+/// The `turn.completed` line Codex printed last (see `agent_command`), and the output without it.
+pub(crate) fn take_usage(tail: &str) -> (Option<Usage>, String) {
+    #[derive(serde::Deserialize)]
+    struct Turn {
+        r#type: String,
+        usage: Usage,
+    }
+    let mut usage = None;
+    let rest: Vec<&str> = tail
+        .split('\n')
+        .filter(|l| {
+            let found = l.starts_with('{') && l.contains("\"turn.completed\"");
+            if found {
+                usage = serde_json::from_str::<Turn>(l).ok().filter(|t| t.r#type == "turn.completed").map(|t| t.usage).or(usage);
+            }
+            !found
+        })
+        .collect();
+    (usage, rest.join("\n"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn agent_step_inner(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, signin: &str, launch: &str, files: [&str; 3], effort: &str, wait: Long<'_>) -> Result<LongResult> {
     let timeout = wait.timeout;
     // The relay's outcome comes before anything else of the step: a fault the relay recorded (the same write
     // put it here), or the outcome judged at the step's end. On this worker, a takeover or a restarted one,
@@ -587,11 +623,12 @@ fn agent_command(b: &Sbx, files: AgentFiles<'_>, agent: &Agent, effort: &str, ap
     with_env(
         b,
         &format!(
-            "cd {} && {env}codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check{m}{provider} -c model_reasoning_effort={effort} -o {} - < {} > {} 2>&1",
+            // After Codex, its `turn.completed` line (the step's tokens) goes to stdout; the exit stays Codex's.
+            "cd {} && {env}codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check{m}{provider} -c model_reasoning_effort={effort} -o {} - < {} > {log} 2>&1; s=$?; grep -h '\"type\":\"turn.completed\"' {log} 2>/dev/null | tail -n 1; exit $s",
             b.repo,
             q(last_file),
             q(prompt_file),
-            q(jsonl_file)
+            log = q(jsonl_file)
         ),
     )
 }
@@ -1489,6 +1526,22 @@ mod tests {
     }
 
     #[test]
+    fn take_usage_reads_and_removes_the_turn_line() {
+        let (u, rest) = take_usage("note\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"cached_input_tokens\":7,\"output_tokens\":2}}");
+        assert_eq!(u, Some(Usage { input: 10, cached: 7, output: 2 }));
+        assert_eq!(rest, "note");
+        assert_eq!(take_usage("exited 1\n{\"ok\":true}"), (None, "exited 1\n{\"ok\":true}".to_string()));
+    }
+
+    #[test]
+    fn codex_prints_its_token_line_and_keeps_its_exit() {
+        let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
+        let codex = Agent { provider: Provider::Codex, model: None, context: None, auth: false };
+        let c = agent_exec(&b, "/p", "/l", "/j", &codex, "medium", None);
+        assert!(c.ends_with(r#"> '/j' 2>&1; s=$?; grep -h '"type":"turn.completed"' '/j' 2>/dev/null | tail -n 1; exit $s"#), "{c}");
+    }
+
+    #[test]
     fn agent_exec_passes_requested_reasoning_effort() {
         let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
         let codex = |model: Option<&str>| Agent { provider: Provider::Codex, model: model.map(str::to_string), context: None, auth: false };
@@ -1525,7 +1578,7 @@ mod tests {
         let cmd = agent_exec(&b, "/p", "/l", "/j", &codex, "medium", Some(&api));
         assert_eq!(
             cmd,
-            ". /g/env.sh 2>/dev/null; cd /r && codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -m 'qwen3' -c model_provider=gespann -c 'model_providers.gespann={name=\"gespann\",base_url=\"http://host.docker.internal:8080/v1\",env_key=\"GESPANN_CODEX_KEY\",wire_api=\"responses\"}' -c model_reasoning_effort=medium -o '/l' - < '/p' > '/j' 2>&1"
+            ". /g/env.sh 2>/dev/null; cd /r && codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -m 'qwen3' -c model_provider=gespann -c 'model_providers.gespann={name=\"gespann\",base_url=\"http://host.docker.internal:8080/v1\",env_key=\"GESPANN_CODEX_KEY\",wire_api=\"responses\"}' -c model_reasoning_effort=medium -o '/l' - < '/p' > '/j' 2>&1; s=$?; grep -h '\"type\":\"turn.completed\"' '/j' 2>/dev/null | tail -n 1; exit $s"
         );
         assert!(!cmd.contains("sk-secret-123"), "the key never appears on the command line");
         let keyless = CodexApi { key: None, ..api.clone() };

@@ -1918,12 +1918,13 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         }
     }.boxed();
     let agent = agent_for(cx, p).await?;
-    // Discard transcripts that have no consumer. Pass /dev/null directly for last_file:
+    // Discard the last message, which has no consumer. Pass /dev/null directly:
     // `codex exec -o` opens its output with O_NOFOLLOW and fails with ELOOP on a symlink.
-    // Keep transcript under work/ as a symlink so `gespann agent` still places its MCP config in dirname(logFile).
+    // The transcript is a fresh file under work/: the step reads its token count from it, `gespann agent`
+    // places its MCP config in dirname(logFile), and the run's clean-up removes it with work/.
     let last_file = "/dev/null";
     let transcript = format!("{dir}/work/codex.jsonl");
-    let sinks = sb.exec(&b.id, &format!("ln -sf /dev/null {}", q(&transcript)), 30).await?;
+    let sinks = sb.exec(&b.id, &format!("rm -f {}", q(&transcript)), 30).await?;
     if sinks.exit_code != Some(0) {
         bail!("could not prepare the tester's transcript file: {}", sinks.stderr.trim());
     }

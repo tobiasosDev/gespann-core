@@ -356,7 +356,15 @@ test("the overview adds up the weekly reports, counts FAILs not fixed yet apart 
   const w = world();
   const { bug } = seed(w);
   const now = Date.parse("2026-12-01T00:00:00Z");
+  // Two Codex steps of the bug's run (tester and repair), in two jobs of it.
+  for (const [step, input, cached, output] of [["tester", 1000, 900, 20], ["repair", 500, 100, 5]] as const) {
+    const job = Number(w.db.sql.prepare("insert into jobs (project_id, kind, status, run_id, created) values (?, 'repair', 'done', ?, ?)").run(w.p, bug, "2026-11-30T00:00:00Z").lastInsertRowid);
+    w.db.sql.prepare("insert into agent_usage (job_id, step, provider, input, cached, output, created) values (?, ?, 'codex', ?, ?, ?, ?)").run(job, step, input, cached, output, "2026-11-30T00:00:00Z");
+  }
   const o = overview(w.db, [{ id: w.p, repo: "acme/shop" }], 3, now);
+  const tokens = { runs: 1, input: 1500, cached: 1000, output: 25 };
+  assert.deepEqual([o.totals.tokens, o.by_project[0]?.tokens], [tokens, tokens], "every step of the run, once");
+  assert.equal(o.by_week.reduce((a, x) => a + x.tokens.input, 0), 1500);
   assert.deepEqual([o.from, o.to, o.weeks], ["2026-11-16", "2026-12-06", 3]);
   assert.deepEqual(o.by_week.map((x) => x.week), ["2026-11-16", "2026-11-23", "2026-11-30"]);
   for (const week of o.by_week) {
