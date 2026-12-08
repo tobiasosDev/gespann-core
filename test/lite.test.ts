@@ -13,6 +13,7 @@ import { Db } from "../src/server/db.ts";
 import type { Github } from "../src/server/github.ts";
 import { internalToken } from "../src/server/internal.ts";
 import { refusal } from "../src/server/jobs.ts";
+import { seal } from "../src/server/openrouter.ts";
 import { repairPrompt, setupPrompt } from "../src/verify/prompt.ts";
 
 const SECRET = "lite-test-secret";
@@ -39,7 +40,7 @@ function repo(root: string, name = "shop"): string {
   return dir;
 }
 
-function setup(env: NodeJS.ProcessEnv = {}) {
+function setup(env: NodeJS.ProcessEnv = {}, net: { fetch?: typeof fetch; lookup?: (host: string) => Promise<string[]> } = {}) {
   const root = mkdtempSync(join(tmpdir(), "gespann-lite-"));
   const dataDir = mkdtempSync(join(tmpdir(), "gespann-lite-data-"));
   const config = loadConfig({ LITE: "1", LITE_ROOT: root, DATA_DIR: dataDir, SESSION_SECRET: SECRET, BASE_URL: "http://localhost:3737", CODEX_BASE_URL: "https://llm.example.com/v1", ...env });
@@ -51,6 +52,7 @@ function setup(env: NodeJS.ProcessEnv = {}) {
       throw new Error("lite makes no GitHub call");
     },
     githubReady: () => false,
+    ...net,
   });
   let n = 0;
   const rpc = async (method: string, params?: unknown, headers: Record<string, string> = {}) => {
@@ -629,4 +631,55 @@ test("both Lite runner images ship every setup and repair documentation referenc
   assert.match(sandbox, /^COPY --from=bundled \/app\/docs \/opt\/gespann\/docs$/m, "sandbox must copy the bundled docs");
   assert.match(readFileSync(join(root, "lite/Dockerfile"), "utf8"), /^COPY docs \.\/docs$/m, "paired UI image must include the docs");
   assert.match(readFileSync(join(root, "lite/sandbox.Dockerfile.dockerignore"), "utf8"), /^!docs$/m, "standalone build context must include the docs");
+});
+
+test("a lite run reads the Jira issues its branch and summary name, with the Jira from Settings and no project list", async () => {
+  const site = "https://jira.acme.com/jira";
+  const calls: string[] = [];
+  let down = false;
+  const issues: Record<string, { id: string; summary: string; description: string }> = {
+    "RAP-12": { id: "12", summary: "Pay button", description: "The cart shows a Pay button." },
+    "OPS-3": { id: "3", summary: "Receipt", description: "Paying sends a receipt." },
+  };
+  const fetchImpl = (async (url: string, init: RequestInit) => {
+    calls.push(`${new Headers(init.headers).get("authorization")} ${url}`);
+    if (down) throw new Error("connect ETIMEDOUT");
+    const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
+    const path = url.slice(site.length);
+    if (/\/remotelink$/.test(path)) return json({ errorMessages: ["Issue linking is disabled"] }, 403);
+    const m = /^\/rest\/api\/2\/issue\/([^?]+)\?fields=/.exec(path);
+    const key = m && Object.keys(issues).find((k) => k === m[1] || issues[k]!.id === m[1]);
+    if (!key) return json({ errorMessages: ["Issue does not exist"] }, 404);
+    const { id, ...fields } = issues[key]!;
+    return json({ id, key, fields: { project: { key: key.split("-")[0] }, ...fields } });
+  }) as typeof fetch;
+  const { root, db, call, internal, config } = setup({}, { fetch: fetchImpl, lookup: async () => ["203.0.113.7"] });
+  const dir = repo(root);
+  git(dir, "branch", "-m", "feature", "feature/RAP-12-pay");
+  db.setCodex(db.liteUser().id, { codex_state: "connected" });
+  const context = async (summary: string) => {
+    const v = (await call("verify", { path: dir, summary })).structuredContent;
+    const run = v.run.run_id as number;
+    const body = (await internal("GET", `/internal/runs/${run}/context`)).body;
+    db.updateRun(run, { status: "done", outcome: "PASS" });
+    return body;
+  };
+
+  const none = await context("Add pay button\n\nFixes OPS-3");
+  assert.deepEqual([none.issues, none.unread], [[], null], "no Jira connected: no request, nothing unread");
+  assert.equal(calls.length, 0);
+
+  db.setJira(db.liteUser().id, { url: site, user: "", token: seal(config.sessionSecret, "PAT-secret"), site: "{}" });
+  const ctx = await context("Add pay button\n\nFixes OPS-3, fixes NOPE-1. See OPS-9.");
+  assert.deepEqual(ctx.issues.map((i: { ref: string }) => i.ref), ["RAP-12", "OPS-3"], "the branch's key and the summary's closing word; a bare mention does not count; a Jira without remote links still answers");
+  assert.match(ctx.issuesMd, /# RAP-12: Pay button\n\nhttps:\/\/jira\.acme\.com\/jira\/browse\/RAP-12\n\nThe cart shows a Pay button\./);
+  assert.match(ctx.issuesMd, /Paying sends a receipt\./);
+  assert.equal(ctx.unread, "Jira issue goal NOPE-1 not read. Check the key and whether the connected account can read it.");
+  assert.ok(calls.every((c) => c.startsWith("Bearer PAT-secret ")), "a personal access token goes as Bearer");
+
+  down = true;
+  const offline = await context("Add pay button again");
+  assert.deepEqual(offline.issues, []);
+  assert.match(offline.unread, /Jira issue goals not checked: Jira at https:\/\/jira\.acme\.com\/jira did not answer \(connect ETIMEDOUT\)/);
+  assert.match(offline.prText, /Add pay button again/, "the tester still gets the summary");
 });

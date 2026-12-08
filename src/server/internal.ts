@@ -16,11 +16,11 @@ import { isLoopbackHostname } from "./config.ts";
 import type { Db, Job, OrchestratorBeat, Project, Run } from "./db.ts";
 import { automaticTestAllowed, matchesPull, neutralizeObsoleteCheck, withPrLock } from "./gate.ts";
 import { sameRepository } from "./fork.ts";
-import { GithubError } from "./github.ts";
+import { GithubError, type LinkedIssue } from "./github.ts";
 import { isWait, priorityFor } from "./extension.ts";
 import { awaitChecks, CI_DECISION_PROTOCOL, ciDecision, ended, issuesText, pendingCheck, prContext, publishCiWait, publishRun, refusal } from "./jobs.ts";
-import { type JiraAccess, jiraAuth, type JiraNet, onJira } from "./jira.ts";
-import { type ImageNet, saveImages } from "./references.ts";
+import { type JiraAccess, jiraAuth, jiraIssues, type JiraNet, onJira } from "./jira.ts";
+import { type ImageNet, type SavedImage, saveImages } from "./references.ts";
 import { liteContext, writeBundle } from "./local.ts";
 import { removeTrackerInputs } from "./retention.ts";
 
@@ -282,6 +282,27 @@ function jiraOf(d: AppDeps, p: Project): JiraAccess | Error | null {
   } catch {
     return new Error("the Jira token cannot be opened with this SESSION_SECRET; connect Jira again in Settings");
   }
+}
+
+/**
+ * A lite run's Jira issues, named like a PR names them: the key in the branch, in the summary's first
+ * line, or after a closing word (`Fixes RAP-123`). Read with the local user's Jira from Settings.
+ * When Jira does not answer, the tester judges from the summary alone and `unread` says why.
+ */
+async function liteIssues(d: AppDeps, p: Project, run: Run): Promise<{ issues: LinkedIssue[]; issuesMd: string; references: SavedImage[]; unread: string | null }> {
+  const jira = jiraOf(d, p);
+  if (!jira) return { issues: [], issuesMd: "", references: [], unread: null };
+  const unread: string[] = [];
+  const pull = { title: run.title ?? "", body: run.summary ?? "", head: { ref: run.branch ?? "", sha: run.head, repo: null } };
+  const found = await (jira instanceof Error ? Promise.reject(jira) : jiraIssues(jira, pull, jiraNet(d), { local: true, unread })).catch((err: Error) => {
+    unread.push(`Jira issue goals not checked: ${err.message.slice(0, 300)}`);
+    return [];
+  });
+  const images = p.target_images === 0 ? [] : found.flatMap((i) => i.images ?? []);
+  const saved = await saveImages(join(d.config.dataDir, "runs", String(run.id)), images, imageNet(d, null, jira));
+  const issues = found.map(({ images: _, ...i }) => i);
+  unread.push(...saved.failed.map((f) => `could not read ${f}`));
+  return { issues, issuesMd: issuesText(issues), references: saved.images, unread: unread.join("; ") || null };
 }
 
 /** How this instance calls Jira. */
@@ -570,8 +591,8 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     // before, and the run, the Setup page and the server log say that the policy is not in force.
     noteWorker(db, c.req.header(ACCESS_FORMAT_HEADER), found.run.id);
     // `accessFormat` tells a current worker that this server serves the approved key policy.
-    // The calling agent's summary stands in for the PR text; a local branch links no issues.
-    if (found.p.source) return c.json({ prText: liteContext(found.run), issues: [], issuesMd: "", references: [], unread: null, accessFormat: ACCESS_FORMAT });
+    // The calling agent's summary stands in for the PR text; the Jira issues the branch or summary names set the goal.
+    if (found.p.source) return c.json({ ...(await liteIssues(d, found.p, found.run)), prText: liteContext(found.run), accessFormat: ACCESS_FORMAT });
     try {
       const linear = found.run.fork === 1 ? null : linearKeyOf(d, found.p);
       const jira = found.run.fork === 1 ? null : jiraOf(d, found.p);
