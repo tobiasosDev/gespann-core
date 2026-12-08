@@ -1,4 +1,5 @@
-import { readSync, writeSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { writeSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { isMainThread, Worker } from "node:worker_threads";
 import { Db } from "../../src/server/db.ts";
@@ -27,8 +28,12 @@ if (isMainThread) {
     return code;
   };
 } else if (process.env.STALL_TIMING_WORKER === "1") {
-  // The parent keeps stdin open without sending data. Worker.terminate() cannot
-  // interrupt the resulting synchronous native call.
-  writeSync(1, "timing worker entering native read\n");
-  readSync(0, Buffer.alloc(1));
+  // Worker.terminate() cannot interrupt a synchronous native call such as spawnSync. The line comes from the
+  // child, so the worker is already inside that call when the test sees it; announcing it from the worker
+  // before blocking let a slow worker be terminated in between (CI build 831). The child closes the inherited
+  // output before it sleeps, so it does not hold the test's pipes open after the server exits.
+  spawnSync("sh", ["-c", 'echo "timing worker entering native read"; exec sleep 10 </dev/null >/dev/null 2>&1'], {
+    stdio: ["ignore", "inherit", "inherit"],
+    timeout: 10_000,
+  });
 }
