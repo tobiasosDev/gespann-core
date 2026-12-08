@@ -1433,9 +1433,25 @@ impl Db {
     pub(crate) fn idle_slots_on(&self, provider: &str) -> Result<Vec<Slot>> {
         self.with(|c| {
             let mut st = c.prepare("select * from slots s where provider = ?
-                and not exists (select 1 from jobs where id = s.job_id and status in ('queued','running'))")?;
+                and not exists (select 1 from jobs where id = s.job_id and status in ('queued','running')) order by s.id")?;
             let rows = st.query_map([provider], slot_row)?;
             rows.collect()
+        })
+    }
+
+    /// The project's primary pooled slot on `provider` (the lowest-id non-fork slot not queued for
+    /// removal). Extra slots created for parallel runs are retired when their job ends or while idle.
+    pub(crate) fn primary_slot_id(&self, project_id: i64, provider: &str) -> Result<Option<i64>> {
+        self.with(|c| {
+            c.query_row(
+                "select s.id from slots s
+                 where s.project_id = ?1 and s.fork = 0
+                   and (s.provider is null or s.provider = ?2)
+                   and not exists (select 1 from slot_cleanup q where q.slot_id = s.id and q.sandbox_id = s.sandbox_id and q.remove = 1)
+                 order by s.id limit 1",
+                rusqlite::params![project_id, provider],
+                |r| r.get(0),
+            ).optional()
         })
     }
 
@@ -2436,6 +2452,32 @@ mod tests {
 
         assert_eq!(db.take_slot(p, next).unwrap().map(|slot| slot.id), Some(clean.id));
         assert_eq!(db.slot(dirty.id).unwrap().unwrap().job_id, Some(ended));
+    }
+
+    #[test]
+    fn primary_slot_id_picks_the_first_non_fork_slot_not_queued_for_removal() {
+        let db = Db::memory().unwrap();
+        let (_, p, _) = owner(&db, 1, "t");
+        let j1 = db.enqueue(p, "run", None).unwrap();
+        let j2 = db.enqueue(p, "run", None).unwrap();
+        let _fork = db.add_slot_as(p, "fork-sb", j1, true).unwrap();
+        let s1 = db.add_slot_as(p, "primary-sb", j1, false).unwrap();
+        let s2 = db.add_slot_as(p, "extra-sb", j2, false).unwrap();
+        db.bind_legacy_slot(s1.id, "linux:remote").unwrap();
+        db.bind_legacy_slot(s2.id, "linux:remote").unwrap();
+
+        assert_eq!(db.primary_slot_id(p, "linux:remote").unwrap(), Some(s1.id));
+        // A stop-only quarantine keeps s1 as primary; a removal quarantine promotes s2.
+        db.quarantine_slot(&SlotCleanup {
+            scope: Some("linux:remote".into()),
+            slot_id: s1.id, sandbox_id: s1.sandbox_id.clone(), provider: "linux:remote".into(), remove: false, teardown: None,
+        }).unwrap();
+        assert_eq!(db.primary_slot_id(p, "linux:remote").unwrap(), Some(s1.id));
+        db.quarantine_slot(&SlotCleanup {
+            scope: Some("linux:remote".into()),
+            slot_id: s1.id, sandbox_id: s1.sandbox_id, provider: "linux:remote".into(), remove: true, teardown: None,
+        }).unwrap();
+        assert_eq!(db.primary_slot_id(p, "linux:remote").unwrap(), Some(s2.id));
     }
 
     #[test]

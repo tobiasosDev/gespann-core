@@ -2476,3 +2476,22 @@ async fn a_sandbox_retired_over_an_unconfirmed_start_is_billed_only_by_a_confirm
         assert!(w.sb.state(|s| s.stops) >= 1, "it is stopped first, as every sandbox is");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_extra_slot_created_for_parallel_work_is_deleted_when_its_job_ends() {
+    let w = world("run", None).await;
+    // Another running job holds the project's primary slot.
+    let busy = w.ctx.db.enqueue(1, "run", None).unwrap();
+    w.ctx.db.claim_job(busy, "other").unwrap();
+    w.ctx.db.add_slot(1, "/sb/primary", busy).unwrap();
+    w.sb.state(|s| s.tester_done = true);
+
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), process(w.ctx.clone(), job)).await.unwrap();
+
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done");
+    assert_eq!(w.sb.state(|s| s.removes.clone()), vec![SB], "the extra sandbox is deleted when the job ends");
+    let slots = w.ctx.db.slots(1).unwrap();
+    assert_eq!(slots.len(), 1, "only the primary slot stays in the project's pool");
+    assert_eq!(slots[0].sandbox_id, "/sb/primary");
+}
