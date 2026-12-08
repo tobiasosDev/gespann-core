@@ -5,13 +5,16 @@ import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
-import { listen, until, waitMs } from "./child.mjs";
+import { describe, test } from "node:test";
+import { concurrency, listen, until, waitMs } from "./child.mjs";
 import { a, b, c } from "./github.mjs";
 import { png } from "./sandbox.mjs";
 import { recipe, world } from "./world.mjs";
 import { parseRecipe } from "../../src/verify/recipe.ts";
 import { finish } from "../../src/verify/run.ts";
+
+// One suite so its tests overlap (child.mjs: concurrency); the body keeps its indentation.
+describe("a run through the real server and worker", { concurrency }, () => {
 
 const cases = [
   { name: "legacy worker during the explicit transition", scoped: "transition", outcomes: ["PASS"], conclusion: "success" },
@@ -559,3 +562,4 @@ for (const scenario of lateStops) {
     assert.equal(ended().length, 1);
   });
 }
+});

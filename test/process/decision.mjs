@@ -1,10 +1,13 @@
 // Exercise the installed worker protocol with real runner and server processes.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { stopCause } from "../../src/server/comment.ts";
-import { root, until, workerBinary } from "./child.mjs";
+import { concurrency, root, until, workerBinary } from "./child.mjs";
 import { previousServer, previousWorker, world } from "./world.mjs";
+
+// One suite so its tests overlap (child.mjs: concurrency); the body keeps its indentation.
+describe("verdict decisions across versions", { concurrency }, () => {
 
 const current = fileURLToPath(root);
 const legacy = previousServer && previousWorker;
@@ -381,4 +384,5 @@ test("the fallback save compares no claim of a test that does not count (C-0)", 
   assert.equal(run.outcome, "BLOCKED");
   assert.equal(decision.row, "D-5");
   assert.equal(JSON.parse(run.verdict).verdict.checks[1].pre_existing, "The footer is the same on main");
+});
 });

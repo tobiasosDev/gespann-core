@@ -11,11 +11,14 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { a, c } from "./github.mjs";
-import { root, until } from "./child.mjs";
+import { concurrency, root, until } from "./child.mjs";
 import { recipe, world } from "./world.mjs";
+
+// One suite so its tests overlap (child.mjs: concurrency); the body keeps its indentation.
+describe("mixed versions", { concurrency }, () => {
 
 
 const NEW = fileURLToPath(root);
@@ -521,4 +524,5 @@ test("superseding a run interrupts an in-flight policy read", { timeout: 45_000 
   assert.equal(w.job(a).status, "cancelled");
   assert.equal(w.run(a).verdict, null);
   assert.equal(w.sb.boxes.size, 0);
+});
 });
