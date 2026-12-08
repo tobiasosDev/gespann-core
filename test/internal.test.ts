@@ -1049,7 +1049,9 @@ test("the proof link serves what the PR comment links without a session, as GitH
     verdict: "PASS", summary: "Works",
     checks: [{ expect: "Pay", observed: "Paid", result: "pass", proof: ["a.png"] }], proof: ["a.png"],
   }), () => true);
-  const open = ["change.mp4", "recording.mp4", "change-flag-off.mp4", "change-flag-on.mp4", "change.gif", "change.size-phone-s.mp4", "recording.size-phone-s.mp4", "a.png", "a.size-phone-s.png"];
+  // The before picture from the base branch shows in the PR comment next to the PR's own.
+  judged.verdict!.checks[0]!.before = { observed: "No pay button", proof: ["base-a.png"] };
+  const open = ["change.mp4", "recording.mp4", "change-flag-off.mp4", "change-flag-on.mp4", "change.gif", "change.size-phone-s.mp4", "recording.size-phone-s.mp4", "a.png", "a.size-phone-s.png", "base-a.png", "base-a.size-phone-s.png"];
   const gated = ["b.png", "b.size-phone-s.png", "tester.mp4", "tester.size-phone-s.mp4"];
   db.updateRun(run, { status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify([...open, ...gated]) });
   const dir = join(config.dataDir, "runs", String(run));
