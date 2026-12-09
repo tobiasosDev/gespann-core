@@ -9,10 +9,6 @@ cd "$(git rev-parse --show-toplevel)"
 echo "--- toolchain"
 cargo --version
 node --version
-echo "+++ clippy"
-cargo clippy --manifest-path orchestrator/Cargo.toml --all-targets --locked -- -D warnings
-echo "+++ npm ci (real server for process tests)"
-npm ci --omit=dev --no-audit --no-fund --ignore-scripts
 previous_release=bade2dc3168b1aa58fe327ab35a2f8dbcdb0a90f
 previous="$(mktemp -d "${TMPDIR:-/tmp}/gespann-previous.XXXXXX")"
 cleanup_previous() {
@@ -24,8 +20,21 @@ trap cleanup_previous EXIT
 git fetch --no-tags --quiet origin "$previous_release"
 test "$(git rev-parse FETCH_HEAD)" = "$previous_release"
 git worktree add --detach "$previous/release" "$previous_release" >/dev/null
-(cd "$previous/release" && npm ci --omit=dev --no-audit --no-fund --ignore-scripts)
-CARGO_TARGET_DIR="$previous/target" cargo build --manifest-path "$previous/release/orchestrator/Cargo.toml" --locked
+# The previous release builds in its own target directory, so it does not wait for clippy's lock: the two overlap.
+(
+  cd "$previous/release" && npm ci --omit=dev --no-audit --no-fund --ignore-scripts
+  CARGO_TARGET_DIR="$previous/target" cargo build --manifest-path "$previous/release/orchestrator/Cargo.toml" --locked
+) >"$previous/build.log" 2>&1 &
+previous_build=$!
+echo "+++ clippy"
+cargo clippy --manifest-path orchestrator/Cargo.toml --all-targets --locked -- -D warnings
+echo "+++ npm ci (real server for process tests)"
+npm ci --omit=dev --no-audit --no-fund --ignore-scripts
+echo "--- previous release (built beside clippy)"
+previous_ok=0
+wait "$previous_build" || previous_ok=$?
+cat "$previous/build.log"
+if (( previous_ok != 0 )); then echo "^^^ +++"; echo "The previous release did not build."; exit 1; fi
 export TEST_OLD_ORCHESTRATOR="$previous/target/debug/gespann-orchestrator" TEST_OLD_SERVER="$previous/release"
 # The runner as main had it before this change: its output without --facts must stay byte for byte.
 base_release=836c413332b865e8b2280a22859055d8b8c637d9
@@ -33,8 +42,45 @@ git fetch --no-tags --quiet origin "$base_release"
 git worktree add --detach "$previous/base" "$base_release" >/dev/null
 ln -s "$PWD/node_modules" "$previous/base/node_modules"
 export TEST_BASE_RUNNER="$previous/base"
-echo "+++ tests"
-cargo test --manifest-path orchestrator/Cargo.toml --locked
+echo "+++ build tests"
+cargo test --manifest-path orchestrator/Cargo.toml --locked --no-run --message-format=json-render-diagnostics >"$previous/artifacts.json"
+# Every test binary cargo test would run (lib, bin and tests/*.rs), from cargo's own list.
+mapfile -t binaries < <(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' "$previous/artifacts.json")
+(( ${#binaries[@]} > 0 )) || { echo "cargo built no test binaries"; exit 1; }
+echo "+++ tests: ${#binaries[@]} test binaries side by side, then doc tests"
+# cargo test runs one binary after another; the process suites alone take a minute, the rest about as long
+# again. Each binary runs from orchestrator/, as under cargo test, and writes its own log.
+mkdir "$previous/logs"
+pids=()
+for i in "${!binaries[@]}"; do
+  (cd orchestrator && exec "${binaries[$i]}") >"$previous/logs/$i" 2>&1 &
+  pids+=("$!")
+done
+failed=()
+for i in "${!binaries[@]}"; do
+  name="$(basename "${binaries[$i]}")"
+  name="${name%-*}"
+  status=0
+  wait "${pids[$i]}" || status=$?
+  if (( status != 0 )); then
+    failed+=("$name (exit $status)")
+    echo "+++ $name failed"
+  elif ! grep -q '^test result: ok\.' "$previous/logs/$i"; then
+    # A binary that exits 0 without its summary did not run its tests.
+    failed+=("$name (no test summary)")
+    echo "+++ $name printed no test summary"
+  else
+    echo "--- $name"
+  fi
+  cat "$previous/logs/$i"
+done
+echo "--- doc tests"
+cargo test --manifest-path orchestrator/Cargo.toml --locked --doc || failed+=("doc tests")
+if (( ${#failed[@]} > 0 )); then
+  echo "^^^ +++"
+  printf 'Failed: %s\n' "${failed[@]}"
+  exit 1
+fi
 echo "+++ model relay: in-container proof (API keys stay out of a Docker sandbox)"
 # Every other relay test (token scope, upstream allowlist, fail-closed behaviour, the single credential
 # write path) ran above without Docker and is required. This proof needs the agent's Docker engine and a
