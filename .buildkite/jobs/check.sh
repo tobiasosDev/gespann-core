@@ -35,7 +35,8 @@ trap cleanup EXIT
 
 echo "--- viewport proof image"
 # Built once up front: the viewport proof and the HTTPS Git probe both run in it.
-docker build -t "$viewport_image" - < .buildkite/viewport-proof.Dockerfile
+# Plain progress: the TTY progress ends without a newline and swallows the next section header.
+docker build --progress=plain -t "$viewport_image" - < .buildkite/viewport-proof.Dockerfile
 
 lint() {
   npm run lint
