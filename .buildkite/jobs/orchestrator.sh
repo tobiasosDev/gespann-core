@@ -82,6 +82,13 @@ for i in "${!binaries[@]}"; do
   (cd orchestrator && exec "${binaries[$i]}") >"$previous/logs/$i" 2>&1 &
   pids+=("$!")
 done
+# The relay's in-container proof (below) needs only the lib test binary, so it runs beside the tests too.
+proof_test=jobs::boxes::relay_tests::docker_api_keys_stay_out_of_the_sandbox_on_the_relay
+mapfile -t lib_tests < <(jq -r 'select(.reason == "compiler-artifact" and .profile.test and (.target.kind | index("lib")) and .executable != null) | .executable' "$previous/artifacts.json")
+(( ${#lib_tests[@]} == 1 )) || { echo "expected one lib test binary, got ${#lib_tests[@]}"; exit 1; }
+proof_log="$previous/relay-proof.log"
+(cd orchestrator && GESPANN_RELAY_TEST_PORT=3741 exec "${lib_tests[0]}" --ignored --exact --nocapture "${proof_test}") >"${proof_log}" 2>&1 &
+proof_pid=$!
 failed=()
 for i in "${!binaries[@]}"; do
   name="$(basename "${binaries[$i]}")"
@@ -100,6 +107,8 @@ for i in "${!binaries[@]}"; do
   fi
   cat "$previous/logs/$i"
 done
+proof_status=0
+wait "$proof_pid" || proof_status=$?
 echo "--- doc tests"
 cargo test --manifest-path orchestrator/Cargo.toml --locked --doc || failed+=("doc tests")
 if (( ${#failed[@]} > 0 )); then
@@ -115,10 +124,8 @@ echo "+++ model relay: in-container proof (API keys stay out of a Docker sandbox
 # "relay proof: skipped: no container-to-host route (…)" and passes; set GESPANN_RELAY_PROOF_REQUIRED=1
 # to make a skip fail. When it runs and fails, its one-line diagnosis ("relay proof: …") becomes the
 # build's annotation.
-proof_log="$(mktemp)"
-trap 'rm -f "${proof_log}"; cleanup_previous' EXIT
-proof_test=jobs::boxes::relay_tests::docker_api_keys_stay_out_of_the_sandbox_on_the_relay
-if ! GESPANN_RELAY_TEST_PORT=3741 cargo test --manifest-path orchestrator/Cargo.toml --locked --lib -- --ignored --exact --nocapture "${proof_test}" 2>&1 | tee "${proof_log}"; then
+cat "${proof_log}"
+if (( proof_status != 0 )); then
   summary="$(grep -o 'relay proof: .*' "${proof_log}" | grep -v '^relay proof: relay on' | head -n 1 || true)"
   echo "^^^ +++"
   echo "${summary:-relay proof failed; see the log above}"
