@@ -15,9 +15,11 @@ export const waitMs = 45_000;
 /**
  * How many top-level tests of one suite run at once. node:test runs a file's top-level tests one after another;
  * each test here starts its own data directory, server, worker and fakes on port 0, so they can overlap. Scaled
- * to the cores, since cargo runs the five suites side by side and every test holds a few processes.
+ * to the cores, since the five suites run side by side and every test holds a few processes. A quarter of the
+ * cores (eight on the CI host) brings decision.mjs, a minute at an eighth, under burst.mjs, whose single test
+ * waits out real cooldowns for about 55 s.
  */
-export const concurrency = Math.max(2, Math.floor(availableParallelism() / 8));
+export const concurrency = Math.max(2, Math.floor(availableParallelism() / 4));
 
 export async function until(read, description, timeout = waitMs) {
   const deadline = performance.now() + timeout;
