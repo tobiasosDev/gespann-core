@@ -15,6 +15,12 @@ const legacy = previousServer && previousWorker;
 const binaryOf = (old) => (old ? previousWorker : workerBinary);
 const base = process.env.TEST_BASE_RUNNER;
 const id = "0123456789abcdef0123456789abcdef";
+// cargo runs the version matrix and the other decisions as two suites side by side
+// (orchestrator/tests/process_integration.rs sets GESPANN_DECISION_PART); without it this file runs both.
+const part = process.env.GESPANN_DECISION_PART;
+assert.ok([undefined, "matrix", "rest"].includes(part), `unknown GESPANN_DECISION_PART ${part}`);
+const matrixTest = part === "rest" ? () => {} : test;
+const restTest = part === "matrix" ? () => {} : test;
 
 async function queued(t, options) {
   const w = await world(t, { runnerRoot: current, ...options });
@@ -122,7 +128,7 @@ async function execute(t, column, scenario, fault, outcome, row) {
 }
 
 for (const [name,scenario,fault,row,expected] of rows) {
-  test(name, {concurrency: 3}, async (t) => {
+  matrixTest(name, {concurrency: 3}, async (t) => {
     const results = [];
     await Promise.all(columns.map((column,i) => t.test(column.name,{skip:!column.runner || (column.oldWorker || column.oldServer) && !legacy},async (t) => {
       const effective = column.runner===previousServer && fault.flag ? "D-14" : row;
@@ -142,7 +148,7 @@ for (const [name,scenario,fault,row,expected] of rows) {
     }
   });
 }
-for (const [name,scenario,fault,row,outcome] of other) test(name,async (t) => {
+for (const [name,scenario,fault,row,outcome] of other) restTest(name,async (t) => {
   await execute(t,columns[0],scenario,fault,outcome,row);
 });
 
@@ -159,7 +165,7 @@ async function decided(t, scenario, fault, outcome, row) {
 }
 const shown = (line) => line.replaceAll('"', "&quot;");
 
-test("W-7: a required check that failed in the first test and passed after the repair is shown", async (t) => {
+restTest("W-7: a required check that failed in the first test and passed after the repair is shown", async (t) => {
   const { w, d, comment } = await decided(t, { outcomes: ["BLOCKED", "PASS"] }, { required: [[7], [0]] }, "PASS", "D-14");
   assert.equal(w.sb.repairs.length, 1);
   const line = 'Required check "required check 1" exited 7 in the first test and passed after the copy was fixed.';
@@ -167,7 +173,7 @@ test("W-7: a required check that failed in the first test and passed after the r
   assert.ok(comment.includes(shown(line)), comment);
 });
 
-test("D-10a: a collection that failed as a whole is never a PASS", async (t) => {
+restTest("D-10a: a collection that failed as a whole is never a PASS", async (t) => {
   await t.test("would pass: BLOCKED", async (t) => {
     const { d } = await decided(t, {}, { listFails: true }, "BLOCKED", "D-10a");
     assert.equal(d.headline, "Blocked: the test's files could not be collected");
@@ -201,20 +207,20 @@ test("D-10a: a collection that failed as a whole is never a PASS", async (t) => 
   });
 });
 
-test("W-1 · M-14: a required check of a second test that does not count is said to count", async (t) => {
+restTest("W-1 · M-14: a required check of a second test that does not count is said to count", async (t) => {
   const { d } = await decided(t, { outcomes: ["BLOCKED", "PASS"], testerExits: [0, 5] }, { required: [[0], [7]] }, "FAIL", "D-2");
   assert.ok(d.lines.includes('The second test did not count: exit 5. Its required checks count: "required check 1" exited 7.'), JSON.stringify(d.lines));
   assert.doesNotMatch(d.lines.join("\n"), /result stands/);
 });
 
-test("D-3: a finish that died before it read the report does not say the tester wrote none", async (t) => {
+restTest("D-3: a finish that died before it read the report does not say the tester wrote none", async (t) => {
   const { d } = await decided(t, {}, { dieEarly: true }, "BLOCKED", "D-3");
   assert.equal(d.attempts[0].doc, "unknown");
   assert.doesNotMatch(d.lines.join("\n"), /verdict\.json/);
   for (const line of d.lines) assert.doesNotMatch(line, /:\s*$/, "no line ends in an empty cause");
 });
 
-test("D-7 and D-2 without a usable report say each thing once", async (t) => {
+restTest("D-7 and D-2 without a usable report say each thing once", async (t) => {
   await t.test("D-7", async (t) => {
     const { d } = await decided(t, {}, { unreadable: true }, "BLOCKED", "D-7");
     assert.deepEqual(d.lines, ["verdict.json is not JSON"]);
@@ -226,14 +232,14 @@ test("D-7 and D-2 without a usable report say each thing once", async (t) => {
   });
 });
 
-test("M-11 · W-1: the failures of a second test that does not count are said to count", async (t) => {
+restTest("M-11 · W-1: the failures of a second test that does not count are said to count", async (t) => {
   const { d, comment } = await decided(t, { outcomes: ["BLOCKED", "FAIL"], testerExits: [0, 5] }, {}, "FAIL", "D-1");
   assert.deepEqual(d.lines, ['The second test did not count: exit 5. Its failed checks count: "The cart shows its total".']);
   assert.deepEqual(d.attempts[1].partial, []);
   assert.doesNotMatch(comment, /result stands|not counted/);
 });
 
-test("D-4 and D-5 give the server's own stop texts as their fix", async (t) => {
+restTest("D-4 and D-5 give the server's own stop texts as their fix", async (t) => {
   await t.test("D-4", async (t) => {
     const { d } = await decided(t, {}, { prepareFailure: true }, "BLOCKED", "D-4");
     assert.deepEqual([d.headline, d.fix], Object.values(stopCause("env.up failed")));
@@ -244,13 +250,13 @@ test("D-4 and D-5 give the server's own stop texts as their fix", async (t) => {
   });
 });
 
-test("A-1: a first test that does not count gets no repair", async (t) => {
+restTest("A-1: a first test that does not count gets no repair", async (t) => {
   const { w } = await decided(t, { outcomes: ["BLOCKED"], testerExits: [17] }, {}, "BLOCKED", "D-5");
   assert.equal(w.sb.repairs.length, 0);
   assert.equal(w.sb.testers.length, 1);
 });
 
-test("C-0 and comparable: a claim is excused only by a base test that counts", async (t) => {
+restTest("C-0 and comparable: a claim is excused only by a base test that counts", async (t) => {
   await t.test("C-0: a first test that does not count is not compared", async (t) => {
     const { w } = await decided(t, { outcomes: ["CLAIM"], testerExits: [17] }, {}, "BLOCKED", "D-5");
     assert.equal(w.sb.testers.length, 1);
@@ -276,7 +282,7 @@ for (const [id,fromOld,toOld,key,stage,expected] of [
   ["T-5",false,true,"a1.finish","result","PASS"],
   ["T-6",false,true,"collect.result","original","PASS"],
   ["T-7",false,true,"finished","stop","BLOCKED"],
-]) test(id,{skip:(fromOld || toOld) && !legacy},async (t) => {
+]) restTest(id,{skip:(fromOld || toOld) && !legacy},async (t) => {
   const waiting = Promise.withResolvers();
   const gate = Promise.withResolvers();
   t.after(gate.resolve);
@@ -365,21 +371,21 @@ async function failedAfter(t, scenario, key, stage) {
   return { run, decision };
 }
 
-test("the fallback save: nothing collected is never a PASS (D-10a)", async (t) => {
+restTest("the fallback save: nothing collected is never a PASS (D-10a)", async (t) => {
   const { run, decision } = await failedAfter(t, {}, "a1.facts", "collected");
   assert.equal(run.outcome, "BLOCKED");
   assert.equal(decision.row, "D-10a");
   assert.equal(decision.lines.filter((l) => l.startsWith("Could not finish the remaining run steps")).length, 1);
 });
 
-test("the fallback save keeps the files this worker collected", async (t) => {
+restTest("the fallback save keeps the files this worker collected", async (t) => {
   const { run, decision } = await failedAfter(t, {}, "collect.result", "original");
   assert.equal(run.outcome, "PASS");
   assert.equal(decision.row, "D-14");
   assert.ok(JSON.parse(run.files).includes("cart.png"), run.files);
 });
 
-test("the fallback save compares no claim of a test that does not count (C-0)", async (t) => {
+restTest("the fallback save compares no claim of a test that does not count (C-0)", async (t) => {
   const { run, decision } = await failedAfter(t, { outcomes: ["CLAIM"], testerExits: [17] }, "a1.facts", "collected");
   assert.equal(run.outcome, "BLOCKED");
   assert.equal(decision.row, "D-5");
