@@ -27,6 +27,7 @@ npm audit --omit=dev --audit-level=high
 work="$(mktemp -d "${TMPDIR:-/tmp}/gespann-check.XXXXXX")"
 viewport_image="gespann-viewport-proof:${BUILDKITE_JOB_ID:-${GITHUB_RUN_ID:-local}-$$}"
 image="gespann-cli-smoke:$(basename "$work")"
+version=$(node -p "require('./package.json').version")
 cleanup() {
   docker image rm "$viewport_image" "$image" >/dev/null 2>&1 || true
   rm -rf "$work"
@@ -103,7 +104,8 @@ check_install() {
   )
 }
 
-package() {
+# The package checks: four parts, each in its own directory under $work.
+git_install() {
   echo "clean sandbox checkout uses the fixture HTTPS Git endpoint"
   docker run --rm --network none --add-host github.com:127.0.0.1 \
     -v "$PWD/.gespann:/acceptance:ro" -v "$PWD/dist:/app/dist:ro" \
@@ -112,14 +114,17 @@ package() {
     "$viewport_image" bash /acceptance/probe-git-https.sh
 
   echo "prebuilt CLI installs from Git"
-  package_test_dir="$work/package"
+  package_test_dir="$work/git-install"
   mkdir "$package_test_dir"
-  version=$(node -p "require('./package.json').version")
   repo="$package_test_dir/package"
   bash scripts/package-cli.sh "$repo"
   check_install "git+file://$repo#cli-v$version" "$package_test_dir/from-build" "$version"
+}
 
+readme() {
   echo "the README install command works"
+  package_test_dir="$work/readme"
+  mkdir "$package_test_dir"
   install=$(node scripts/read-cli-release.mjs < README.md)
   (
     export npm_config_prefix="$package_test_dir/from-readme"
@@ -138,8 +143,12 @@ package() {
     bash -euo pipefail -c "$install"
     check_installed_cli "$npm_config_prefix" "$expected_version"
   )
+}
 
+tarball() {
   echo "npm pack builds an installable tarball from clean source"
+  package_test_dir="$work/tarball"
+  mkdir "$package_test_dir"
   source_dir="$package_test_dir/source"
   mkdir "$source_dir"
   git archive HEAD | tar -x -C "$source_dir"
@@ -154,8 +163,12 @@ package() {
   ln -s "$PWD/node_modules" "$source_dir/node_modules"
   (cd "$source_dir" && npm pack --pack-destination "$package_test_dir")
   check_install "$package_test_dir/gespann-$version.tgz" "$package_test_dir/from-tarball" "$version"
+}
 
+docker_image() {
   echo "the Docker image ships the CLI and web build"
+  package_test_dir="$work/docker-image"
+  mkdir "$package_test_dir"
   docker build --tag "$image" .
   test "$(docker run --rm "$image" gespann --version)" = "$version"
   docker run --rm "$image" gespann --help
@@ -245,21 +258,24 @@ start lint
 start tests
 start viewport
 start build
-# The browser tests and the package checks need the build. So does the
+# The browser tests and the four package parts need the build. So does the
 # typecheck: with allowJs it reads dist/ through test/browser's imports, and
 # must not read it half written.
 finish build
 if ((status[build] == 0)); then
   start typecheck
   start browser
-  start package
+  start git_install
+  start readme
+  start tarball
+  start docker_image
 fi
 for name in "${parts[@]}"; do
   report "$name"
 done
 if ((status[build] != 0)); then
-  echo "+++ typecheck, browser and package did not run: build failed"
-  failed+=(typecheck browser package)
+  echo "+++ typecheck, browser and the package parts did not run: build failed"
+  failed+=(typecheck browser git_install readme tarball docker_image)
 fi
 
 if ((${#failed[@]})); then
