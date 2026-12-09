@@ -27,6 +27,9 @@ git worktree add --detach "$previous/release" "$previous_release" >/dev/null
 (cd "$previous/release" && npm ci --omit=dev --no-audit --no-fund --ignore-scripts)
 CARGO_TARGET_DIR="$previous/target" cargo build --manifest-path "$previous/release/orchestrator/Cargo.toml" --locked
 export TEST_OLD_ORCHESTRATOR="$previous/target/debug/gespann-orchestrator" TEST_OLD_SERVER="$previous/release"
+# The version matrix (test/process/versions.mjs) reads the same checkout as TEST_OLD_ROOT. Without it its 11
+# mixed-version tests skipped on every build.
+export TEST_OLD_ROOT="$previous/release"
 # The runner as main had it before this change: its output without --facts must stay byte for byte.
 base_release=836c413332b865e8b2280a22859055d8b8c637d9
 git fetch --no-tags --quiet origin "$base_release"
