@@ -1,6 +1,8 @@
 # Which Codex model to pick
 
-**Use GPT-6.1 Terra.** In our benchmark it judged every test PR right, like GPT-6.2-Sol and GPT-6.1-Sol, and a test cost it 1.5 credits instead of 3.6 and 3.4: OpenAI charges half of Sol's rate per token for it. GPT-6-Luna is the cheapest (0.25 credits), but it passed a PR that broke a total, so we do not recommend it for testing. The model picker in Settings → Codex shows each model's result and cost.
+**Use GPT-6.1 Terra.** In our benchmark it judged every test PR right, like GPT-6.2-Sol and GPT-6.1-Sol, and a test cost it 1.5 credits instead of 3.6 and 3.4: OpenAI charges half of Sol's rate per token for it. GPT-6-Luna is the cheapest (0.25 credits), but it passed a PR that broke a total, so we do not recommend it for testing. The model picker in Settings → Agent shows the available benchmark results and costs.
+
+To use **GPT-6.3 Astra**, select it under Settings → Agent → Model. With a ChatGPT sign-in, the [Codex CLI in the sandbox must be 0.177.1 or later](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex). If you run your own sandbox, update the CLI or recreate the sandbox from an updated image.
 
 ## Result (2026-11-26)
 
@@ -25,6 +27,7 @@ Credits per run are the run's tokens at [OpenAI's Codex rates](https://learn.cha
 | GPT-6.2-Sol | 50 / 2.5 / 250 | 17–180 |
 | GPT-6.1-Sol | 50 / 2.5 / 250 | 15–160 |
 | GPT-6-Luna | 2.5 / 0.25 / 12.5 | 350–3,000 |
+| GPT-6.3 Astra (not benchmarked) | 200 / 10 / 1,000 | 18–150 |
 | GPT-6.2-Astra (not benchmarked) | 200 / 10 / 1,000 | 6–50 |
 | GPT-6-Astra (not benchmarked) | 250 / 25 / 1,250 | 5–45 |
 

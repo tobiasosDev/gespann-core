@@ -160,9 +160,13 @@ test("API: a signed-in user sees own projects through every step, not others'", 
   assert.equal(Math.min(...flawless.map((m) => m.bench!.credits)), best.bench!.credits, "no flawless model is cheaper than the recommended one");
   assert.ok(models.every((m) => m.rates.output > 0), "every model has OpenAI's rates for the picker");
   assert.equal((await post("/settings/codex/model", { model: "bad model!" })).status, 400);
-  assert.equal((await post("/settings/codex/model", { model: "gpt-6.2-astra" })).status, 200);
-  assert.equal((await (await get("/settings")).json()).codex.model, "gpt-6.2-astra");
-  assert.equal((await (await get(`/projects/${p}`)).json()).codex_model, "gpt-6.2-astra");
+  const astra = models.find((m) => m.id === "gpt-6.3-astra");
+  assert.ok(astra, "GPT-6.3 Astra is selectable without a custom id");
+  assert.deepEqual(astra.rates, { input: 200, cached: 10, output: 1000 });
+  assert.equal(astra.bench, undefined);
+  assert.equal((await post("/settings/codex/model", { model: astra.id })).status, 200);
+  assert.equal((await (await get("/settings")).json()).codex.model, astra.id);
+  assert.equal((await (await get(`/projects/${p}`)).json()).codex_model, astra.id);
   assert.equal((await post("/settings/codex/model", { model: "" })).status, 200);
   assert.equal((await (await get("/settings")).json()).codex.model, null);
   assert.equal((await post(`/projects/${p}/criteria`, { criteria: "Checkout completes", model: "bad model!" })).status, 400);

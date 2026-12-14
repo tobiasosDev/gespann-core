@@ -74,7 +74,8 @@ const CODEX_MODELS: {
   { id: "gpt-6.2-sol", name: "GPT-6.2-Sol", description: "Fast, go-to model for coding and everyday work", rates: { input: 50, cached: 2.5, output: 250 }, bench: { right: 14, of: 14, credits: 3.6 } },
   { id: "gpt-6.1-sol", name: "GPT-6.1-Sol", description: "Previous generation coding model", rates: { input: 50, cached: 2.5, output: 250 }, bench: { right: 14, of: 14, credits: 3.4 } },
   { id: "gpt-6-luna", name: "GPT-6-Luna", description: "Fast and affordable for easier tasks", rates: { input: 2.5, cached: 0.25, output: 12.5 }, bench: { right: 13, of: 14, credits: 0.25 }, note: "The cheapest, but in our benchmark it passed a PR that broke a total. Not recommended for testing." },
-  { id: "gpt-6.2-astra", name: "GPT-6.2-Astra", description: "Most capable model for complex coding", rates: { input: 200, cached: 10, output: 1000 } },
+  { id: "gpt-6.3-astra", name: "GPT-6.3 Astra", description: "For complex coding, visual design and research", rates: { input: 200, cached: 10, output: 1000 } },
+  { id: "gpt-6.2-astra", name: "GPT-6.2-Astra", description: "Previous generation complex coding model", rates: { input: 200, cached: 10, output: 1000 } },
   { id: "gpt-6-astra", name: "GPT-6-Astra", description: "Previous generation complex coding model", rates: { input: 250, cached: 25, output: 1250 } },
 ];
 
