@@ -294,8 +294,12 @@ mod tests {
 
     #[test]
     fn a_credential_the_relay_carries_is_never_direct() {
-        for (relay, configured_for) in [(cfg(true, 3741, false), ["docker", "ssh", "remote", "home"].as_slice()), (cfg(false, 3741, true), ["docker"].as_slice()), (cfg(false, 0, false), [].as_slice())] {
-            for kind in ["docker", "ssh", "remote", "home"] {
+        for (relay, configured_for) in [
+            (cfg(true, 3741, false), ["docker", "local", "ssh", "remote", "home"].as_slice()),
+            (cfg(false, 3741, true), ["docker", "local"].as_slice()),
+            (cfg(false, 0, false), [].as_slice()),
+        ] {
+            for kind in ["docker", "local", "ssh", "remote", "home"] {
                 for (secret, carried) in every_credential() {
                     let relayed = configured_for.contains(&kind) && carried;
                     match decide(&relay, kind, secret) {

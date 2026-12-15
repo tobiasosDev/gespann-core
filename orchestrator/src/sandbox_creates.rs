@@ -19,6 +19,7 @@ impl Ctx {
         let destination = match provider.spec.as_str() {
             "remote" => serde_json::json!(remote.url.trim_end_matches('/')),
             "ssh" => serde_json::json!([ssh.host, ssh.port, ssh.root]),
+            "local" => serde_json::json!(self.cfg.local_root),
             "docker" => serde_json::json!([std::env::var_os("DOCKER_CONTEXT").map(|v| v.to_string_lossy().into_owned()),
                                           std::env::var_os("DOCKER_HOST").map(|v| v.to_string_lossy().into_owned())]),
             _ => serde_json::Value::Null,
@@ -127,7 +128,7 @@ impl Ctx {
     }
 
     fn retire_idle_slot(&self, slot: &Slot, provider: &Provider, scope: &str) -> Result<()> {
-        if provider.spec == "ssh" {
+        if matches!(provider.spec.as_str(), "ssh" | "local") {
             self.db.quarantine_idle_ssh_slot(slot, scope, &provider.cleanup_key())
         } else {
             self.db.retire_slot(slot, scope)
@@ -162,7 +163,7 @@ impl Ctx {
                         None => None,
                     };
                     if let Some(id) = id {
-                        if provider.spec == "ssh" {
+                        if matches!(provider.spec.as_str(), "ssh" | "local") {
                             // An older allocation sweep may already have detached a project slot.
                             sb.reconcile_shared_host(&id, None, SharedCleanup::Terminate).await?;
                             sb.reconcile_shared_host(&id, None, SharedCleanup::Verify).await?;

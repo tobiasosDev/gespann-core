@@ -1,5 +1,5 @@
-# The build context is the repo root; this image needs the UI's sources, the crate and start.sh only
-# (not orchestrator/target, node_modules, …).
+# The build context is the repo root; this image needs the UI's sources, the crate, the toolchain
+# and start.sh only (not orchestrator/target, node_modules, …).
 *
 !LICENSE
 !licenses/docker-cli
@@ -16,6 +16,7 @@
 !orchestrator/collect-licenses.sh
 !orchestrator/src
 !orchestrator/assets
-!lite/start.sh
-
 !orchestrator/build.rs
+!lite/start.sh
+!lite/sandbox/codex-config.toml
+!lite/sandbox/toolchain

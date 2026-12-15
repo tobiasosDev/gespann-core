@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { buildArgs, CONTAINER, createArgs, DEFAULT_PORT, type Docker, IMAGE, liteCommand, liteOptions, SANDBOX_IMAGE, startedText } from "../src/lite.ts";
+import { buildArgs, CONTAINER, createArgs, DEFAULT_PORT, type Docker, IMAGE, liteCommand, liteOptions, startedText } from "../src/lite.ts";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
@@ -299,29 +299,53 @@ test("lite web API: a local project's run is rerun from the branch; GitHub-only 
 
 test("launcher: options and docker arguments; secrets go by name only", () => {
   const o = liteOptions({}, "/work", "/Users/me");
-  assert.deepEqual(o, { source: "https://github.com/tobiasosDev/gespann-core.git#main", port: 3737, root: "/Users/me", build: false });
-  assert.deepEqual(liteOptions({ port: "4000", root: "code/", source: ".", build: true }, "/work", "/Users/me"), { source: "/work", port: 4000, root: "/work/code", build: true });
+  assert.deepEqual(o, {
+    source: "https://github.com/tobiasosDev/gespann-core.git#main",
+    port: 3737,
+    root: "/Users/me",
+    sandboxes: "/Users/me/.gespann-lite/sandboxes",
+    build: false,
+  });
+  assert.deepEqual(
+    liteOptions({ port: "4000", root: "code/", sandboxes: "sbx/", source: ".", build: true }, "/work", "/Users/me"),
+    { source: "/work", port: 4000, root: "/work/code", sandboxes: "/work/sbx", build: true },
+  );
   assert.throws(() => liteOptions({ port: "0" }, "/w", "/h"), /--port/);
+  assert.throws(() => liteOptions({ port: "65535" }, "/w", "/h"), /--port/);
   assert.throws(() => liteOptions({ port: "80a" }, "/w", "/h"), /--port/);
   assert.throws(() => liteOptions({ root: "/" }, "/w", "/h"), /--root \//);
   assert.throws(() => liteOptions({ root: "/data/repos" }, "/w", "/h"), /overlaps \/data/);
   assert.throws(() => liteOptions({ root: "/var" }, "/w", "/h"), /overlaps \/var\/run/);
   assert.throws(() => liteOptions({ root: "/a:b" }, "/w", "/h"), /cannot mount/);
+  assert.throws(() => liteOptions({ sandboxes: "/" }, "/w", "/h"), /--sandboxes \//);
+  assert.throws(() => liteOptions({ sandboxes: "/data/sbx" }, "/w", "/h"), /overlaps \/data/);
+  assert.throws(() => liteOptions({ sandboxes: "/var" }, "/w", "/h"), /overlaps \/var\/run/);
+  assert.throws(() => liteOptions({ sandboxes: "/a:b" }, "/w", "/h"), /cannot mount/);
+  assert.throws(() => liteOptions({ sandboxes: "/a,b" }, "/w", "/h"), /cannot mount/);
+  assert.throws(() => liteOptions({ root: "/Users/me", sandboxes: "/Users/me" }, "/w", "/h"), /overlaps --root/);
+  assert.throws(() => liteOptions({ root: "/Users/me/code", sandboxes: "/Users/me" }, "/w", "/h"), /overlaps --root/);
 
   assert.deepEqual(buildArgs("https://github.com/x/y.git#main", "gespann-lite", "lite/Dockerfile"), ["build", "-t", "gespann-lite", "-f", "lite/Dockerfile", "https://github.com/x/y.git#main"]);
-  assert.deepEqual(buildArgs("/src/core", "gespann-lite-sandbox", "lite/sandbox.Dockerfile"), ["build", "-t", "gespann-lite-sandbox", "-f", "/src/core/lite/sandbox.Dockerfile", "/src/core"]);
+  assert.deepEqual(buildArgs("/src/core", "gespann-lite", "lite/Dockerfile"), ["build", "-t", "gespann-lite", "-f", "/src/core/lite/Dockerfile", "/src/core"]);
 
   const env = { CODEX_BASE_URL: "https://llm.example.com/v1", CODEX_API_KEY: "sk-secret", CODEX_MODEL: " ", HOME: "/h" };
-  const args = createArgs({ port: 4000, root: "/Users/me" }, SANDBOX_IMAGE, IMAGE, "start-id", env);
+  const args = createArgs({ port: 4000, root: "/Users/me", sandboxes: "/Users/me/.gespann-lite/sandboxes" }, IMAGE, "start-id", env);
   assert.deepEqual(args, [
-    "create", "--name", "gespann-lite-next", "--add-host", "host.docker.internal:host-gateway", "-p", "127.0.0.1:4000:3000",
-    "-v", "gespann-lite-data:/data", "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", "/Users/me:/Users/me:ro",
-    "-e", "BASE_URL=http://localhost:4000", "-e", "LITE_ROOT=/Users/me", "-e", "SANDBOX_IMAGE=gespann-lite-sandbox", "-e", "LITE_START_ID=start-id", "-e", "CODEX_BASE_URL", "-e", "CODEX_API_KEY", "gespann-lite",
+    "create", "--name", "gespann-lite-next", "--network", "host",
+    "-v", "gespann-lite-data:/data", "-v", "/var/run/docker.sock:/var/run/docker.sock",
+    "-v", "/Users/me:/Users/me:ro", "-v", "/Users/me/.gespann-lite/sandboxes:/Users/me/.gespann-lite/sandboxes",
+    "-e", "BIND_HOST=127.0.0.1", "-e", "PORT=4000", "-e", "BASE_URL=http://localhost:4000",
+    "-e", "UI_URL=http://127.0.0.1:4000", "-e", "HEALTH_PORT=4001", "-e", "LITE_ROOT=/Users/me",
+    "-e", "SANDBOX_ROOT=/Users/me/.gespann-lite/sandboxes", "-e", "LITE_START_ID=start-id",
+    "-e", "CODEX_BASE_URL", "-e", "CODEX_API_KEY", "gespann-lite",
   ]);
+  assert.ok(!args.includes("--privileged"));
+  assert.ok(!args.includes("-p"));
+  assert.ok(!args.includes("--add-host"));
   assert.ok(!args.join(" ").includes("sk-secret"), "the key never appears on the command line");
-  assert.ok(!createArgs({ port: 1, root: "/r" }, SANDBOX_IMAGE, IMAGE, "start-id", {}).includes("CODEX_BASE_URL"));
+  assert.ok(!createArgs({ port: 1, root: "/r", sandboxes: "/s" }, IMAGE, "start-id", {}).includes("CODEX_BASE_URL"));
   for (const [name, value] of [["MODEL_RELAY_PORT", "3741"], ["MODEL_RELAY_URL", "https://relay.example"]] as const) {
-    const enabled = createArgs({ port: 1, root: "/r" }, SANDBOX_IMAGE, IMAGE, "start-id", { [name]: value });
+    const enabled = createArgs({ port: 1, root: "/r", sandboxes: "/s" }, IMAGE, "start-id", { [name]: value });
     assert.deepEqual(enabled.slice(-3), ["-e", name, IMAGE], "the operator can turn the model relay on");
   }
   const text = startedText(4000, "/Users/me", {});
@@ -337,28 +361,33 @@ function liteSource() {
   return src;
 }
 
-test("launcher: build both images and replace the old container only after readiness", async () => {
+function liteSandboxes() {
+  return join(mkdtempSync(join(tmpdir(), "gespann-sbx-")), "sandboxes");
+}
+
+test("launcher: build one image, create the sandboxes folder, and replace the old container only after readiness", async () => {
   const calls: string[][] = [];
-  let build = "";
   let builds = 0;
   let probes = 0;
+  const sandboxes = liteSandboxes();
+  assert.equal(existsSync(sandboxes), false);
   const fake: Docker = (args) => {
     calls.push(args);
     if (args[0] === "image") {
-      if (builds < 2) return { status: 1, stdout: "" };
-      return { status: 0, stdout: `${build} sha256:${args.at(-1)}` };
+      if (builds < 1) return { status: 1, stdout: "" };
+      return { status: 0, stdout: `sha256:${args.at(-1)}` };
     }
-    if (args[0] === "build") {
-      builds++;
-      build = args[2]!.split("=")[1]!;
-    }
+    if (args[0] === "build") builds++;
     if (args[0] === "container") return { status: 0, stdout: `old ${CONTAINER} running` };
-    if (args[0] === "create") return { status: 0, stdout: "next" };
+    if (args[0] === "create") {
+      assert.equal(existsSync(sandboxes), true, "sandboxes folder exists on the host before docker create");
+      return { status: 0, stdout: "next" };
+    }
     if (args[0] === "inspect") return { status: 0, stdout: ++probes === 1 ? "running starting" : "running healthy" };
     return { status: 0, stdout: "" };
   };
   const out: string[] = [];
-  const pending = liteCommand("start", { source: liteSource(), root: "/Users/me" }, (s) => out.push(s), fake, async (port, id) => {
+  const pending = liteCommand("start", { source: liteSource(), root: "/Users/me", sandboxes }, (s) => out.push(s), fake, async (port, id) => {
     assert.equal(port, 3737);
     assert.ok(calls.find(([verb]) => verb === "create")?.includes(`LITE_START_ID=${id}`));
     return true;
@@ -366,11 +395,11 @@ test("launcher: build both images and replace the old container only after readi
   assert.ok(!calls.some(([verb]) => verb === "rm"));
   assert.ok(!out.some((s) => s.includes("lite runs")));
   await pending;
-  assert.equal(builds, 2);
-  assert.ok(calls.some((args) => args[0] === "build" && args.includes("LITE_RUNNER_IMAGE=gespann-lite")));
+  assert.equal(builds, 1);
   const create = calls.find(([verb]) => verb === "create");
   assert.equal(create?.at(-1), "sha256:gespann-lite");
-  assert.ok(create?.includes("SANDBOX_IMAGE=sha256:gespann-lite-sandbox"));
+  assert.ok(create?.includes(`SANDBOX_ROOT=${sandboxes}`));
+  assert.ok(create?.includes(`${sandboxes}:${sandboxes}`));
   assert.deepEqual(calls.slice(-3).map(([verb, id]) => [verb, id]), [["rename", "old"], ["rename", "next"], ["rm", "old"]]);
   assert.match(out.at(-1)!, /claude mcp add/);
 });
@@ -397,7 +426,7 @@ test("launcher: start and stop cannot mutate a live replacement", async () => {
   await new Promise<void>((resolve) => socket.close(resolve));
   const fake: Docker = (args) => ({
     status: 0,
-    stdout: args[0] === "image" ? `build sha256:${args.at(-1)}`
+    stdout: args[0] === "image" ? `sha256:${args.at(-1)}`
       : args[0] === "create" ? "next"
       : args[0] === "inspect" ? "running healthy" : "",
   });
@@ -405,7 +434,7 @@ test("launcher: start and stop cannot mutate a live replacement", async () => {
   let finish!: (ready: boolean) => void;
   const entered = new Promise<void>((resolve) => { enter = resolve; });
   const ready = new Promise<boolean>((resolve) => { finish = resolve; });
-  const flags = { source: liteSource(), root: "/Users/me" };
+  const flags = { source: liteSource(), root: "/Users/me", sandboxes: liteSandboxes() };
   const say = () => undefined;
   const start = liteCommand("start", flags, say, fake, () => {
     enter();
@@ -429,7 +458,7 @@ test("launcher: prints Docker's start error or service logs and restores the old
     let created = false;
     const fake: Docker = (args) => {
       calls.push(args);
-      if (args[0] === "image") return { status: 0, stdout: `build sha256:${args.at(-1) === IMAGE ? IMAGE : SANDBOX_IMAGE}` };
+      if (args[0] === "image") return { status: 0, stdout: `sha256:${IMAGE}` };
       if (args[0] === "container") return {
         status: 0,
         stdout: created ? `old ${CONTAINER} exited\nnext ${CONTAINER}-next exited old:true` : `old ${CONTAINER} running`,
@@ -444,7 +473,7 @@ test("launcher: prints Docker's start error or service logs and restores the old
       return { status: 0, stdout: "" };
     };
     const out: string[] = [];
-    await assert.rejects(async () => liteCommand("start", { source: liteSource(), root: "/Users/me" }, (s) => out.push(s), fake, undefined, 0), new RegExp(error));
+    await assert.rejects(async () => liteCommand("start", { source: liteSource(), root: "/Users/me", sandboxes: liteSandboxes() }, (s) => out.push(s), fake, undefined, 0), new RegExp(error));
     assert.deepEqual(calls.slice(-2), [["start", "old"], ["rm", "next"]]);
     assert.ok(!out.some((s) => s.includes("lite runs")));
   }
@@ -488,7 +517,7 @@ for (const { phase, current, pending, previous, restore, legacy } of [
         status: 0,
         stdout: [...old].map(([name, c]) => `${c.id} ${name} ${c.state} ${c.previous ?? ""}`).join("\n"),
       };
-      if (verb === "image") return { status: 0, stdout: `build sha256:${args.at(-1)}` };
+      if (verb === "image") return { status: 0, stdout: `sha256:${args.at(-1)}` };
       if (verb === "create") {
         assert.ok(!old.has(candidateName), "the abandoned candidate was removed before creating another");
         old.set(candidateName, { id: "fresh", state: "created" });
@@ -512,7 +541,7 @@ for (const { phase, current, pending, previous, restore, legacy } of [
       return { status: 0, stdout: "" };
     };
 
-    await liteCommand("start", { source: liteSource(), root: "/Users/me" }, () => undefined, fake, async () => true, 0);
+    await liteCommand("start", { source: liteSource(), root: "/Users/me", sandboxes: liteSandboxes() }, () => undefined, fake, async () => true, 0);
     const recovery = calls.slice(0, calls.findIndex(([verb]) => verb === "create"));
     assert.equal(recovery.some(([verb, id]) => verb === "start" && id === oldId), !!restore);
     if (previous && !pending) assert.ok(recovery.some(([verb, id]) => verb === "rm" && id === oldId));
@@ -531,7 +560,7 @@ test("launcher: source validation and stop keeps the data", async () => {
     };
   };
   const out: string[] = [];
-  await assert.rejects(async () => liteCommand("start", { source: join(liteSource(), "nope"), root: "/Users/me" }, () => undefined, fake, undefined, 0), /no lite\/Dockerfile/);
+  await assert.rejects(async () => liteCommand("start", { source: join(liteSource(), "nope"), root: "/Users/me", sandboxes: liteSandboxes() }, () => undefined, fake, undefined, 0), /no lite\/Dockerfile/);
   await liteCommand("stop", {}, (s) => out.push(s), fake, undefined, 0);
   assert.match(out.at(-1)!, new RegExp(`${CONTAINER} is not running`));
   have = true;
@@ -607,7 +636,7 @@ test("lite verify explains Git metadata outside the mount, including an inaccess
   assert.match((await verify()).content[0]!.text, /Git metadata outside .*--root/);
 });
 
-test("both Lite runner images ship every setup and repair documentation reference", () => {
+test("the Lite image ships the bundled runner and every setup and repair documentation reference", () => {
   const root = join(import.meta.dirname, "..");
   const input = { repo: "o/r", repoDir: "/repo", projectDir: "/gespann/project", criteria: "" };
   const prompts = [
@@ -626,11 +655,13 @@ test("both Lite runner images ship every setup and repair documentation referenc
     }
   }
 
-  const sandbox = readFileSync(join(root, "lite/sandbox.Dockerfile"), "utf8");
-  assert.match(sandbox, /^COPY docs \.\/docs$/m, "standalone runner stage must include the docs");
-  assert.match(sandbox, /^COPY --from=bundled \/app\/docs \/opt\/gespann\/docs$/m, "sandbox must copy the bundled docs");
-  assert.match(readFileSync(join(root, "lite/Dockerfile"), "utf8"), /^COPY docs \.\/docs$/m, "paired UI image must include the docs");
-  assert.match(readFileSync(join(root, "lite/sandbox.Dockerfile.dockerignore"), "utf8"), /^!docs$/m, "standalone build context must include the docs");
+  const dockerfile = readFileSync(join(root, "lite/Dockerfile"), "utf8");
+  const dockerignore = readFileSync(join(root, "lite/Dockerfile.dockerignore"), "utf8");
+  assert.match(dockerfile, /^COPY docs \.\/docs$/m, "Lite image must include the docs");
+  assert.match(dockerfile, /\/usr\/local\/bin\/gespann-lite-runner/, "Lite image must ship the bundled runner");
+  assert.match(dockerignore, /^!docs$/m, "Lite build context must include the docs");
+  assert.match(dockerignore, /^!lite\/sandbox\/toolchain$/m, "Lite build context must include the sandbox toolchain");
+  assert.match(dockerignore, /^!lite\/sandbox\/codex-config\.toml$/m, "Lite build context must include Codex config");
 });
 
 test("a lite run reads the Jira issues its branch and summary name, with the Jira from Settings and no project list", async () => {

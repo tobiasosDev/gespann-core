@@ -774,20 +774,22 @@ pub fn address(cfg: &Config, kind: &str) -> Option<String> {
     }
     match (kind, &cfg.model_relay_docker_host) {
         ("docker", Some(host)) => Some(format!("http://{host}:{}", cfg.model_relay_port)),
+        ("local", _) => Some(format!("http://127.0.0.1:{}", cfg.model_relay_port)),
         _ => None,
     }
 }
 
-/// The address the relay listens on: `MODEL_RELAY_BIND`, or the one its sandboxes reach and no wider. In a
-/// container that is the container's own network (only a published port leads in); behind
-/// `MODEL_RELAY_URL` loopback, for a proxy on this machine; for local Docker sandboxes what the engine's
-/// route says (`Sandboxes::relay_route`).
+/// The address the relay listens on: `MODEL_RELAY_BIND`, or the one its sandboxes reach and no wider. When
+/// only local sandboxes use it (no `MODEL_RELAY_URL` and no Docker route), it always binds loopback, never
+/// `0.0.0.0`. In a non-lite container with `MODEL_RELAY_URL` or Docker, that is the container's own network
+/// (only a published port leads in); behind `MODEL_RELAY_URL` on the host, loopback; for local Docker
+/// sandboxes, what the engine's route says (`Sandboxes::relay_route`).
 pub fn bind_for(cfg: &Config, docker: Option<IpAddr>) -> IpAddr {
     match (cfg.model_relay_bind, docker) {
         (Some(ip), _) => ip,
+        (None, None) if cfg.model_relay_url.is_none() => IpAddr::V4(Ipv4Addr::LOCALHOST),
         _ if cfg.containerized && !cfg.lite => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         (None, Some(ip)) => ip,
-        (None, None) if cfg.containerized => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         (None, None) => IpAddr::V4(Ipv4Addr::LOCALHOST),
     }
 }
@@ -798,16 +800,19 @@ pub fn bind_for(cfg: &Config, docker: Option<IpAddr>) -> IpAddr {
 pub async fn start(cfg: &mut Config, db: Db) -> Result<tokio::task::JoinHandle<std::io::Result<()>>> {
     let port = cfg.model_relay_port;
     let docker = cfg.sandbox_provider == "docker" || cfg.sandbox_provider_by_user.iter().any(|(_, p)| p == "docker");
+    let local = cfg.sandbox_provider == "local" || cfg.sandbox_provider_by_user.iter().any(|(_, p)| p == "local");
     let mut docker_bind = None;
     if cfg.model_relay_url.is_none() {
         ensure!(
-            docker,
-            "MODEL_RELAY_PORT relays only Docker sandboxes on this machine, and no Docker provider is configured. Set MODEL_RELAY_URL to an HTTPS address your sandboxes reach, or MODEL_RELAY_PORT=0 to keep API keys in sandboxes"
+            docker || local,
+            "MODEL_RELAY_PORT relays only Docker and local sandboxes on this machine, and neither provider is configured. Set MODEL_RELAY_URL to an HTTPS address your sandboxes reach, or MODEL_RELAY_PORT=0 to keep API keys in sandboxes"
         );
-        let sb = crate::sandbox::from_spec(cfg, crate::sandbox::Platform::Linux, "docker").await?.ok_or_else(|| anyhow!("no Docker provider"))?;
-        let route = sb.relay_route().await?.ok_or_else(|| anyhow!("Docker sandboxes cannot reach a relay on this machine; set MODEL_RELAY_URL"))?;
-        cfg.model_relay_docker_host = Some(route.host);
-        docker_bind = Some(route.bind);
+        if docker {
+            let sb = crate::sandbox::from_spec(cfg, crate::sandbox::Platform::Linux, "docker").await?.ok_or_else(|| anyhow!("no Docker provider"))?;
+            let route = sb.relay_route().await?.ok_or_else(|| anyhow!("Docker sandboxes cannot reach a relay on this machine; set MODEL_RELAY_URL"))?;
+            cfg.model_relay_docker_host = Some(route.host);
+            docker_bind = Some(route.bind);
+        }
     }
     if let Some(api) = cfg.codex_api.as_ref().filter(|a| a.key.is_some()) {
         check_endpoint(&api.base_url).await;
@@ -824,7 +829,7 @@ pub async fn start(cfg: &mut Config, db: Db) -> Result<tokio::task::JoinHandle<s
 /// The start message: where the relay listens and the address sandboxes reach it at, without its path (a
 /// configured `MODEL_RELAY_URL` path can be a secret of the operator's proxy).
 fn listening(cfg: &Config, bind: IpAddr, port: u16) -> String {
-    let reach = cfg.model_relay_url.clone().or_else(|| address(cfg, "docker")).unwrap_or_default();
+    let reach = cfg.model_relay_url.clone().or_else(|| address(cfg, "docker")).or_else(|| address(cfg, "local")).unwrap_or_default();
     format!("model relay listens on {bind}:{port}; sandboxes reach it at {}", crate::config::shown_address(&reach))
 }
 
@@ -1066,5 +1071,33 @@ mod tests {
         assert_eq!(token_of(&h), Some(token.as_str()));
         h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer sk-or-v1-0000"));
         assert_eq!(token_of(&h), None);
+    }
+
+    #[test]
+    fn local_sandbox_model_relay_uses_loopback() {
+        let off = Config { model_relay_port: 0, sandbox_provider: "local".into(), ..Default::default() };
+        assert_eq!(address(&off, "local"), None);
+
+        let on = Config { model_relay_port: 3741, sandbox_provider: "local".into(), containerized: true, lite: true, ..Default::default() };
+        assert_eq!(address(&on, "local").as_deref(), Some("http://127.0.0.1:3741"));
+        assert_eq!(bind_for(&on, None), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        let containerized_non_lite = Config { model_relay_port: 3741, sandbox_provider: "local".into(), containerized: true, lite: false, ..Default::default() };
+        assert_eq!(bind_for(&containerized_non_lite, None), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        let with_url = Config { model_relay_port: 3741, model_relay_url: Some("https://relay.example/".into()), sandbox_provider: "local".into(), ..Default::default() };
+        assert_eq!(address(&with_url, "local").as_deref(), Some("https://relay.example"));
+    }
+
+    #[tokio::test]
+    async fn local_sandbox_model_relay_starts_on_loopback() {
+        let probe = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut cfg = Config { model_relay_port: port, sandbox_provider: "local".into(), containerized: true, lite: true, ..Default::default() };
+        let handle = start(&mut cfg, Db::memory().unwrap()).await.unwrap();
+        let res = reqwest::get(format!("http://127.0.0.1:{port}/model/healthz")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        handle.abort();
     }
 }

@@ -232,7 +232,7 @@ pub fn new_handle() -> u64 {
     now * 100 + SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 100
 }
 
-/// The provider one spec names (`docker`, `ssh` or `remote`) for this platform; None for "" (none).
+/// The provider one spec names (`docker`, `ssh`, `remote` or `local`) for this platform; None for "" (none).
 /// Linux providers read the plain variables, the macOS one the `MACOS_` ones (`Config::macos`).
 pub async fn from_spec(cfg: &Config, platform: Platform, spec: &str) -> Result<Option<Arc<dyn Sandboxes>>> {
     let (ssh, remote, dir) = match platform {
@@ -245,6 +245,7 @@ pub async fn from_spec(cfg: &Config, platform: Platform, spec: &str) -> Result<O
             Ok(Some(Arc::new(if cfg.docker_isolated() { docker } else { docker.trusted_code() })))
         }
         "ssh" => Ok(Some(Arc::new(ssh::Ssh::new(ssh_options(&cfg.data_dir, dir, ssh)?)))),
+        "local" if platform == Platform::Linux => Ok(Some(Arc::new(ssh::Ssh::local(cfg.local_root.clone())))),
         "remote" => Ok(Some(Arc::new(remote::Remote::connect(&remote.url, &remote.token).await?.with_signing_secret(&cfg.session_secret)))),
         _ => Ok(None),
     }

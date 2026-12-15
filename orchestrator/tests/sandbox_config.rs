@@ -46,6 +46,11 @@ async fn providers_from_config() {
     let docker = Config { sandbox_provider: "docker".into(), ..Default::default() };
     assert_eq!(from_spec(&docker, Platform::Linux, "docker").await.unwrap().unwrap().kind(), "docker");
     assert!(from_spec(&docker, Platform::Macos, "docker").await.unwrap().is_none(), "no Docker for macOS");
+    let local = Config { sandbox_provider: "local".into(), local_root: dir.path().to_string_lossy().into_owned(), ..Default::default() };
+    let local_sb = from_spec(&local, Platform::Linux, "local").await.unwrap().expect("local provider");
+    assert_eq!(local_sb.kind(), "local");
+    assert_eq!(local_sb.ssh_target(), None);
+    assert!(from_spec(&local, Platform::Macos, "local").await.unwrap().is_none(), "no local provider for macOS");
 }
 
 #[tokio::test]

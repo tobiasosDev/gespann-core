@@ -1658,7 +1658,7 @@ impl Db {
 
     pub(crate) fn ssh_slot_cleanups(&self) -> Result<Vec<(SlotCleanup, u32)>> {
         self.with(|c| {
-            let mut st = c.prepare("select slot_id, sandbox_id, provider, remove, teardown, attempts, scope from slot_cleanup where provider like '%:ssh'")?;
+            let mut st = c.prepare("select slot_id, sandbox_id, provider, remove, teardown, attempts, scope from slot_cleanup where provider like '%:ssh' or provider = 'linux:local'")?;
             let rows = st.query_map([], |r| Ok((slot_cleanup_row(r)?, r.get(5)?)))?;
             rows.collect()
         })
@@ -1703,7 +1703,7 @@ impl Db {
 
     pub fn degraded_ssh_providers(&self, attempts: u32) -> Result<Vec<String>> {
         self.with(|c| {
-            let mut st = c.prepare("select distinct provider from slot_cleanup where provider like '%:ssh' and attempts >= ?")?;
+            let mut st = c.prepare("select distinct provider from slot_cleanup where (provider like '%:ssh' or provider = 'linux:local') and attempts >= ?")?;
             let providers = st.query_map([attempts], |r| r.get(0))?.collect();
             providers
         })

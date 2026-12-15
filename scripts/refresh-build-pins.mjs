@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 
 const files = [
-  "Dockerfile", "lite/Dockerfile", "lite/sandbox.Dockerfile", "orchestrator/Dockerfile",
+  "Dockerfile", "lite/Dockerfile", "orchestrator/Dockerfile",
   "orchestrator/sandbox.Dockerfile", ".gespann/Fixture.Dockerfile", ".buildkite/viewport-proof.Dockerfile",
 ];
 const run = (command, args) => execFileSync(command, args, { encoding: "utf8" }).trim();
@@ -32,7 +32,7 @@ const changes = files.map((file) => {
     /(^FROM |^COPY --from=)([^\s@]+:[^\s@]+)@sha256:[0-9a-f]{64}/gm,
     (_, prefix, image) => `${prefix}${image}@${digestOf(image)}`,
   );
-  if (file === "lite/sandbox.Dockerfile") {
+  if (file === "lite/Dockerfile") {
     contents = contents.replace(/[0-9a-f]{64}(?=  \/etc\/apt\/keyrings\/docker\.asc)/, keyHash);
   }
   return [file, contents];

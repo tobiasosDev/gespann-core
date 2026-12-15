@@ -360,9 +360,13 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running, periodic: bool) -
     for key in ctx.db.degraded_ssh_providers(attempts)? {
         let Some(provider) = ctx.pool.providers().find(|p| p.matches_cleanup_key(&key)) else { continue };
         // Identify the host by config field on GitHub. The address belongs in the operator log.
-        let host = match provider.platform {
-            crate::sandbox::Platform::Linux => "Linux SSH host (SSH_HOST)",
-            crate::sandbox::Platform::Macos => "macOS SSH host (MACOS_SSH_HOST)",
+        let host = if provider.spec == "local" {
+            "local sandbox host (SANDBOX_ROOT)"
+        } else {
+            match provider.platform {
+                crate::sandbox::Platform::Linux => "Linux SSH host (SSH_HOST)",
+                crate::sandbox::Platform::Macos => "macOS SSH host (MACOS_SSH_HOST)",
+            }
         };
         let error = format!("Sandbox cleanup on the {host} failed after {attempts} attempts. {}", crate::jobs::SSH_CLEANUP_ACTION);
         ctx.db.fail_jobs_for_ssh_cleanup(&key, attempts, &error)?;
