@@ -527,10 +527,12 @@ mod tests {
         assert_eq!(r.exit_code, Some(0));
         assert_eq!(r.stdout, format!("{id}:hello local"));
 
-        // The orchestrator's own environment (cargo sets CARGO_MANIFEST_DIR for tests) stays out.
-        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
-        let env = local.exec(&id, r#"printf '%s %s' "${CARGO_MANIFEST_DIR:-unset}" "${PATH:+path}""#, 30).await.unwrap();
-        assert_eq!(env.stdout, "unset path");
+        // The orchestrator's own environment stays out: only the allowlist and what bash and the prelude set.
+        let env = local.exec(&id, "env | cut -d= -f1", 30).await.unwrap();
+        let shell = ["PWD", "OLDPWD", "SHLVL", "_", "CODEX_HOME", "NPM_CONFIG_PREFIX"];
+        let leaked: Vec<&str> = env.stdout.lines().filter(|k| !LOCAL_ENV.contains(k) && !shell.contains(k)).collect();
+        assert!(leaked.is_empty(), "{leaked:?}");
+        assert!(env.stdout.lines().any(|k| k == "PATH"));
 
         // Exit code 255 is a normal command exit on local (ssh-only transport error does not apply).
         let r255 = local.exec(&id, "exit 255", 30).await.unwrap();
