@@ -37,7 +37,7 @@ export function Projects() {
     <>
       <PageHeader
         title="Projects"
-        meta="Every pull request is tested in a copy of your app."
+        meta="Every pull request is verified in a fresh copy of your app."
         actions={
           // While the first steps show, their one next action is the primary button, not this one.
           <Button variant={firstRun ? "outline" : "default"} onClick={() => navigate("/projects/new")}>
