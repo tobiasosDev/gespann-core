@@ -2028,8 +2028,25 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     let last_file = "/dev/null";
     if claims.is_none() { crate::timing::planning(n); }
     let tester_time = cx.within_job(&k("tester"), Duration::from_secs_f64(minutes * 60.0)).await?;
-    // Base comparison replays already-specified steps mechanically, so low effort saves time and tokens.
-    let effort = if claims.is_some() { "low" } else { "medium" };
+    // Base comparisons replay already-specified steps mechanically, and small clean PRs (<=4 KB diff,
+    // no linked issues, no reference targets, no feature flags, not a retest) need only low reasoning
+    // effort; larger or higher-complexity PRs keep medium effort to preserve bug-finding depth.
+    let effort = if claims.is_some() {
+        "low"
+    } else if !retest && pr.issues.is_empty() && pr.references.is_empty() {
+        let diff_path = format!("{dir}/work/diff.patch");
+        let flags_path = format!("{dir}/work/flag-changes.json");
+        let (diff, flags) = tokio::join!(sb.read_file(&b.id, &diff_path), sb.read_file(&b.id, &flags_path));
+        let diff_bytes = diff.ok().flatten().map(|s| s.len());
+        let has_flags = flags
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_none_or(|v| !matches!(v, Value::Array(ref a) if a.is_empty()));
+        tester_effort(false, retest, false, diff_bytes, has_flags)
+    } else {
+        "medium"
+    };
     let tester = agent_step(
         cx,
         b,
@@ -2077,6 +2094,20 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     })
     .await;
     Ok(())
+}
+
+/// Picks Codex reasoning effort for a tester step: `"low"` for base comparisons and small,
+/// self-contained PRs (`<= 4 KiB` diff with no linked issues, reference targets, or feature flags),
+/// and `"medium"` for everything else to preserve bug-finding depth.
+fn tester_effort(is_base: bool, retest: bool, has_issues_or_refs: bool, diff_bytes: Option<usize>, has_flags: bool) -> &'static str {
+    if is_base {
+        return "low";
+    }
+    if !retest && !has_issues_or_refs && !has_flags && diff_bytes.is_some_and(|n| n <= 4096) {
+        "low"
+    } else {
+        "medium"
+    }
 }
 
 const MAX_FILE: u64 = 100 * 1024 * 1024;
@@ -2602,5 +2633,18 @@ mod fallback_tests {
         let j = decided(&[first, second], journal(Some((files(&["cart.png"]), None)), None));
         assert_eq!((j["outcome"].as_str(), j["decision"]["row"].as_str()), (Some("FAIL"), Some("D-1")), "{j:#}");
         assert_eq!(j["verdict"]["checks"].as_array().unwrap().len(), 2, "the first test's row and the second test's failure");
+    }
+
+    #[test]
+    fn tester_effort_uses_low_for_base_and_small_clean_prs_only() {
+        use super::tester_effort;
+        assert_eq!(tester_effort(true, false, true, Some(50_000), true), "low");
+        assert_eq!(tester_effort(false, false, false, Some(600), false), "low");
+        assert_eq!(tester_effort(false, false, false, Some(4096), false), "low");
+        assert_eq!(tester_effort(false, false, false, Some(4097), false), "medium");
+        assert_eq!(tester_effort(false, false, false, None, false), "medium");
+        assert_eq!(tester_effort(false, true, false, Some(600), false), "medium");
+        assert_eq!(tester_effort(false, false, true, Some(600), false), "medium");
+        assert_eq!(tester_effort(false, false, false, Some(600), true), "medium");
     }
 }

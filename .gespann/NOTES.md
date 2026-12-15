@@ -1,6 +1,6 @@
 # Acceptance copy
 
-Open `/`, choose **Continue with GitHub**, then sign in as `acceptance-tester` with `gespann-fixture-password`. [CHECKS.md](CHECKS.md) lists the checks to follow for each PR. Projects starts with `acceptance-fixture/gespann-demo` active and ready at project 1, with Merge gate off. The landing page, app, and instance setup at `/setup` (administrator token `gespann-fixture-admin`) share the supplied URL.
+Open `/`, choose **Continue with GitHub**, then sign in as `acceptance-tester` with `gespann-fixture-password` (dismiss the optional "Where should we send mail?" dialog with **Skip for now** if shown). [CHECKS.md](CHECKS.md) lists the checks to follow for each PR. Projects starts with `acceptance-fixture/gespann-demo` active and ready at project 1, with Merge gate off. The landing page, app, and instance setup at `/setup` (administrator token `gespann-fixture-admin`) share the supplied URL.
 
 The copy builds the checked-out production React and Node app and the release Rust orchestrator. The app and orchestrator run as separate processes with shared SQLite and local proof storage. The orchestrator uses its production SSH provider against a private local container. Docker builds reuse BuildKit caches for npm and Cargo. The host serves the copy over loopback HTTP, and the containers have no external network access at runtime. Each prepare starts with fresh data. The restart controls preserve SQLite, project sandboxes, and local GitHub checks and comments until finish.
 
