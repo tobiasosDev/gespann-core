@@ -28,7 +28,7 @@ interface Args {
   flags: Record<string, string | boolean>;
 }
 
-const BOOL = new Set(["yes", "help", "version", "fork", "build", "follow", "validate-copy"]);
+const BOOL = new Set(["yes", "help", "version", "fork", "build", "follow", "validate-copy", "headless"]);
 
 export function parseArgs(argv: string[]): Args {
   const out: Args = { _: [], flags: Object.create(null) };
@@ -290,6 +290,9 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
                                          (used by the orchestrator)
   shot <file.png>                        save a screenshot of the desktop (for the tester)
   progress <work>                        timestamp and save tester progress from JSON on stdin
+  batch <work> <out> [--url u] [--viewport WxH] [--file f] [--headless]
+                                         run batched browser checks from JSON (stdin or --file),
+                                         updating progress.json and saving screenshots (for the tester)
   measure <out> --url u --what text --expect faster|not_slower [--method m] [-H "Name: value"]... [--data body] [-n 100] [-c 4]
                                          time one request n times, c at a time, on the copy; writes
                                          p50, p99 and successes to <out>/measure.json (for the tester)
@@ -321,6 +324,26 @@ export async function main(argv: string[]): Promise<void> {
   if (!cmd || cmd === "help" || args.flags.help) return say(HELP);
   if (cmd === "hook") return runHook(need(args._[1], "agent"), need(args._[2], "event"));
   if (cmd === "progress") return writeProgress(need(args._[1], "work directory"), readFileSync(0, "utf8"));
+  if (cmd === "batch") {
+    const work = need(args._[1], "work directory");
+    const out = need(args._[2], "out directory");
+    const file = str(args, "file");
+    const raw = file ? readFileSync(file, "utf8") : await readStdin();
+    if (!raw.trim()) throw new Error("batch plan JSON is required on stdin or via --file");
+    const { runBatch } = await import("./verify/batch.ts");
+    const url = str(args, "url");
+    const viewport = str(args, "viewport");
+    const report = await runBatch(JSON.parse(raw), {
+      work,
+      out,
+      ...(url ? { url } : {}),
+      ...(viewport ? { viewport } : {}),
+      ...(args.flags.headless === true ? { headless: true } : {}),
+    });
+    say(JSON.stringify(report, null, 2));
+    if (!report.ok) process.exitCode = 1;
+    return;
+  }
   if (cmd === "shot") {
     if (!screenshot(need(args._[1], "file"))) throw new Error("no screenshot tool worked (import, scrot, ffmpeg, xwd)");
     return say(resolve(args._[1] as string));

@@ -24,7 +24,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, base_asks, base_claims, base_measure, compare_measure, confirm_on_base, split_asks, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, base_asks, base_claims, base_measure, compact_notes, compare_measure, confirm_on_base, split_asks, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -1834,7 +1834,28 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         String::new()
     };
     let prepare = with_env(b, &format!("cd {} && GESPANN_STREAM_TIMINGS=1 gespann verify prepare --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir}{sizes}{fork}{data}{previous} --keys {}", b.repo, b.recipe, run.pr, run.head, run.base, q(keys_file)));
-    let prep = long_prepare(cx, b, &k("prepare"), &prepare, gid, &cancelled).await;
+    // Pre-read recipe metadata and NOTES.md while the copy builds so prompt assembly adds no serial RPC wait.
+    let notes_path = format!("{}/NOTES.md", b.project);
+    let pre_read = async {
+        let (recipe, notes) = tokio::join!(
+            recipe_check(cx, b, &b.recipe),
+            sb.read_file(&b.id, &notes_path),
+        );
+        let recipe = recipe.ok();
+        let prompt_addendum = match recipe.as_ref().and_then(|r| r.prompt.as_deref()) {
+            Some(file) => match sb.read_file(&b.id, &format!("{}/{file}", b.project)).await.ok().flatten() {
+                Some(t) => Some(t),
+                None => sb.read_file(&b.id, &format!("{}/{file}", b.repo)).await.ok().flatten(),
+            },
+            None => None,
+        };
+        (recipe, notes.ok().flatten(), prompt_addendum)
+    };
+    let prepare_key = k("prepare");
+    let (prep, (pre_recipe, pre_notes, pre_addendum)) = tokio::join!(
+        long_prepare(cx, b, &prepare_key, &prepare, gid, &cancelled),
+        pre_read,
+    );
     // prepare deleted it when it started; this covers a prepare that never ran.
     let _ = sb.exec(&b.id, &format!("rm -f {}", q(keys_file)), 30).await;
     let prep = prep?;
@@ -1857,105 +1878,121 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     } else if viewports.len() > 1 {
         cx.note(&k("log.mirror"), "the mirror did not start: the tester checks the screen sizes one after the other").await;
     }
-    let (url, viewports, mirror) = (&url, &viewports, &mirror);
-    let minutes: f64 = cx
-        .jr
-        .step(&k("prompt"), || async move {
-            let current = db.project(p.id)?.unwrap_or_else(|| p.clone());
-            let recipe = recipe_check(cx, b, &b.recipe).await?;
-            let addendum = match &recipe.prompt {
+    let (url, viewports, mirror, notes_path) = (&url, &viewports, &mirror, &notes_path);
+    let rec = format!("{dir}/out/recording.mp4");
+    let rec = &rec;
+    let multi_size = viewports.len() > 1;
+    let transcript = format!("{dir}/work/codex.jsonl");
+    let prompt_key = k("prompt");
+    let record_key = k("record");
+    let prompt_fut = cx.jr.step(&prompt_key, || async move {
+        let current = db.project(p.id)?.unwrap_or_else(|| p.clone());
+        let recipe = match pre_recipe {
+            Some(r) => r,
+            None => recipe_check(cx, b, &b.recipe).await?,
+        };
+        let addendum = match pre_addendum {
+            Some(t) => t,
+            None => match &recipe.prompt {
                 Some(file) => match sb.read_file(&b.id, &format!("{}/{file}", b.project)).await? {
                     Some(t) => t,
                     None => sb.read_file(&b.id, &format!("{}/{file}", b.repo)).await?.unwrap_or_default(),
                 },
                 None => String::new(),
-            };
-            let notes = sb.read_file(&b.id, &format!("{}/NOTES.md", b.project)).await?.unwrap_or_default();
-            // Every further screen size takes longer: a quarter of the recipe's time more for each when the
-            // mirror shows them all at once, half when the tester repeats the checks size by size.
-            let extra = if mirror.is_some() { 0.25 } else { 0.5 };
-            // The screen sizes' extra time counts towards the instance's maximum too.
-            let minutes = (recipe.timeout * (1.0 + viewports.len().saturating_sub(1) as f64 * extra)).min(cx.ctx.cfg.recipe_max_minutes());
-            if !viewports.is_empty() {
-                let sizes = viewports.iter().map(|v| format!("{} {}x{}", v.name, v.width, v.height)).collect::<Vec<_>>().join(", ");
-                cx.log(&format!("screen sizes to test: {sizes}"));
+            },
+        };
+        let raw_notes = match pre_notes {
+            Some(t) => t,
+            None => sb.read_file(&b.id, notes_path).await?.unwrap_or_default(),
+        };
+        let notes = compact_notes(&raw_notes, notes_path);
+        // Every further screen size takes longer: a quarter of the recipe's time more for each when the
+        // mirror shows them all at once, half when the tester repeats the checks size by size.
+        let extra = if mirror.is_some() { 0.25 } else { 0.5 };
+        // The screen sizes' extra time counts towards the instance's maximum too.
+        let minutes = (recipe.timeout * (1.0 + viewports.len().saturating_sub(1) as f64 * extra)).min(cx.ctx.cfg.recipe_max_minutes());
+        if !viewports.is_empty() {
+            let sizes = viewports.iter().map(|v| format!("{} {}x{}", v.name, v.width, v.height)).collect::<Vec<_>>().join(", ");
+            cx.log(&format!("screen sizes to test: {sizes}"));
+        }
+        let addendum = [notes, addendum].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
+        let issues: Vec<String> = pr.issues.iter().map(|i| i.reference.clone()).collect();
+        let mut input = json!({
+            "repo": p.repo,
+            "pr": run.pr,
+            "head": run.head,
+            "base": run.base,
+            "url": url,
+            "out": format!("{dir}/out"),
+            "work": format!("{dir}/work"),
+            "criteria": current.criteria,
+            "recipeFile": b.recipe,
+            // The PR merged onto its base: the prompt reads the feature flags its diff touches from there.
+            "repoDir": b.repo,
+            "addendum": addendum,
+            "notesFile": notes_path,
+            "issues": issues,
+            "viewports": viewports,
+        });
+        if let Some(m) = mirror {
+            input["mirror"] = json!(m);
+        }
+        if crate::sandbox::Platform::parse(&p.platform) == crate::sandbox::Platform::Macos {
+            input["platform"] = json!("macos");
+        }
+        if let Some(note) = sb.tester_note() {
+            input["testerNote"] = json!(note);
+        }
+        if let Some(asks) = claims {
+            let (claims, measure) = split_asks(asks);
+            input["claims"] = json!(claims);
+            if let Some(m) = measure {
+                input["measure"] = m;
             }
-            let addendum = [notes, addendum].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
-            let issues: Vec<String> = pr.issues.iter().map(|i| i.reference.clone()).collect();
-            let mut input = json!({
-                "repo": p.repo,
-                "pr": run.pr,
-                "head": run.head,
-                "base": run.base,
-                "url": url,
-                "out": format!("{dir}/out"),
-                "work": format!("{dir}/work"),
-                "criteria": current.criteria,
-                "recipeFile": b.recipe,
-                // The PR merged onto its base: the prompt reads the feature flags its diff touches from there.
-                "repoDir": b.repo,
-                "addendum": addendum,
-                "issues": issues,
-                "viewports": viewports,
-            });
-            if let Some(m) = mirror {
-                input["mirror"] = json!(m);
-            }
-            if crate::sandbox::Platform::parse(&p.platform) == crate::sandbox::Platform::Macos {
-                input["platform"] = json!("macos");
-            }
-            if let Some(note) = sb.tester_note() {
-                input["testerNote"] = json!(note);
-            }
-            if let Some(asks) = claims {
-                let (claims, measure) = split_asks(asks);
-                input["claims"] = json!(claims);
-                if let Some(m) = measure {
-                    input["measure"] = m;
-                }
-            }
-            if let Some((s, _)) = settled.filter(|_| retest) {
-                input["retest"] = s.retest.clone();
-            }
-            write_prompt(cx, b, if claims.is_some() { "base" } else { "tester" }, &input, &format!("{dir}/work/prompt.txt")).await?;
-            Ok(minutes)
-        })
-        .await?;
-    let rec = format!("{dir}/out/recording.mp4");
-    let rec = &rec;
-    let multi_size = viewports.len() > 1;
+        }
+        if let Some((s, _)) = settled.filter(|_| retest) {
+            input["retest"] = s.retest.clone();
+        }
+        write_prompt(cx, b, if claims.is_some() { "base" } else { "tester" }, &input, &format!("{dir}/work/prompt.txt")).await?;
+        Ok(minutes)
+    });
     // Every run should come with a video of the tester's screen; when there is none, the log says why.
-    // Started once: a second recording would end the first.
-    let recording: bool = cx
-        .jr
-        .step(&k("record"), || async move {
-            // The base test proves with screenshots; its video would only take the place of the PR's.
-            if claims.is_some() {
-                return Ok(false);
+    // Started once: a second recording would end the first. Overlapped with prompt generation and transcript reset.
+    let record_fut = cx.jr.step(&record_key, || async move {
+        // The base test proves with screenshots; its video would only take the place of the PR's.
+        if claims.is_some() {
+            return Ok(false);
+        }
+        if viewports.len() > 1 {
+            sb.mark_recording_time(&b.id, &format!("{dir}/work/recording.before")).await;
+        }
+        let at = now();
+        match sb.start_recording(&b.id, rec).await {
+            Ok(()) => {
+                // The clip of the change counts its window from here.
+                set_progress(db, run.id, |x| Progress { recording_at: Some(at), ..x });
+                Ok(true)
             }
-            if viewports.len() > 1 {
-                sb.mark_recording_time(&b.id, &format!("{dir}/work/recording.before")).await;
-            }
-            let at = now();
-            match sb.start_recording(&b.id, rec).await {
-                Ok(()) => {
-                    // The clip of the change counts its window from here.
-                    set_progress(db, run.id, |x| Progress { recording_at: Some(at), ..x });
-                    Ok(true)
-                }
-                Err(e) => {
-                    cx.log(&format!("✗ no recording of this run: {e:#}"));
-                    if viewports.len() > 1 {
-                        for v in viewports {
-                            cx.log(&format!("size video {} no-recording", v.id));
-                        }
+            Err(e) => {
+                cx.log(&format!("✗ no recording of this run: {e:#}"));
+                if viewports.len() > 1 {
+                    for v in viewports {
+                        cx.log(&format!("size video {} no-recording", v.id));
                     }
-                    Ok(false)
                 }
+                Ok(false)
             }
-        })
-        .await?;
+        }
+    });
+    let sink_fut = async { sb.exec(&b.id, &format!("rm -f {}", q(&transcript)), 30).await };
+    let (minutes, recording, sinks) = tokio::join!(prompt_fut, record_fut, sink_fut);
+    let minutes: f64 = minutes?;
+    let recording: bool = recording?;
     *recording_out = recording;
+    let sinks = sinks?;
+    if sinks.exit_code != Some(0) {
+        bail!("could not prepare the tester's transcript file: {}", sinks.stderr.trim());
+    }
     cx.note(&k("log.tester"), if claims.is_some() { "the tester runs those checks on the base branch" } else { "the tester is working" }).await;
     let progress_file = format!("{dir}/work/progress.json");
     let progress_file = &progress_file;
@@ -1973,13 +2010,10 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     // The transcript is a fresh file under work/: the step reads its token count from it, `gespann agent`
     // places its MCP config in dirname(logFile), and the run's clean-up removes it with work/.
     let last_file = "/dev/null";
-    let transcript = format!("{dir}/work/codex.jsonl");
-    let sinks = sb.exec(&b.id, &format!("rm -f {}", q(&transcript)), 30).await?;
-    if sinks.exit_code != Some(0) {
-        bail!("could not prepare the tester's transcript file: {}", sinks.stderr.trim());
-    }
     if claims.is_none() { crate::timing::planning(n); }
     let tester_time = cx.within_job(&k("tester"), Duration::from_secs_f64(minutes * 60.0)).await?;
+    // Base comparison replays already-specified steps mechanically, so low effort saves time and tokens.
+    let effort = if claims.is_some() { "low" } else { "medium" };
     let tester = agent_step(
         cx,
         b,
@@ -1988,7 +2022,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         &k("signin"),
         &k("tester"),
         [&format!("{dir}/work/prompt.txt"), last_file, &transcript],
-        "medium",
+        effort,
         Long { timeout: tester_time, cancelled: &cancelled, on_tick: Some(&tick), done: None },
     )
     .await;

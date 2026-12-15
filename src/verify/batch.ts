@@ -1,0 +1,1196 @@
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { screenshot } from "./run.ts";
+import { writeProgress } from "./timings.ts";
+
+/**
+ * Batched headed browser runner (`gespann batch`) for fast, low-token acceptance checks.
+ *
+ * Instead of 40-60 individual click/snapshot/progress LLM turns, the tester pipes one compact
+ * JSON plan (setup + checks) to `gespann batch <work> <out>`. It drives a real Chromium window
+ * on `$DISPLAY` (via Playwright when installed, or built-in Chrome DevTools Protocol over Node's
+ * native WebSocket otherwise), updates `work/progress.json` at every check boundary, captures
+ * proof screenshots via `gespann shot` (preserving mirror cutouts), records console/network
+ * errors and assertions, and returns one compact JSON report.
+ */
+
+export interface BatchStep {
+  action: "goto" | "click" | "fill" | "type" | "select" | "press" | "upload" | "hover" | "wait" | "scroll" | "dialog" | "resize" | "eval" | "flag" | "exec";
+  url?: string;
+  selector?: string;
+  text?: string;
+  label?: string;
+  placeholder?: string;
+  role?: string;
+  name?: string;
+  nth?: number;
+  value?: string;
+  delay?: number;
+  key?: string;
+  files?: string[];
+  ms?: number;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  accept?: boolean;
+  dismiss?: boolean;
+  promptText?: string;
+  js?: string;
+  expression?: string;
+  code?: string;
+  script?: string;
+  state?: "on" | "off";
+  cmd?: string;
+  timeout?: number;
+}
+
+export interface BatchAssertion {
+  visible?: string;
+  hidden?: string;
+  selector?: string;
+  contains?: string;
+  equals?: string;
+  urlContains?: string;
+  noConsoleErrors?: boolean;
+  noFailedRequests?: boolean;
+  noHorizontalOverflow?: boolean;
+}
+
+export interface BatchCheck {
+  id: string;
+  expect: string;
+  focus?: boolean;
+  flag?: string;
+  state?: "off" | "on";
+  steps?: BatchStep[];
+  assert?: BatchAssertion[];
+  shot?: string;
+}
+
+export interface BatchPlan {
+  url?: string;
+  viewport?: { width: number; height: number };
+  timeoutMs?: number;
+  setup?: BatchStep[];
+  checks: BatchCheck[];
+}
+
+export interface ElementHint {
+  tag: string;
+  role?: string;
+  text?: string;
+  label?: string;
+  name?: string;
+  type?: string;
+  href?: string;
+}
+
+export interface DialogRecord {
+  type: string;
+  message: string;
+  accepted: boolean;
+}
+
+export interface CheckReport {
+  id: string;
+  expect: string;
+  result: "pass" | "fail";
+  observed: string;
+  url: string;
+  title: string;
+  shot?: string;
+  shotOk?: boolean;
+  evals?: unknown[];
+  dialogs?: DialogRecord[];
+  assertions?: { ok: boolean; detail: string }[];
+  consoleErrors?: string[];
+  pageErrors?: string[];
+  failedRequests?: string[];
+  overflow?: { x: boolean; scrollWidth: number; innerWidth: number };
+  textExcerpt?: string;
+  error?: string;
+  elements?: ElementHint[];
+  durationMs: number;
+}
+
+export interface BatchReport {
+  ok: boolean;
+  driver: "playwright" | "cdp";
+  baseUrl: string;
+  setupError?: string;
+  setupElements?: ElementHint[];
+  checks: CheckReport[];
+  durationMs: number;
+}
+
+interface ProgressCheckEntry {
+  id: string;
+  expect: string;
+  result: "running" | "pass" | "fail" | "blocked" | null;
+  observed?: string;
+  focus?: true;
+  flag?: string;
+  state?: "off" | "on";
+}
+
+const DEFAULT_TIMEOUT_MS = 8000;
+const SHOT_NAME_RE = /^[A-Za-z0-9._-]+\.(png|jpe?g|webp)$/i;
+
+const CHROME_CANDIDATES = [
+  process.env.CHROME_PATH,
+  process.env.CHROMIUM_PATH,
+  "/usr/bin/google-chrome",
+  "/usr/bin/google-chrome-stable",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+  "/snap/bin/chromium",
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Chromium.app/Contents/MacOS/Chromium",
+].filter((p): p is string => Boolean(p));
+
+/** Finds an installed system Chrome/Chromium binary, if any. */
+export function findChromeBinary(): string | undefined {
+  for (const p of CHROME_CANDIDATES) {
+    if (existsSync(p)) return p;
+  }
+  const which = spawnSync("sh", ["-c", "command -v google-chrome google-chrome-stable chromium chromium-browser 2>/dev/null | head -n 1"], {
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  const found = which.stdout?.trim();
+  return found && existsSync(found) ? found : undefined;
+}
+
+/** Validates a plain proof filename (no subdirectories or traversal). */
+export function safeShotName(name: string): string {
+  const trimmed = name.trim();
+  if (!SHOT_NAME_RE.test(trimmed) || trimmed.includes("..")) {
+    throw new Error(`invalid screenshot file name "${name}" (expected a plain image name like "check.png")`);
+  }
+  return trimmed;
+}
+
+/** Resolves a step URL against the batch's base URL. */
+export function resolveStepUrl(raw: string, baseUrl: string): string {
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (!baseUrl) throw new Error(`relative URL "${raw}" requires a base url`);
+  return new URL(raw, baseUrl).toString();
+}
+
+/** Reads `prepared.json` in `work` for a default mirror or app URL. */
+export function defaultBaseUrl(work: string): string {
+  const file = join(work, "prepared.json");
+  if (!existsSync(file)) return "";
+  try {
+    const p = JSON.parse(readFileSync(file, "utf8")) as { mirror?: string; url?: string };
+    return p.mirror ?? p.url ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function repoRootOf(work: string): string {
+  const file = join(work, "context.json");
+  if (existsSync(file)) {
+    try {
+      const c = JSON.parse(readFileSync(file, "utf8")) as { root?: string };
+      if (c.root && existsSync(c.root)) return c.root;
+    } catch {
+      // fall through
+    }
+  }
+  return process.cwd();
+}
+
+function cliBin(): string {
+  return fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "../bin.js", import.meta.url));
+}
+
+function parseViewport(spec?: string | { width: number; height: number }): { width: number; height: number } {
+  if (spec && typeof spec === "object" && Number.isFinite(spec.width) && Number.isFinite(spec.height)) {
+    return { width: Math.max(320, Math.round(spec.width)), height: Math.max(240, Math.round(spec.height)) };
+  }
+  if (typeof spec === "string") {
+    const m = /^(\d{3,4})x(\d{3,4})$/i.exec(spec.trim());
+    if (m) return { width: Number(m[1]), height: Number(m[2]) };
+  }
+  return { width: 1440, height: 900 };
+}
+
+/** Minimal driver interface implemented by both Playwright and direct CDP. */
+interface BrowserDriver {
+  kind: "playwright" | "cdp";
+  setViewport(width: number, height: number): Promise<void>;
+  goto(url: string, timeoutMs: number): Promise<void>;
+  click(step: BatchStep, timeoutMs: number): Promise<void>;
+  fill(step: BatchStep, timeoutMs: number): Promise<void>;
+  type(step: BatchStep, timeoutMs: number): Promise<void>;
+  select(step: BatchStep, timeoutMs: number): Promise<void>;
+  press(step: BatchStep, timeoutMs: number): Promise<void>;
+  upload(step: BatchStep, timeoutMs: number): Promise<void>;
+  hover(step: BatchStep, timeoutMs: number): Promise<void>;
+  wait(step: BatchStep, timeoutMs: number): Promise<void>;
+  scroll(step: BatchStep): Promise<void>;
+  expectDialog(accept: boolean, promptText?: string): void;
+  evaluate(js: string): Promise<unknown>;
+  screenshotTo(path: string): Promise<boolean>;
+  url(): Promise<string>;
+  title(): Promise<string>;
+  textExcerpt(): Promise<string>;
+  overflow(): Promise<{ x: boolean; scrollWidth: number; innerWidth: number }>;
+  elementHints(): Promise<ElementHint[]>;
+  isVisible(target: { selector?: string; text?: string }): Promise<boolean>;
+  textOf(selector: string): Promise<string | null>;
+  drainErrors(): { consoleErrors: string[]; pageErrors: string[]; failedRequests: string[]; dialogs: DialogRecord[] };
+  close(): Promise<void>;
+}
+
+const ELEMENT_HINTS_JS = `(() => {
+  const vis = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const s = getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+  };
+  const labelFor = (el) => {
+    if (el.getAttribute('aria-label')) return el.getAttribute('aria-label').trim();
+    if (el.id) {
+      const l = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+      if (l) return l.textContent.trim();
+    }
+    const p = el.closest('label');
+    return p ? p.textContent.trim() : undefined;
+  };
+  const out = [];
+  const nodes = document.querySelectorAll('h1,h2,h3,a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"]');
+  for (const el of nodes) {
+    if (out.length >= 40) break;
+    if (!vis(el)) continue;
+    const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+    const label = labelFor(el)?.replace(/\\s+/g, ' ').slice(0, 60);
+    const item = { tag: el.tagName.toLowerCase() };
+    const role = el.getAttribute('role');
+    if (role) item.role = role;
+    if (text) item.text = text;
+    if (label && label !== text) item.label = label;
+    if (el.name) item.name = el.name;
+    if (el.type && el.tagName === 'INPUT') item.type = el.type;
+    if (el.getAttribute('href')) item.href = el.getAttribute('href').slice(0, 80);
+    out.push(item);
+  }
+  return out;
+})()`;
+
+const TEXT_EXCERPT_JS = `(() => {
+  const root = document.querySelector('main') || document.body;
+  return (root?.innerText || '').replace(/[ \\t]+/g, ' ').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 1500);
+})()`;
+
+const OVERFLOW_JS = `(() => ({
+  x: document.documentElement.scrollWidth > window.innerWidth + 1,
+  scrollWidth: document.documentElement.scrollWidth,
+  innerWidth: window.innerWidth,
+}))()`;
+
+/** Attempts to require `playwright` or `playwright-core` from known sandbox locations. */
+function loadPlaywright(): any | null {
+  const req = createRequire(import.meta.url);
+  const home = process.env.HOME ?? homedir();
+  const dirs = [
+    process.env.PLAYWRIGHT_PATH,
+    "/opt/gespann-tools/node_modules",
+    join(home, ".local", "lib", "node_modules", "@playwright", "mcp", "node_modules"),
+    join(home, ".npm-global", "lib", "node_modules"),
+  ].filter((d): d is string => Boolean(d));
+
+  for (const pkg of ["playwright", "playwright-core"]) {
+    try {
+      return req(pkg);
+    } catch {
+      // try explicit paths
+    }
+    for (const dir of dirs) {
+      const candidate = join(dir, pkg);
+      if (existsSync(candidate)) {
+        try {
+          return req(candidate);
+        } catch {
+          // continue searching
+        }
+      }
+    }
+  }
+  return null;
+}
+
+async function createPlaywrightDriver(pw: any, viewport: { width: number; height: number }, headless: boolean): Promise<BrowserDriver> {
+  const launchArgs = [
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-features=PasswordManager",
+    "--window-position=0,0",
+    `--window-size=${viewport.width},${viewport.height + 90}`,
+  ];
+  let browser: any;
+  try {
+    browser = await pw.chromium.launch({ headless, args: launchArgs });
+  } catch (err) {
+    const executablePath = findChromeBinary();
+    if (!executablePath) throw err;
+    browser = await pw.chromium.launch({ headless, executablePath, args: launchArgs });
+  }
+  const context = await browser.newContext({ viewport, ignoreHTTPSErrors: true });
+  const page = await context.newPage();
+
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  const failedRequests: string[] = [];
+  const dialogs: DialogRecord[] = [];
+  let nextDialog: { accept: boolean; promptText?: string } | null = null;
+
+  page.on("console", (msg: { type: () => string; text: () => string }) => {
+    if (msg.type() === "error" && consoleErrors.length < 20) {
+      const t = msg.text().slice(0, 300);
+      if (!consoleErrors.includes(t)) consoleErrors.push(t);
+    }
+  });
+  page.on("pageerror", (err: Error) => {
+    if (pageErrors.length < 20) pageErrors.push(String(err.message || err).slice(0, 300));
+  });
+  page.on("response", (res: { status: () => number; url: () => string; request: () => { method: () => string } }) => {
+    if (res.status() >= 400 && failedRequests.length < 20) {
+      const line = `${res.request().method()} ${res.url()} -> ${res.status()}`;
+      if (!failedRequests.includes(line)) failedRequests.push(line);
+    }
+  });
+  page.on("dialog", async (d: { type?: () => string; message?: () => string; accept: (t?: string) => Promise<void>; dismiss: () => Promise<void> }) => {
+    const action = nextDialog ?? { accept: true };
+    nextDialog = null;
+    if (dialogs.length < 20) {
+      dialogs.push({ type: d.type?.() ?? "dialog", message: (d.message?.() ?? "").slice(0, 300), accepted: action.accept });
+    }
+    if (action.accept) await d.accept(action.promptText);
+    else await d.dismiss();
+  });
+
+  const activeScope = async (): Promise<any> => {
+    try {
+      const handle = await page.locator(".frame.leader iframe").first().elementHandle({ timeout: 200 });
+      const frame = handle ? await handle.contentFrame() : null;
+      if (frame) return frame;
+    } catch {
+      // not a mirror page
+    }
+    return page;
+  };
+
+  const locatorOf = async (step: BatchStep): Promise<any> => {
+    const scope = await activeScope();
+    let loc: any;
+    if (step.selector) loc = scope.locator(step.selector);
+    else if (step.role) loc = scope.getByRole(step.role, step.name ? { name: step.name } : undefined);
+    else if (step.label) loc = scope.getByLabel(step.label);
+    else if (step.placeholder) loc = scope.getByPlaceholder(step.placeholder);
+    else if (step.text) loc = scope.getByText(step.text);
+    else throw new Error(`step "${step.action}" needs selector, role, label, placeholder, or text`);
+    return typeof step.nth === "number" ? loc.nth(step.nth) : loc.first();
+  };
+
+  return {
+    kind: "playwright",
+    async setViewport(width, height) {
+      await page.setViewportSize({ width, height });
+    },
+    async goto(url, timeoutMs) {
+      await page.goto(url, { waitUntil: "domcontentloaded", timeout: timeoutMs });
+      await page.waitForLoadState("networkidle", { timeout: Math.min(timeoutMs, 2500) }).catch(() => {});
+    },
+    async click(step, timeoutMs) {
+      await (await locatorOf(step)).click({ timeout: timeoutMs });
+      // Allow form submissions / redirects triggered by clicks to settle before the next step or assertion.
+      await page.waitForLoadState("load", { timeout: Math.min(timeoutMs, 1500) }).catch(() => {});
+      await page.waitForTimeout(80);
+    },
+    async fill(step, timeoutMs) {
+      const hasOtherTarget = Boolean(step.selector || step.label || step.placeholder || step.role);
+      const val = step.value ?? (hasOtherTarget ? step.text : undefined) ?? "";
+      await (await locatorOf(step)).fill(val, { timeout: timeoutMs });
+    },
+    async type(step, timeoutMs) {
+      const loc = await locatorOf(step);
+      await loc.click({ timeout: timeoutMs });
+      await loc.pressSequentially(step.text ?? step.value ?? "", { delay: step.delay ?? 20, timeout: timeoutMs });
+    },
+    async select(step, timeoutMs) {
+      const loc = await locatorOf(step);
+      await loc.selectOption(step.value ?? step.text ?? "", { timeout: timeoutMs });
+    },
+    async press(step, timeoutMs) {
+      const key = step.key ?? "Enter";
+      if (step.selector || step.label || step.placeholder || step.role || step.text) {
+        await (await locatorOf(step)).press(key, { timeout: timeoutMs });
+      } else {
+        await page.keyboard.press(key);
+      }
+      if (key === "Enter") {
+        await page.waitForLoadState("load", { timeout: Math.min(timeoutMs, 1500) }).catch(() => {});
+        await page.waitForTimeout(80);
+      }
+    },
+    async upload(step, timeoutMs) {
+      await (await locatorOf(step)).setInputFiles(step.files ?? [], { timeout: timeoutMs });
+    },
+    async hover(step, timeoutMs) {
+      await (await locatorOf(step)).hover({ timeout: timeoutMs });
+    },
+    async wait(step, timeoutMs) {
+      if (step.ms) {
+        await page.waitForTimeout(Math.min(step.ms, 30_000));
+      } else if (step.url) {
+        const needle = step.url;
+        const scope = await activeScope();
+        await scope.waitForURL((u: URL) => u.toString().includes(needle), { timeout: timeoutMs });
+      } else if (step.selector || step.text || step.role || step.label || step.placeholder) {
+        await (await locatorOf(step)).waitFor({ state: "visible", timeout: timeoutMs });
+      } else {
+        await page.waitForLoadState("networkidle", { timeout: Math.min(timeoutMs, 5000) }).catch(() => {});
+      }
+    },
+    async scroll(step) {
+      if (step.selector || step.text || step.role || step.label) {
+        await (await locatorOf(step)).scrollIntoViewIfNeeded();
+      } else {
+        const scope = await activeScope();
+        await scope.evaluate(({ x, y }: { x: number; y: number }) => window.scrollBy(x, y), { x: step.x ?? 0, y: step.y ?? 400 });
+      }
+    },
+    expectDialog(accept, promptText) {
+      nextDialog = { accept, ...(promptText === undefined ? {} : { promptText }) };
+    },
+    async evaluate(js) {
+      const scope = await activeScope();
+      return await scope.evaluate((code: string) => {
+        const r = (0, eval)(code);
+        return typeof r === "function" ? r() : r;
+      }, js);
+    },
+    async screenshotTo(path) {
+      try {
+        await page.screenshot({ path });
+        return existsSync(path);
+      } catch {
+        return false;
+      }
+    },
+    async url() {
+      const scope = await activeScope();
+      return scope.url();
+    },
+    async title() {
+      const scope = await activeScope();
+      return await scope.title().catch(() => "");
+    },
+    async textExcerpt() {
+      const scope = await activeScope();
+      return (await scope.evaluate(TEXT_EXCERPT_JS).catch(() => "")) as string;
+    },
+    async overflow() {
+      const scope = await activeScope();
+      return (await scope.evaluate(OVERFLOW_JS).catch(() => ({ x: false, scrollWidth: 0, innerWidth: 0 }))) as { x: boolean; scrollWidth: number; innerWidth: number };
+    },
+    async elementHints() {
+      const scope = await activeScope();
+      return (await scope.evaluate(ELEMENT_HINTS_JS).catch(() => [])) as ElementHint[];
+    },
+    async isVisible(target) {
+      try {
+        const scope = await activeScope();
+        if (target.selector) return await scope.locator(target.selector).first().isVisible();
+        if (target.text) return await scope.getByText(target.text).first().isVisible();
+        return false;
+      } catch {
+        return false;
+      }
+    },
+    async textOf(selector) {
+      try {
+        const scope = await activeScope();
+        return await scope.locator(selector).first().innerText({ timeout: 2000 });
+      } catch {
+        return null;
+      }
+    },
+    drainErrors() {
+      return {
+        consoleErrors: consoleErrors.splice(0),
+        pageErrors: pageErrors.splice(0),
+        failedRequests: failedRequests.splice(0),
+        dialogs: dialogs.splice(0),
+      };
+    },
+    async close() {
+      await browser.close().catch(() => {});
+    },
+  };
+}
+
+/**
+ * Zero-dependency direct Chrome DevTools Protocol driver using Node 22+'s built-in WebSocket.
+ * Used automatically when Playwright is not installed (e.g. bare cloud sandboxes with Chrome).
+ */
+async function createCdpDriver(viewport: { width: number; height: number }, headless: boolean): Promise<BrowserDriver> {
+  const chrome = findChromeBinary();
+  if (!chrome) throw new Error("neither Playwright nor a Chrome/Chromium binary was found in this sandbox");
+  const userDataDir = mkdtempSync(join(tmpdir(), "gespann-cdp-"));
+  const args = [
+    "--remote-debugging-port=0",
+    `--user-data-dir=${userDataDir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-features=PasswordManager",
+    "--window-position=0,0",
+    `--window-size=${viewport.width},${viewport.height + 90}`,
+    ...(headless ? ["--headless=new"] : []),
+    "about:blank",
+  ];
+  const proc: ChildProcess = spawn(chrome, args, { stdio: ["ignore", "ignore", "pipe"] });
+  let wsUrl = "";
+  try {
+    wsUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+      const timer = setTimeout(() => rejectUrl(new Error("Chrome did not open a DevTools endpoint within 15s")), 15_000);
+      let buf = "";
+      proc.stderr?.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        const m = /DevTools listening on (ws:\/\/\S+)/.exec(buf);
+        if (m) {
+          clearTimeout(timer);
+          resolveUrl(m[1] as string);
+        }
+      });
+      proc.once("exit", (code) => {
+        clearTimeout(timer);
+        rejectUrl(new Error(`Chrome exited before DevTools started (exit ${code})`));
+      });
+    });
+  } catch (err) {
+    proc.kill("SIGKILL");
+    rmSync(userDataDir, { recursive: true, force: true });
+    throw err;
+  }
+
+  // Open the first page target over HTTP JSON endpoint.
+  const origin = wsUrl.replace(/^ws:\/\//, "http://").replace(/\/devtools\/.*$/, "");
+  const targets = (await (await fetch(`${origin}/json/list`)).json()) as { type: string; webSocketDebuggerUrl?: string }[];
+  const pageWs = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl)?.webSocketDebuggerUrl;
+  if (!pageWs) {
+    proc.kill("SIGKILL");
+    rmSync(userDataDir, { recursive: true, force: true });
+    throw new Error("Chrome opened no debuggable page target");
+  }
+
+  const ws = new WebSocket(pageWs);
+  await new Promise<void>((ok, fail) => {
+    ws.addEventListener("open", () => ok(), { once: true });
+    ws.addEventListener("error", () => fail(new Error("could not connect to Chrome DevTools WebSocket")), { once: true });
+  });
+
+  let nextId = 1;
+  const pending = new Map<number, { ok: (v: Record<string, unknown>) => void; fail: (e: Error) => void }>();
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  const failedRequests: string[] = [];
+  const dialogs: DialogRecord[] = [];
+  let nextDialog: { accept: boolean; promptText?: string } | null = null;
+
+  const send = (method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> =>
+    new Promise((ok, fail) => {
+      const id = nextId++;
+      pending.set(id, { ok, fail });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+
+  ws.addEventListener("message", (ev) => {
+    const msg = JSON.parse(String(ev.data)) as { id?: number; method?: string; params?: Record<string, unknown>; result?: Record<string, unknown>; error?: { message: string } };
+    if (typeof msg.id === "number") {
+      const p = pending.get(msg.id);
+      if (p) {
+        pending.delete(msg.id);
+        if (msg.error) p.fail(new Error(msg.error.message));
+        else p.ok(msg.result ?? {});
+      }
+      return;
+    }
+    if (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error" && consoleErrors.length < 20) {
+      const argsList = Array.isArray(msg.params.args) ? msg.params.args : [];
+      const text = argsList.map((a: { value?: unknown; description?: string }) => String(a.value ?? a.description ?? "")).join(" ").slice(0, 300);
+      if (text && !consoleErrors.includes(text)) consoleErrors.push(text);
+    } else if (msg.method === "Runtime.exceptionThrown" && pageErrors.length < 20) {
+      const desc = (msg.params?.exceptionDetails as { text?: string; exception?: { description?: string } } | undefined)?.exception?.description
+        ?? (msg.params?.exceptionDetails as { text?: string } | undefined)?.text ?? "exception";
+      pageErrors.push(desc.slice(0, 300));
+    } else if (msg.method === "Network.responseReceived" && failedRequests.length < 20) {
+      const r = msg.params?.response as { status?: number; url?: string } | undefined;
+      if (r && typeof r.status === "number" && r.status >= 400 && r.url) {
+        const line = `${r.url} -> ${r.status}`;
+        if (!failedRequests.includes(line)) failedRequests.push(line);
+      }
+    } else if (msg.method === "Page.javascriptDialogOpening") {
+      const action = nextDialog ?? { accept: true };
+      nextDialog = null;
+      if (dialogs.length < 20) {
+        dialogs.push({
+          type: String(msg.params?.type ?? "dialog"),
+          message: String(msg.params?.message ?? "").slice(0, 300),
+          accepted: action.accept,
+        });
+      }
+      void send("Page.handleJavaScriptDialog", { accept: action.accept, ...(action.promptText ? { promptText: action.promptText } : {}) }).catch(() => {});
+    }
+  });
+
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Network.enable");
+  await send("DOM.enable");
+  await send("Emulation.setDeviceMetricsOverride", { width: viewport.width, height: viewport.height, deviceScaleFactor: 1, mobile: false });
+
+  const evalJson = async <T>(expression: string): Promise<T> => {
+    const r = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+    if (r.exceptionDetails) {
+      const ex = r.exceptionDetails as { text?: string; exception?: { description?: string } };
+      throw new Error(ex.exception?.description ?? ex.text ?? "evaluation failed");
+    }
+    return (r.result as { value?: T } | undefined)?.value as T;
+  };
+
+  const activeDocJs = `(() => {
+    const f = document.querySelector('.frame.leader iframe');
+    try { if (f && f.contentDocument) return { doc: f.contentDocument, win: f.contentWindow, frame: f }; } catch {}
+    return { doc: document, win: window, frame: null };
+  })()`;
+
+  const findElJs = (step: BatchStep) => `(() => {
+    const { doc, win } = ${activeDocJs};
+    const step = ${JSON.stringify({ selector: step.selector, text: step.text, label: step.label, placeholder: step.placeholder, role: step.role, name: step.name, nth: step.nth ?? 0 })};
+    const vis = (el) => {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      const s = win.getComputedStyle(el);
+      return s.display !== 'none' && s.visibility !== 'hidden';
+    };
+    let matches = [];
+    if (step.selector) {
+      matches = Array.from(doc.querySelectorAll(step.selector));
+    } else if (step.label) {
+      const needle = step.label.toLowerCase();
+      for (const l of doc.querySelectorAll('label')) {
+        if ((l.textContent || '').toLowerCase().includes(needle)) {
+          const t = l.htmlFor ? doc.getElementById(l.htmlFor) : l.querySelector('input,textarea,select');
+          if (t) matches.push(t);
+        }
+      }
+      if (!matches.length) {
+        matches = Array.from(doc.querySelectorAll('input,textarea,select')).filter((el) => (el.getAttribute('aria-label') || '').toLowerCase().includes(needle));
+      }
+    } else if (step.placeholder) {
+      const needle = step.placeholder.toLowerCase();
+      matches = Array.from(doc.querySelectorAll('input,textarea')).filter((el) => (el.getAttribute('placeholder') || '').toLowerCase().includes(needle));
+    } else if (step.role) {
+      const roleMap = { button: 'button,[role="button"],input[type="submit"]', link: 'a[href],[role="link"]', textbox: 'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]),textarea,[role="textbox"]', tab: '[role="tab"]', menuitem: '[role="menuitem"]' };
+      const all = Array.from(doc.querySelectorAll(roleMap[step.role] || ('[role="' + step.role + '"]')));
+      matches = step.name ? all.filter((el) => ((el.innerText || el.textContent || el.getAttribute('aria-label') || el.value || '').toLowerCase().includes(step.name.toLowerCase()))) : all;
+    } else if (step.text) {
+      const needle = step.text.toLowerCase();
+      matches = Array.from(doc.querySelectorAll('button,a,[role="button"],[role="link"],[role="tab"],label,li,span,div,h1,h2,h3,p,td,th'))
+        .filter((el) => vis(el) && (el.innerText || el.textContent || '').toLowerCase().includes(needle))
+        .sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);
+    }
+    const visible = matches.filter(vis);
+    const chosen = (visible.length ? visible : matches)[step.nth] || null;
+    return chosen;
+  })()`;
+
+  const waitFor = async <T>(fn: () => Promise<T | null>, timeoutMs: number, label: string): Promise<T> => {
+    const until = Date.now() + timeoutMs;
+    for (;;) {
+      const v = await fn();
+      if (v !== null) return v;
+      if (Date.now() >= until) throw new Error(`timed out waiting for ${label}`);
+      await new Promise((r) => setTimeout(r, 120));
+    }
+  };
+
+  const clickAt = async (step: BatchStep, timeoutMs: number): Promise<void> => {
+    const pt = await waitFor(async () => {
+      return await evalJson<{ x: number; y: number } | null>(`(() => {
+        const { frame } = ${activeDocJs};
+        const el = ${findElJs(step)};
+        if (!el) return null;
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        const r = el.getBoundingClientRect();
+        const fr = frame ? frame.getBoundingClientRect() : { left: 0, top: 0 };
+        return r.width > 0 && r.height > 0 ? { x: fr.left + r.left + r.width / 2, y: fr.top + r.top + r.height / 2 } : null;
+      })()`);
+    }, timeoutMs, `clickable element (${step.selector ?? step.text ?? step.name ?? step.role})`);
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
+    await new Promise((r) => setTimeout(r, 150));
+  };
+
+  return {
+    kind: "cdp",
+    async setViewport(width, height) {
+      await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    },
+    async goto(url, timeoutMs) {
+      await send("Page.navigate", { url });
+      await waitFor(async () => ((await evalJson<string>("document.readyState")) !== "loading" ? true : null), timeoutMs, `page load (${url})`);
+      await new Promise((r) => setTimeout(r, 250));
+    },
+    click: clickAt,
+    async fill(step, timeoutMs) {
+      await waitFor(async () => {
+        return await evalJson<boolean | null>(`(() => {
+          const el = ${findElJs(step)};
+          if (!el) return null;
+          el.focus();
+          const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+          const val = ${JSON.stringify(step.value ?? ((step.selector || step.label || step.placeholder || step.role) ? step.text : undefined) ?? "")};
+          if (setter) setter.call(el, val);
+          else el.value = val;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return true;
+        })()`);
+      }, timeoutMs, `input (${step.selector ?? step.label ?? step.placeholder})`);
+    },
+    async type(step, timeoutMs) {
+      await clickAt(step, timeoutMs);
+      const text = step.text ?? step.value ?? "";
+      for (const ch of text) {
+        await send("Input.insertText", { text: ch });
+        if ((step.delay ?? 15) > 0) await new Promise((r) => setTimeout(r, step.delay ?? 15));
+      }
+    },
+    async select(step, timeoutMs) {
+      await waitFor(async () => {
+        return await evalJson<boolean | null>(`(() => {
+          const el = ${findElJs(step)};
+          if (!el || el.tagName !== 'SELECT') return null;
+          const val = ${JSON.stringify(step.value ?? step.text ?? "")};
+          const opt = Array.from(el.options).find((o) => o.value === val || o.text.trim() === val);
+          if (!opt) return null;
+          el.value = opt.value;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return true;
+        })()`);
+      }, timeoutMs, `select (${step.selector ?? step.label})`);
+    },
+    async press(step, timeoutMs) {
+      if (step.selector || step.label || step.placeholder || step.role || step.text) {
+        await clickAt(step, timeoutMs);
+      }
+      const key = step.key ?? "Enter";
+      await send("Input.dispatchKeyEvent", { type: "keyDown", key, ...(key === "Enter" ? { text: "\r" } : {}) });
+      await send("Input.dispatchKeyEvent", { type: "keyUp", key });
+      await new Promise((r) => setTimeout(r, 150));
+    },
+    async upload(step, timeoutMs) {
+      const files = (step.files ?? []).map((f) => resolve(f));
+      const { root } = (await send("DOM.getDocument", { depth: -1 })) as { root: { nodeId: number } };
+      if (!step.selector) throw new Error("CDP upload requires a CSS selector");
+      const node = await waitFor(async () => {
+        const q = (await send("DOM.querySelector", { nodeId: root.nodeId, selector: step.selector })) as { nodeId?: number };
+        return q.nodeId ? q.nodeId : null;
+      }, timeoutMs, `file input (${step.selector})`);
+      await send("DOM.setFileInputFiles", { nodeId: node, files });
+    },
+    async hover(step, timeoutMs) {
+      const pt = await waitFor(async () => {
+        return await evalJson<{ x: number; y: number } | null>(`(() => {
+          const el = ${findElJs(step)};
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        })()`);
+      }, timeoutMs, `hover target`);
+      await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y });
+    },
+    async wait(step, timeoutMs) {
+      if (step.ms !== undefined) {
+        const ms = step.ms;
+        await new Promise((r) => setTimeout(r, Math.min(ms, 30_000)));
+      } else if (step.url) {
+        const needle = step.url;
+        await waitFor(async () => ((await evalJson<string>("location.href")).includes(needle) ? true : null), timeoutMs, `URL containing ${needle}`);
+      } else if (step.selector || step.text || step.role || step.label || step.placeholder) {
+        await waitFor(async () => ((await evalJson<boolean>(`Boolean(${findElJs(step)})`)) ? true : null), timeoutMs, `element (${step.selector ?? step.text})`);
+      } else {
+        await new Promise((r) => setTimeout(r, 300));
+      }
+    },
+    async scroll(step) {
+      if (step.selector || step.text || step.role || step.label) {
+        await evalJson(`(() => { const el = ${findElJs(step)}; el?.scrollIntoView({ block: 'center' }); })()`);
+      } else {
+        await evalJson(`window.scrollBy(${step.x ?? 0}, ${step.y ?? 400})`);
+      }
+    },
+    expectDialog(accept, promptText) {
+      nextDialog = { accept, ...(promptText === undefined ? {} : { promptText }) };
+    },
+    async evaluate(js) {
+      return await evalJson(`(() => { const r = (${js}); return typeof r === 'function' ? r() : r; })()`);
+    },
+    async screenshotTo(path) {
+      try {
+        const res = (await send("Page.captureScreenshot", { format: "png" })) as { data?: string };
+        if (!res.data) return false;
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, Buffer.from(res.data, "base64"));
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async url() {
+      return await evalJson<string>(`(() => ${activeDocJs}.win.location.href)()`).catch(() => "");
+    },
+    async title() {
+      return await evalJson<string>(`(() => ${activeDocJs}.doc.title)()`).catch(() => "");
+    },
+    async textExcerpt() {
+      return await evalJson<string>(`(() => { const { doc } = ${activeDocJs}; const root = doc.querySelector('main') || doc.body; return (root?.innerText || '').replace(/[ \\t]+/g, ' ').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 1500); })()`).catch(() => "");
+    },
+    async overflow() {
+      return await evalJson<{ x: boolean; scrollWidth: number; innerWidth: number }>(`(() => { const { doc, win } = ${activeDocJs}; return { x: doc.documentElement.scrollWidth > win.innerWidth + 1, scrollWidth: doc.documentElement.scrollWidth, innerWidth: win.innerWidth }; })()`).catch(() => ({ x: false, scrollWidth: 0, innerWidth: 0 }));
+    },
+    async elementHints() {
+      return await evalJson<ElementHint[]>(`(() => { const { doc, win } = ${activeDocJs}; const vis = (el) => { const r = el.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return false; const s = win.getComputedStyle(el); return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0'; }; const out = []; for (const el of doc.querySelectorAll('h1,h2,h3,a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"]')) { if (out.length >= 40) break; if (!vis(el)) continue; const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80); const item = { tag: el.tagName.toLowerCase() }; if (text) item.text = text; if (el.name) item.name = el.name; if (el.type && el.tagName === 'INPUT') item.type = el.type; if (el.getAttribute('href')) item.href = el.getAttribute('href').slice(0, 80); out.push(item); } return out; })()`).catch(() => []);
+    },
+    async isVisible(target) {
+      return await evalJson<boolean>(`Boolean(${findElJs({ action: "wait", ...target })})`).catch(() => false);
+    },
+    async textOf(selector) {
+      return await evalJson<string | null>(`(() => ${activeDocJs}.doc.querySelector(${JSON.stringify(selector)})?.innerText ?? null)()`).catch(() => null);
+    },
+    drainErrors() {
+      return {
+        consoleErrors: consoleErrors.splice(0),
+        pageErrors: pageErrors.splice(0),
+        failedRequests: failedRequests.splice(0),
+        dialogs: dialogs.splice(0),
+      };
+    },
+    async close() {
+      ws.close();
+      proc.kill("SIGTERM");
+      await new Promise((r) => setTimeout(r, 150));
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // already stopped
+      }
+      rmSync(userDataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function runOneStep(driver: BrowserDriver, step: BatchStep, baseUrl: string, work: string, defaultTimeout: number): Promise<unknown> {
+  const timeout = step.timeout ?? defaultTimeout;
+  switch (step.action) {
+    case "goto":
+      await driver.goto(resolveStepUrl(step.url ?? "/", baseUrl), timeout);
+      return undefined;
+    case "click":
+      await driver.click(step, timeout);
+      return undefined;
+    case "fill":
+      await driver.fill(step, timeout);
+      return undefined;
+    case "type":
+      await driver.type(step, timeout);
+      return undefined;
+    case "select":
+      await driver.select(step, timeout);
+      return undefined;
+    case "press":
+      await driver.press(step, timeout);
+      return undefined;
+    case "upload":
+      await driver.upload(step, timeout);
+      return undefined;
+    case "hover":
+      await driver.hover(step, timeout);
+      return undefined;
+    case "wait":
+      await driver.wait(step, timeout);
+      return undefined;
+    case "scroll":
+      await driver.scroll(step);
+      return undefined;
+    case "dialog": {
+      const accept = step.dismiss === true ? false : step.accept !== false;
+      driver.expectDialog(accept, step.promptText);
+      return undefined;
+    }
+    case "resize":
+      if (!step.width || !step.height) throw new Error("resize requires width and height");
+      await driver.setViewport(step.width, step.height);
+      return undefined;
+    case "eval": {
+      const code = step.js ?? step.expression ?? step.code ?? step.script;
+      if (!code) throw new Error("eval requires js");
+      return await driver.evaluate(code);
+    }
+    case "flag": {
+      if (!step.key || (step.state !== "on" && step.state !== "off")) throw new Error("flag requires key and state (on|off)");
+      const r = spawnSync(process.execPath, [cliBin(), "verify", "flag", step.key, step.state, "--work", work], {
+        cwd: repoRootOf(work),
+        encoding: "utf8",
+        timeout: 10 * 60_000,
+      });
+      if (r.status !== 0) throw new Error(`flag ${step.key} ${step.state} failed: ${(r.stderr || r.stdout || "").trim().slice(-300)}`);
+      return undefined;
+    }
+    case "exec": {
+      if (!step.cmd) throw new Error("exec requires cmd");
+      const r = spawnSync("bash", ["-c", step.cmd], { cwd: repoRootOf(work), encoding: "utf8", timeout: Math.max(timeout, 60_000) });
+      if (r.status !== 0) throw new Error(`exec failed (exit ${r.status}): ${(r.stderr || r.stdout || "").trim().slice(-300)}`);
+      return (r.stdout || "").trim().slice(0, 500);
+    }
+  }
+}
+
+async function runAssertions(
+  driver: BrowserDriver,
+  asserts: BatchAssertion[],
+  errors: { consoleErrors: string[]; pageErrors: string[]; failedRequests: string[] },
+  overflow: { x: boolean; scrollWidth: number; innerWidth: number },
+  currentUrl: string,
+  textExcerpt: string,
+): Promise<{ ok: boolean; detail: string }[]> {
+  const results: { ok: boolean; detail: string }[] = [];
+  for (const a of asserts) {
+    if (a.visible) {
+      const ok = (await driver.isVisible({ text: a.visible })) || (await driver.isVisible({ selector: a.visible }));
+      results.push({ ok, detail: ok ? `visible: ${a.visible}` : `expected visible: ${a.visible}` });
+    }
+    if (a.hidden) {
+      const vis = (await driver.isVisible({ text: a.hidden })) || (await driver.isVisible({ selector: a.hidden }));
+      results.push({ ok: !vis, detail: !vis ? `hidden: ${a.hidden}` : `expected hidden: ${a.hidden}` });
+    }
+    if (a.selector && (a.contains !== undefined || a.equals !== undefined)) {
+      const actual = await driver.textOf(a.selector);
+      if (a.equals !== undefined) {
+        const ok = (actual ?? "").trim() === a.equals.trim();
+        results.push({ ok, detail: ok ? `${a.selector} == "${a.equals}"` : `${a.selector}: expected "${a.equals}", got "${(actual ?? "").trim().slice(0, 120)}"` });
+      }
+      if (a.contains !== undefined) {
+        const ok = (actual ?? "").includes(a.contains);
+        results.push({ ok, detail: ok ? `${a.selector} contains "${a.contains}"` : `${a.selector}: missing "${a.contains}" in "${(actual ?? "").trim().slice(0, 120)}"` });
+      }
+    } else if (!a.selector && a.contains !== undefined) {
+      const ok = textExcerpt.includes(a.contains);
+      results.push({ ok, detail: ok ? `page contains "${a.contains}"` : `page missing "${a.contains}"` });
+    }
+    if (a.urlContains) {
+      const ok = currentUrl.includes(a.urlContains);
+      results.push({ ok, detail: ok ? `url contains ${a.urlContains}` : `url "${currentUrl}" does not contain "${a.urlContains}"` });
+    }
+    if (a.noConsoleErrors) {
+      const count = errors.consoleErrors.length + errors.pageErrors.length;
+      results.push({ ok: count === 0, detail: count === 0 ? "no console/page errors" : `${count} console/page error(s)` });
+    }
+    if (a.noFailedRequests) {
+      const count = errors.failedRequests.length;
+      results.push({ ok: count === 0, detail: count === 0 ? "no failed requests" : `${count} failed request(s)` });
+    }
+    if (a.noHorizontalOverflow) {
+      results.push({
+        ok: !overflow.x,
+        detail: !overflow.x ? "no horizontal overflow" : `horizontal overflow (${overflow.scrollWidth}px > ${overflow.innerWidth}px)`,
+      });
+    }
+  }
+  return results;
+}
+
+/** Captures a proof screenshot: uses `gespann shot` when headed on X11 (preserving mirror cutouts), else driver screenshot. */
+async function captureProof(driver: BrowserDriver, out: string, shotName: string, headless: boolean): Promise<boolean> {
+  const full = join(out, safeShotName(shotName));
+  mkdirSync(out, { recursive: true });
+  await new Promise((r) => setTimeout(r, 150));
+  if (!headless && process.env.DISPLAY) {
+    if (screenshot(full)) return true;
+  }
+  return await driver.screenshotTo(full);
+}
+
+/** Executes a batched verification plan and returns a compact structured report. */
+export async function runBatch(
+  plan: BatchPlan,
+  opts: { work: string; out: string; url?: string; viewport?: string; headless?: boolean },
+): Promise<BatchReport> {
+  if (!plan || !Array.isArray(plan.checks)) throw new Error("batch plan needs a checks array");
+  const started = Date.now();
+  const work = resolve(opts.work);
+  const out = resolve(opts.out);
+  mkdirSync(work, { recursive: true });
+  mkdirSync(out, { recursive: true });
+
+  const baseUrl = opts.url || plan.url || defaultBaseUrl(work);
+  const viewport = parseViewport(opts.viewport ?? plan.viewport);
+  const headless = opts.headless ?? !process.env.DISPLAY;
+  const timeoutMs = plan.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+  const incomingEntries: ProgressCheckEntry[] = plan.checks.map((c, idx) => ({
+    id: c.id || `check-${idx + 1}`,
+    expect: c.expect,
+    result: null,
+    ...(c.focus ? { focus: true as const } : {}),
+    ...(c.flag ? { flag: c.flag } : {}),
+    ...(c.state ? { state: c.state } : {}),
+  }));
+
+  let existingEntries: ProgressCheckEntry[] = [];
+  const progressPath = join(work, "progress.json");
+  if (existsSync(progressPath)) {
+    try {
+      const prev = JSON.parse(readFileSync(progressPath, "utf8")) as { checks?: ProgressCheckEntry[] };
+      if (Array.isArray(prev.checks)) {
+        const incomingIds = new Set(incomingEntries.map((c) => c.id));
+        existingEntries = prev.checks.filter((c) => c?.id && !incomingIds.has(c.id));
+      }
+    } catch {
+      // ignore malformed prior progress
+    }
+  }
+  const progressEntries: ProgressCheckEntry[] = [...existingEntries, ...incomingEntries];
+  const entryOffset = existingEntries.length;
+
+  const saveProgress = (nowText: string) => {
+    try {
+      writeProgress(work, JSON.stringify({ checks: progressEntries, now: nowText }));
+    } catch {
+      // progress is live telemetry only
+    }
+  };
+
+  saveProgress(plan.setup?.length ? "Running setup steps" : "Starting checks");
+
+  const pw = loadPlaywright();
+  const driver = pw ? await createPlaywrightDriver(pw, viewport, headless) : await createCdpDriver(viewport, headless);
+
+  try {
+    if (plan.setup?.length) {
+      try {
+        for (const step of plan.setup) {
+          await runOneStep(driver, step, baseUrl, work, timeoutMs);
+        }
+      } catch (err) {
+        await captureProof(driver, out, "setup-error.png", headless).catch(() => false);
+        const elements = await driver.elementHints();
+        return {
+          ok: false,
+          driver: driver.kind,
+          baseUrl,
+          setupError: (err as Error).message,
+          setupElements: elements,
+          checks: [],
+          durationMs: Date.now() - started,
+        };
+      }
+      driver.drainErrors();
+    }
+
+    const reports: CheckReport[] = [];
+    for (let i = 0; i < plan.checks.length; i++) {
+      const check = plan.checks[i] as BatchCheck;
+      const entry = progressEntries[entryOffset + i] as ProgressCheckEntry;
+      const t0 = Date.now();
+      entry.result = "running";
+      saveProgress(check.expect);
+      driver.drainErrors();
+
+      const evals: unknown[] = [];
+      let stepError: string | undefined;
+      for (const step of check.steps ?? []) {
+        try {
+          const val = await runOneStep(driver, step, baseUrl, work, timeoutMs);
+          if (val !== undefined) evals.push(val);
+        } catch (err) {
+          stepError = `${step.action}: ${(err as Error).message}`;
+          break;
+        }
+      }
+
+      const [url, title, overflow, textExcerpt] = await Promise.all([driver.url(), driver.title(), driver.overflow(), driver.textExcerpt()]);
+      const errors = driver.drainErrors();
+      const assertions = !stepError && check.assert?.length ? await runAssertions(driver, check.assert, errors, overflow, url, textExcerpt) : [];
+      const failedAsserts = assertions.filter((a) => !a.ok);
+
+      const shotName = check.shot ? safeShotName(check.shot) : undefined;
+      let shotOk: boolean | undefined;
+      if (shotName) {
+        shotOk = await captureProof(driver, out, shotName, headless);
+      } else if (stepError || failedAsserts.length) {
+        await captureProof(driver, out, `${entry.id.replace(/[^A-Za-z0-9._-]+/g, "-")}-error.png`, headless).catch(() => false);
+      }
+
+      const passed = !stepError && failedAsserts.length === 0;
+      const observed = stepError
+        ? `Step failed: ${stepError}`
+        : failedAsserts.length
+          ? failedAsserts.map((a) => a.detail).join("; ")
+          : assertions.length
+            ? assertions.map((a) => a.detail).join("; ")
+            : `Reached ${url}${title ? ` (${title})` : ""}`;
+
+      entry.result = passed ? "pass" : "fail";
+      entry.observed = observed.slice(0, 280);
+      saveProgress(`${passed ? "Passed" : "Failed"}: ${check.expect}`);
+
+      const elements = passed ? undefined : await driver.elementHints();
+      reports.push({
+        id: entry.id,
+        expect: check.expect,
+        result: passed ? "pass" : "fail",
+        observed,
+        url,
+        title,
+        ...(shotName ? { shot: shotName, shotOk } : {}),
+        ...(evals.length ? { evals } : {}),
+        ...(errors.dialogs.length ? { dialogs: errors.dialogs } : {}),
+        ...(assertions.length ? { assertions } : {}),
+        ...(errors.consoleErrors.length ? { consoleErrors: errors.consoleErrors } : {}),
+        ...(errors.pageErrors.length ? { pageErrors: errors.pageErrors } : {}),
+        ...(errors.failedRequests.length ? { failedRequests: errors.failedRequests } : {}),
+        overflow,
+        textExcerpt,
+        ...(stepError ? { error: stepError } : {}),
+        ...(elements ? { elements } : {}),
+        durationMs: Date.now() - t0,
+      });
+    }
+
+    return {
+      ok: reports.every((r) => r.result === "pass"),
+      driver: driver.kind,
+      baseUrl,
+      checks: reports,
+      durationMs: Date.now() - started,
+    };
+  } finally {
+    await driver.close();
+  }
+}

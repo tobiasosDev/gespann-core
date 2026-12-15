@@ -1099,6 +1099,69 @@ pub fn compare_measure(judged: &Value, base: Option<&Value>, base_ref: &str, why
     judged
 }
 
+/// Keeps large `NOTES.md` files from bloating every agent turn (mirrors `compactNotes` in `src/verify/notes.ts`).
+/// Short notes stay inline; large ones keep their overview and a line-numbered heading index pointing to `file_path`.
+pub fn compact_notes(text: &str, file_path: &str) -> String {
+    const MAX_INLINE: usize = 4000;
+    const MAX_PREAMBLE: usize = 2400;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() <= MAX_INLINE || file_path.is_empty() {
+        return trimmed.to_string();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let mut headings: Vec<(usize, String, usize)> = vec![];
+    let mut in_fence = false;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("### ") {
+            let t = rest.trim();
+            if !t.is_empty() {
+                headings.push((3, t.to_string(), i + 1));
+            }
+        } else if let Some(rest) = line.strip_prefix("## ") {
+            let t = rest.trim();
+            if !t.is_empty() {
+                headings.push((2, t.to_string(), i + 1));
+            }
+        }
+    }
+    let first_heading = headings.first().map_or(lines.len() + 1, |h| h.2);
+    let preamble = lines[..first_heading.saturating_sub(1)].join("\n");
+    let preamble = preamble.trim();
+    let mut parts: Vec<String> = vec![];
+    if !preamble.is_empty() {
+        if preamble.len() <= MAX_PREAMBLE {
+            parts.push(preamble.to_string());
+        } else {
+            let mut end = MAX_PREAMBLE;
+            while end > 0 && !preamble.is_char_boundary(end) {
+                end -= 1;
+            }
+            parts.push(format!("{}\n…", preamble[..end].trim_end()));
+        }
+    }
+    if headings.is_empty() {
+        parts.push(format!("Full project notes are in {file_path} ({} lines). Search only what matches the PR diff with `rg -n <term> {file_path}`.", lines.len()));
+    } else {
+        parts.push(format!(
+            "Additional sections in {file_path} ({} lines total — read only sections relevant to this PR with `sed -n 'START,ENDp' {file_path}` or `rg -n <term> {file_path}`):",
+            lines.len()
+        ));
+        for (idx, (level, title, start)) in headings.iter().enumerate() {
+            let end = headings.get(idx + 1).map_or(lines.len(), |n| n.2 - 1);
+            let indent = "  ".repeat(level.saturating_sub(2));
+            parts.push(format!("{indent}- {title} (L{start}-{end})"));
+        }
+    }
+    parts.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1113,6 +1176,19 @@ mod tests {
 
     fn check(expect: &str, result: Option<&str>) -> LiveCheck {
         LiveCheck { expect: expect.into(), result: result.map(String::from), active: None, observed: None, at: None, started: None, focus: None, state: None }
+    }
+
+    #[test]
+    fn compact_notes_keeps_short_files_and_indexes_large_ones() {
+        assert_eq!(compact_notes("Short notes.", "/p/NOTES.md"), "Short notes.");
+        let big_body = "Detail line about a specific fixture scenario.\n".repeat(120);
+        let raw = format!("# Copy\n\nOverview line.\n\n## Alpha\n{big_body}\n### Beta\nMore details.\n");
+        let out = compact_notes(&raw, "/p/NOTES.md");
+        assert!(out.len() < 1000, "indexed notes stay compact: {}", out.len());
+        assert!(out.contains("Overview line."));
+        assert!(out.contains("- Alpha (L5-126)"));
+        assert!(out.contains("  - Beta (L127-128)"));
+        assert!(out.contains("sed -n 'START,ENDp' /p/NOTES.md"));
     }
 
     #[test]
