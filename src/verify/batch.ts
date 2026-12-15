@@ -112,6 +112,7 @@ export interface CheckReport {
   pageErrors?: string[];
   failedRequests?: string[];
   overflow?: { x: boolean; scrollWidth: number; innerWidth: number };
+  mirrorWarnings?: string[];
   textExcerpt?: string;
   error?: string;
   elements?: ElementHint[];
@@ -139,7 +140,10 @@ interface ProgressCheckEntry {
 }
 
 const DEFAULT_TIMEOUT_MS = 8000;
+const ASSERT_WAIT_MS = 4000;
+const HIDDEN_WAIT_MS = 2000;
 const SHOT_NAME_RE = /^[A-Za-z0-9._-]+\.(png|jpe?g|webp)$/i;
+export const BATCH_PLAN_FILE = "batch-plan.json";
 
 const CHROME_CANDIDATES = [
   process.env.CHROME_PATH,
@@ -175,22 +179,68 @@ export function safeShotName(name: string): string {
   return trimmed;
 }
 
-/** Resolves a step URL against the batch's base URL. */
-export function resolveStepUrl(raw: string, baseUrl: string): string {
-  if (/^https?:\/\//i.test(raw)) return raw;
+/** Reads the X11 display size via `xdpyinfo` when running headed on `$DISPLAY`. */
+export function readDisplaySize(): { width: number; height: number } | null {
+  if (!process.env.DISPLAY) return null;
+  try {
+    const r = spawnSync("xdpyinfo", [], { encoding: "utf8", timeout: 5000 });
+    if (r.status !== 0) return null;
+    const m = /dimensions:\s+(\d+)x(\d+) pixels/.exec(r.stdout ?? "");
+    if (!m) return null;
+    const width = Number(m[1]);
+    const height = Number(m[2]);
+    return Number.isFinite(width) && Number.isFinite(height) && width >= 320 && height >= 240 ? { width, height } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Reads `prepared.json` in `work` for the app URL and optional mirror URL. */
+function readPrepared(work: string): { mirror?: string; url?: string } {
+  const file = join(work, "prepared.json");
+  if (!existsSync(file)) return {};
+  try {
+    const p = JSON.parse(readFileSync(file, "utf8")) as { mirror?: string; url?: string };
+    return { ...(p.mirror ? { mirror: p.mirror } : {}), ...(p.url ? { url: p.url } : {}) };
+  } catch {
+    return {};
+  }
+}
+
+/** Resolves a step URL against the batch's base URL, keeping copy URLs inside the mirror when active. */
+export function resolveStepUrl(raw: string, baseUrl: string, appUrl?: string): string {
+  if (/^https?:\/\//i.test(raw)) {
+    if (baseUrl && baseUrl.includes("/__gespann/mirror") && appUrl) {
+      try {
+        const target = new URL(raw);
+        const app = new URL(appUrl);
+        if (target.origin === app.origin) {
+          const mirror = new URL(baseUrl);
+          return `${mirror.origin}${target.pathname}${target.search}${target.hash}`;
+        }
+      } catch {
+        // leave raw URL untouched
+      }
+    }
+    return raw;
+  }
   if (!baseUrl) throw new Error(`relative URL "${raw}" requires a base url`);
   return new URL(raw, baseUrl).toString();
 }
 
 /** Reads `prepared.json` in `work` for a default mirror or app URL. */
 export function defaultBaseUrl(work: string): string {
-  const file = join(work, "prepared.json");
-  if (!existsSync(file)) return "";
+  const p = readPrepared(work);
+  return p.mirror ?? p.url ?? "";
+}
+
+function isMirrorBase(baseUrl: string, prepared: { mirror?: string }): boolean {
+  if (baseUrl.includes("/__gespann/mirror")) return true;
+  if (!baseUrl || !prepared.mirror) return false;
   try {
-    const p = JSON.parse(readFileSync(file, "utf8")) as { mirror?: string; url?: string };
-    return p.mirror ?? p.url ?? "";
+    return new URL(baseUrl).origin === new URL(prepared.mirror).origin;
   } catch {
-    return "";
+    return false;
   }
 }
 
@@ -245,9 +295,42 @@ interface BrowserDriver {
   overflow(): Promise<{ x: boolean; scrollWidth: number; innerWidth: number }>;
   elementHints(): Promise<ElementHint[]>;
   isVisible(target: { selector?: string; text?: string }): Promise<boolean>;
+  waitVisible(needle: string, waitMs: number): Promise<boolean>;
+  waitHidden(needle: string, waitMs: number): Promise<boolean>;
   textOf(selector: string): Promise<string | null>;
+  mirrorWarnings(): Promise<string[]>;
+  waitForShotReady(): Promise<void>;
   drainErrors(): { consoleErrors: string[]; pageErrors: string[]; failedRequests: string[]; dialogs: DialogRecord[] };
   close(): Promise<void>;
+}
+
+const MIRROR_WARNINGS_JS = `(() => {
+  const m = window.gespannMirror;
+  if (!m) return [];
+  const out = [];
+  const add = (line) => {
+    if (line && out.length < 10 && !out.includes(line)) out.push(line);
+  };
+  for (const n of m.notes || []) {
+    if (n && n.warn && n.text) add(String(n.text).slice(0, 220));
+  }
+  for (const f of m.frames || []) {
+    const label = f?.v ? (f.v.name + ' ' + f.v.width + 'x' + f.v.height) : 'viewport';
+    if (f?.foreign) add(label + ': left the copy (' + f.foreign + ')');
+    else if (f?.overflow) add(label + ': page is ' + f.overflow + ' px wide and scrolls sideways');
+  }
+  return out;
+})()`;
+
+async function pollUntil(check: () => Promise<boolean>, waitMs: number, intervalMs = 120): Promise<boolean> {
+  if (await check()) return true;
+  if (waitMs <= 0) return false;
+  const until = Date.now() + waitMs;
+  while (Date.now() < until) {
+    await new Promise((r) => setTimeout(r, Math.min(intervalMs, Math.max(20, until - Date.now()))));
+    if (await check()) return true;
+  }
+  return false;
 }
 
 const ELEMENT_HINTS_JS = `(() => {
@@ -328,13 +411,19 @@ function loadPlaywright(): any | null {
   return null;
 }
 
-async function createPlaywrightDriver(pw: any, viewport: { width: number; height: number }, headless: boolean): Promise<BrowserDriver> {
+async function createPlaywrightDriver(
+  pw: any,
+  viewport: { width: number; height: number },
+  headless: boolean,
+  kioskDisplay: { width: number; height: number } | null,
+): Promise<BrowserDriver> {
   const launchArgs = [
     "--no-sandbox",
     "--disable-dev-shm-usage",
     "--disable-features=PasswordManager",
-    "--window-position=0,0",
-    `--window-size=${viewport.width},${viewport.height + 90}`,
+    ...(kioskDisplay
+      ? ["--kiosk", "--window-position=0,0", `--window-size=${kioskDisplay.width},${kioskDisplay.height}`]
+      : ["--window-position=0,0", `--window-size=${viewport.width},${viewport.height + 90}`]),
   ];
   let browser: any;
   try {
@@ -344,7 +433,7 @@ async function createPlaywrightDriver(pw: any, viewport: { width: number; height
     if (!executablePath) throw err;
     browser = await pw.chromium.launch({ headless, executablePath, args: launchArgs });
   }
-  const context = await browser.newContext({ viewport, ignoreHTTPSErrors: true });
+  const context = await browser.newContext({ viewport: kioskDisplay ? null : viewport, ignoreHTTPSErrors: true });
   const page = await context.newPage();
 
   const consoleErrors: string[] = [];
@@ -389,6 +478,45 @@ async function createPlaywrightDriver(pw: any, viewport: { width: number; height
     return page;
   };
 
+  const waitSettled = async (timeoutMs: number): Promise<void> => {
+    const hasMirror = await page.evaluate(() => Boolean((window as unknown as { gespannMirror?: unknown }).gespannMirror)).catch(() => false);
+    if (hasMirror) {
+      await page
+        .waitForFunction(
+          () => {
+            const m = (window as unknown as { gespannMirror?: { frames?: { wrap?: { classList?: { contains: (c: string) => boolean } }; ready?: boolean }[] } }).gespannMirror;
+            return Boolean(m?.frames?.length && m.frames.some((f) => f.wrap?.classList?.contains("leader") && f.ready));
+          },
+          undefined,
+          { timeout: Math.min(timeoutMs, 5000) },
+        )
+        .catch(() => {});
+      const scope = await activeScope();
+      if (scope !== page) {
+        await scope.waitForLoadState("load", { timeout: Math.min(timeoutMs, 2500) }).catch(() => {});
+        await scope.waitForLoadState("networkidle", { timeout: Math.min(timeoutMs, 3000) }).catch(() => {});
+        return;
+      }
+    }
+    await page.waitForLoadState("networkidle", { timeout: Math.min(timeoutMs, 3000) }).catch(() => {});
+  };
+
+  const isVisibleNow = async (target: { selector?: string; text?: string }): Promise<boolean> => {
+    try {
+      const scope = await activeScope();
+      if (target.selector) return await scope.locator(target.selector).first().isVisible();
+      if (target.text) return await scope.getByText(target.text).first().isVisible();
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
+  const matchesVisibleNow = async (needle: string): Promise<boolean> => {
+    if (await isVisibleNow({ text: needle })) return true;
+    return await isVisibleNow({ selector: needle });
+  };
+
   const locatorOf = async (step: BatchStep): Promise<any> => {
     const scope = await activeScope();
     let loc: any;
@@ -408,12 +536,14 @@ async function createPlaywrightDriver(pw: any, viewport: { width: number; height
     },
     async goto(url, timeoutMs) {
       await page.goto(url, { waitUntil: "domcontentloaded", timeout: timeoutMs });
-      await page.waitForLoadState("networkidle", { timeout: Math.min(timeoutMs, 2500) }).catch(() => {});
+      await waitSettled(timeoutMs);
     },
     async click(step, timeoutMs) {
       await (await locatorOf(step)).click({ timeout: timeoutMs });
       // Allow form submissions / redirects triggered by clicks to settle before the next step or assertion.
-      await page.waitForLoadState("load", { timeout: Math.min(timeoutMs, 1500) }).catch(() => {});
+      const scope = await activeScope();
+      await scope.waitForLoadState("load", { timeout: Math.min(timeoutMs, 1500) }).catch(() => {});
+      await scope.waitForLoadState("networkidle", { timeout: Math.min(timeoutMs, 1500) }).catch(() => {});
       await page.waitForTimeout(80);
     },
     async fill(step, timeoutMs) {
@@ -438,7 +568,9 @@ async function createPlaywrightDriver(pw: any, viewport: { width: number; height
         await page.keyboard.press(key);
       }
       if (key === "Enter") {
-        await page.waitForLoadState("load", { timeout: Math.min(timeoutMs, 1500) }).catch(() => {});
+        const scope = await activeScope();
+        await scope.waitForLoadState("load", { timeout: Math.min(timeoutMs, 1500) }).catch(() => {});
+        await scope.waitForLoadState("networkidle", { timeout: Math.min(timeoutMs, 1500) }).catch(() => {});
         await page.waitForTimeout(80);
       }
     },
@@ -507,15 +639,12 @@ async function createPlaywrightDriver(pw: any, viewport: { width: number; height
       const scope = await activeScope();
       return (await scope.evaluate(ELEMENT_HINTS_JS).catch(() => [])) as ElementHint[];
     },
-    async isVisible(target) {
-      try {
-        const scope = await activeScope();
-        if (target.selector) return await scope.locator(target.selector).first().isVisible();
-        if (target.text) return await scope.getByText(target.text).first().isVisible();
-        return false;
-      } catch {
-        return false;
-      }
+    isVisible: isVisibleNow,
+    async waitVisible(needle, waitMs) {
+      return await pollUntil(() => matchesVisibleNow(needle), waitMs);
+    },
+    async waitHidden(needle, waitMs) {
+      return await pollUntil(async () => !(await matchesVisibleNow(needle)), waitMs);
     },
     async textOf(selector) {
       try {
@@ -523,6 +652,27 @@ async function createPlaywrightDriver(pw: any, viewport: { width: number; height
         return await scope.locator(selector).first().innerText({ timeout: 2000 });
       } catch {
         return null;
+      }
+    },
+    async mirrorWarnings() {
+      return (await page.evaluate(MIRROR_WARNINGS_JS).catch(() => [])) as string[];
+    },
+    async waitForShotReady() {
+      const hasMirror = await page.evaluate(() => Boolean((window as unknown as { gespannMirror?: unknown }).gespannMirror)).catch(() => false);
+      if (hasMirror) {
+        await page
+          .waitForFunction(
+            () => {
+              const m = (window as unknown as { gespannMirror?: { frames?: { ready?: boolean }[] } }).gespannMirror;
+              return Boolean(m?.frames?.length && m.frames.every((f) => f.ready));
+            },
+            undefined,
+            { timeout: 2500 },
+          )
+          .catch(() => {});
+        await page.waitForTimeout(250);
+      } else {
+        await page.waitForTimeout(150);
       }
     },
     drainErrors() {
@@ -543,7 +693,11 @@ async function createPlaywrightDriver(pw: any, viewport: { width: number; height
  * Zero-dependency direct Chrome DevTools Protocol driver using Node 22+'s built-in WebSocket.
  * Used automatically when Playwright is not installed (e.g. bare cloud sandboxes with Chrome).
  */
-async function createCdpDriver(viewport: { width: number; height: number }, headless: boolean): Promise<BrowserDriver> {
+async function createCdpDriver(
+  viewport: { width: number; height: number },
+  headless: boolean,
+  kioskDisplay: { width: number; height: number } | null,
+): Promise<BrowserDriver> {
   const chrome = findChromeBinary();
   if (!chrome) throw new Error("neither Playwright nor a Chrome/Chromium binary was found in this sandbox");
   const userDataDir = mkdtempSync(join(tmpdir(), "gespann-cdp-"));
@@ -555,8 +709,9 @@ async function createCdpDriver(viewport: { width: number; height: number }, head
     "--no-sandbox",
     "--disable-dev-shm-usage",
     "--disable-features=PasswordManager",
-    "--window-position=0,0",
-    `--window-size=${viewport.width},${viewport.height + 90}`,
+    ...(kioskDisplay
+      ? ["--kiosk", "--window-position=0,0", `--window-size=${kioskDisplay.width},${kioskDisplay.height}`]
+      : ["--window-position=0,0", `--window-size=${viewport.width},${viewport.height + 90}`]),
     ...(headless ? ["--headless=new"] : []),
     "about:blank",
   ];
@@ -659,7 +814,9 @@ async function createCdpDriver(viewport: { width: number; height: number }, head
   await send("Runtime.enable");
   await send("Network.enable");
   await send("DOM.enable");
-  await send("Emulation.setDeviceMetricsOverride", { width: viewport.width, height: viewport.height, deviceScaleFactor: 1, mobile: false });
+  if (!kioskDisplay) {
+    await send("Emulation.setDeviceMetricsOverride", { width: viewport.width, height: viewport.height, deviceScaleFactor: 1, mobile: false });
+  }
 
   const evalJson = async <T>(expression: string): Promise<T> => {
     const r = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
@@ -687,7 +844,7 @@ async function createCdpDriver(viewport: { width: number; height: number }, head
     };
     let matches = [];
     if (step.selector) {
-      matches = Array.from(doc.querySelectorAll(step.selector));
+      try { matches = Array.from(doc.querySelectorAll(step.selector)); } catch { matches = []; }
     } else if (step.label) {
       const needle = step.label.toLowerCase();
       for (const l of doc.querySelectorAll('label')) {
@@ -744,6 +901,34 @@ async function createCdpDriver(viewport: { width: number; height: number }, head
     await new Promise((r) => setTimeout(r, 150));
   };
 
+  const waitMirrorLeaderReady = async (timeoutMs: number): Promise<void> => {
+    const hasMirror = await evalJson<boolean>("Boolean(window.gespannMirror)").catch(() => false);
+    if (!hasMirror) return;
+    await pollUntil(
+      () =>
+        evalJson<boolean>(
+          `(() => {
+            const m = window.gespannMirror;
+            if (!m || !m.frames || !m.frames.length) return false;
+            const l = m.frames.find((f) => f.wrap && f.wrap.classList.contains('leader'));
+            if (!l || !l.ready) return false;
+            try { return l.el.contentDocument && l.el.contentDocument.readyState !== 'loading'; } catch { return true; }
+          })()`,
+        ).catch(() => false),
+      Math.min(timeoutMs, 5000),
+      100,
+    );
+  };
+
+  const isVisibleNow = async (target: { selector?: string; text?: string }): Promise<boolean> => {
+    return await evalJson<boolean>(`Boolean(${findElJs({ action: "wait", ...target })})`).catch(() => false);
+  };
+
+  const matchesVisibleNow = async (needle: string): Promise<boolean> => {
+    if (await isVisibleNow({ text: needle })) return true;
+    return await isVisibleNow({ selector: needle });
+  };
+
   return {
     kind: "cdp",
     async setViewport(width, height) {
@@ -752,6 +937,7 @@ async function createCdpDriver(viewport: { width: number; height: number }, head
     async goto(url, timeoutMs) {
       await send("Page.navigate", { url });
       await waitFor(async () => ((await evalJson<string>("document.readyState")) !== "loading" ? true : null), timeoutMs, `page load (${url})`);
+      await waitMirrorLeaderReady(timeoutMs);
       await new Promise((r) => setTimeout(r, 250));
     },
     click: clickAt,
@@ -817,10 +1003,12 @@ async function createCdpDriver(viewport: { width: number; height: number }, head
     async hover(step, timeoutMs) {
       const pt = await waitFor(async () => {
         return await evalJson<{ x: number; y: number } | null>(`(() => {
+          const { frame } = ${activeDocJs};
           const el = ${findElJs(step)};
           if (!el) return null;
           const r = el.getBoundingClientRect();
-          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+          const fr = frame ? frame.getBoundingClientRect() : { left: 0, top: 0 };
+          return { x: fr.left + r.left + r.width / 2, y: fr.top + r.top + r.height / 2 };
         })()`);
       }, timeoutMs, `hover target`);
       await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y });
@@ -831,7 +1019,7 @@ async function createCdpDriver(viewport: { width: number; height: number }, head
         await new Promise((r) => setTimeout(r, Math.min(ms, 30_000)));
       } else if (step.url) {
         const needle = step.url;
-        await waitFor(async () => ((await evalJson<string>("location.href")).includes(needle) ? true : null), timeoutMs, `URL containing ${needle}`);
+        await waitFor(async () => ((await evalJson<string>(`(() => ${activeDocJs}.win.location.href)()`)).includes(needle) ? true : null), timeoutMs, `URL containing ${needle}`);
       } else if (step.selector || step.text || step.role || step.label || step.placeholder) {
         await waitFor(async () => ((await evalJson<boolean>(`Boolean(${findElJs(step)})`)) ? true : null), timeoutMs, `element (${step.selector ?? step.text})`);
       } else {
@@ -842,14 +1030,14 @@ async function createCdpDriver(viewport: { width: number; height: number }, head
       if (step.selector || step.text || step.role || step.label) {
         await evalJson(`(() => { const el = ${findElJs(step)}; el?.scrollIntoView({ block: 'center' }); })()`);
       } else {
-        await evalJson(`window.scrollBy(${step.x ?? 0}, ${step.y ?? 400})`);
+        await evalJson(`(() => { ${activeDocJs}.win.scrollBy(${step.x ?? 0}, ${step.y ?? 400}); })()`);
       }
     },
     expectDialog(accept, promptText) {
       nextDialog = { accept, ...(promptText === undefined ? {} : { promptText }) };
     },
     async evaluate(js) {
-      return await evalJson(`(() => { const r = (${js}); return typeof r === 'function' ? r() : r; })()`);
+      return await evalJson(`(() => { const { win } = ${activeDocJs}; const r = win.eval(${JSON.stringify(js)}); return typeof r === 'function' ? r() : r; })()`);
     },
     async screenshotTo(path) {
       try {
@@ -877,11 +1065,31 @@ async function createCdpDriver(viewport: { width: number; height: number }, head
     async elementHints() {
       return await evalJson<ElementHint[]>(`(() => { const { doc, win } = ${activeDocJs}; const vis = (el) => { const r = el.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return false; const s = win.getComputedStyle(el); return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0'; }; const out = []; for (const el of doc.querySelectorAll('h1,h2,h3,a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"]')) { if (out.length >= 40) break; if (!vis(el)) continue; const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80); const item = { tag: el.tagName.toLowerCase() }; if (text) item.text = text; if (el.name) item.name = el.name; if (el.type && el.tagName === 'INPUT') item.type = el.type; if (el.getAttribute('href')) item.href = el.getAttribute('href').slice(0, 80); out.push(item); } return out; })()`).catch(() => []);
     },
-    async isVisible(target) {
-      return await evalJson<boolean>(`Boolean(${findElJs({ action: "wait", ...target })})`).catch(() => false);
+    isVisible: isVisibleNow,
+    async waitVisible(needle, waitMs) {
+      return await pollUntil(() => matchesVisibleNow(needle), waitMs);
+    },
+    async waitHidden(needle, waitMs) {
+      return await pollUntil(async () => !(await matchesVisibleNow(needle)), waitMs);
     },
     async textOf(selector) {
-      return await evalJson<string | null>(`(() => ${activeDocJs}.doc.querySelector(${JSON.stringify(selector)})?.innerText ?? null)()`).catch(() => null);
+      return await evalJson<string | null>(`(() => { try { return ${activeDocJs}.doc.querySelector(${JSON.stringify(selector)})?.innerText ?? null; } catch { return null; } })()`).catch(() => null);
+    },
+    async mirrorWarnings() {
+      return await evalJson<string[]>(MIRROR_WARNINGS_JS).catch(() => []);
+    },
+    async waitForShotReady() {
+      const hasMirror = await evalJson<boolean>("Boolean(window.gespannMirror)").catch(() => false);
+      if (hasMirror) {
+        await pollUntil(
+          () => evalJson<boolean>("Boolean(window.gespannMirror?.frames?.length && window.gespannMirror.frames.every((f) => f.ready))").catch(() => false),
+          2500,
+          120,
+        );
+        await new Promise((r) => setTimeout(r, 250));
+      } else {
+        await new Promise((r) => setTimeout(r, 150));
+      }
     },
     drainErrors() {
       return {
@@ -905,11 +1113,11 @@ async function createCdpDriver(viewport: { width: number; height: number }, head
   };
 }
 
-async function runOneStep(driver: BrowserDriver, step: BatchStep, baseUrl: string, work: string, defaultTimeout: number): Promise<unknown> {
+async function runOneStep(driver: BrowserDriver, step: BatchStep, baseUrl: string, appUrl: string | undefined, work: string, defaultTimeout: number): Promise<unknown> {
   const timeout = step.timeout ?? defaultTimeout;
   switch (step.action) {
     case "goto":
-      await driver.goto(resolveStepUrl(step.url ?? "/", baseUrl), timeout);
+      await driver.goto(resolveStepUrl(step.url ?? "/", baseUrl, appUrl), timeout);
       return undefined;
     case "click":
       await driver.click(step, timeout);
@@ -974,23 +1182,50 @@ async function runOneStep(driver: BrowserDriver, step: BatchStep, baseUrl: strin
 async function runAssertions(
   driver: BrowserDriver,
   asserts: BatchAssertion[],
-  errors: { consoleErrors: string[]; pageErrors: string[]; failedRequests: string[] },
+  errors: { consoleErrors: string[]; pageErrors: string[]; failedRequests: string[]; dialogs: DialogRecord[] },
   overflow: { x: boolean; scrollWidth: number; innerWidth: number },
   currentUrl: string,
   textExcerpt: string,
-): Promise<{ ok: boolean; detail: string }[]> {
+  assertWaitMs = ASSERT_WAIT_MS,
+): Promise<{ results: { ok: boolean; detail: string }[]; url: string; textExcerpt: string; overflow: { x: boolean; scrollWidth: number; innerWidth: number } }> {
   const results: { ok: boolean; detail: string }[] = [];
+  let latestUrl = currentUrl;
+  let latestText = textExcerpt;
+  let latestOverflow = overflow;
+  let waited = false;
+
+  const mergeErrors = () => {
+    const more = driver.drainErrors();
+    for (const e of more.consoleErrors) if (errors.consoleErrors.length < 20 && !errors.consoleErrors.includes(e)) errors.consoleErrors.push(e);
+    for (const e of more.pageErrors) if (errors.pageErrors.length < 20 && !errors.pageErrors.includes(e)) errors.pageErrors.push(e);
+    for (const e of more.failedRequests) if (errors.failedRequests.length < 20 && !errors.failedRequests.includes(e)) errors.failedRequests.push(e);
+    for (const d of more.dialogs) if (errors.dialogs.length < 20) errors.dialogs.push(d);
+  };
+
   for (const a of asserts) {
     if (a.visible) {
-      const ok = (await driver.isVisible({ text: a.visible })) || (await driver.isVisible({ selector: a.visible }));
+      const ok = await driver.waitVisible(a.visible, assertWaitMs);
+      waited = true;
       results.push({ ok, detail: ok ? `visible: ${a.visible}` : `expected visible: ${a.visible}` });
     }
     if (a.hidden) {
-      const vis = (await driver.isVisible({ text: a.hidden })) || (await driver.isVisible({ selector: a.hidden }));
-      results.push({ ok: !vis, detail: !vis ? `hidden: ${a.hidden}` : `expected hidden: ${a.hidden}` });
+      const ok = await driver.waitHidden(a.hidden, Math.min(assertWaitMs, HIDDEN_WAIT_MS));
+      waited = true;
+      results.push({ ok, detail: ok ? `hidden: ${a.hidden}` : `expected hidden: ${a.hidden}` });
     }
     if (a.selector && (a.contains !== undefined || a.equals !== undefined)) {
-      const actual = await driver.textOf(a.selector);
+      let actual: string | null = null;
+      const matches = (val: string | null): boolean => {
+        if (val === null) return false;
+        if (a.equals !== undefined && val.trim() !== a.equals.trim()) return false;
+        if (a.contains !== undefined && !val.includes(a.contains)) return false;
+        return true;
+      };
+      await pollUntil(async () => {
+        actual = await driver.textOf(a.selector as string);
+        return matches(actual);
+      }, assertWaitMs);
+      waited = true;
       if (a.equals !== undefined) {
         const ok = (actual ?? "").trim() === a.equals.trim();
         results.push({ ok, detail: ok ? `${a.selector} == "${a.equals}"` : `${a.selector}: expected "${a.equals}", got "${(actual ?? "").trim().slice(0, 120)}"` });
@@ -1000,40 +1235,127 @@ async function runAssertions(
         results.push({ ok, detail: ok ? `${a.selector} contains "${a.contains}"` : `${a.selector}: missing "${a.contains}" in "${(actual ?? "").trim().slice(0, 120)}"` });
       }
     } else if (!a.selector && a.contains !== undefined) {
-      const ok = textExcerpt.includes(a.contains);
-      results.push({ ok, detail: ok ? `page contains "${a.contains}"` : `page missing "${a.contains}"` });
+      const needle = a.contains;
+      let ok = latestText.includes(needle);
+      if (!ok) {
+        ok = await pollUntil(async () => {
+          latestText = await driver.textExcerpt();
+          return latestText.includes(needle);
+        }, assertWaitMs, 150);
+        waited = true;
+      }
+      results.push({ ok, detail: ok ? `page contains "${needle}"` : `page missing "${needle}"` });
     }
     if (a.urlContains) {
-      const ok = currentUrl.includes(a.urlContains);
-      results.push({ ok, detail: ok ? `url contains ${a.urlContains}` : `url "${currentUrl}" does not contain "${a.urlContains}"` });
+      const needle = a.urlContains;
+      let ok = latestUrl.includes(needle);
+      if (!ok) {
+        ok = await pollUntil(async () => {
+          latestUrl = await driver.url();
+          return latestUrl.includes(needle);
+        }, Math.min(assertWaitMs, 2500), 120);
+        waited = true;
+      }
+      results.push({ ok, detail: ok ? `url contains ${needle}` : `url "${latestUrl}" does not contain "${needle}"` });
     }
     if (a.noConsoleErrors) {
+      mergeErrors();
       const count = errors.consoleErrors.length + errors.pageErrors.length;
       results.push({ ok: count === 0, detail: count === 0 ? "no console/page errors" : `${count} console/page error(s)` });
     }
     if (a.noFailedRequests) {
+      mergeErrors();
       const count = errors.failedRequests.length;
       results.push({ ok: count === 0, detail: count === 0 ? "no failed requests" : `${count} failed request(s)` });
     }
     if (a.noHorizontalOverflow) {
+      if (waited) latestOverflow = await driver.overflow();
       results.push({
-        ok: !overflow.x,
-        detail: !overflow.x ? "no horizontal overflow" : `horizontal overflow (${overflow.scrollWidth}px > ${overflow.innerWidth}px)`,
+        ok: !latestOverflow.x,
+        detail: !latestOverflow.x ? "no horizontal overflow" : `horizontal overflow (${latestOverflow.scrollWidth}px > ${latestOverflow.innerWidth}px)`,
       });
     }
   }
-  return results;
+  mergeErrors();
+  return { results, url: latestUrl, textExcerpt: latestText, overflow: latestOverflow };
 }
 
 /** Captures a proof screenshot: uses `gespann shot` when headed on X11 (preserving mirror cutouts), else driver screenshot. */
 async function captureProof(driver: BrowserDriver, out: string, shotName: string, headless: boolean): Promise<boolean> {
   const full = join(out, safeShotName(shotName));
   mkdirSync(out, { recursive: true });
-  await new Promise((r) => setTimeout(r, 150));
+  await driver.waitForShotReady();
   if (!headless && process.env.DISPLAY) {
     if (screenshot(full)) return true;
   }
   return await driver.screenshotTo(full);
+}
+
+/** Converts an absolute URL on the copy/mirror origin to a portable relative path for base-branch replay. */
+function portableStepUrl(raw: string | undefined, origins: Set<string>): string | undefined {
+  if (!raw || !/^https?:\/\//i.test(raw)) return raw;
+  try {
+    const u = new URL(raw);
+    if (origins.has(u.origin)) {
+      if (u.pathname === "/__gespann/mirror") {
+        const p = u.searchParams.get("path");
+        return p && p.startsWith("/") ? p : "/";
+      }
+      return `${u.pathname}${u.search}${u.hash}` || "/";
+    }
+  } catch {
+    // keep as-is
+  }
+  return raw;
+}
+
+function portableSteps(steps: BatchStep[] | undefined, origins: Set<string>): BatchStep[] | undefined {
+  if (!steps?.length) return undefined;
+  return steps.map((s) => (s.action === "goto" && s.url ? { ...s, url: portableStepUrl(s.url, origins) ?? s.url } : s));
+}
+
+/** Persists a portable, merged copy of the batch plan to `work/batch-plan.json` for base-branch replay. */
+function saveBatchPlan(work: string, plan: BatchPlan, baseUrl: string, appUrl: string | undefined): void {
+  try {
+    const origins = new Set<string>();
+    for (const candidate of [baseUrl, appUrl, plan.url]) {
+      if (!candidate) continue;
+      try {
+        origins.add(new URL(candidate).origin);
+      } catch {
+        // ignore invalid URL
+      }
+    }
+    const file = join(work, BATCH_PLAN_FILE);
+    let prev: { setup?: BatchStep[]; checks?: BatchCheck[] } = {};
+    if (existsSync(file)) {
+      try {
+        prev = JSON.parse(readFileSync(file, "utf8")) as { setup?: BatchStep[]; checks?: BatchCheck[] };
+      } catch {
+        prev = {};
+      }
+    }
+    const setup = plan.setup?.length ? portableSteps(plan.setup, origins) : prev.setup;
+    const incoming: BatchCheck[] = plan.checks.map((c, idx) => ({
+      id: c.id || `check-${idx + 1}`,
+      expect: c.expect,
+      ...(c.focus ? { focus: true } : {}),
+      ...(c.flag ? { flag: c.flag } : {}),
+      ...(c.state ? { state: c.state } : {}),
+      ...(c.steps?.length ? { steps: portableSteps(c.steps, origins) } : {}),
+      ...(c.assert?.length ? { assert: c.assert } : {}),
+      ...(c.shot ? { shot: c.shot } : {}),
+    }));
+    const incomingIds = new Set(incoming.map((c) => c.id));
+    const priorChecks = Array.isArray(prev.checks) ? prev.checks.filter((c) => c?.id && !incomingIds.has(c.id)) : [];
+    const saved: BatchPlan = {
+      ...(setup?.length ? { setup } : {}),
+      checks: [...priorChecks, ...incoming],
+    };
+    writeFileSync(file, `${JSON.stringify(saved, null, 2)}\n`);
+  } catch {
+    // saving replay metadata is best-effort
+  }
 }
 
 /** Executes a batched verification plan and returns a compact structured report. */
@@ -1048,10 +1370,15 @@ export async function runBatch(
   mkdirSync(work, { recursive: true });
   mkdirSync(out, { recursive: true });
 
-  const baseUrl = opts.url || plan.url || defaultBaseUrl(work);
+  const prepared = readPrepared(work);
+  const baseUrl = opts.url || plan.url || prepared.mirror || prepared.url || "";
   const viewport = parseViewport(opts.viewport ?? plan.viewport);
   const headless = opts.headless ?? !process.env.DISPLAY;
   const timeoutMs = plan.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const onMirror = isMirrorBase(baseUrl, prepared);
+  // Mirror mode on a headed display must match viewport-proof.mjs: kiosk window sized to $DISPLAY with
+  // no viewport emulation so all mirror frames sit at 1:1 display pixels and mirror-timeline/crops work.
+  const kioskDisplay = !headless && onMirror ? (readDisplaySize() ?? viewport) : null;
 
   const incomingEntries: ProgressCheckEntry[] = plan.checks.map((c, idx) => ({
     id: c.id || `check-${idx + 1}`,
@@ -1089,13 +1416,13 @@ export async function runBatch(
   saveProgress(plan.setup?.length ? "Running setup steps" : "Starting checks");
 
   const pw = loadPlaywright();
-  const driver = pw ? await createPlaywrightDriver(pw, viewport, headless) : await createCdpDriver(viewport, headless);
+  const driver = pw ? await createPlaywrightDriver(pw, viewport, headless, kioskDisplay) : await createCdpDriver(viewport, headless, kioskDisplay);
 
   try {
     if (plan.setup?.length) {
       try {
         for (const step of plan.setup) {
-          await runOneStep(driver, step, baseUrl, work, timeoutMs);
+          await runOneStep(driver, step, baseUrl, prepared.url, work, timeoutMs);
         }
       } catch (err) {
         await captureProof(driver, out, "setup-error.png", headless).catch(() => false);
@@ -1126,7 +1453,7 @@ export async function runBatch(
       let stepError: string | undefined;
       for (const step of check.steps ?? []) {
         try {
-          const val = await runOneStep(driver, step, baseUrl, work, timeoutMs);
+          const val = await runOneStep(driver, step, baseUrl, prepared.url, work, timeoutMs);
           if (val !== undefined) evals.push(val);
         } catch (err) {
           stepError = `${step.action}: ${(err as Error).message}`;
@@ -1134,9 +1461,22 @@ export async function runBatch(
         }
       }
 
-      const [url, title, overflow, textExcerpt] = await Promise.all([driver.url(), driver.title(), driver.overflow(), driver.textExcerpt()]);
+      let [url, title, overflow, textExcerpt] = await Promise.all([driver.url(), driver.title(), driver.overflow(), driver.textExcerpt()]);
       const errors = driver.drainErrors();
-      const assertions = !stepError && check.assert?.length ? await runAssertions(driver, check.assert, errors, overflow, url, textExcerpt) : [];
+      let assertions: { ok: boolean; detail: string }[] = [];
+      if (!stepError && check.assert?.length) {
+        const evaluated = await runAssertions(driver, check.assert, errors, overflow, url, textExcerpt, Math.min(timeoutMs, ASSERT_WAIT_MS));
+        assertions = evaluated.results;
+        url = evaluated.url;
+        textExcerpt = evaluated.textExcerpt;
+        overflow = evaluated.overflow;
+        // Refresh title & excerpt if async hydration settled during assertion polling.
+        if (!textExcerpt || !title) {
+          const [refreshedTitle, refreshedText] = await Promise.all([driver.title(), driver.textExcerpt()]);
+          if (refreshedTitle) title = refreshedTitle;
+          if (refreshedText) textExcerpt = refreshedText;
+        }
+      }
       const failedAsserts = assertions.filter((a) => !a.ok);
 
       const shotName = check.shot ? safeShotName(check.shot) : undefined;
@@ -1147,6 +1487,7 @@ export async function runBatch(
         await captureProof(driver, out, `${entry.id.replace(/[^A-Za-z0-9._-]+/g, "-")}-error.png`, headless).catch(() => false);
       }
 
+      const mirrorWarnings = await driver.mirrorWarnings();
       const passed = !stepError && failedAsserts.length === 0;
       const observed = stepError
         ? `Step failed: ${stepError}`
@@ -1176,12 +1517,15 @@ export async function runBatch(
         ...(errors.pageErrors.length ? { pageErrors: errors.pageErrors } : {}),
         ...(errors.failedRequests.length ? { failedRequests: errors.failedRequests } : {}),
         overflow,
+        ...(mirrorWarnings.length ? { mirrorWarnings } : {}),
         textExcerpt,
         ...(stepError ? { error: stepError } : {}),
         ...(elements ? { elements } : {}),
         durationMs: Date.now() - t0,
       });
     }
+
+    saveBatchPlan(work, plan, baseUrl, prepared.url);
 
     return {
       ok: reports.every((r) => r.result === "pass"),

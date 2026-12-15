@@ -883,7 +883,7 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
         // prepare and finish see the base as head too: nothing in the copy is the PR's.
         let base_run = Run { head: run.base.clone(), ..run.clone() };
         let tested = match &unavailable {
-            None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some(&asks), None).await?),
+            None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some((&asks, dir)), None).await?),
             Some(_) => None,
         };
         Ok::<_, anyhow::Error>((unavailable, tested))
@@ -1459,9 +1459,9 @@ async fn read_facts(
 /// Copy up, tester, then always finish: verdict and teardown, even when the copy or the tester failed.
 #[allow(clippy::too_many_arguments)]
 /// `data`: the data script the repair wrote for this run, set up on the copy before the tester starts.
-/// `claims`: the test on the base branch, of these checks only (`on_base`); it leaves the run's progress alone.
+/// `claims`: the test on the base branch, of these checks only (`on_base`), with the PR attempt dir for batch-plan reuse; leaves the run's progress alone.
 /// `settled`: what the first test settled and its dir, for a second test that runs only what the copy blocked (`settle`).
-async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<&[Value]>, settled: Option<(&Settled, &str)>) -> Result<Attempt> {
+async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<(&[Value], &str)>, settled: Option<(&Settled, &str)>) -> Result<Attempt> {
     let sb = cx.sb();
     let k = |s: &str| format!("a{n}.{s}");
     let (mut recording, mut retest) = (false, false);
@@ -1700,7 +1700,7 @@ async fn clips_to_make<F: std::future::Future<Output = bool>>(w: &Windows, has: 
 
 /// The part of an attempt that may fail: the copy up, the prompt, the tester and its recording.
 #[allow(clippy::too_many_arguments)]
-async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<&[Value]>, settled: Option<(&Settled, &str)>, recording_out: &mut bool, retest_out: &mut bool) -> Result<()> {
+async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<(&[Value], &str)>, settled: Option<(&Settled, &str)>, recording_out: &mut bool, retest_out: &mut bool) -> Result<()> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
     let k = |s: &str| format!("a{n}.{s}");
     // Fresh each time: a run that starts again must not show a lost attempt's proof. Once per attempt:
@@ -1953,9 +1953,10 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             if let Some(note) = sb.tester_note() {
                 input["testerNote"] = json!(note);
             }
-            if let Some(asks) = claims {
+            if let Some((asks, pr_dir)) = claims {
                 let (claims, measure) = split_asks(asks);
                 input["claims"] = json!(claims);
+                input["prBatchPlan"] = json!(format!("{pr_dir}/work/batch-plan.json"));
                 if let Some(m) = measure {
                     input["measure"] = m;
                 }
@@ -2059,6 +2060,13 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         "the tester was stopped".to_string()
     } else if tester.timed_out {
         format!("the tester ran out of time ({} min)", js_num((tester_time.as_secs_f64() / 60.0).round()))
+    } else if tester.exit_code != Some(0) {
+        let detail = cx.jr.text(tail(&tester.tail, 400).trim());
+        if detail.is_empty() {
+            format!("the tester finished (exit {})", js_code(tester.exit_code))
+        } else {
+            format!("the tester finished (exit {}): {}", js_code(tester.exit_code), cut(&detail.replace('\n', " "), 360))
+        }
     } else {
         format!("the tester finished (exit {})", js_code(tester.exit_code))
     })
