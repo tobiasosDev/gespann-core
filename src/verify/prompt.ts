@@ -246,6 +246,8 @@ export function testerPrompt(t: TesterInput): string {
   // A second test judges only what the first could not; the first test already checked the reviewer's goal.
   const goal = t.retest ? null : t.goal;
   const widest = sizes.reduce<Viewport | undefined>((a, v) => (!a || v.width > a.width ? v : a), undefined);
+  const batchViewport = mirror && canvas ? ` --viewport ${canvas.width}x${canvas.height}` : sizes.length === 1 ? ` --viewport ${sizes[0]!.width}x${sizes[0]!.height}` : "";
+  const preReadInline = Boolean(t.contextPacket?.diffInline && !t.contextPacket.prTruncated && (!issues.length || !t.contextPacket.issuesTruncated));
   const parts: string[] = [];
   parts.push(
     `You are the independent tester for pull request #${t.pr} of ${t.repo}, head ${t.head}, merged onto base ${t.base}. You did not write this change. You test it the way a careful human tester would, and you report what you saw.`,
@@ -282,7 +284,7 @@ export function testerPrompt(t: TesterInput): string {
     ...referenceRules(t),
     ...(t.retest ? retestRules(t, t.retest) : []),
     "Steps:",
-    `1. Read the PR text in ${t.work}/pr.md${issues.length ? `, ${t.work}/issues.md,` : ""} and the change with \`git diff ${t.base}...${t.head}\` in one command. Write down in one sentence what the PR sets out to achieve (its goal), and whether the copy can show it: cost, load and the behaviour of real outside services cannot be judged on a copy that runs on fakes, but how fast the copy answers one request can be measured (step 3). Decide which behaviour a user can observe through the UI or user-facing APIs and write it down in 2 to 4 short lines; they go into "changes" in the verdict. As soon as a change touches UI behaviour or a user-facing API, test it by clicking through the app. If the diff changes only internal backend, worker, CLI, or infrastructure code that does not affect UI flows or user-facing APIs (or CI, tests, tooling, docs only) and CI already tests it, write SKIP with the reason in summary and stop after step 5 — do not invent checks the copy cannot exercise just to mark them blocked. Worker crashes, takeovers, killed processes (\`SIGKILL\`) and lost disks are such internals: the copy cannot inject them, so a PR about them is SKIP when CI's unit or process tests cover it, never a blocked check. If all the checks left out are smoke checks already covered by CI, name that coverage in summary.`,
+    `${preReadInline ? `1. Review the PR text${issues.length ? ", linked issues" : ""} and full diff already included in "Pre-collected PR context" below (do not re-read ${t.work}/pr.md or re-run \`git diff ${t.base}...${t.head}\`).` : `1. Read the PR text in ${t.work}/pr.md${issues.length ? `, ${t.work}/issues.md,` : ""} and the change with \`git diff ${t.base}...${t.head}\` in one command.`} Write down in one sentence what the PR sets out to achieve (its goal), and whether the copy can show it: cost, load and the behaviour of real outside services cannot be judged on a copy that runs on fakes, but how fast the copy answers one request can be measured (step 3). Decide which behaviour a user can observe through the UI or user-facing APIs and write it down in 2 to 4 short lines; they go into "changes" in the verdict. As soon as a change touches UI behaviour or a user-facing API, test it by clicking through the app. If the diff changes only internal backend, worker, CLI, or infrastructure code that does not affect UI flows or user-facing APIs (or CI, tests, tooling, docs only) and CI already tests it, write SKIP with the reason in summary and stop after step 5 — do not invent checks the copy cannot exercise just to mark them blocked. Worker crashes, takeovers, killed processes (\`SIGKILL\`) and lost disks are such internals: the copy cannot inject them, so a PR about them is SKIP when CI's unit or process tests cover it, never a blocked check. If all the checks left out are smoke checks already covered by CI, name that coverage in summary.`,
     ...(issues.length
       ? [
           `   This PR says it resolves ${issues.length === 1 ? "the issue" : "the issues"} ${issues.join(", ")}. Read ${t.work}/issues.md: title and description of each, and the text of a Confluence page an issue links (often the spec it was written from). The description and its spec say what the change has to achieve; that is the goal, not what the PR text claims. Write down each issue's goal in one sentence. A SKIP needs every goal met as well, judged from the diff.`,
@@ -296,7 +298,7 @@ export function testerPrompt(t: TesterInput): string {
     `   Add "focus": true to the checks that show what this PR changes, not to a smoke test or the neighbouring flow. The run page and the PR comment lead with a short video of the recording from the first of them to the last, so a reviewer sees only the change: run the focus checks one after the other. Before you set a focus check "running", do what only leads to it (sign in, load seed data, open the page where the change starts), so that video starts where the change does; when the PR changes sign-in or setup itself, that is part of the check.`,
     ios
       ? `3. Drive the change in the app the way a user would, in ${SIMULATOR}: look, tap, type, look again. Move between screens through the app's own navigation. Check the changed behaviour. Add one neighbouring flow it could break that the repo's own tests do not cover only when the diff touches code other flows share (a shared component, layout, routing, the data model, an API several pages use); a change that stays on its own page gets no such check.`
-      : `3. Drive the change in the copy the way a user would: prefer ONE batched \`gespann batch ${t.work} ${t.out} --url ${mirror ?? t.url}\` call (JSON on stdin) for all planned checks; fall back to the computer/browser tools (open ${mirror ?? t.url} in Chrome) only if a batched check fails or needs interactive visual exploration. \`gespann batch\` drives a visible Chromium window on the recorded display, updates \`progress.json\` automatically before/after each check, captures proof screenshots via \`gespann shot\`, and prints a compact JSON report with URLs, assertions, \`dialogs\` (captured alert/confirm messages), text excerpts, console/network errors, and interactive element hints on failure. Shape: \`{"setup":[{"action":"goto","url":"/login"},{"action":"fill","label":"Email","value":"..."},{"action":"click","role":"button","name":"Sign in"}],"checks":[{"id":"check-1","expect":"...","focus":true,"steps":[{"action":"dialog","accept":true},{"action":"click","role":"button","name":"..."}],"assert":[{"visible|hidden|selector|contains|equals|urlContains|noConsoleErrors|noFailedRequests|noHorizontalOverflow":...}],"shot":"name.png"}]}\` (actions: \`goto\`(\`url\`), \`fill\`/\`type\`/\`select\`(\`value\`), \`click\`, \`press\`(\`key\`), \`upload\`(\`files\`), \`hover\`, \`wait\`(\`ms\`|\`url\`|target), \`scroll\`, \`dialog\`(\`accept\`:bool, placed before the triggering click), \`resize\`(\`width\`,\`height\`), \`eval\`(\`js\`), \`flag\`(\`key\`,\`state\`), \`exec\`(\`cmd\`); targets: \`selector\`, \`role\`+\`name\`, \`label\`, \`placeholder\`, \`text\`). Inspect the saved proof PNGs whenever the PR changes styling, layout, positioning, target images, or visible UI (DOM text alone misses visual overlaps and clipping). Add one neighbouring flow it could break that the repo's own tests do not cover only when the diff touches code other flows share (a shared component, layout, routing, the data model, an API several pages use); a change that stays on its own page gets no such check.`,
+      : `3. Drive the change in the copy the way a user would: prefer ONE batched \`gespann batch ${t.work} ${t.out} --url ${mirror ?? t.url}${batchViewport}\` call (JSON on stdin) for all planned checks; fall back to the computer/browser tools (open ${mirror ?? t.url} in Chrome) only if a batched check fails or needs interactive visual exploration. \`gespann batch\` drives a visible Chromium window on the recorded display${mirror ? " (kiosk-sized for the mirror automatically)" : ""}, auto-waits for async UI/SPA rendering in assertions, updates \`progress.json\` automatically before/after each check, captures proof screenshots via \`gespann shot\`, and prints a compact JSON report with URLs, assertions, \`dialogs\` (captured alert/confirm messages),${mirror ? " `mirrorWarnings` (cross-viewport warnings)," : ""} text excerpts, console/network errors, and interactive element hints on failure. Shape: \`{"setup":[{"action":"goto","url":"/login"},{"action":"fill","label":"Email","value":"..."},{"action":"click","role":"button","name":"Sign in"}],"checks":[{"id":"check-1","expect":"...","focus":true,"steps":[{"action":"dialog","accept":true},{"action":"click","role":"button","name":"..."}],"assert":[{"visible|hidden|selector|contains|equals|urlContains|noConsoleErrors|noFailedRequests|noHorizontalOverflow":...}],"shot":"name.png"}]}\` (actions: \`goto\`(\`url\`), \`fill\`/\`type\`/\`select\`(\`value\`), \`click\`, \`press\`(\`key\`), \`upload\`(\`files\`), \`hover\`, \`wait\`(\`ms\`|\`url\`|target), \`scroll\`, \`dialog\`(\`accept\`:bool, placed before the triggering click), \`resize\`(\`width\`,\`height\`), \`eval\`(\`js\`), \`flag\`(\`key\`,\`state\`), \`exec\`(\`cmd\`); targets: \`selector\`, \`role\`+\`name\`, \`label\`, \`placeholder\`, \`text\`). Inspect the saved proof PNGs whenever the PR changes styling, layout, positioning, target images, or visible UI (DOM text alone misses visual overlaps and clipping). Add one neighbouring flow it could break that the repo's own tests do not cover only when the diff touches code other flows share (a shared component, layout, routing, the data model, an API several pages use); a change that stays on its own page gets no such check.`,
     ...(t.testerNote ? [`   ${t.testerNote}`] : []),
     ...(ios ? [] : t.contextPacket && !t.contextPacket.speedClaim
       ? [`   Only if the PR claims a speed change, time the one user-facing request with \`gespann measure ${t.out} --url <url> --what "<request>" --expect faster|not_slower\`.`]
@@ -394,13 +396,16 @@ export interface Claim {
  * tester marked pre_existing, to see whether they fail there the same way (only then does the mark
  * stay), and takes the before screenshot of the checks it marked compare.
  */
-export function basePrompt(t: TesterInput & { claims: Claim[]; measure?: Measured }): string {
+export function basePrompt(
+  t: TesterInput & { claims: Claim[]; measure?: Measured; prBatchPlanFile?: string; prBatchPlanInline?: string },
+): string {
   const r = t.recipe;
   const ios = t.platform === "macos";
   const sizes = ios ? [] : (t.viewports ?? []);
   const sizeList = sizes.map((v) => `${v.name} ${v.width}x${v.height}`).join(", ");
   const mirror = sizes.length > 1 ? t.mirror : undefined;
   const canvas = mirror ? mirrorCanvas(sizes) : undefined;
+  const batchViewport = mirror && canvas ? ` --viewport ${canvas.width}x${canvas.height}` : sizes.length === 1 ? ` --viewport ${sizes[0]!.width}x${sizes[0]!.height}` : "";
   const site = mirror ? new URL(new URL(t.url).pathname + new URL(t.url).search, new URL(mirror).origin).toString() : t.url;
   const failures = t.claims.filter((c) => !c.compare);
   const compares = t.claims.filter((c) => c.compare);
@@ -414,7 +419,7 @@ export function basePrompt(t: TesterInput & { claims: Claim[]; measure?: Measure
     "",
     ios
       ? `A build of the base branch at ${t.base}, without the PR, runs in the booted iOS Simulator on this Mac: ${t.url} (the app's bundle id after ios-simulator://). Use ${SIMULATOR}.`
-      : `A production-near copy of the base branch at ${t.base}, without the PR, runs at ${t.url}. Use only that URL${mirror ? `, through the mirror at ${new URL(mirror).origin}: the same pages under another address` : ""}, with the computer tools in Chrome. It is not production: data in it is disposable, and external providers are fakes or recordings.`,
+      : `A production-near copy of the base branch at ${t.base}, without the PR, runs at ${t.url}. Use only that URL${mirror ? `, through the mirror at ${new URL(mirror).origin}: the same pages under another address` : ""}. It is not production: data in it is disposable, and external providers are fakes or recordings.`,
   ];
   if (r.login) {
     const where = r.login.path && !ios ? ` at ${new URL(r.login.path, site).toString()}` : "";
@@ -433,7 +438,22 @@ export function basePrompt(t: TesterInput & { claims: Claim[]; measure?: Measure
   }
   if (t.testerNote) parts.push(t.testerNote);
   if (!ios && claims) {
-    parts.push(`To save turns, you may run the checks in one \`gespann batch ${t.work} ${t.out} --url ${mirror ?? t.url}\` call (JSON on stdin) instead of clicking step by step, falling back to interactive browser tools only if a step fails.`);
+    parts.push(
+      `Prefer ONE batched \`gespann batch ${t.work} ${t.out} --url ${mirror ?? t.url}${batchViewport}\` call (JSON on stdin) instead of clicking step by step; it drives Chrome on the recorded display${mirror ? " (kiosk-sized for the mirror automatically)" : ""}, auto-waits for async UI updates, and saves proof screenshots via \`gespann shot\`. Fall back to interactive browser tools only if a batched step fails. Shape: \`{"setup":[{"action":"goto","url":"/login"},{"action":"fill","label":"Email","value":"..."},{"action":"click","role":"button","name":"Sign in"}],"checks":[{"id":"base-1","expect":"...","steps":[{"action":"goto","url":"/path"}],"assert":[...],"shot":"before.png"}]}\` (actions: \`goto\`, \`fill\`/\`type\`/\`select\`, \`click\`, \`press\`, \`upload\`, \`hover\`, \`wait\`, \`scroll\`, \`dialog\`, \`resize\`, \`eval\`, \`flag\`, \`exec\`; targets: \`selector\`, \`role\`+\`name\`, \`label\`, \`placeholder\`, \`text\`).`,
+    );
+    if (t.prBatchPlanInline) {
+      parts.push(
+        "",
+        `The PR tester's \`gespann batch\` plan (reuse its \`setup\` and matching check \`steps\` directly in ONE \`gespann batch\` call${compares.length ? "; for before-and-after checks, omit PR-specific `assert` items so you only navigate and save the matching `shot`" : ""}):`,
+        "```json",
+        t.prBatchPlanInline,
+        "```",
+      );
+    } else if (t.prBatchPlanFile) {
+      parts.push(
+        `The PR tester's \`gespann batch\` plan is saved at ${t.prBatchPlanFile}: reuse its \`setup\` and matching check \`steps\` directly in ONE \`gespann batch\` call${compares.length ? " (for before-and-after checks, omit PR-specific `assert` items so you only navigate and save the matching `shot`)" : ""}.`,
+      );
+    }
   }
   const m = t.measure;
   if (m) {
@@ -731,11 +751,40 @@ export function promptFor(kind: PromptKind, input: Record<string, unknown>): str
       });
     }
     case "base": {
-      const { recipeFile, measure, ...rest } = input as Omit<TesterInput, "recipe"> & { recipeFile: string; claims?: Claim[]; measure?: Measured };
+      const { recipeFile, measure, prBatchPlan, ...rest } = input as Omit<TesterInput, "recipe"> & {
+        recipeFile: string;
+        claims?: Claim[];
+        measure?: Measured;
+        prBatchPlan?: string;
+      };
       if (typeof recipeFile !== "string" || !recipeFile) throw new Error("base input needs recipeFile");
       const claims = Array.isArray(rest.claims) ? rest.claims : [];
       if (!claims.length && !measure) throw new Error("base input needs claims or measure");
-      return basePrompt({ ...rest, claims, ...(measure ? { measure } : {}), recipe: loadRecipe(recipeFile) });
+      let prBatchPlanFile: string | undefined;
+      let prBatchPlanInline: string | undefined;
+      if (typeof prBatchPlan === "string" && prBatchPlan && existsSync(prBatchPlan)) {
+        try {
+          const parsed = JSON.parse(readFileSync(prBatchPlan, "utf8")) as { setup?: unknown; checks?: unknown };
+          if (parsed && typeof parsed === "object" && (Array.isArray(parsed.checks) || Array.isArray(parsed.setup))) {
+            const compact = JSON.stringify(parsed);
+            mkdirSync(rest.work, { recursive: true });
+            const dest = join(rest.work, "pr-batch-plan.json");
+            writeFileSync(dest, `${JSON.stringify(parsed, null, 2)}\n`);
+            prBatchPlanFile = dest;
+            if (compact.length <= 4000) prBatchPlanInline = compact;
+          }
+        } catch {
+          // ignore malformed PR batch plan
+        }
+      }
+      return basePrompt({
+        ...rest,
+        claims,
+        ...(measure ? { measure } : {}),
+        ...(prBatchPlanFile ? { prBatchPlanFile } : {}),
+        ...(prBatchPlanInline ? { prBatchPlanInline } : {}),
+        recipe: loadRecipe(recipeFile),
+      });
     }
     case "setup":
       return setupPrompt(input as unknown as SetupInput);

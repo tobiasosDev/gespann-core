@@ -1,9 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
-import { runBatch } from "../../dist/verify/batch.js";
+import { BATCH_PLAN_FILE, runBatch } from "../../dist/verify/batch.js";
+import { startMirror } from "../../dist/verify/mirror.js";
 import { proofOk } from "../../dist/verify/run.js";
 
 test("runBatch executes setup + multi-check plan with progress merge, proof PNGs, dialogs and failure hints", async () => {
@@ -138,7 +139,90 @@ test("runBatch executes setup + multi-check plan with progress merge, proof PNGs
       ["check-2", "pass"],
       ["check-3", "pass"],
     ]);
+
+    const savedPlan = JSON.parse(readFileSync(join(work, BATCH_PLAN_FILE), "utf8"));
+    expect(savedPlan.setup).toHaveLength(4);
+    expect(savedPlan.checks.map((c) => c.id)).toEqual(["check-1", "check-2", "check-3"]);
   } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runBatch auto-waits for async SPA hydration inside the multi-viewport mirror and records mirror warnings", async () => {
+  const server = createServer((req, res) => {
+    const url = req.url ?? "/";
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    if (url === "/projects") {
+      res.end(`<!doctype html><html><head><title>Projects</title></head><body><main>
+        <div id="loading">Loading projects...</div>
+        <div id="content" style="display:none">
+          <h1>Projects</h1>
+          <p id="count">Projects (2)</p>
+          <div style="width:600px;height:20px;background:#ccc">Wide banner</div>
+        </div>
+        <script>
+          setTimeout(() => {
+            document.getElementById('loading').style.display = 'none';
+            document.getElementById('content').style.display = 'block';
+          }, 550);
+        </script>
+      </main></body></html>`);
+      return;
+    }
+    res.end("<!doctype html><html><body><main>Home</main></body></html>");
+  });
+
+  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  const appUrl = `http://127.0.0.1:${port}`;
+  const dir = mkdtempSync(join(tmpdir(), "gespann-batch-mirror-"));
+  const work = join(dir, "work");
+  const out = join(dir, "out");
+  const mirror = await startMirror({
+    target: appUrl,
+    viewports: [
+      { id: "desktop", name: "Desktop", width: 1280, height: 720 },
+      { id: "mobile", name: "Mobile", width: 390, height: 844 },
+    ],
+  });
+  try {
+    mkdirSync(work, { recursive: true });
+    writeFileSync(join(work, "prepared.json"), JSON.stringify({ url: appUrl, mirror: mirror.url }));
+    const report = await runBatch(
+      {
+        checks: [
+          {
+            id: "projects-header",
+            expect: "Projects header renders after async fetch",
+            focus: true,
+            steps: [{ action: "goto", url: `${appUrl}/projects` }],
+            assert: [
+              { visible: "Projects (2)" },
+              { hidden: "Loading projects..." },
+              { contains: "Projects (2)" },
+              { noHorizontalOverflow: true },
+            ],
+            shot: "projects.png",
+          },
+        ],
+      },
+      { work, out, url: mirror.url, viewport: "1700x900", headless: true },
+    );
+
+    expect(report.ok).toBe(true);
+    expect(report.checks[0]?.result).toBe("pass");
+    expect(report.checks[0]?.shotOk).toBe(true);
+    expect(proofOk(join(out, "projects.png"))).toBe(true);
+    expect(report.checks[0]?.textExcerpt).toContain("Projects (2)");
+    expect(report.checks[0]?.mirrorWarnings?.some((w) => w.includes("Mobile") && w.includes("scrolls sideways"))).toBe(true);
+
+    // Saved plan normalizes the ephemeral origin into a portable relative path.
+    const saved = JSON.parse(readFileSync(join(work, BATCH_PLAN_FILE), "utf8"));
+    expect(saved.checks[0]?.steps?.[0]?.url).toBe("/projects");
+  } finally {
+    await mirror.close();
     server.close();
     rmSync(dir, { recursive: true, force: true });
   }
