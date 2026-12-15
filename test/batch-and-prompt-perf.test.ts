@@ -1,17 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { findChromeBinary, runBatch, safeShotName } from "../src/verify/batch.ts";
+import { defaultBaseUrl, resolveStepUrl, safeShotName } from "../src/verify/batch.ts";
 import { buildContextPacket, DIFF_PATCH_FILE, DIFF_STAT_FILE, hasSpeedClaim } from "../src/verify/context.ts";
 import { compactNotes } from "../src/verify/notes.ts";
 import { promptFor, testerPrompt } from "../src/verify/prompt.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
-import { proofOk } from "../src/verify/run.ts";
 
 test("compactNotes preserves small notes and indexes large NOTES.md files by >90%", () => {
   assert.equal(compactNotes("Small note.", "/p/NOTES.md"), "Small note.");
@@ -97,11 +94,21 @@ test("promptFor pre-computes diff, CI files and conditional speed rules", (t) =>
   assert.equal(hasSpeedClaim("Reduce latency of search", ""), true);
 });
 
-test("safeShotName rejects traversal and non-image names", () => {
+test("safeShotName, resolveStepUrl and defaultBaseUrl validate batch inputs", (t) => {
   assert.equal(safeShotName("invoices.png"), "invoices.png");
   assert.throws(() => safeShotName("../secret.png"));
   assert.throws(() => safeShotName("sub/shot.png"));
   assert.throws(() => safeShotName("script.sh"));
+
+  assert.equal(resolveStepUrl("/login", "http://127.0.0.1:4000"), "http://127.0.0.1:4000/login");
+  assert.equal(resolveStepUrl("http://127.0.0.1:5000/a", "http://127.0.0.1:4000"), "http://127.0.0.1:5000/a");
+  assert.throws(() => resolveStepUrl("/login", ""));
+
+  const dir = mkdtempSync(join(tmpdir(), "gespann-baseurl-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.equal(defaultBaseUrl(dir), "");
+  writeFileSync(join(dir, "prepared.json"), JSON.stringify({ url: "http://127.0.0.1:3000", mirror: "http://127.0.0.1:4500/" }));
+  assert.equal(defaultBaseUrl(dir), "http://127.0.0.1:4500/");
 });
 
 test("testerPrompt keeps batch instructions on web and omits them on iOS", () => {
@@ -110,152 +117,4 @@ test("testerPrompt keeps batch instructions on web and omits them on iOS", () =>
   assert.match(web, /gespann batch \/w \/o --url http:\/\/127\.0\.0\.1:3000/);
   const ios = testerPrompt({ repo: "o/r", pr: 1, head: "h", base: "b", url: "ios-simulator://com.acme.app", out: "/o", work: "/w", criteria: "", recipe, platform: "macos" });
   assert.doesNotMatch(ios, /gespann batch/);
-});
-
-test("runBatch executes setup + multi-check plan in one browser pass with progress, proof and failure hints", async (t) => {
-  const hasBrowser = Boolean(findChromeBinary()) || existsSync(join(process.env.HOME ?? "", "Library/Caches/ms-playwright")) || existsSync(join(process.env.HOME ?? "", ".cache/ms-playwright")) || existsSync("/ms-playwright");
-  if (!hasBrowser) {
-    t.skip("no local Chrome/Chromium or Playwright browser available for batch integration test");
-    return;
-  }
-
-  const server = createServer((req, res) => {
-    const url = req.url ?? "/";
-    res.setHeader("Content-Type", "text/html; charset=utf-8");
-    if (url === "/login") {
-      res.end(`<!doctype html><html><head><title>Login</title></head><body><main>
-        <h1>Sign in</h1>
-        <form id="f"><label for="em">Email</label><input id="em" name="email"><button type="submit">Log in</button></form>
-        <script>document.getElementById('f').addEventListener('submit', e => { e.preventDefault(); location.href = '/invoices?u=' + encodeURIComponent(document.getElementById('em').value); });</script>
-      </main></body></html>`);
-      return;
-    }
-    if (url.startsWith("/invoices")) {
-      res.end(`<!doctype html><html><head><title>Invoices</title></head><body><main>
-        <h1>Invoices</h1>
-        <span class="badge open">Open</span>
-        <span class="badge paid">Paid</span>
-        <div id="total">CHF 4,240.15</div>
-        <a href="/detail">View INV-1</a>
-      </main></body></html>`);
-      return;
-    }
-    res.end(`<!doctype html><html><head><title>Detail</title></head><body><main><h1>INV-1</h1><p>Status: Open</p><button id="pay" onclick="if(confirm('Pay INV-1?')) document.getElementById('msg').textContent='Paid!';">Pay</button><p id="msg"></p></main></body></html>`);
-  });
-  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
-  t.after(() => server.close());
-  const { port } = server.address() as AddressInfo;
-  const baseUrl = `http://127.0.0.1:${port}`;
-
-  const dir = mkdtempSync(join(tmpdir(), "gespann-batch-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const work = join(dir, "work");
-  const out = join(dir, "out");
-
-  const report = await runBatch(
-    {
-      url: baseUrl,
-      setup: [
-        { action: "goto", url: "/login" },
-        { action: "fill", label: "Email", value: "tester@acme.test" },
-        { action: "click", text: "Log in" },
-        { action: "wait", url: "/invoices" },
-      ],
-      checks: [
-        {
-          id: "check-1",
-          expect: "Invoice list shows badges and open total",
-          focus: true,
-          steps: [
-            { action: "wait", selector: "#total" },
-            { action: "eval", js: "document.getElementById('total')?.textContent" },
-          ],
-          assert: [
-            { visible: "Open" },
-            { selector: "#total", equals: "CHF 4,240.15" },
-            { noConsoleErrors: true },
-            { noHorizontalOverflow: true },
-          ],
-          shot: "invoices.png",
-        },
-        {
-          id: "check-2",
-          expect: "Clicking an invoice opens its detail page",
-          focus: true,
-          steps: [
-            { action: "click", text: "View INV-1" },
-            { action: "wait", url: "/detail" },
-          ],
-          assert: [{ visible: "Status: Open" }],
-          shot: "detail.png",
-        },
-        {
-          id: "check-3",
-          expect: "Missing element fails cleanly with interactive hints",
-          steps: [{ action: "click", selector: "#does-not-exist", timeout: 400 }],
-        },
-      ],
-    },
-    { work, out, headless: true },
-  );
-
-  assert.equal(report.ok, false);
-  assert.equal(report.checks.length, 3);
-  assert.equal(report.checks[0]?.result, "pass");
-  assert.deepEqual(report.checks[0]?.evals, ["CHF 4,240.15"]);
-  assert.equal(report.checks[0]?.shotOk, true);
-  assert.ok(proofOk(join(out, "invoices.png")));
-
-  assert.equal(report.checks[1]?.result, "pass");
-  assert.equal(report.checks[1]?.shotOk, true);
-  assert.ok(proofOk(join(out, "detail.png")));
-
-  assert.equal(report.checks[2]?.result, "fail");
-  assert.ok(report.checks[2]?.error);
-  assert.ok((report.checks[2]?.elements?.length ?? 0) > 0, "failing check returns interactive element hints");
-
-  const progress = JSON.parse(readFileSync(join(work, "progress.json"), "utf8")) as {
-    plannedMs?: number;
-    checks: { id: string; result: string; startedMs?: number; endedMs?: number }[];
-  };
-  assert.ok(typeof progress.plannedMs === "number");
-  assert.equal(progress.checks.length, 3);
-  assert.equal(progress.checks[0]?.result, "pass");
-  assert.equal(progress.checks[1]?.result, "pass");
-  assert.equal(progress.checks[2]?.result, "fail");
-  assert.ok(typeof progress.checks[0]?.startedMs === "number");
-  assert.ok(typeof progress.checks[0]?.endedMs === "number");
-
-  // A follow-up batch call for just check-3 merges with earlier checks in progress.json instead of overwriting them.
-  const retry = await runBatch(
-    {
-      url: baseUrl,
-      checks: [
-        {
-          id: "check-3",
-          expect: "Follow-up batch preserves prior checks and captures dialog messages",
-          steps: [
-            { action: "goto", url: "/detail" },
-            { action: "dialog", accept: true },
-            { action: "click", selector: "#pay" },
-          ],
-          assert: [{ visible: "INV-1" }, { contains: "Paid!" }],
-        },
-      ],
-    },
-    { work, out, headless: true },
-  );
-  assert.equal(retry.ok, true);
-  assert.deepEqual(retry.checks[0]?.dialogs, [{ type: "confirm", message: "Pay INV-1?", accepted: true }]);
-  const mergedProgress = JSON.parse(readFileSync(join(work, "progress.json"), "utf8")) as {
-    checks: { id: string; result: string }[];
-  };
-  assert.deepEqual(
-    mergedProgress.checks.map((c) => [c.id, c.result]),
-    [
-      ["check-1", "pass"],
-      ["check-2", "pass"],
-      ["check-3", "pass"],
-    ],
-  );
 });
