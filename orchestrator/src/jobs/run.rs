@@ -1835,27 +1835,41 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     };
     let prepare = with_env(b, &format!("cd {} && GESPANN_STREAM_TIMINGS=1 gespann verify prepare --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir}{sizes}{fork}{data}{previous} --keys {}", b.repo, b.recipe, run.pr, run.head, run.base, q(keys_file)));
     // Pre-read recipe metadata and NOTES.md while the copy builds so prompt assembly adds no serial RPC wait.
+    // Skip on journal replay after prompt is done, and cancel immediately if prepare returns first (e.g. failure/cancel).
     let notes_path = format!("{}/NOTES.md", b.project);
-    let pre_read = async {
-        let (recipe, notes) = tokio::join!(
-            recipe_check(cx, b, &b.recipe),
-            sb.read_file(&b.id, &notes_path),
-        );
-        let recipe = recipe.ok();
-        let prompt_addendum = match recipe.as_ref().and_then(|r| r.prompt.as_deref()) {
-            Some(file) => match sb.read_file(&b.id, &format!("{}/{file}", b.project)).await.ok().flatten() {
-                Some(t) => Some(t),
-                None => sb.read_file(&b.id, &format!("{}/{file}", b.repo)).await.ok().flatten(),
-            },
-            None => None,
-        };
-        (recipe, notes.ok().flatten(), prompt_addendum)
-    };
+    let prompt_key = k("prompt");
     let prepare_key = k("prepare");
-    let (prep, (pre_recipe, pre_notes, pre_addendum)) = tokio::join!(
-        long_prepare(cx, b, &prepare_key, &prepare, gid, &cancelled),
-        pre_read,
-    );
+    let need_prompt = !cx.jr.step_done(&prompt_key).unwrap_or(false);
+    let (prep, pre_recipe, pre_notes, pre_addendum) = if need_prompt {
+        let pre_read = async {
+            let (recipe, notes) = tokio::join!(
+                recipe_check(cx, b, &b.recipe),
+                sb.read_file(&b.id, &notes_path),
+            );
+            let recipe = recipe.ok();
+            let prompt_addendum = match recipe.as_ref().and_then(|r| r.prompt.as_deref()) {
+                Some(file) => match sb.read_file(&b.id, &format!("{}/{file}", b.project)).await.ok().flatten() {
+                    Some(t) => Some(t),
+                    None => sb.read_file(&b.id, &format!("{}/{file}", b.repo)).await.ok().flatten(),
+                },
+                None => None,
+            };
+            (recipe, notes.ok().flatten(), prompt_addendum)
+        };
+        let mut prep_fut = std::pin::pin!(long_prepare(cx, b, &prepare_key, &prepare, gid, &cancelled));
+        let mut read_fut = std::pin::pin!(pre_read);
+        let mut pre = (None, None, None);
+        let prep = tokio::select! {
+            p = &mut prep_fut => p,
+            r = &mut read_fut => {
+                pre = r;
+                prep_fut.await
+            }
+        };
+        (prep, pre.0, pre.1, pre.2)
+    } else {
+        (long_prepare(cx, b, &prepare_key, &prepare, gid, &cancelled).await, None, None, None)
+    };
     // prepare deleted it when it started; this covers a prepare that never ran.
     let _ = sb.exec(&b.id, &format!("rm -f {}", q(keys_file)), 30).await;
     let prep = prep?;
@@ -1879,85 +1893,87 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         cx.note(&k("log.mirror"), "the mirror did not start: the tester checks the screen sizes one after the other").await;
     }
     let (url, viewports, mirror, notes_path) = (&url, &viewports, &mirror, &notes_path);
+    let minutes: f64 = cx
+        .jr
+        .step(&prompt_key, || async move {
+            let current = db.project(p.id)?.unwrap_or_else(|| p.clone());
+            let recipe = match pre_recipe {
+                Some(r) => r,
+                None => recipe_check(cx, b, &b.recipe).await?,
+            };
+            let addendum = match pre_addendum {
+                Some(t) => t,
+                None => match &recipe.prompt {
+                    Some(file) => match sb.read_file(&b.id, &format!("{}/{file}", b.project)).await? {
+                        Some(t) => t,
+                        None => sb.read_file(&b.id, &format!("{}/{file}", b.repo)).await?.unwrap_or_default(),
+                    },
+                    None => String::new(),
+                },
+            };
+            let raw_notes = match pre_notes {
+                Some(t) => t,
+                None => sb.read_file(&b.id, notes_path).await?.unwrap_or_default(),
+            };
+            let notes = compact_notes(&raw_notes, notes_path);
+            // Every further screen size takes longer: a quarter of the recipe's time more for each when the
+            // mirror shows them all at once, half when the tester repeats the checks size by size.
+            let extra = if mirror.is_some() { 0.25 } else { 0.5 };
+            // The screen sizes' extra time counts towards the instance's maximum too.
+            let minutes = (recipe.timeout * (1.0 + viewports.len().saturating_sub(1) as f64 * extra)).min(cx.ctx.cfg.recipe_max_minutes());
+            if !viewports.is_empty() {
+                let sizes = viewports.iter().map(|v| format!("{} {}x{}", v.name, v.width, v.height)).collect::<Vec<_>>().join(", ");
+                cx.log(&format!("screen sizes to test: {sizes}"));
+            }
+            let addendum = [notes, addendum].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
+            let issues: Vec<String> = pr.issues.iter().map(|i| i.reference.clone()).collect();
+            let mut input = json!({
+                "repo": p.repo,
+                "pr": run.pr,
+                "head": run.head,
+                "base": run.base,
+                "url": url,
+                "out": format!("{dir}/out"),
+                "work": format!("{dir}/work"),
+                "criteria": current.criteria,
+                "recipeFile": b.recipe,
+                // The PR merged onto its base: the prompt reads the feature flags its diff touches from there.
+                "repoDir": b.repo,
+                "addendum": addendum,
+                "notesFile": notes_path,
+                "issues": issues,
+                "viewports": viewports,
+            });
+            if let Some(m) = mirror {
+                input["mirror"] = json!(m);
+            }
+            if crate::sandbox::Platform::parse(&p.platform) == crate::sandbox::Platform::Macos {
+                input["platform"] = json!("macos");
+            }
+            if let Some(note) = sb.tester_note() {
+                input["testerNote"] = json!(note);
+            }
+            if let Some(asks) = claims {
+                let (claims, measure) = split_asks(asks);
+                input["claims"] = json!(claims);
+                if let Some(m) = measure {
+                    input["measure"] = m;
+                }
+            }
+            if let Some((s, _)) = settled.filter(|_| retest) {
+                input["retest"] = s.retest.clone();
+            }
+            write_prompt(cx, b, if claims.is_some() { "base" } else { "tester" }, &input, &format!("{dir}/work/prompt.txt")).await?;
+            Ok(minutes)
+        })
+        .await?;
+    // Every run should come with a video of the tester's screen; when there is none, the log says why.
+    // Started once: a second recording would end the first. Overlapped with transcript reset after prompt succeeds.
     let rec = format!("{dir}/out/recording.mp4");
     let rec = &rec;
     let multi_size = viewports.len() > 1;
     let transcript = format!("{dir}/work/codex.jsonl");
-    let prompt_key = k("prompt");
     let record_key = k("record");
-    let prompt_fut = cx.jr.step(&prompt_key, || async move {
-        let current = db.project(p.id)?.unwrap_or_else(|| p.clone());
-        let recipe = match pre_recipe {
-            Some(r) => r,
-            None => recipe_check(cx, b, &b.recipe).await?,
-        };
-        let addendum = match pre_addendum {
-            Some(t) => t,
-            None => match &recipe.prompt {
-                Some(file) => match sb.read_file(&b.id, &format!("{}/{file}", b.project)).await? {
-                    Some(t) => t,
-                    None => sb.read_file(&b.id, &format!("{}/{file}", b.repo)).await?.unwrap_or_default(),
-                },
-                None => String::new(),
-            },
-        };
-        let raw_notes = match pre_notes {
-            Some(t) => t,
-            None => sb.read_file(&b.id, notes_path).await?.unwrap_or_default(),
-        };
-        let notes = compact_notes(&raw_notes, notes_path);
-        // Every further screen size takes longer: a quarter of the recipe's time more for each when the
-        // mirror shows them all at once, half when the tester repeats the checks size by size.
-        let extra = if mirror.is_some() { 0.25 } else { 0.5 };
-        // The screen sizes' extra time counts towards the instance's maximum too.
-        let minutes = (recipe.timeout * (1.0 + viewports.len().saturating_sub(1) as f64 * extra)).min(cx.ctx.cfg.recipe_max_minutes());
-        if !viewports.is_empty() {
-            let sizes = viewports.iter().map(|v| format!("{} {}x{}", v.name, v.width, v.height)).collect::<Vec<_>>().join(", ");
-            cx.log(&format!("screen sizes to test: {sizes}"));
-        }
-        let addendum = [notes, addendum].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
-        let issues: Vec<String> = pr.issues.iter().map(|i| i.reference.clone()).collect();
-        let mut input = json!({
-            "repo": p.repo,
-            "pr": run.pr,
-            "head": run.head,
-            "base": run.base,
-            "url": url,
-            "out": format!("{dir}/out"),
-            "work": format!("{dir}/work"),
-            "criteria": current.criteria,
-            "recipeFile": b.recipe,
-            // The PR merged onto its base: the prompt reads the feature flags its diff touches from there.
-            "repoDir": b.repo,
-            "addendum": addendum,
-            "notesFile": notes_path,
-            "issues": issues,
-            "viewports": viewports,
-        });
-        if let Some(m) = mirror {
-            input["mirror"] = json!(m);
-        }
-        if crate::sandbox::Platform::parse(&p.platform) == crate::sandbox::Platform::Macos {
-            input["platform"] = json!("macos");
-        }
-        if let Some(note) = sb.tester_note() {
-            input["testerNote"] = json!(note);
-        }
-        if let Some(asks) = claims {
-            let (claims, measure) = split_asks(asks);
-            input["claims"] = json!(claims);
-            if let Some(m) = measure {
-                input["measure"] = m;
-            }
-        }
-        if let Some((s, _)) = settled.filter(|_| retest) {
-            input["retest"] = s.retest.clone();
-        }
-        write_prompt(cx, b, if claims.is_some() { "base" } else { "tester" }, &input, &format!("{dir}/work/prompt.txt")).await?;
-        Ok(minutes)
-    });
-    // Every run should come with a video of the tester's screen; when there is none, the log says why.
-    // Started once: a second recording would end the first. Overlapped with prompt generation and transcript reset.
     let record_fut = cx.jr.step(&record_key, || async move {
         // The base test proves with screenshots; its video would only take the place of the PR's.
         if claims.is_some() {
@@ -1985,8 +2001,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         }
     });
     let sink_fut = async { sb.exec(&b.id, &format!("rm -f {}", q(&transcript)), 30).await };
-    let (minutes, recording, sinks) = tokio::join!(prompt_fut, record_fut, sink_fut);
-    let minutes: f64 = minutes?;
+    let (recording, sinks) = tokio::join!(record_fut, sink_fut);
     let recording: bool = recording?;
     *recording_out = recording;
     let sinks = sinks?;
