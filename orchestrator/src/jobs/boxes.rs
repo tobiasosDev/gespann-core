@@ -623,8 +623,9 @@ fn agent_command(b: &Sbx, files: AgentFiles<'_>, agent: &Agent, effort: &str, ap
     with_env(
         b,
         &format!(
-            // After Codex, its `turn.completed` line (the step's tokens) goes to stdout; the exit stays Codex's.
-            "cd {} && {env}codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check{m}{provider} -c model_reasoning_effort={effort} -o {} - < {} > {log} 2>&1; s=$?; grep -h '\"type\":\"turn.completed\"' {log} 2>/dev/null | tail -n 1; exit $s",
+            // After Codex, its `turn.completed` line (the step's tokens) goes to stdout; on nonzero exit,
+            // include the tail of its log so auth/CLI diagnostics reach the run log; the exit stays Codex's.
+            "cd {} && {env}codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check{m}{provider} -c model_reasoning_effort={effort} -o {} - < {} > {log} 2>&1; s=$?; grep -h '\"type\":\"turn.completed\"' {log} 2>/dev/null | tail -n 1; if [ $s -ne 0 ]; then tail -n 20 {log} 2>/dev/null; fi; exit $s",
             b.repo,
             q(last_file),
             q(prompt_file),
@@ -1538,7 +1539,7 @@ mod tests {
         let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
         let codex = Agent { provider: Provider::Codex, model: None, context: None, auth: false };
         let c = agent_exec(&b, "/p", "/l", "/j", &codex, "medium", None);
-        assert!(c.ends_with(r#"> '/j' 2>&1; s=$?; grep -h '"type":"turn.completed"' '/j' 2>/dev/null | tail -n 1; exit $s"#), "{c}");
+        assert!(c.ends_with(r#"> '/j' 2>&1; s=$?; grep -h '"type":"turn.completed"' '/j' 2>/dev/null | tail -n 1; if [ $s -ne 0 ]; then tail -n 20 '/j' 2>/dev/null; fi; exit $s"#), "{c}");
     }
 
     #[test]
@@ -1578,7 +1579,7 @@ mod tests {
         let cmd = agent_exec(&b, "/p", "/l", "/j", &codex, "medium", Some(&api));
         assert_eq!(
             cmd,
-            ". /g/env.sh 2>/dev/null; cd /r && codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -m 'qwen3' -c model_provider=gespann -c 'model_providers.gespann={name=\"gespann\",base_url=\"http://host.docker.internal:8080/v1\",env_key=\"GESPANN_CODEX_KEY\",wire_api=\"responses\"}' -c model_reasoning_effort=medium -o '/l' - < '/p' > '/j' 2>&1; s=$?; grep -h '\"type\":\"turn.completed\"' '/j' 2>/dev/null | tail -n 1; exit $s"
+            ". /g/env.sh 2>/dev/null; cd /r && codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -m 'qwen3' -c model_provider=gespann -c 'model_providers.gespann={name=\"gespann\",base_url=\"http://host.docker.internal:8080/v1\",env_key=\"GESPANN_CODEX_KEY\",wire_api=\"responses\"}' -c model_reasoning_effort=medium -o '/l' - < '/p' > '/j' 2>&1; s=$?; grep -h '\"type\":\"turn.completed\"' '/j' 2>/dev/null | tail -n 1; if [ $s -ne 0 ]; then tail -n 20 '/j' 2>/dev/null; fi; exit $s"
         );
         assert!(!cmd.contains("sk-secret-123"), "the key never appears on the command line");
         let keyless = CodexApi { key: None, ..api.clone() };

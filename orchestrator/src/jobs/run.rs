@@ -2061,7 +2061,12 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     } else if tester.timed_out {
         format!("the tester ran out of time ({} min)", js_num((tester_time.as_secs_f64() / 60.0).round()))
     } else if tester.exit_code != Some(0) {
-        let detail = cx.jr.text(tail(&tester.tail, 400).trim());
+        let raw_detail = if !tester.tail.trim().is_empty() {
+            tester.tail.clone()
+        } else {
+            sb.read_file(&b.id, &transcript).await.ok().flatten().unwrap_or_default()
+        };
+        let detail = cx.jr.text(tail(&raw_detail, 400).trim());
         if detail.is_empty() {
             format!("the tester finished (exit {})", js_code(tester.exit_code))
         } else {

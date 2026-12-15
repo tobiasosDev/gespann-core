@@ -1,10 +1,11 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { screenshot } from "./run.ts";
+import { sizeOfFile } from "./sizes.ts";
 import { writeProgress } from "./timings.ts";
 
 /**
@@ -299,10 +300,110 @@ interface BrowserDriver {
   waitHidden(needle: string, waitMs: number): Promise<boolean>;
   textOf(selector: string): Promise<string | null>;
   mirrorWarnings(): Promise<string[]>;
-  waitForShotReady(): Promise<void>;
+  waitForShotReady(expectVisibleContent: boolean): Promise<void>;
+  flushPaint(): Promise<void>;
   drainErrors(): { consoleErrors: string[]; pageErrors: string[]; failedRequests: string[]; dialogs: DialogRecord[] };
   close(): Promise<void>;
 }
+
+/**
+ * Checks whether a PNG looks visually blank (uniform interior color with <0.3% pixel variation),
+ * used to catch Xvfb/Chromium compositor lag before accepting a headed proof screenshot.
+ */
+export function imageLooksBlank(file: string): boolean {
+  if (!existsSync(file)) return false;
+  try {
+    const r = spawnSync("ffmpeg", ["-nostdin", "-v", "error", "-i", file, "-vf", "scale=64:36", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], {
+      maxBuffer: 1024 * 1024,
+      timeout: 5000,
+    });
+    if (r.status !== 0 || !r.stdout || r.stdout.length !== 64 * 36 * 3) return false;
+    const buf = r.stdout;
+    const ci = (18 * 64 + 32) * 3;
+    const r0 = buf[ci] ?? 0;
+    const g0 = buf[ci + 1] ?? 0;
+    const b0 = buf[ci + 2] ?? 0;
+    let diff = 0;
+    for (let y = 4; y < 32; y++) {
+      for (let x = 4; x < 60; x++) {
+        const i = (y * 64 + x) * 3;
+        if (Math.abs((buf[i] ?? 0) - r0) > 8 || Math.abs((buf[i + 1] ?? 0) - g0) > 8 || Math.abs((buf[i + 2] ?? 0) - b0) > 8) {
+          diff++;
+          if (diff >= 5) return false;
+        }
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const MIRROR_ALL_READY_JS = (expectVisibleContent: boolean) => `(() => {
+  const m = window.gespannMirror;
+  if (!m || !Array.isArray(m.frames) || !m.frames.length) return true;
+  const mirroring = document.getElementById('mirroring')?.getAttribute('aria-pressed') === 'true';
+  const leader = m.frames.find((f) => f.wrap && f.wrap.classList.contains('leader')) || m.frames[0];
+  const visibleTextLen = (doc) => {
+    try {
+      const root = doc.querySelector('main') || doc.body;
+      return (root?.innerText || '').trim().length;
+    } catch { return 1; }
+  };
+  const leaderTextLen = leader?.el?.contentDocument ? visibleTextLen(leader.el.contentDocument) : 0;
+  const wantText = ${expectVisibleContent ? "true" : "false"} && leaderTextLen > 10;
+  return m.frames.every((f) => {
+    if (!f.ready || f.loading) return false;
+    if (mirroring && leader && !leader.foreign && !f.foreign && leader.url && f.url && f.url !== leader.url) return false;
+    try {
+      const doc = f.el?.contentDocument;
+      if (!doc || doc.readyState !== 'complete') return false;
+      if (wantText && visibleTextLen(doc) === 0) return false;
+    } catch { /* cross-origin frame */ }
+    return true;
+  });
+})()`;
+
+const WAIT_PAINT_RAF_JS = `(async () => {
+  const waitFrame = (w) => new Promise((r) => w.requestAnimationFrame(() => w.requestAnimationFrame(() => r())));
+  try { await Promise.race([document.fonts?.ready, new Promise((r) => setTimeout(r, 1200))]); } catch {}
+  await waitFrame(window);
+  const m = window.gespannMirror;
+  if (m && Array.isArray(m.frames)) {
+    await Promise.all(m.frames.map(async (f) => {
+      try {
+        const w = f.el?.contentWindow;
+        const d = f.el?.contentDocument;
+        if (!w || !d) return;
+        await Promise.race([d.fonts?.ready, new Promise((r) => setTimeout(r, 800))]);
+        await waitFrame(w);
+      } catch {}
+    }));
+  }
+})()`;
+
+const NUDGE_REPAINT_JS = `(() => {
+  const el = document.getElementById('stage') || document.body;
+  if (!el) return;
+  const prev = el.style.opacity;
+  el.style.opacity = '0.999';
+  void el.offsetHeight;
+  el.style.opacity = prev;
+  const m = window.gespannMirror;
+  if (m && Array.isArray(m.frames)) {
+    for (const f of m.frames) {
+      try {
+        const b = f.el?.contentDocument?.body;
+        if (b) {
+          const p = b.style.opacity;
+          b.style.opacity = '0.999';
+          void b.offsetHeight;
+          b.style.opacity = p;
+        }
+      } catch {}
+    }
+  }
+})()`;
 
 const MIRROR_WARNINGS_JS = `(() => {
   const m = window.gespannMirror;
@@ -657,23 +758,25 @@ async function createPlaywrightDriver(
     async mirrorWarnings() {
       return (await page.evaluate(MIRROR_WARNINGS_JS).catch(() => [])) as string[];
     },
-    async waitForShotReady() {
+    async waitForShotReady(expectVisibleContent) {
       const hasMirror = await page.evaluate(() => Boolean((window as unknown as { gespannMirror?: unknown }).gespannMirror)).catch(() => false);
       if (hasMirror) {
-        await page
-          .waitForFunction(
-            () => {
-              const m = (window as unknown as { gespannMirror?: { frames?: { ready?: boolean }[] } }).gespannMirror;
-              return Boolean(m?.frames?.length && m.frames.every((f) => f.ready));
-            },
-            undefined,
-            { timeout: 2500 },
-          )
-          .catch(() => {});
-        await page.waitForTimeout(250);
-      } else {
-        await page.waitForTimeout(150);
+        await pollUntil(
+          () => page.evaluate(MIRROR_ALL_READY_JS(expectVisibleContent)).catch(() => true) as Promise<boolean>,
+          4000,
+          120,
+        );
       }
+      await page.evaluate(WAIT_PAINT_RAF_JS).catch(() => {});
+      // Force Chromium's Viz compositor to commit every iframe surface before X11 grabs the screen.
+      await page.screenshot({ clip: { x: 0, y: 0, width: 1, height: 1 } }).catch(() => {});
+      await page.waitForTimeout(hasMirror ? 400 : 180);
+    },
+    async flushPaint() {
+      await page.evaluate(NUDGE_REPAINT_JS).catch(() => {});
+      await page.evaluate(WAIT_PAINT_RAF_JS).catch(() => {});
+      await page.screenshot({ clip: { x: 0, y: 0, width: 1, height: 1 } }).catch(() => {});
+      await page.waitForTimeout(450);
     },
     drainErrors() {
       return {
@@ -1078,18 +1181,20 @@ async function createCdpDriver(
     async mirrorWarnings() {
       return await evalJson<string[]>(MIRROR_WARNINGS_JS).catch(() => []);
     },
-    async waitForShotReady() {
+    async waitForShotReady(expectVisibleContent) {
       const hasMirror = await evalJson<boolean>("Boolean(window.gespannMirror)").catch(() => false);
       if (hasMirror) {
-        await pollUntil(
-          () => evalJson<boolean>("Boolean(window.gespannMirror?.frames?.length && window.gespannMirror.frames.every((f) => f.ready))").catch(() => false),
-          2500,
-          120,
-        );
-        await new Promise((r) => setTimeout(r, 250));
-      } else {
-        await new Promise((r) => setTimeout(r, 150));
+        await pollUntil(() => evalJson<boolean>(MIRROR_ALL_READY_JS(expectVisibleContent)).catch(() => true), 4000, 120);
       }
+      await evalJson<void>(WAIT_PAINT_RAF_JS).catch(() => {});
+      await send("Page.captureScreenshot", { format: "png", clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 } }).catch(() => {});
+      await new Promise((r) => setTimeout(r, hasMirror ? 400 : 180));
+    },
+    async flushPaint() {
+      await evalJson<void>(NUDGE_REPAINT_JS).catch(() => {});
+      await evalJson<void>(WAIT_PAINT_RAF_JS).catch(() => {});
+      await send("Page.captureScreenshot", { format: "png", clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 } }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 450));
     },
     drainErrors() {
       return {
@@ -1280,13 +1385,42 @@ async function runAssertions(
   return { results, url: latestUrl, textExcerpt: latestText, overflow: latestOverflow };
 }
 
+function capturedFilesLookBlank(full: string): boolean {
+  const dir = dirname(full);
+  const name = basename(full);
+  try {
+    const crops = readdirSync(dir)
+      .filter((f) => sizeOfFile(f)?.from === name)
+      .map((f) => join(dir, f));
+    if (crops.length > 0) return crops.some((c) => imageLooksBlank(c));
+  } catch {
+    // fall back to full file check
+  }
+  return imageLooksBlank(full);
+}
+
 /** Captures a proof screenshot: uses `gespann shot` when headed on X11 (preserving mirror cutouts), else driver screenshot. */
-async function captureProof(driver: BrowserDriver, out: string, shotName: string, headless: boolean): Promise<boolean> {
+async function captureProof(
+  driver: BrowserDriver,
+  out: string,
+  shotName: string,
+  headless: boolean,
+  expectVisibleContent = false,
+): Promise<boolean> {
   const full = join(out, safeShotName(shotName));
   mkdirSync(out, { recursive: true });
-  await driver.waitForShotReady();
+  await driver.waitForShotReady(expectVisibleContent);
   if (!headless && process.env.DISPLAY) {
-    if (screenshot(full)) return true;
+    if (screenshot(full)) {
+      if (expectVisibleContent && capturedFilesLookBlank(full)) {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await new Promise((r) => setTimeout(r, 1000));
+          await driver.flushPaint();
+          if (screenshot(full) && !capturedFilesLookBlank(full)) return true;
+        }
+      }
+      return true;
+    }
   }
   return await driver.screenshotTo(full);
 }
@@ -1480,11 +1614,12 @@ export async function runBatch(
       const failedAsserts = assertions.filter((a) => !a.ok);
 
       const shotName = check.shot ? safeShotName(check.shot) : undefined;
+      const expectVisibleContent = textExcerpt.trim().length > 10;
       let shotOk: boolean | undefined;
       if (shotName) {
-        shotOk = await captureProof(driver, out, shotName, headless);
+        shotOk = await captureProof(driver, out, shotName, headless, expectVisibleContent);
       } else if (stepError || failedAsserts.length) {
-        await captureProof(driver, out, `${entry.id.replace(/[^A-Za-z0-9._-]+/g, "-")}-error.png`, headless).catch(() => false);
+        await captureProof(driver, out, `${entry.id.replace(/[^A-Za-z0-9._-]+/g, "-")}-error.png`, headless, expectVisibleContent).catch(() => false);
       }
 
       const mirrorWarnings = await driver.mirrorWarnings();

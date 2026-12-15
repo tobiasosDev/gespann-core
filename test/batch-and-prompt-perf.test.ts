@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { defaultBaseUrl, resolveStepUrl, safeShotName } from "../src/verify/batch.ts";
+import { defaultBaseUrl, imageLooksBlank, resolveStepUrl, safeShotName } from "../src/verify/batch.ts";
 import { buildContextPacket, DIFF_PATCH_FILE, DIFF_STAT_FILE, hasSpeedClaim } from "../src/verify/context.ts";
 import { compactNotes } from "../src/verify/notes.ts";
 import { promptFor, testerPrompt } from "../src/verify/prompt.ts";
@@ -69,6 +69,8 @@ test("promptFor pre-computes diff, CI files and conditional speed rules", (t) =>
   assert.match(prompt, /e2e\/login\.spec\.ts/);
   assert.match(prompt, /\+export const title = 'New Heading';/);
   assert.match(prompt, /gespann batch/);
+  // Preserves the exact commit range format that .gespann/fixture-ci.mjs parses even with inline diffs.
+  assert.match(prompt, new RegExp(`\`git diff ${base}\\.\\.\\.${head}\``));
   // No speed claim in PR text or diff -> compact one-liner instead of full measure block.
   assert.doesNotMatch(prompt, /It sends the request 100 times/);
 
@@ -188,4 +190,23 @@ test("testerPrompt and basePrompt include mirror --viewport, preserve viewport-p
   assert.match(bPrompt, new RegExp(`gespann batch .* --url ${mirror.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} --viewport ${bScreens.canvas.width}x${bScreens.canvas.height}`));
   assert.match(bPrompt, /"projects-header"/);
   assert.ok(existsSync(join(work, "pr-batch-plan.json")));
+});
+
+test("imageLooksBlank distinguishes a solid blank frame from a rendered screenshot", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-blank-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const blank = join(dir, "blank.png");
+  const drawn = join(dir, "drawn.png");
+  const mk = (args: string[]) => {
+    try {
+      execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-y", ...args], { timeout: 10_000 });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (!mk(["-f", "lavfi", "-i", "color=c=#eff2ea:s=320x180:d=0.1", "-frames:v", "1", blank])) return;
+  if (!mk(["-f", "lavfi", "-i", "testsrc=s=320x180:d=0.1", "-frames:v", "1", drawn])) return;
+  assert.equal(imageLooksBlank(blank), true);
+  assert.equal(imageLooksBlank(drawn), false);
 });
