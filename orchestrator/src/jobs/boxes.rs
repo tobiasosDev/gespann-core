@@ -1025,7 +1025,7 @@ pub(crate) fn waive_interval(cx: &Cx<'_>) {
 async fn retire(cx: &Cx<'_>, slot: &Slot, stop: bool, why: &str) -> Result<()> {
     let work = cleanup_work(cx, slot, true, None)?;
     cx.ctx.db.quarantine_slot(&work)?;
-    if work.provider.ends_with(":ssh") {
+    if work.provider.ends_with(":ssh") || work.provider == "linux:local" {
         return Ok(()); // The sweep checks shared processes and ports before deleting the directory.
     }
     if stop {

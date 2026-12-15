@@ -570,7 +570,7 @@ const NEEDS_PREFLIGHT: &str = "j.kind = 'run' and j.started is null and not exis
       and json_extract(s.result, '$[2]') > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 )";
 const QUEUE_ELIGIBLE: &str = "j.status = 'queued'
-    and not exists (select 1 from slot_cleanup q where q.project_id = j.project_id and q.provider like '%:ssh')
+    and not exists (select 1 from slot_cleanup q where q.project_id = j.project_id and (q.provider like '%:ssh' or q.provider = 'linux:local'))
     and (j.not_before is null or j.not_before <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     and not exists (select 1 from jobs r where r.project_id = j.project_id and r.status = 'running' and (r.kind = 'setup' or j.kind = 'setup'))
     and not exists (select 1 from jobs s where s.project_id = j.project_id and s.kind = 'setup' and s.status = 'queued' and s.id < j.id)";
@@ -1212,7 +1212,7 @@ impl Db {
         let at = now();
         self.with(|c| {
             c.execute("update jobs set status = 'running', started = coalesce(started, ?), heartbeat = ?, owner = ? where id = ? and status = 'queued'
-                and not exists (select 1 from slot_cleanup q where q.project_id = jobs.project_id and q.provider like '%:ssh')",
+                and not exists (select 1 from slot_cleanup q where q.project_id = jobs.project_id and (q.provider like '%:ssh' or q.provider = 'linux:local'))",
                 rusqlite::params![at, at, owner, id])
                 .map(|n| n == 1)
         })

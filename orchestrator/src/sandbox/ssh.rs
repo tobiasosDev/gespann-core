@@ -110,9 +110,7 @@ impl Ssh {
                 }
                 Ok(r)
             }
-            Transport::Local { .. } => {
-                spawn_collect("bash", &["-c".into(), script.into()], input, timeout).await
-            }
+            Transport::Local { .. } => spawn_collect("env", &local_args(script), input, timeout).await,
         }
     }
 
@@ -153,6 +151,21 @@ impl Ssh {
         }
         Ok(())
     }
+}
+
+/// The orchestrator's environment (its port, data folder, session secret, model key) stays out of local
+/// sandboxes: they get only what a shell, Docker and the browser need, as on an SSH host.
+const LOCAL_ENV: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ", "TERM", "TMPDIR", "DISPLAY", "PLAYWRIGHT_BROWSERS_PATH",
+    "DOCKER_HOST", "DOCKER_CONTEXT", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
+];
+
+fn local_args(script: &str) -> Vec<String> {
+    let mut a = vec!["-i".to_string()];
+    a.extend(LOCAL_ENV.iter().filter_map(|k| std::env::var(k).ok().map(|v| format!("{k}={v}"))));
+    a.extend(["bash".into(), "-c".into(), script.into()]);
+    a
 }
 
 /// Reserve a marker before launching. The child publishes its PID (also the PGID) before
@@ -513,6 +526,11 @@ mod tests {
         let r = local.exec(&id, r#"printf '%s:%s' "$HOME" "$(cat sub/hello.txt)""#, 30).await.unwrap();
         assert_eq!(r.exit_code, Some(0));
         assert_eq!(r.stdout, format!("{id}:hello local"));
+
+        // The orchestrator's own environment (cargo sets CARGO_MANIFEST_DIR for tests) stays out.
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let env = local.exec(&id, r#"printf '%s %s' "${CARGO_MANIFEST_DIR:-unset}" "${PATH:+path}""#, 30).await.unwrap();
+        assert_eq!(env.stdout, "unset path");
 
         // Exit code 255 is a normal command exit on local (ssh-only transport error does not apply).
         let r255 = local.exec(&id, "exit 255", 30).await.unwrap();

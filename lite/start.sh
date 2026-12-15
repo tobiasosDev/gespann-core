@@ -7,6 +7,8 @@ docker version --format '{{.Server.Version}}' >/dev/null
 mkdir -p "$DATA_DIR"
 if [ -n "${SANDBOX_ROOT:-}" ]; then
   mkdir -p "$SANDBOX_ROOT"
+  # Sandboxes outlive the container; their screens' pids belonged to the last one and may be reused now.
+  rm -f "$SANDBOX_ROOT"/*/.gespann-display "$SANDBOX_ROOT"/*/.gespann-display.pid "$SANDBOX_ROOT"/*/.gespann-display.size "$SANDBOX_ROOT"/*/.gespann-display.n
 fi
 if [ -z "${SESSION_SECRET:-}" ]; then
   # Supply the local volume's secret to both services.
