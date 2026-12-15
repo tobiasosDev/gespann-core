@@ -1,0 +1,120 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { defaultBaseUrl, resolveStepUrl, safeShotName } from "../src/verify/batch.ts";
+import { buildContextPacket, DIFF_PATCH_FILE, DIFF_STAT_FILE, hasSpeedClaim } from "../src/verify/context.ts";
+import { compactNotes } from "../src/verify/notes.ts";
+import { promptFor, testerPrompt } from "../src/verify/prompt.ts";
+import { parseRecipe } from "../src/verify/recipe.ts";
+
+test("compactNotes preserves small notes and indexes large NOTES.md files by >90%", () => {
+  assert.equal(compactNotes("Small note.", "/p/NOTES.md"), "Small note.");
+  assert.equal(compactNotes("x".repeat(5000)), "x".repeat(5000));
+
+  const realNotesPath = new URL("../.gespann/NOTES.md", import.meta.url);
+  const raw = readFileSync(realNotesPath, "utf8");
+  assert.ok(raw.length > 50_000, "core/.gespann/NOTES.md is large");
+  const indexed = compactNotes(raw, "/sandbox/project/NOTES.md");
+  assert.ok(indexed.length < raw.length * 0.12, `expected >88% reduction, got ${indexed.length}/${raw.length}`);
+  assert.match(indexed, /acceptance-tester/);
+  assert.match(indexed, /sed -n 'START,ENDp' \/sandbox\/project\/NOTES\.md/);
+  assert.match(indexed, /- CI coverage and acceptance checks \(L\d+-\d+\)/);
+});
+
+test("promptFor pre-computes diff, CI files and conditional speed rules", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-ctx-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repo = join(dir, "repo");
+  const work = join(dir, "work");
+  mkdirSync(repo, { recursive: true });
+  mkdirSync(work, { recursive: true });
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { encoding: "utf8" }).trim();
+  git("init", "-q");
+  mkdirSync(join(repo, "e2e"), { recursive: true });
+  writeFileSync(join(repo, "e2e", "login.spec.ts"), "test('login', () => {});\n");
+  writeFileSync(join(repo, "app.ts"), "export const title = 'Old';\n");
+  git("add", ".");
+  git("commit", "-qm", "base");
+  const base = git("rev-parse", "HEAD");
+  writeFileSync(join(repo, "app.ts"), "export const title = 'New Heading';\n");
+  git("commit", "-qam", "change heading");
+  const head = git("rev-parse", "HEAD");
+
+  writeFileSync(join(work, "pr.md"), "# Update heading\n\nUpdates page heading to New Heading.\n");
+  const recipeFile = join(dir, "verify.yml");
+  writeFileSync(recipeFile, 'version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://127.0.0.1:4000\n');
+
+  const prompt = promptFor("tester", {
+    repo: "acme/app",
+    pr: 12,
+    head,
+    base,
+    url: "http://127.0.0.1:4000",
+    out: join(dir, "out"),
+    work,
+    criteria: "",
+    recipeFile,
+    repoDir: repo,
+  });
+
+  assert.ok(existsSync(join(work, DIFF_PATCH_FILE)));
+  assert.ok(existsSync(join(work, DIFF_STAT_FILE)));
+  assert.match(prompt, /Pre-collected PR context/);
+  assert.match(prompt, /Updates page heading to New Heading/);
+  assert.match(prompt, /e2e\/login\.spec\.ts/);
+  assert.match(prompt, /\+export const title = 'New Heading';/);
+  assert.match(prompt, /gespann batch/);
+  // No speed claim in PR text or diff -> compact one-liner instead of full measure block.
+  assert.doesNotMatch(prompt, /It sends the request 100 times/);
+
+  // With a speed claim in PR text -> full measure rules are included.
+  writeFileSync(join(work, "pr.md"), "# Faster invoice list\n\nCuts latency by 60% with query caching.\n");
+  const perfPrompt = promptFor("tester", {
+    repo: "acme/app",
+    pr: 13,
+    head,
+    base,
+    url: "http://127.0.0.1:4000",
+    out: join(dir, "out"),
+    work,
+    criteria: "",
+    recipeFile,
+    repoDir: repo,
+  });
+  assert.match(perfPrompt, /It sends the request 100 times/);
+
+  // buildContextPacket directly and speedClaim helper sanity.
+  const pkt = buildContextPacket(repo, base, head, work, "+hello");
+  assert.equal(pkt.speedClaim, true);
+  assert.equal(hasSpeedClaim("Fix typo in footer", "+footer"), false);
+  assert.equal(hasSpeedClaim("Reduce latency of search", ""), true);
+});
+
+test("safeShotName, resolveStepUrl and defaultBaseUrl validate batch inputs", (t) => {
+  assert.equal(safeShotName("invoices.png"), "invoices.png");
+  assert.throws(() => safeShotName("../secret.png"));
+  assert.throws(() => safeShotName("sub/shot.png"));
+  assert.throws(() => safeShotName("script.sh"));
+
+  assert.equal(resolveStepUrl("/login", "http://127.0.0.1:4000"), "http://127.0.0.1:4000/login");
+  assert.equal(resolveStepUrl("http://127.0.0.1:5000/a", "http://127.0.0.1:4000"), "http://127.0.0.1:5000/a");
+  assert.throws(() => resolveStepUrl("/login", ""));
+
+  const dir = mkdtempSync(join(tmpdir(), "gespann-baseurl-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.equal(defaultBaseUrl(dir), "");
+  writeFileSync(join(dir, "prepared.json"), JSON.stringify({ url: "http://127.0.0.1:3000", mirror: "http://127.0.0.1:4500/" }));
+  assert.equal(defaultBaseUrl(dir), "http://127.0.0.1:4500/");
+});
+
+test("testerPrompt keeps batch instructions on web and omits them on iOS", () => {
+  const recipe = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://127.0.0.1:3000\n');
+  const web = testerPrompt({ repo: "o/r", pr: 1, head: "h", base: "b", url: "http://127.0.0.1:3000", out: "/o", work: "/w", criteria: "", recipe });
+  assert.match(web, /gespann batch \/w \/o --url http:\/\/127\.0\.0\.1:3000/);
+  const ios = testerPrompt({ repo: "o/r", pr: 1, head: "h", base: "b", url: "ios-simulator://com.acme.app", out: "/o", work: "/w", criteria: "", recipe, platform: "macos" });
+  assert.doesNotMatch(ios, /gespann batch/);
+});
