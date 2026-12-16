@@ -162,6 +162,9 @@ fn stop_fix(cause: &str) -> String {
     let has = |pattern: &str| regex::Regex::new(pattern).is_ok_and(|r| r.is_match(&e));
     if regex::Regex::new(r"^Sandbox cleanup on the (Linux SSH host \(SSH_HOST\)|macOS SSH host \(MACOS_SSH_HOST\)) failed").is_ok_and(|r| r.is_match(cause)) {
         format!("Ask the operator to confirm cleanup on the SSH host, {RERUN_PAGE}.")
+    } else if e.contains("the tester's account") {
+        // `tester_exit_cause` in run.rs: the agent's own message after it may say anything, billing too.
+        format!("Check the tester's sign-in and usage limit in gespann's Settings, {RERUN_PAGE}.")
     } else if has(r"spending limit|test minutes|trial (has )?ended|billing") {
         format!("Raise the spending limit or change the plan in gespann's Settings, {RERUN_PAGE}.")
     } else if has(r"sandbox|\bvm\b|out of memory|\boom\b|no space left|docker") {
@@ -583,6 +586,7 @@ mod tests {
         // One cause per branch of `stopCause`, in its order: each fix must be the server's own, run by Node.
         let causes = [
             "Sandbox cleanup on the Linux SSH host (SSH_HOST) failed: exit 1",
+            "exit 1: the tester's account is out of credits or over its usage limit (check your billing details)",
             "exit 1: billing: test minutes used up",
             "exit 1: sandbox service POST /exec: 500",
             "exit 1: HTTP 429",
