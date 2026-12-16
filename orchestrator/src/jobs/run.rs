@@ -1362,7 +1362,7 @@ async fn read_facts(
         // The model relay failed under the tester: what it got to is no verdict on the PR, whatever it exited with.
         Some(_) if relay_fault => ("abnormal", "its model calls failed".into()),
         Some(t) if t.exit_code == Some(0) => ("ok", String::new()),
-        Some(t) => ("abnormal", format!("exit {}", js_code(t.exit_code))),
+        Some(t) => ("abnormal", cx.public(&tester_exit_cause(t.exit_code, &t.tail))),
         None => ("none", "the tester never started".into()),
     };
     if let Some(e) = error {
@@ -2096,6 +2096,35 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     Ok(())
 }
 
+/// Why the tester exited nonzero, from the tail of its output (`agent_command`): the agent's own error (Codex's
+/// `error` or `turn.failed` event, else the last line it printed), led by what it means when it is the account's
+/// usage limit or its sign-in. Without it the run said only "exit 1" (13 to 15 Dec 2026: two dozen runs, while the
+/// tester's ChatGPT workspace was out of credits).
+fn tester_exit_cause(code: Option<i32>, tail: &str) -> String {
+    let exit = format!("exit {}", js_code(code));
+    let lines: Vec<&str> = tail.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let event = lines.iter().rev().find_map(|l| {
+        let v = serde_json::from_str::<Value>(l).ok()?;
+        match v["type"].as_str()? {
+            "error" => v["message"].as_str(),
+            "turn.failed" => v["error"]["message"].as_str(),
+            _ => None,
+        }
+        .map(str::to_string)
+    });
+    let Some(said) = event.or_else(|| lines.iter().rev().find(|l| !l.starts_with('{')).map(|l| l.to_string())) else { return exit };
+    let said = cut(&said, 240);
+    let e = said.to_lowercase();
+    let has = |pattern: &str| regex::Regex::new(pattern).is_ok_and(|r| r.is_match(&e));
+    if has(r"credits?\b|usage.?limit|rate.?limit|quota|\b(402|429)\b|payment required|too many requests|hit your [a-z0-9 -]{0,20}limit") {
+        format!("{exit}: the tester's account is out of credits or over its usage limit ({said})")
+    } else if has(r"\b401\b|unauthori[sz]ed|refresh.?token|invalid_grant|not (logged|signed) in|log ?in again|sign ?in again|token[^\n]{0,30}(expired|revoked|invalid)|authenticat") {
+        format!("{exit}: the tester's account sign-in was rejected or has expired ({said})")
+    } else {
+        format!("{exit}: {said}")
+    }
+}
+
 /// Picks Codex reasoning effort for a tester step: `"low"` for base comparisons and small,
 /// self-contained PRs (`<= 4 KiB` diff with no linked issues, reference targets, or feature flags),
 /// and `"medium"` for everything else to preserve bug-finding depth.
@@ -2633,6 +2662,19 @@ mod fallback_tests {
         let j = decided(&[first, second], journal(Some((files(&["cart.png"]), None)), None));
         assert_eq!((j["outcome"].as_str(), j["decision"]["row"].as_str()), (Some("FAIL"), Some("D-1")), "{j:#}");
         assert_eq!(j["verdict"]["checks"].as_array().unwrap().len(), 2, "the first test's row and the second test's failure");
+    }
+
+    #[test]
+    fn tester_exit_cause_names_the_accounts_limit_or_sign_in() {
+        use super::tester_exit_cause;
+        let usage = r#"{"type":"turn.completed","usage":{"input_tokens":1}}"#;
+        let credits = format!("{{\"type\":\"thread.started\"}}\n{{\"type\":\"turn.failed\",\"error\":{{\"message\":\"Your workspace is out of credits.\"}}}}\n{usage}");
+        assert_eq!(tester_exit_cause(Some(1), &credits), "exit 1: the tester's account is out of credits or over its usage limit (Your workspace is out of credits.)");
+        let expired = r#"{"type":"error","message":"unexpected status 401 Unauthorized: refresh token expired"}"#;
+        assert_eq!(tester_exit_cause(Some(1), expired), "exit 1: the tester's account sign-in was rejected or has expired (unexpected status 401 Unauthorized: refresh token expired)");
+        assert_eq!(tester_exit_cause(Some(2), "Error: cannot find module x"), "exit 2: Error: cannot find module x");
+        assert_eq!(tester_exit_cause(Some(1), &format!("{usage}\n")), "exit 1");
+        assert_eq!(tester_exit_cause(None, ""), "exit null");
     }
 
     #[test]
