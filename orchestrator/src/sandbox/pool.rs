@@ -127,7 +127,7 @@ impl Pool {
                 provider.default = false;
             }
             let fork = if cfg.forks_on(&provider.spec) { "allowed" } else { "blocked" };
-            let shared = provider.spec == "ssh" || provider.spec == "docker" && !cfg.docker_isolated();
+            let shared = provider.spec == "ssh" || provider.spec == "local" || provider.spec == "docker" && !cfg.docker_isolated();
             let override_name = if shared && cfg.sandbox_allow_unsafe_sharing {
                 Some("SANDBOX_ALLOW_UNSAFE_SHARING=1")
             } else if provider.spec == "ssh" && cfg.ssh_allow_forks {
@@ -231,6 +231,9 @@ impl Pool {
     /// Compare the saved destination with configured routes, even before any probe succeeds.
     pub(crate) fn ssh_destination_removed(&self, cfg: &Config, key: &str) -> bool {
         let Some((platform, destination)) = key.split_once(':') else { return false };
+        if destination == "local" {
+            return !self.routes.iter().any(|r| r.platform.as_str() == platform && r.spec == "local");
+        }
         let ssh = match platform {
             "linux" => &cfg.ssh,
             "macos" => &cfg.macos.ssh,

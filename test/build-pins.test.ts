@@ -6,7 +6,7 @@ const text = (file: string) => readFileSync(new URL(file, new URL("../", import.
 
 test("external Docker images and sandbox package downloads have reviewed pins", () => {
   for (const file of [
-    "Dockerfile", "lite/Dockerfile", "lite/sandbox.Dockerfile", "orchestrator/Dockerfile",
+    "Dockerfile", "lite/Dockerfile", "orchestrator/Dockerfile",
     "orchestrator/sandbox.Dockerfile", ".gespann/Fixture.Dockerfile", ".buildkite/viewport-proof.Dockerfile",
   ]) {
     const images = [...text(file).matchAll(/(?:^FROM |^COPY --from=)([^\s]+:[^\s]+)/gm)];
@@ -19,7 +19,7 @@ test("external Docker images and sandbox package downloads have reviewed pins", 
   for (const [name, info] of Object.entries(packages)) {
     if (name) assert.match(info.integrity ?? "", /^sha512-/, name);
   }
-  for (const file of ["orchestrator/sandbox.Dockerfile", "lite/sandbox.Dockerfile"]) {
+  for (const file of ["orchestrator/sandbox.Dockerfile", "lite/Dockerfile"]) {
     assert.match(text(file), /cd \/opt\/gespann-tools && npm ci\b/);
   }
 });

@@ -35,19 +35,44 @@ pub struct SshOptions {
     pub control_dir: String,
 }
 
+enum Transport {
+    Ssh { o: SshOptions, bin: String },
+    Local { root: String },
+}
+
 pub struct Ssh {
-    o: SshOptions,
-    bin: String,
+    transport: Transport,
     seq: AtomicU64,
 }
 
 impl Ssh {
     pub fn new(o: SshOptions) -> Ssh {
-        Ssh { o, bin: "ssh".into(), seq: AtomicU64::new(0) }
+        Ssh { transport: Transport::Ssh { o, bin: "ssh".into() }, seq: AtomicU64::new(0) }
     }
 
-    fn args(&self) -> Vec<String> {
-        let o = &self.o;
+    pub fn local(root: String) -> Ssh {
+        Ssh { transport: Transport::Local { root }, seq: AtomicU64::new(0) }
+    }
+
+    fn root(&self) -> &str {
+        match &self.transport {
+            Transport::Ssh { o, .. } => &o.root,
+            Transport::Local { root } => root,
+        }
+    }
+
+    fn host_label(&self) -> &str {
+        match &self.transport {
+            Transport::Ssh { o, .. } => &o.host,
+            Transport::Local { .. } => "local",
+        }
+    }
+
+    fn is_local(&self) -> bool {
+        matches!(self.transport, Transport::Local { .. })
+    }
+
+    fn ssh_args(o: &SshOptions) -> Vec<String> {
         let mut a: Vec<String> = [
             "-o", "BatchMode=yes",
             "-o", "LogLevel=ERROR",
@@ -74,14 +99,19 @@ impl Ssh {
     }
 
     async fn raw(&self, script: &str, input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
-        let mut a = self.args();
-        a.push(format!("bash -c {}", q(script)));
-        let r = spawn_collect(&self.bin, &a, input, timeout).await?;
-        // 255 is ssh's own failure (connection, key, host key); the command never ran.
-        if r.code == Some(255) {
-            bail!("ssh {}: {}", self.o.host, head(r.err().trim(), 300));
+        match &self.transport {
+            Transport::Ssh { o, bin } => {
+                let mut a = Self::ssh_args(o);
+                a.push(format!("bash -c {}", q(script)));
+                let r = spawn_collect(bin, &a, input, timeout).await?;
+                // 255 is ssh's own failure (connection, key, host key); the command never ran.
+                if r.code == Some(255) {
+                    bail!("ssh {}: {}", o.host, head(r.err().trim(), 300));
+                }
+                Ok(r)
+            }
+            Transport::Local { .. } => spawn_collect("env", &local_args(script), input, timeout).await,
         }
-        Ok(r)
     }
 
     async fn create_directory(&self, name: &str, create: bool) -> Result<Option<String>> {
@@ -92,7 +122,7 @@ impl Ssh {
             return Ok(None);
         }
         if r.code != Some(0) || !dir.starts_with('/') {
-            bail!("could not read the sandbox directory on {}: {}", self.o.host, head(&r.err(), 300));
+            bail!("could not read the sandbox directory on {}: {}", self.host_label(), head(&r.err(), 300));
         }
         if !safe_path(&dir) {
             bail!("sandbox directory {dir} has characters gespann does not quote; use a SANDBOX_ROOT of letters, digits, . _ - and /");
@@ -101,7 +131,7 @@ impl Ssh {
     }
 
     fn root_expr(&self) -> String {
-        let r = &self.o.root;
+        let r = self.root();
         if r == "~" {
             r#""$HOME""#.into()
         } else if let Some(rest) = r.strip_prefix("~/") {
@@ -117,10 +147,25 @@ impl Ssh {
     async fn screen(&self, id: &str) -> Result<()> {
         let r = self.raw(&screen_script(id), None, Duration::from_secs(60)).await?;
         if r.code != Some(0) {
-            bail!("could not start the sandbox's screen on {}: {}", self.o.host, head(r.err().trim(), 300));
+            bail!("could not start the sandbox's screen on {}: {}", self.host_label(), head(r.err().trim(), 300));
         }
         Ok(())
     }
+}
+
+/// The orchestrator's environment (its port, data folder, session secret, model key) stays out of local
+/// sandboxes: they get only what a shell, Docker and the browser need, as on an SSH host.
+const LOCAL_ENV: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ", "TERM", "TMPDIR", "DISPLAY", "PLAYWRIGHT_BROWSERS_PATH",
+    "DOCKER_HOST", "DOCKER_CONTEXT", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
+];
+
+fn local_args(script: &str) -> Vec<String> {
+    let mut a = vec!["-i".to_string()];
+    a.extend(LOCAL_ENV.iter().filter_map(|k| std::env::var(k).ok().map(|v| format!("{k}={v}"))));
+    a.extend(["bash".into(), "-c".into(), script.into()]);
+    a
 }
 
 /// Reserve a marker before launching. The child publishes its PID (also the PGID) before
@@ -231,15 +276,21 @@ impl ShellSandboxes for Ssh {
 #[async_trait]
 impl Sandboxes for Ssh {
     fn ssh_target(&self) -> Option<String> {
-        Some(ssh_target(&self.o.host, &self.o.port))
+        match &self.transport {
+            Transport::Ssh { o, .. } => Some(ssh_target(&o.host, &o.port)),
+            Transport::Local { .. } => None,
+        }
     }
 
     fn public(&self, text: &str) -> String {
-        public_text(&self.o.host, text)
+        match &self.transport {
+            Transport::Ssh { o, .. } => public_text(&o.host, text),
+            Transport::Local { .. } => text.to_string(),
+        }
     }
 
     fn kind(&self) -> &str {
-        "ssh"
+        if self.is_local() { "local" } else { "ssh" }
     }
 
     async fn create(&self, opts: CreateOpts) -> Result<String> {
@@ -268,7 +319,7 @@ impl Sandboxes for Ssh {
         match r.code {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
-            _ => bail!("ssh {}: could not check {id}{}", self.o.host, if r.timed_out { " (timed out)" } else { "" }),
+            _ => bail!("{} {}: could not check {id}{}", self.kind(), self.host_label(), if r.timed_out { " (timed out)" } else { "" }),
         }
     }
 
@@ -278,7 +329,7 @@ impl Sandboxes for Ssh {
 
     async fn ensure_running(&self, id: &str) -> Result<()> {
         if !self.exists(id).await? {
-            bail!("sandbox directory {id} is gone on {}", self.o.host);
+            bail!("sandbox directory {id} is gone on {}", self.host_label());
         }
         self.screen(id).await
     }
@@ -291,7 +342,7 @@ impl Sandboxes for Ssh {
     async fn stop(&self, id: &str) -> Result<()> {
         let r = self.raw(&checked_stop(id), None, Duration::from_secs(60)).await?;
         if r.timed_out || r.code != Some(0) {
-            bail!("could not confirm SSH sandbox stop: {}", head(r.err().trim(), 300));
+            bail!("could not confirm {} sandbox stop: {}", if self.is_local() { "local" } else { "SSH" }, head(r.err().trim(), 300));
         }
         Ok(())
     }
@@ -300,7 +351,7 @@ impl Sandboxes for Ssh {
         let script = cleanup_script(id, run, phase);
         let r = self.raw(&script, None, Duration::from_secs(30)).await?;
         if r.code != Some(0) {
-            bail!("could not verify SSH cleanup: {}", head(r.err().trim(), 300));
+            bail!("could not verify {} cleanup: {}", if self.is_local() { "local" } else { "SSH" }, head(r.err().trim(), 300));
         }
         Ok(())
     }
@@ -358,7 +409,7 @@ impl Sandboxes for Ssh {
     async fn check_connection(&self) -> Result<()> {
         let r = self.raw("true", None, Duration::from_secs(60)).await?;
         if r.code != Some(0) {
-            bail!("ssh {}: connection probe did not finish successfully", self.o.host);
+            bail!("{} {}: connection probe did not finish successfully", self.kind(), self.host_label());
         }
         Ok(())
     }
@@ -366,7 +417,7 @@ impl Sandboxes for Ssh {
     async fn capacity(&self) -> Result<Option<(u32, f64)>> {
         let r = self.raw("case $(uname -s) in Darwin) sysctl -n hw.ncpu; echo $(( $(sysctl -n hw.memsize) / 1024 ));; Linux) getconf _NPROCESSORS_ONLN; awk '/^MemTotal:/ { print $2 }' /proc/meminfo;; esac", None, Duration::from_secs(60)).await?;
         if r.code != Some(0) {
-            bail!("ssh {}: {}", self.o.host, head(r.err().trim(), 200));
+            bail!("{} {}: {}", self.kind(), self.host_label(), head(r.err().trim(), 200));
         }
         let out = r.out();
         let mut it = out.split_whitespace();
@@ -415,7 +466,9 @@ mod tests {
             root: root.display().to_string(),
             control_dir: root.display().to_string(),
         });
-        ssh.bin = bin.display().to_string();
+        if let Transport::Ssh { bin: target, .. } = &mut ssh.transport {
+            *target = bin.display().to_string();
+        }
         let opts = CreateOpts { name: "gespann-fixture".into(), purpose: super::super::Purpose::Project, labels: vec![], ttl_seconds: None };
         let key = format!("gsp-{}", hex::encode(rand::random::<[u8; 16]>()));
         let keyed = ssh.create_as(&key, opts.clone()).await.unwrap();
@@ -435,11 +488,60 @@ mod tests {
 
     #[test]
     fn args_follow_options() {
-        let s = Ssh::new(SshOptions { host: "ci@h".into(), port: "2222".into(), key_file: "/k".into(), known_hosts_file: "/kh".into(), strict_host_keys: true, root: "~/r".into(), control_dir: "/tmp/gsp-x".into() });
-        let a = s.args().join(" ");
+        let o = SshOptions { host: "ci@h".into(), port: "2222".into(), key_file: "/k".into(), known_hosts_file: "/kh".into(), strict_host_keys: true, root: "~/r".into(), control_dir: "/tmp/gsp-x".into() };
+        let a = Ssh::ssh_args(&o).join(" ");
+        let s = Ssh::new(o);
         assert!(a.contains("ControlPath=/tmp/gsp-x/%C") && a.contains("StrictHostKeyChecking=yes") && a.contains("UserKnownHostsFile=/kh"), "{a}");
         assert!(a.ends_with("-i /k -o IdentitiesOnly=yes -p 2222 ci@h"), "{a}");
         assert_eq!(s.root_expr(), r#""$HOME"/'r'"#);
+    }
+
+    #[tokio::test]
+    async fn local_provider_creates_execs_reads_writes_checks_and_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let local = Ssh::local(root.display().to_string());
+        let local: &dyn Sandboxes = &local;
+        assert_eq!(local.kind(), "local");
+        assert_eq!(local.ssh_target(), None);
+        let sample = format!("created sandbox {}/gespann-demo on host", root.display());
+        assert_eq!(local.public(&sample), sample);
+        local.check_connection().await.unwrap();
+
+        let opts = CreateOpts { name: "gespann-local-test".into(), purpose: super::super::Purpose::Project, labels: vec![], ttl_seconds: None };
+        let id = local.create(opts.clone()).await.unwrap();
+        assert!(id.starts_with(&format!("{}/", root.display())), "{id}");
+        assert_eq!(local.home(&id), id);
+        assert!(local.exists(&id).await.unwrap());
+        assert!(!local.exists(&format!("{}/missing", root.display())).await.unwrap());
+
+        let key = format!("gsp-{}", hex::encode(rand::random::<[u8; 16]>()));
+        let keyed = local.create_as(&key, opts).await.unwrap();
+        assert_eq!(local.find_create(&key).await.unwrap().as_deref(), Some(keyed.as_str()));
+
+        local.write_file(&id, "sub/hello.txt", b"hello local\n").await.unwrap();
+        assert_eq!(local.read_file(&id, "sub/hello.txt").await.unwrap().as_deref(), Some("hello local\n"));
+        assert_eq!(local.read_file(&id, "sub/absent.txt").await.unwrap(), None);
+
+        let r = local.exec(&id, r#"printf '%s:%s' "$HOME" "$(cat sub/hello.txt)""#, 30).await.unwrap();
+        assert_eq!(r.exit_code, Some(0));
+        assert_eq!(r.stdout, format!("{id}:hello local"));
+
+        // The orchestrator's own environment stays out: only the allowlist and what bash and the prelude set.
+        let env = local.exec(&id, "env | cut -d= -f1", 30).await.unwrap();
+        let shell = ["PWD", "OLDPWD", "SHLVL", "_", "CODEX_HOME", "NPM_CONFIG_PREFIX"];
+        let leaked: Vec<&str> = env.stdout.lines().filter(|k| !LOCAL_ENV.contains(k) && !shell.contains(k)).collect();
+        assert!(leaked.is_empty(), "{leaked:?}");
+        assert!(env.stdout.lines().any(|k| k == "PATH"));
+
+        // Exit code 255 is a normal command exit on local (ssh-only transport error does not apply).
+        let r255 = local.exec(&id, "exit 255", 30).await.unwrap();
+        assert_eq!(r255.exit_code, Some(255));
+
+        for sandbox in [&id, &keyed] {
+            local.remove(sandbox).await.unwrap();
+            assert!(!local.exists(sandbox).await.unwrap());
+        }
     }
 }
 

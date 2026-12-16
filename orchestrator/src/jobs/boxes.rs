@@ -1025,7 +1025,7 @@ pub(crate) fn waive_interval(cx: &Cx<'_>) {
 async fn retire(cx: &Cx<'_>, slot: &Slot, stop: bool, why: &str) -> Result<()> {
     let work = cleanup_work(cx, slot, true, None)?;
     cx.ctx.db.quarantine_slot(&work)?;
-    if work.provider.ends_with(":ssh") {
+    if work.provider.ends_with(":ssh") || work.provider == "linux:local" {
         return Ok(()); // The sweep checks shared processes and ports before deleting the directory.
     }
     if stop {
@@ -1046,7 +1046,7 @@ async fn retire(cx: &Cx<'_>, slot: &Slot, stop: bool, why: &str) -> Result<()> {
 /// Retire an isolated sandbox with an uncertain copy. On SSH, first confirm that the
 /// recipe cleaned the shared host. Keep the checkout and recipe available for the retry.
 pub(crate) fn quarantine_teardown(cx: &Cx<'_>, b: &Sbx, command: &str, run: Option<&str>) -> Result<()> {
-    let teardown = (cx.sb().kind() == "ssh").then(|| serde_json::to_string(&(command, run))).transpose()?;
+    let teardown = matches!(cx.sb().kind(), "ssh" | "local").then(|| serde_json::to_string(&(command, run))).transpose()?;
     cx.ctx.db.quarantine_slot(&cleanup_work(cx, &b.slot, true, teardown)?)
 }
 
@@ -1054,10 +1054,10 @@ pub(crate) async fn retry_slot_cleanup(ctx: &crate::Ctx, work: &SlotCleanup, esc
     let provider = ctx.pool.providers().find(|p| p.matches_cleanup_key(&work.provider) && work.scope.as_ref().is_none_or(|scope| ctx.sandbox_scope(p) == *scope)).context("the original cleanup provider is unavailable")?;
     let sb = provider.sb.as_ref();
     let id = &work.sandbox_id;
-    let ssh = provider.spec == "ssh";
-    let remove = work.remove || (escalate && !ssh);
+    let shared = matches!(provider.spec.as_str(), "ssh" | "local");
+    let remove = work.remove || (escalate && !shared);
     tokio::time::timeout(CLEANUP_BUDGET, async {
-        if ssh {
+        if shared {
             let teardown: Option<(String, Option<String>)> = work.teardown.as_deref().map(serde_json::from_str).transpose()?;
             let run = teardown.as_ref().and_then(|(_, run)| run.as_deref());
             let phase = if escalate { SharedCleanup::Terminate } else { SharedCleanup::Record };

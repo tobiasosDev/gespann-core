@@ -141,12 +141,14 @@ pub struct Config {
     pub session_secret: String,
     pub previous_session_secret: Option<String>,
     pub internal_tokens: Option<(String, String)>,
-    /// "docker", "ssh", "remote" or "" for none: everyone's provider, unless `sandbox_provider_by_user` names them.
+    /// "docker", "ssh", "remote", "local" or "" for none: everyone's provider, unless `sandbox_provider_by_user` names them.
     pub sandbox_provider: String,
     /// `SANDBOX_PROVIDER_BY_USER`: lower-case GitHub login → provider spec.
     pub sandbox_provider_by_user: Vec<(String, String)>,
     pub docker: DockerConfig,
     pub ssh: SshConfig,
+    /// `SANDBOX_ROOT` for the `local` sandbox provider (directories on the orchestrator's own machine).
+    pub local_root: String,
     pub remote: RemoteConfig,
     pub macos: MacosConfig,
     pub checkout_git: CheckoutTransport,
@@ -251,8 +253,8 @@ impl Config {
             bail!("Set BASE_URL to the public HTTPS URL in production.");
         }
         let sandbox_provider = get("SANDBOX_PROVIDER").trim().to_string();
-        if !["docker", "ssh", "remote", ""].contains(&sandbox_provider.as_str()) {
-            bail!("SANDBOX_PROVIDER {sandbox_provider} is not docker, ssh or remote");
+        if !["docker", "ssh", "remote", "local", ""].contains(&sandbox_provider.as_str()) {
+            bail!("SANDBOX_PROVIDER {sandbox_provider} is not docker, ssh, remote or local");
         }
         let sandbox_provider_by_user = by_user(&get("SANDBOX_PROVIDER_BY_USER"))?;
         let uses = |spec: &str| sandbox_provider == spec || sandbox_provider_by_user.iter().any(|(_, s)| s == spec);
@@ -264,6 +266,7 @@ impl Config {
             home: env("SANDBOX_HOME").unwrap_or_else(|| "/home/user".into()),
         };
         let ssh = ssh_config(&get);
+        let local_root = get("SANDBOX_ROOT").trim().to_string();
         let remote = remote_config(&get);
         if uses("docker") && docker.image.is_empty() {
             bail!("the docker sandbox provider needs SANDBOX_IMAGE");
@@ -273,6 +276,9 @@ impl Config {
         }
         if uses("ssh") {
             check_ssh(&ssh, "")?;
+        }
+        if uses("local") && local_root.is_empty() {
+            bail!("the local sandbox provider needs SANDBOX_ROOT");
         }
         if uses("remote") {
             check_remote(&remote, "")?;
@@ -300,6 +306,9 @@ impl Config {
         let mut shared = Vec::new();
         if uses("ssh") || macos.provider == "ssh" {
             shared.push("ssh");
+        }
+        if uses("local") {
+            shared.push("local");
         }
         if uses("docker") && (lite || !has_isolated_args(&docker.args)) {
             shared.push("docker");
@@ -377,7 +386,7 @@ impl Config {
         let db_path = env("DATABASE_PATH").unwrap_or_else(|| format!("{data_dir}/gespann.sqlite"));
         let checkout_git = CheckoutTransport::from(&env, "")?;
         let checkout_git_by_provider = [
-            ("linux:docker", "DOCKER_"), ("linux:ssh", "SSH_"), ("linux:remote", "REMOTE_"),
+            ("linux:docker", "DOCKER_"), ("linux:ssh", "SSH_"), ("linux:local", "LOCAL_"), ("linux:remote", "REMOTE_"),
             ("macos:ssh", "MACOS_SSH_"), ("macos:remote", "MACOS_REMOTE_"),
         ].into_iter().map(|(key, prefix)| Ok((key, CheckoutTransport::from(&env, prefix)?)))
             .collect::<Result<_>>()?;
@@ -404,6 +413,7 @@ impl Config {
             sandbox_provider_by_user,
             docker,
             ssh,
+            local_root,
             remote,
             macos,
             checkout_git,
@@ -443,7 +453,7 @@ impl Config {
 
     /// Shared configuration can serve one owner, including Settings sign-ins, on all platforms.
     pub fn shared_owner(&self, spec: &str) -> Option<&str> {
-        if self.sandbox_allow_unsafe_sharing || !(spec == "ssh" || spec == "docker" && !self.docker_isolated()) {
+        if self.sandbox_allow_unsafe_sharing || !(spec == "ssh" || spec == "local" || spec == "docker" && !self.docker_isolated()) {
             return None;
         }
         self.sandbox_trusted_owner.as_deref()
@@ -454,6 +464,7 @@ impl Config {
             "ssh" => self.ssh_allow_forks || self.sandbox_allow_unsafe_sharing,
             "docker" => self.docker_isolated() || self.sandbox_allow_unsafe_sharing,
             "remote" => true,
+            "local" => false,
             _ => false,
         }
     }
@@ -461,6 +472,7 @@ impl Config {
     pub fn isolation(&self, spec: &str) -> &'static str {
         match spec {
             "ssh" => "separate working directories only; OS account, processes, network and devices are shared",
+            "local" => "separate working directories on the orchestrator machine; OS account, processes, network and devices are shared",
             "docker" if self.docker_isolated() =>
                 "separate containers, writable filesystems and bridges; shared engine and kernel; outbound and host access depend on engine and firewall policy",
             "docker" => "trusted-code Docker; custom settings may share host files, devices, namespaces, network or engine access",
@@ -577,8 +589,8 @@ fn by_user(raw: &str) -> Result<Vec<(String, String)>> {
         if login.is_empty() || !login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             bail!("SANDBOX_PROVIDER_BY_USER: {login:?} is not a GitHub login");
         }
-        if !["docker", "ssh", "remote"].contains(&spec.as_str()) {
-            bail!("SANDBOX_PROVIDER_BY_USER: {spec} for {login} is not docker, ssh or remote");
+        if !["docker", "ssh", "remote", "local"].contains(&spec.as_str()) {
+            bail!("SANDBOX_PROVIDER_BY_USER: {spec} for {login} is not docker, ssh, remote or local");
         }
         if out.iter().any(|(l, _)| *l == login) {
             bail!("SANDBOX_PROVIDER_BY_USER names {login} twice");
@@ -873,5 +885,26 @@ mod tests {
         assert!(cfg(&[("LITE", "1"), ("CODEX_BASE_URL", "http://127.0.0.1:8080/v1")]).is_ok(), "a plain address stays fine");
         let bad = cfg(&[("MODEL_RELAY_URL", "not a url hunter2")]).expect_err("refused");
         assert!(!format!("{bad:#}").contains("hunter2"), "{bad:#}");
+    }
+
+    #[test]
+    fn local_provider_requires_sandbox_root_is_shared_and_never_tests_forks() {
+        let e = cfg(&[("SANDBOX_PROVIDER", "local"), ("LITE", "1")]).unwrap_err();
+        assert!(e.to_string().contains("SANDBOX_ROOT"), "{e}");
+        assert!(cfg(&[("SANDBOX_PROVIDER", "local"), ("SANDBOX_ROOT", "/tmp/sbx")]).is_err(), "needs trusted owner outside lite");
+        assert!(cfg(&[("SANDBOX_PROVIDER_MACOS", "local"), ("SANDBOX_ROOT", "/tmp/sbx"), ("SANDBOX_TRUSTED_OWNER", "ops")]).is_err(), "Linux only");
+
+        let lite = cfg(&[("SANDBOX_PROVIDER", "local"), ("SANDBOX_ROOT", "/tmp/sbx"), ("LITE", "1")]).unwrap();
+        assert_eq!(lite.local_root, "/tmp/sbx");
+        assert_eq!(lite.shared_owner("local"), Some("local"));
+        assert!(!lite.forks_on("local"));
+
+        let unsafe_cfg = cfg(&[
+            ("SANDBOX_PROVIDER", "local"),
+            ("SANDBOX_ROOT", "/tmp/sbx"),
+            ("SANDBOX_ALLOW_UNSAFE_SHARING", "1"),
+            ("SSH_ALLOW_FORKS", "1"),
+        ]).unwrap();
+        assert!(!unsafe_cfg.forks_on("local"), "local never tests forks");
     }
 }

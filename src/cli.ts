@@ -297,7 +297,7 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
   rotate-secrets                         migrate stored credentials with the services stopped
   serve                                  run the gespann web service (see docs/self-host.md)
 
-  lite start [--port 3737] [--root ~] [--source dir|git-url] [--build]
+  lite start [--port 3737] [--root ~] [--sandboxes ~/.gespann-lite/sandboxes] [--source dir|git-url] [--build]
                                          gespann lite on this machine (only Docker needed): UI,
                                          MCP and sandboxes for repositories under --root
   lite stop                              remove the container (data stays)

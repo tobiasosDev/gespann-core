@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { availableParallelism } from "node:os";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
@@ -68,6 +69,26 @@ export function start(t, command, args, env, { pause = false, cwd = root } = {})
     },
     lines,
   };
+}
+
+/**
+ * A free port for a process the test starts later on a fixed port. It comes from below every system's
+ * ephemeral range (Linux 32768+, macOS 49152+): a port that was free and closed again in that range goes to
+ * the next listener on port 0 or outgoing connection, and the suites here open many of those side by side.
+ */
+export async function fixedPort() {
+  for (;;) {
+    const port = 20_000 + Math.floor(Math.random() * 12_000);
+    const probe = createNetServer();
+    const free = await new Promise((resolve) => {
+      probe.once("error", () => resolve(false));
+      probe.listen(port, "127.0.0.1", () => resolve(true));
+    });
+    if (free) {
+      await new Promise((resolve) => probe.close(resolve));
+      return port;
+    }
+  }
 }
 
 export async function listen(t, handle) {

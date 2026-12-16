@@ -594,7 +594,7 @@ pub async fn sweep_sandboxes(ctx: &Ctx) {
             }
             let (level, action) = if attempts < SLOT_CLEANUP_ATTEMPTS {
                 ("warn", "Sandbox remains quarantined. Cleanup will retry.")
-            } else if work.provider.ends_with(":ssh") {
+            } else if work.provider.ends_with(":ssh") || work.provider == "linux:local" {
                 ("error", "SSH host degraded. New jobs for this project fail until cleanup is confirmed. Check the sandbox for leftover processes, containers, occupied ports and failing recipe teardown.")
             } else {
                 ("error", "Sandbox remains quarantined. Deletion will retry with the original provider.")

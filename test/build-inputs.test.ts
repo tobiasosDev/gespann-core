@@ -26,7 +26,7 @@ test("the worker package contains its runner and the login installer shares the 
   assert.match(boxes, /include_bytes!.*runner\.tar\.gz/);
   const auth = readFileSync("orchestrator/src/agent_auth.rs", "utf8");
   for (const asset of ["install-tool.mjs", "toolchain/grok.json", "toolchain/copilot/package-lock.json"]) assert.ok(auth.includes("src/verify/" + asset));
-  for (const file of ["lite/sandbox.Dockerfile", "orchestrator/sandbox.Dockerfile", "lite/Dockerfile", "orchestrator/Dockerfile", ".gespann/Fixture.Dockerfile", ".buildkite/viewport-proof.Dockerfile"]) {
+  for (const file of ["orchestrator/sandbox.Dockerfile", "lite/Dockerfile", "orchestrator/Dockerfile", ".gespann/Fixture.Dockerfile", ".buildkite/viewport-proof.Dockerfile"]) {
     assert.match(readFileSync(file, "utf8"), /snapshot\.debian\.org\/archive\/debian\/\d{8}T\d{6}Z/);
   }
 });

@@ -1,21 +1,20 @@
 import { spawnSync, type SpawnSyncOptions } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createSocket } from "node:dgram";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 /**
- * `gespann lite start|stop|status|logs` (docs/lite.md): UI and orchestrator in one container on this
- * machine, sandboxes as sibling containers on the host's Docker. Every docker call gets an argument
- * list, never a shell line, and secrets go in by name (`-e NAME`), so their values stay off the
- * command line.
+ * `gespann lite start|stop|status|logs` (docs/lite.md): UI, orchestrator and local sandboxes in one
+ * container on this machine (`--network host`, no privileged sandbox container). Every docker call gets
+ * an argument list, never a shell line, and secrets go in by name (`-e NAME`), so their values stay off
+ * the command line.
  */
 
 export const CONTAINER = "gespann-lite";
 export const IMAGE = "gespann-lite";
-export const SANDBOX_IMAGE = "gespann-lite-sandbox";
 export const VOLUME = "gespann-lite-data";
 export const DEFAULT_SOURCE = "https://github.com/tobiasosDev/gespann-core.git#main";
 export const DEFAULT_PORT = 3737;
@@ -33,29 +32,40 @@ export interface LiteOptions {
   port: number;
   /** Repositories must live under it; mounted read-only at the same path. */
   root: string;
-  /** Build the images even when they exist. */
+  /** Where local sandbox directories live; mounted read-write at the same path. */
+  sandboxes: string;
+  /** Build the image even when it exists. */
   build: boolean;
 }
 
-/** Folders the container needs for itself: a root there would hide them. */
+/** Folders the container needs for itself: a mount there would hide them. */
 const RESERVED = ["/data", "/app", "/var/run"];
 
 const isGitUrl = (s: string) => /^(https?:\/\/|git:\/\/|ssh:\/\/|git@)/.test(s);
+
+function checkMountPath(flag: string, value: string, rootError: string): void {
+  if (value === "/") throw new Error(`${flag} /: ${rootError}`);
+  if (/[:,]/.test(value)) throw new Error(`${flag} ${value}: docker cannot mount a path with : or ,`);
+  const clash = RESERVED.find((r) => value === r || value.startsWith(`${r}/`) || r.startsWith(`${value}/`));
+  if (clash) throw new Error(`${flag} ${value}: overlaps ${clash}, which the gespann-lite container uses itself`);
+}
 
 /** Options from the command line, checked; throws with a message the user can act on. */
 export function liteOptions(flags: Record<string, string | boolean>, cwd = process.cwd(), home = homedir()): LiteOptions {
   const str = (k: string) => (typeof flags[k] === "string" ? (flags[k] as string).trim() : undefined);
   const rawPort = str("port") ?? String(DEFAULT_PORT);
   const port = Number(rawPort);
-  if (!/^\d{1,5}$/.test(rawPort) || port < 1 || port > 65535) throw new Error(`--port ${rawPort}: a port number from 1 to 65535`);
+  if (!/^\d{1,5}$/.test(rawPort) || port < 1 || port > 65534) throw new Error(`--port ${rawPort}: a port number from 1 to 65534 (port + 1 is used for health)`);
   const root = resolve(cwd, str("root") ?? home).replace(/\/+$/, "") || "/";
-  if (root === "/") throw new Error("--root /: give the folder your repositories live in (default: your home folder)");
-  if (/[:,]/.test(root)) throw new Error(`--root ${root}: docker cannot mount a path with : or ,`);
-  const clash = RESERVED.find((r) => root === r || root.startsWith(`${r}/`) || r.startsWith(`${root}/`));
-  if (clash) throw new Error(`--root ${root}: overlaps ${clash}, which the gespann-lite container uses itself`);
+  checkMountPath("--root", root, "give the folder your repositories live in (default: your home folder)");
+  const sandboxes = resolve(cwd, str("sandboxes") ?? join(home, ".gespann-lite", "sandboxes")).replace(/\/+$/, "") || "/";
+  checkMountPath("--sandboxes", sandboxes, "give a folder for sandboxes (default: ~/.gespann-lite/sandboxes)");
+  if (sandboxes === root || root.startsWith(`${sandboxes}/`)) {
+    throw new Error(`--sandboxes ${sandboxes}: overlaps --root ${root}`);
+  }
   const rawSource = str("source") ?? DEFAULT_SOURCE;
   const source = isGitUrl(rawSource) ? rawSource : resolve(cwd, rawSource);
-  return { source, port, root, build: flags.build === true };
+  return { source, port, root, sandboxes, build: flags.build === true };
 }
 
 /** `docker build` of one image from a checkout folder or a git URL (docker reads -f inside the URL's repository). */
@@ -65,32 +75,40 @@ export function buildArgs(source: string, image: string, dockerfile: string): st
 }
 
 /** Create a candidate without starting it or binding its port. */
-export function createArgs(o: Pick<LiteOptions, "port" | "root">, sandboxImage: string, uiImage: string, startId: string, env: NodeJS.ProcessEnv = process.env): string[] {
+export function createArgs(o: Pick<LiteOptions, "port" | "root" | "sandboxes">, image: string, startId: string, env: NodeJS.ProcessEnv = process.env): string[] {
   const pass = PASS_THROUGH.filter((name) => env[name]?.trim()).flatMap((name) => ["-e", name]);
   return [
     "create",
     "--name",
     NEXT,
-    "--add-host",
-    "host.docker.internal:host-gateway",
-    "-p",
-    `127.0.0.1:${o.port}:3000`,
+    "--network",
+    "host",
     "-v",
     `${VOLUME}:/data`,
     "-v",
     "/var/run/docker.sock:/var/run/docker.sock",
     "-v",
     `${o.root}:${o.root}:ro`,
+    "-v",
+    `${o.sandboxes}:${o.sandboxes}`,
+    "-e",
+    "BIND_HOST=127.0.0.1",
+    "-e",
+    `PORT=${o.port}`,
     "-e",
     `BASE_URL=http://localhost:${o.port}`,
     "-e",
+    `UI_URL=http://127.0.0.1:${o.port}`,
+    "-e",
+    `HEALTH_PORT=${o.port + 1}`,
+    "-e",
     `LITE_ROOT=${o.root}`,
     "-e",
-    `SANDBOX_IMAGE=${sandboxImage}`,
+    `SANDBOX_ROOT=${o.sandboxes}`,
     "-e",
     `LITE_START_ID=${startId}`,
     ...pass,
-    uiImage,
+    image,
   ];
 }
 
@@ -237,32 +255,26 @@ async function start(o: LiteOptions, say: (s: string) => void, run: Docker, prob
 
   const old = reconcile(run);
 
-  // Older images don't have the paired runner or the new readiness checks.
-  const format = '{{index .Config.Labels "org.gespann.lite.build"}} {{.Id}}';
-  const images = [[IMAGE, "lite/Dockerfile"], [SANDBOX_IMAGE, "lite/sandbox.Dockerfile"]] as const;
-  const cached = (image: string) => run(["image", "inspect", "--format", format, image], quiet).stdout.trim().split(" ");
-  let [uiBuild, ui] = cached(IMAGE);
-  let [sandboxBuild, sandbox] = cached(SANDBOX_IMAGE);
-  if (o.build || !uiBuild || uiBuild !== sandboxBuild || !ui || !sandbox) {
-    const build = randomUUID();
-    for (const [image, file] of images) {
-      say(`building ${image} from ${o.source} (the first build takes several minutes)`);
-      const args = buildArgs(o.source, image, file);
-      if (image === SANDBOX_IMAGE) args.splice(1, 0, "--build-arg", `LITE_RUNNER_IMAGE=${IMAGE}`);
-      args.splice(1, 0, "--label", `org.gespann.lite.build=${build}`);
-      must(run(args, loud), `docker build of ${image}`);
-    }
-    [uiBuild, ui] = cached(IMAGE);
-    [sandboxBuild, sandbox] = cached(SANDBOX_IMAGE);
-    if (uiBuild !== build || sandboxBuild !== build || !ui || !sandbox) {
-      throw new Error("the Lite images changed while building them; retry gespann lite start");
+  const inspectImage = () => {
+    const r = run(["image", "inspect", "--format", "{{.Id}}", IMAGE], quiet);
+    return r.status === 0 ? r.stdout.trim() : "";
+  };
+  let image = inspectImage();
+  if (o.build || !image) {
+    say(`building ${IMAGE} from ${o.source} (the first build takes several minutes)`);
+    must(run(buildArgs(o.source, IMAGE, "lite/Dockerfile"), loud), `docker build of ${IMAGE}`);
+    image = inspectImage();
+    if (!image) {
+      throw new Error(`the Lite image ${IMAGE} was not found after building it; retry gespann lite start`);
     }
   }
+
+  mkdirSync(o.sandboxes, { recursive: true });
 
   // The port and SQLite volume cannot be shared while both instances run. Keep the old
   // container intact until the candidate is ready, so failure can restart the old one.
   const startId = randomUUID();
-  const create = createArgs(o, sandbox, ui, startId);
+  const create = createArgs(o, image, startId);
   create.splice(1, 0, "--label", `${PREVIOUS_LABEL}=${old ? `${old.id}:${active(old)}` : "none"}`);
   const abort = new AbortController();
   const cancel = () => abort.abort();
@@ -296,14 +308,14 @@ async function start(o: LiteOptions, say: (s: string) => void, run: Docker, prob
 }
 
 const liteUsage = {
-  start: "gespann lite start [--port 3737] [--root <folder>] [--source <checkout or Git URL>] [--build]",
+  start: "gespann lite start [--port 3737] [--root <folder>] [--sandboxes <folder>] [--source <checkout or Git URL>] [--build]",
   stop: "gespann lite stop",
   status: "gespann lite status",
   logs: "gespann lite logs [--tail 200] [--follow]",
 };
 
 const liteFlags = {
-  start: { port: "string", root: "string", source: "string", build: "boolean" },
+  start: { port: "string", root: "string", sandboxes: "string", source: "string", build: "boolean" },
   stop: {},
   status: {},
   logs: { tail: "string", follow: "boolean" },
@@ -342,8 +354,10 @@ export function liteCommand(sub: string | undefined, flags: Record<string, strin
       }
       if (!current) return say(`${CONTAINER} is not running; start it with gespann lite start`);
       const state = must(run(["container", "inspect", "--format", "{{.State.Status}} since {{.State.StartedAt}}", current.id], quiet), "checking Lite status");
-      const ports = run(["port", current.id, "3000/tcp"], quiet).stdout.trim();
-      return say(`${CONTAINER}: ${state}${ports ? `, on ${ports.split("\n")[0]}` : ""}`);
+      const env = run(["container", "inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", current.id], quiet).stdout;
+      const port = /^PORT=(\d+)$/m.exec(env)?.[1];
+      const where = port ? `127.0.0.1:${port}` : run(["port", current.id, "3000/tcp"], quiet).stdout.trim().split("\n")[0];
+      return say(`${CONTAINER}: ${state}${where ? `, on ${where}` : ""}`);
     }
     case "logs": {
       const tail = String(flags.tail ?? "200");
