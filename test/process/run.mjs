@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
-import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { concurrency, listen, until, waitMs } from "./child.mjs";
+import { concurrency, fixedPort, listen, until, waitMs } from "./child.mjs";
 import { a, b, c } from "./github.mjs";
 import { png } from "./sandbox.mjs";
 import { recipe, world } from "./world.mjs";
@@ -326,10 +324,7 @@ test("exit 1 after a clean model call is decided the same with and without the r
     assert.equal(headers.authorization, `Bearer ${key}`);
     return { body: { ok: true } };
   });
-  const portFinder = createServer().listen(0, "127.0.0.1");
-  await once(portFinder, "listening");
-  const port = portFinder.address().port;
-  await new Promise((resolve) => portFinder.close(resolve));
+  const port = await fixedPort();
   const relay = `http://127.0.0.1:${port}`;
 
   async function run(relayed) {

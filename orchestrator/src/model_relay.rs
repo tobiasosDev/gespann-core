@@ -1091,9 +1091,13 @@ mod tests {
 
     #[tokio::test]
     async fn local_sandbox_model_relay_starts_on_loopback() {
-        let probe = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
+        // Below every ephemeral range: a port 0 hands out could go to another test's listener before the
+        // relay binds it, since the test binaries run side by side.
+        let seed = std::process::id() as u64 ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u64;
+        let port = (0..12_000u64)
+            .map(|i| 20_000 + ((seed + i * 7_919) % 12_000) as u16)
+            .find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
+            .unwrap();
         let mut cfg = Config { model_relay_port: port, sandbox_provider: "local".into(), containerized: true, lite: true, ..Default::default() };
         let handle = start(&mut cfg, Db::memory().unwrap()).await.unwrap();
         let res = reqwest::get(format!("http://127.0.0.1:{port}/model/healthz")).await.unwrap();
