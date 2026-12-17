@@ -1292,6 +1292,8 @@ pub(crate) async fn write_prompt(cx: &Cx<'_>, b: &Sbx, kind: &str, input: &Value
 #[derive(Debug, Deserialize)]
 struct RecipeLine {
     ok: bool,
+    #[serde(default, rename = "startupChecked")]
+    startup_checked: bool,
     #[serde(default)]
     timeout: f64,
     #[serde(default)]
@@ -1312,10 +1314,22 @@ pub(crate) struct Recipe {
 /// Checks the recipe at `file` with the CLI (`parseRecipe`); its error says what is wrong. The timeout is at most
 /// `RECIPE_MAX_MINUTES`: the CLI clamps it and says so, and the answer from the sandbox is clamped here again.
 pub(crate) async fn recipe_check(cx: &Cx<'_>, b: &Sbx, file: &str) -> Result<Recipe> {
+    check_recipe(cx, b, file, None).await
+}
+
+pub(crate) async fn startup_recipe_check(cx: &Cx<'_>, b: &Sbx, original: &str) -> Result<()> {
+    check_recipe(cx, b, &b.recipe, Some(original)).await.map(|_| ())
+}
+
+async fn check_recipe(cx: &Cx<'_>, b: &Sbx, file: &str, original: Option<&str>) -> Result<Recipe> {
     let max = cx.ctx.cfg.recipe_max_minutes();
-    let r = cx.sb().exec(&b.id, &with_env(b, &format!("RECIPE_MAX_MINUTES={} gespann verify recipe --recipe {}", js_num(max), q(file))), 60).await?;
+    let compare = original.map(|path| format!(" --startup-original {}", q(path))).unwrap_or_default();
+    let r = cx.sb().exec(&b.id, &with_env(b, &format!("RECIPE_MAX_MINUTES={} gespann verify recipe --recipe {}{compare}", js_num(max), q(file))), 60).await?;
     match last_json::<RecipeLine>(&r.stdout) {
         Some(l) if l.ok => {
+            if original.is_some() && (!l.startup_checked || r.exit_code != Some(0) || r.timed_out) {
+                bail!("the runner could not verify the startup fix against the original recipe");
+            }
             let (timeout, mut notes) = clamp_timeout(l.timeout, max);
             notes.extend(l.notes);
             for note in notes.iter().take(5) {

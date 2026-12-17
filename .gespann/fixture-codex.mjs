@@ -19,7 +19,7 @@ import { beforeAfterMode, checkoutExpect, checkoutModes, observeCheckout } from 
 import { cloudIssue } from "./jira-cloud-fixture.mjs";
 import { requestOpenRouterAction } from "./openrouter-fixture.mjs";
 import { quoteEntries, quoteProxySupported, quoteScenarios } from "./fixture-quote.mjs";
-import { failRestoreAfterRepair, mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repairSetup, repoRecipeRepairPr, setupFix, setupReleasePath, setupRepairPr, setupRepairSupported } from "./fixture-repair.mjs";
+import { failRestoreAfterRepair, mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repairSetup, repoRecipeRepairPr, setupFix, setupReleasePath, setupRepairPr, setupRepairSupported, repairStartup, startupRepairPr } from "./fixture-repair.mjs";
 
 const captureProfile = process.env.ACCEPTANCE_CAPTURE_PROFILE;
 const secondTrySupported = process.env.ACCEPTANCE_SECOND_TRY === "1";
@@ -413,6 +413,9 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       writeFileSync(join(dir, "data.json"), JSON.stringify(mode === "empty" ? [] : [{ what: "Demo 47 published release", source: "release-47.mjs:3" }, { what: "Demo 48 draft release", source: "release-47.mjs:4" }]) + "\n");
       if (mixedData) failRestoreAfterRepair();
       writeFileSync(last, `Prepared ${mode} run-only data fixture.\n`);
+    } else if (setupRepairSupported && prompt.includes("Stage release files")) {
+      repairStartup(dirname(last), prompt);
+      writeFileSync(last, "Staged the release files from the merged commit.\n");
     } else if (setupRepairSupported && prompt.includes(`The copy lacks: ${setupFix}`)) {
       repairSetup(dirname(last), prompt.includes("suggested `recipe-patch.diff`"));
       writeFileSync(last, "Added the release summary setup step to the demo recipe.\n");
@@ -472,7 +475,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     let repairVerdict;
     if (mixedRepairSupported && testsPr(mixedRepairPr.number)) {
       repairVerdict = await checkMixedRepair(prompt, url, out);
-    } else if (setupRepairSupported && (testsPr(setupRepairPr.number) || testsPr(repoRecipeRepairPr.number))) {
+    } else if (setupRepairSupported && (testsPr(setupRepairPr.number) || testsPr(repoRecipeRepairPr.number) || testsPr(startupRepairPr.number))) {
       repairVerdict = await checkSetupRepair(url, out);
     } else if (process.env.ACCEPTANCE_DATA_REPAIR === "1" && testsPr(47)) {
       const check = await checkRelease(url, out, "release-47.png");

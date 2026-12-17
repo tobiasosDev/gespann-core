@@ -303,6 +303,10 @@ In the external worker profile with fixture Codex, select **Fail the next PR #51
 
 For database recovery in the external worker profile, use an idle copy. Select **Fail the next PR #42 job completion write**, then test demo PR #42. The fixture selects one demo job and rejects its completion transaction. It removes the SQLite triggers when the worker logs the failure, retrying cleanup if SQLite is busy. Restarting the fixture supervisor clears an armed fault before the worker starts. The restart page shows **failed once; writes restored**. Give the same orchestrator time to pick up the expired job lease and check that the next run can start without restarting it.
 
+## Startup repair
+
+In the **Default fixture**, test demo PR #59 from **Runs**. Its committed recipe tries to stage the release summary from a missing directory. The run log should show the failed setup step, one repair and one full tester run. The release summary should show three shipped changes. Check the screenshot, the PASS on the local PR and the suggested `recipe-patch.diff` that uses `git archive HEAD`. The project setup stays unchanged. No manual switch or base validation pause is needed.
+
 ## Deferred base validation of a setup repair
 
 In the **Default fixture**, open `/fixture/restart` and test demo PR #52 from **Runs**. Its release-summary check blocks until the repair adds **Load the demo release summary when present** to the candidate recipe. The PR retest passes and publishes its verdict to the local pull request with a screenshot of the summary.
