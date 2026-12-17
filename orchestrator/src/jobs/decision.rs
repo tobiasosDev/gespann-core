@@ -333,6 +333,21 @@ pub(super) fn decide(attempts: &[Facts], mut judged: Value, base: &str, notes: &
             vec![],
         );
     }
+    // Every focus check failed at a step the PR does not reach, the same way on the base (`unshown` in verify.rs):
+    // nothing showed the change, so the run is not a PASS.
+    if crate::verify::unshown(checks) {
+        row(
+            "D-12a",
+            "BLOCKED",
+            format!("Blocked: the change could not be shown, an earlier step fails on {base} too"),
+            format!("Fix the failing step on {base}, then use Rerun."),
+            checks
+                .iter()
+                .filter(|c| c["focus"] == true && c["result"] == "fail")
+                .map(|c| format!("{}: {}", label(c), c["pre_existing"].as_str().unwrap_or("").trim()))
+                .collect(),
+        );
+    }
     if doc["verdict"] == "SKIP" {
         row("D-13", "SKIP", "Skipped: nothing to test in this change".into(), String::new(), vec![]);
     }
@@ -525,6 +540,15 @@ mod tests {
         json!(["cart"]));
     decision_row!(d_12_blocked_check, "D-12", "BLOCKED", "Blocked: 1 of 1 check", |a: &mut Facts| a.judged["verdict"]["checks"][0]
         ["result"] = "blocked".into());
+    decision_row!(d_12a_change_not_shown, "D-12a", "BLOCKED", "Blocked: the change could not be shown, an earlier step fails on main too", |a: &mut Facts| {
+        let claim = json!({"expect":"export","result":"fail","focus":true,"observed":"500","pre_existing":"Ran on main without this PR and failed the same way: 500"});
+        a.judged["verdict"]["checks"].as_array_mut().unwrap().push(claim);
+    });
+    decision_row!(d_14_excused_focus_claim_beside_a_shown_change, "D-14", "PASS", "Passed: 1 check, 1 already broken on main", |a: &mut Facts| {
+        a.judged["verdict"]["checks"][0]["focus"] = json!(true);
+        let claim = json!({"expect":"export","result":"fail","focus":true,"observed":"500","pre_existing":"Ran on main without this PR and failed the same way: 500"});
+        a.judged["verdict"]["checks"].as_array_mut().unwrap().push(claim);
+    });
     decision_row!(d_13_skip, "D-13", "SKIP", "Skipped: nothing to test in this change", |a: &mut Facts| {
         a.judged["verdict"]["verdict"] = "SKIP".into();
         a.judged["verdict"]["checks"] = json!([]);

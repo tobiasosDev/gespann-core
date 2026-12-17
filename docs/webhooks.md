@@ -52,7 +52,7 @@ X-Gespann-Signature: v1=5d7c…
 | `outcome` | `PASS`, `FAIL`, `BLOCKED` or `SKIP`. |
 | `pr.url` | `null` for a local repository (Lite). |
 | `checks` | How many of the tester's checks passed, failed, were blocked or did not apply. |
-| `issues` | What failed or was blocked, first things first: at most 10, each text at most 300 characters. A failure that also happens on the base branch is left out. `kind` is the same as `issues` in the MCP tool `get_run`. |
+| `issues` | What failed or was blocked, first things first: at most 10, each text at most 300 characters. A failure that also happens on the base branch is left out, unless it is why the run is BLOCKED (the change could not be shown). `kind` is the same as `issues` in the MCP tool `get_run`. |
 | `run_url` | The run page with screenshots and the recording. |
 
 ## Check the signature

@@ -874,7 +874,7 @@ fn is_claim(c: &Value) -> bool {
 
 /// The change could not be shown (`unshown` in src/verify/verdict.ts): a focus check failed at a step the diff
 /// does not reach (`pre_existing`) and no focus check passed. Such a run is BLOCKED, never PASS.
-fn unshown(checks: &[Value]) -> bool {
+pub(crate) fn unshown(checks: &[Value]) -> bool {
     checks.iter().any(|c| c["focus"] == true && is_claim(c)) && !checks.iter().any(|c| c["focus"] == true && c["result"] == "pass")
 }
 
@@ -988,9 +988,15 @@ pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
     } else if judged["outcome"] != "FAIL" && judged["verdict"]["checks"].as_array().is_some_and(|c| unshown(c)) {
         judged["outcome"] = "BLOCKED".into();
         judged["verdict"]["verdict"] = "BLOCKED".into();
-        judged["verdict"]["summary"] = Value::String(format!(
-            "The change could not be shown: its focus checks failed at a step this PR does not reach, and the same way on {on} without this PR. Fix that step on {on}, then test this PR again."
-        ));
+        // Only when nothing else blocks the run: a blocked check's or an untested flag's own explanation stays.
+        let v = &judged["verdict"];
+        let open = ["checks", "goals", "references"].iter().flat_map(|k| v[*k].as_array().into_iter().flatten()).any(|e| e["result"] == "blocked")
+            || v["untestedFlags"].as_array().is_some_and(|u| !u.is_empty());
+        if !open {
+            judged["verdict"]["summary"] = Value::String(format!(
+                "The change could not be shown: its focus checks failed at a step this PR does not reach, and the same way on {on} without this PR. Fix that step on {on}, then test this PR again."
+            ));
+        }
     }
     (judged, carried)
 }

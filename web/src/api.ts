@@ -512,6 +512,8 @@ export interface Check {
   proof?: string[];
   /** A failed check that fails the same way on the base branch: how the tester confirmed it. */
   pre_existing?: string;
+  /** The check shows what the PR changes (the tester marked it focus). */
+  focus?: boolean;
   /** For a blocked check: what the copy of the app lacked. */
   fix?: string;
   /** For a blocked check with a fix: whether the copy lacked part of its setup or data (newer runners). */

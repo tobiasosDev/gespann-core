@@ -331,6 +331,13 @@ test("outcomes: default FAIL and BLOCKED, a run fires only for a chosen one", as
   assert.deepEqual(body.issues.map((i) => i.kind), ["check_failed"], "a failure that happens on main too is left out");
   assert.equal(JSON.parse(db.webhook(p)!.last!).ok, true, "the last delivery is recorded");
 
+  // A run BLOCKED because its change could not be shown keeps the failure on main: it is the only thing to act on.
+  const unshown = db.createRun({ project_id: p, pr: 6, title: "t", head: "d".repeat(40), base: "b".repeat(40), base_ref: "main", token: "2".repeat(32) });
+  const blocked = JSON.parse(verdict("BLOCKED"));
+  blocked.verdict.checks[2].focus = true;
+  db.updateRun(unshown, { status: "done", outcome: "BLOCKED", verdict: JSON.stringify(blocked) });
+  assert.deepEqual(runSummary(db.run_(unshown)!, project, config.baseUrl)?.issues.map((i) => i.kind), ["pre_existing"]);
+
   const conflict = db.createRun({ project_id: p, pr: 5, title: "t", head: "c".repeat(40), base: "b".repeat(40), base_ref: "main", token: "1".repeat(32) });
   db.updateRun(conflict, { status: "done", outcome: "FAIL", conflict: '["a.ts"]' });
   assert.equal(runSummary(db.run_(conflict)!, project, config.baseUrl), null, "a merge conflict has no verdict");
