@@ -269,6 +269,8 @@ restTest("a failed startup without a finish receipt never starts a repair", asyn
 
 for (const [startup, tests, row, outcome, scenario] of [
   ["refuse", 0, "D-4", "BLOCKED", {}],
+  ["interrupted", 0, "D-4", "BLOCKED", {}],
+  ["exit", 0, "D-4", "BLOCKED", {}],
   ["weaken", 0, "D-4", "BLOCKED", {}],
   ["again", 0, "D-4", "BLOCKED", {}],
   ["unchanged", 0, "D-4", "BLOCKED", {}],
@@ -282,6 +284,9 @@ for (const [startup, tests, row, outcome, scenario] of [
   assert.equal(w.sb.testers.length, tests);
   assert.equal(d.attempts.length, tests || startup === "again" ? 2 : 1);
   if (!tests || row === "D-5") assert.ok(!w.sb.prepares.some(p => p.command.includes("--validate-copy")), w.job().log);
+  if (startup === "interrupted") assert.match(w.job().log, /could not read the completed repair reply/);
+  if (startup === "exit") assert.match(w.job().log, /Codex exited 1/);
+  if (startup === "refuse") assert.match(w.job().log, /cannot: the build itself is broken/);
   if (startup === "weaken") assert.match(w.job().log, /removed setup step/);
 });
 

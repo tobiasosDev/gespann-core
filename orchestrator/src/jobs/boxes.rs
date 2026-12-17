@@ -433,6 +433,7 @@ struct AgentFiles<'a> {
     prompt: &'a str,
     last: &'a str,
     log: &'a str,
+    repair: bool,
 }
 
 /// Runs one agent step (setup, tester, repair, suggestion, release notes) under the journal: `signin` keys
@@ -496,7 +497,7 @@ async fn agent_step_inner(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, signi
         crate::delivery::Route::Relay(g) => Some(g),
         _ => None,
     };
-    let files = AgentFiles { prompt: files[0], last: files[1], log: files[2] };
+    let files = AgentFiles { prompt: files[0], last: files[1], log: files[2], repair: launch == "repair.codex" };
     let command = agent_command(b, files, agent, effort, cx.ctx.cfg.codex_api.as_ref(), grant.map(|g| g.url.as_str()));
     let run = || cx.jr.long(cx.sb(), &b.id, launch, &command, wait);
     let step_ms = timeout.as_millis() as i64;
@@ -582,7 +583,7 @@ pub(crate) fn agent_exec(
     effort: &str,
     api: Option<&CodexApi>,
 ) -> String {
-    agent_command(b, AgentFiles { prompt: prompt_file, last: last_file, log: jsonl_file }, agent, effort, api, None)
+    agent_command(b, AgentFiles { prompt: prompt_file, last: last_file, log: jsonl_file, repair: false }, agent, effort, api, None)
 }
 
 /// The command of one agent step: Codex (`codex exec`, on the ChatGPT plan or OpenRouter) or another
@@ -591,7 +592,7 @@ pub(crate) fn agent_exec(
 /// `api`: the instance's own endpoint (`CODEX_BASE_URL`), which Codex then runs against instead of the
 /// ChatGPT sign-in. `relay`: the model relay's address for this step, which replaces the provider's own.
 fn agent_command(b: &Sbx, files: AgentFiles<'_>, agent: &Agent, effort: &str, api: Option<&CodexApi>, relay: Option<&str>) -> String {
-    let AgentFiles { prompt: prompt_file, last: last_file, log: jsonl_file } = files;
+    let AgentFiles { prompt: prompt_file, last: last_file, log: jsonl_file, repair } = files;
     if let Some(cli) = agent.provider.cli() {
         let model = agent.model.as_deref().filter(|m| !m.is_empty()).map(|m| format!(" --model {}", q(m))).unwrap_or_default();
         // Copilot's levels depend on the model, and a level its model lacks fails the run.
@@ -620,14 +621,23 @@ fn agent_command(b: &Sbx, files: AgentFiles<'_>, agent: &Agent, effort: &str, ap
         m.push_str(&format!(" -c {}", q(&format!("model_providers.openrouter.base_url={}", serde_json::json!(url)))));
     }
     let provider = if agent.provider == Provider::Codex { api.map(|a| provider_flags(a, relay)).unwrap_or_default() } else { String::new() };
+    // Codex opens -o before working. If validation replaces that path, even a
+    // successful repair exits 1. Publish the JSONL reply only after a clean exit,
+    // in the same durable step so an older worker can resume with the same file.
+    let (output, finish) = if repair {
+        let script = q(include_str!("repair-reply.mjs"));
+        ("/dev/null", format!(" else node --input-type=module -e {script} {} < {} || exit 1;", q(last_file), q(jsonl_file)))
+    } else {
+        (last_file, String::new())
+    };
     with_env(
         b,
         &format!(
             // After Codex, its `turn.completed` line (the step's tokens) goes to stdout; on nonzero exit,
             // include the tail of its log so auth/CLI diagnostics reach the run log; the exit stays Codex's.
-            "cd {} && {env}codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check{m}{provider} -c model_reasoning_effort={effort} -o {} - < {} > {log} 2>&1; s=$?; grep -h '\"type\":\"turn.completed\"' {log} 2>/dev/null | tail -n 1; if [ $s -ne 0 ]; then tail -n 20 {log} 2>/dev/null; fi; exit $s",
+            "cd {} && {env}codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check{m}{provider} -c model_reasoning_effort={effort} -o {} - < {} > {log} 2>&1; s=$?; grep -h '\"type\":\"turn.completed\"' {log} 2>/dev/null | tail -n 1; if [ $s -ne 0 ]; then tail -n 20 {log} 2>/dev/null;{finish} fi; exit $s",
             b.repo,
-            q(last_file),
+            q(output),
             q(prompt_file),
             log = q(jsonl_file)
         ),
@@ -1554,6 +1564,46 @@ mod tests {
         let codex = Agent { provider: Provider::Codex, model: None, context: None, auth: false };
         let c = agent_exec(&b, "/p", "/l", "/j", &codex, "medium", None);
         assert!(c.ends_with(r#"> '/j' 2>&1; s=$?; grep -h '"type":"turn.completed"' '/j' 2>/dev/null | tail -n 1; if [ $s -ne 0 ]; then tail -n 20 '/j' 2>/dev/null; fi; exit $s"#), "{c}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_repair_publishes_only_a_completed_reply_without_following_a_replaced_path() {
+        use std::{fs, process::Command};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let root = dir.to_str().unwrap().to_string();
+        let b = Sbx { gespann: root.clone(), repo: root, ..test_sbx() };
+        let agent = Agent { provider: Provider::Codex, model: None, context: None, auth: false };
+        let files = AgentFiles { prompt: "prompt", last: "repair-last.txt", log: "repair.jsonl", repair: true };
+        let cmd = agent_command(&b, files, &agent, "medium", None, None);
+        // The fake CLI streams its input and replaces the old destination during validation.
+        fs::write(dir.join("env.sh"), r#"codex() {
+            [[ " $* " == *" -o /dev/null "* ]] || return 9
+            ln -sf protected repair-last.txt
+            cat
+            return "$STATUS"
+        }"#).unwrap();
+        fs::write(dir.join("protected"), "untouched").unwrap();
+        let last = dir.join("repair-last.txt");
+        let run = |events: &str, status: &str| {
+            fs::write(dir.join("prompt"), events).unwrap();
+            Command::new("bash").arg("-c").arg(&cmd).env("STATUS", status).output().unwrap()
+        };
+        let events = r#"diagnostic
+{"type":"turn.started"}
+{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"still checking"}}
+{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"cannot: build failed"}}"#;
+        let complete = format!("{events}\n{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":2}}}}\n");
+        assert!(!run(events, "0").status.success(), "an interrupted turn is not a repair");
+        assert_eq!(run(&complete, "17").status.code(), Some(17));
+        assert!(last.is_symlink(), "neither failure published a reply");
+        let out = run(&complete, "0");
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("turn.completed"));
+        assert_eq!(fs::read_to_string(last).unwrap(), "cannot: build failed");
+        assert_eq!(fs::read_to_string(dir.join("protected")).unwrap(), "untouched");
     }
 
     #[test]

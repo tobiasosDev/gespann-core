@@ -328,9 +328,17 @@ if (args[0] === "app-server") {
   writeFileSync(path, JSON.stringify(auth), { mode: 0o600 });
   console.log("Fixture Codex refreshed its sign-in.");
 } else if (args[0] === "exec") {
-  const last = args[args.indexOf("-o") + 1];
+  const output = args[args.indexOf("-o") + 1];
+  const input = output === "/dev/null" ? readlinkSync("/proc/self/fd/0") : "";
+  const streamedRepair = input.endsWith("/repair-prompt.txt");
+  const last = streamedRepair ? join(dirname(input), "repair-last.txt") : output;
+  const reply = (text) => {
+    if (!streamedRepair) return writeFileSync(last, text);
+    console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", phase: "final_answer", text } }));
+    console.log(JSON.stringify({ type: "turn.completed" }));
+  };
   const job = last === "/dev/null" ? "last.txt" : basename(last);
-  const testerWork = () => (last === "/dev/null" ? dirname(readlinkSync("/proc/self/fd/0")) : dirname(last));
+  const testerWork = () => (last === "/dev/null" ? dirname(input) : dirname(last));
   if (process.env.ACCEPTANCE_LITE_SANDBOX === "1") {
     // The local branch fixture uses the same setup and tester entry points as real Codex.
     readFileSync(0, "utf8");
@@ -412,16 +420,16 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       writeFileSync(join(dir, "data.sh"), script);
       writeFileSync(join(dir, "data.json"), JSON.stringify(mode === "empty" ? [] : [{ what: "Demo 47 published release", source: "release-47.mjs:3" }, { what: "Demo 48 draft release", source: "release-47.mjs:4" }]) + "\n");
       if (mixedData) failRestoreAfterRepair();
-      writeFileSync(last, `Prepared ${mode} run-only data fixture.\n`);
+      reply(`Prepared ${mode} run-only data fixture.\n`);
     } else if (setupRepairSupported && prompt.includes("Stage release files")) {
       repairStartup(dirname(last), prompt);
-      writeFileSync(last, "Staged the release files from the merged commit.\n");
+      reply("Staged the release files from the merged commit.\n");
     } else if (setupRepairSupported && prompt.includes(`The copy lacks: ${setupFix}`)) {
       repairSetup(dirname(last), prompt.includes("suggested `recipe-patch.diff`"));
-      writeFileSync(last, "Added the release summary setup step to the demo recipe.\n");
+      reply("Added the release summary setup step to the demo recipe.\n");
     } else if (secondTrySupported && prompt.split("\n").includes(`  The copy lacks: ${retryFix}`)) {
       repairRetry(dirname(last));
-      writeFileSync(last, "Added a local release seed to the demo retry recipe.\n");
+      reply("Added a local release seed to the demo retry recipe.\n");
     } else throw new Error("Unsupported fixture repair");
   } else if (job === "last.txt") {
     const work = testerWork();

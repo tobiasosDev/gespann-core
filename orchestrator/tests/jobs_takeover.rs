@@ -1526,7 +1526,8 @@ async fn after_a_repair_the_second_test_runs_only_the_blocked_check_and_the_fixe
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
     assert_eq!(w.sb.started("repair-prompt.txt"), 1, "the copy was repaired: {log}");
-    assert!(w.sb.started("repair-prompt.txt") == w.sb.started("model_reasoning_effort=medium -o '/sb/1/gespann/repair-last.txt'"), "the repair thinks at medium effort");
+    assert_eq!(w.sb.started("model_reasoning_effort=medium -o '/dev/null' - < '/sb/1/gespann/repair-prompt.txt'"), 1, "the repair uses medium effort without holding a mutable output path open");
+    assert_eq!(w.sb.started("'/sb/1/gespann/repair-last.txt' < '/sb/1/gespann/repair.jsonl'"), 1);
     assert!(log.contains("the second test runs the 1 blocked check again; the first test's other 2 stand"), "{log}");
     // The second tester gets only the blocked check; the first test's pass and failure stand, with their proof.
     let again = format!("{SB}/gespann/runs/cdef01234567");
