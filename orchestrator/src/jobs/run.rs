@@ -1,5 +1,5 @@
-//! One PR run: copy up, tester, verdict, copy down; then the check and the PR comment. When the tester
-//! was blocked only by gaps in the copy (a site not built, a provider not faked), Codex fixes the copy
+//! One PR run: copy up, tester, verdict, copy down; then the check and the PR comment. When startup
+//! fails or a gap in the copy blocks the tester, the agent can fix the copy
 //! once and the tester starts again; the PR gets the result of the second attempt. A failed check the
 //! tester put down to the base branch (`pre_existing`) then runs on a copy of the base without the PR:
 //! the mark stays only when it fails there the same way.
@@ -191,6 +191,19 @@ fn repairs(judged: Option<&Value>, clean: bool) -> bool {
     clean && !copy_gaps(judged).is_empty()
 }
 
+/// Require both the runner's failed prepare for this run and its matching finish receipt.
+/// A timeout, a transport error or a tester that never started for another reason is not enough.
+fn startup_failure(cx: &Cx<'_>, gid: &str) -> Result<Option<String>> {
+    let Some(prep) = cx.jr.stored::<LongResult>("a1.prepare")? else { return Ok(None) };
+    let Some(line) = last_json::<Value>(&prep.tail) else { return Ok(None) };
+    if prep.timed_out || line["run"] != gid || line["protocol"] != 2 || line["ok"] != false || line["startupRepair"] != true
+        || !matches!(line["prepareFailure"]["stage"].as_str(), Some("setup" | "readiness"))
+    {
+        return Ok(None);
+    }
+    Ok(cx.jr.stored::<Facts>("a1.facts")?.and_then(|f| f.startup_failure().map(str::to_owned)))
+}
+
 /// The parts of a test's recording that become clips, from the run's progress while it is that test's:
 /// kept with a test whose videos are made later, after the second test replaced the progress.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -332,12 +345,16 @@ struct Journaled {
 fn fallback_input(attempts: &[Facts], j: Journaled, base_ref: &str, note: String) -> Option<FinalInput> {
     let first = attempts.first().filter(|a| a.n == 1 && a.acked)?;
     let (mut judged, mut counts, mut outcome) = (first.judged.clone(), first.counts(), first.outcome.clone());
-    if let Some(second) = attempts.iter().find(|a| a.n == 2 && a.acked) {
-        if second.counts() {
+    if let Some(second) = attempts.iter().find(|a| a.n == 2) {
+        if first.startup_failure().is_some() {
+            judged = second.judged.clone();
+            counts = second.counts();
+            outcome.clone_from(&second.outcome);
+        } else if second.counts() {
             judged = merge_retest(&judged, &second.judged, j.settled.as_ref().filter(|_| j.handed_over)).0;
             counts = true;
             judged["outcome"].as_str().unwrap_or("FAIL").clone_into(&mut outcome);
-        } else if judged["verdict"].is_object() {
+        } else if second.acked && judged["verdict"].is_object() {
             add_partial(&mut judged["verdict"], &second.judged["verdict"]);
         }
     }
@@ -482,16 +499,22 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
         a = attempt(cx, p, run, b, &first, &dir, pr, 1, None, None, None).await?;
         first_videos = a.videos.take();
-        let gaps = copy_gaps(a.judged.as_ref());
+        let startup = if !a.counts && a.clean && !cancelled() { startup_failure(cx, &first)? } else { None };
+        let gaps = if a.counts { copy_gaps(a.judged.as_ref()) } else { vec![] };
         // The repository's own recipe changes through PRs only: repair runs on the run's copy and emits a suggested diff.
-        if gaps.iter().any(|g| !is_data_gap(g)) && from_repo.is_some() {
-            cx.log("blocked by the copy, not the change: the recipe comes from .gespann/ in the repository; trying a run-only fix to suggest recipe-patch.diff");
+        if (startup.is_some() || gaps.iter().any(|g| !is_data_gap(g))) && from_repo.is_some() {
+            cx.log("the recipe comes from .gespann/ in the repository; trying a run-only fix to suggest recipe-patch.diff");
         }
-        if a.counts && repairs(a.judged.as_ref(), a.clean) && !cancelled() {
+        if (startup.is_some() || !gaps.is_empty()) && a.clean && !cancelled() {
             for g in &gaps {
                 cx.log(&format!("blocked by the copy, not the change: {} → {}", g["expect"].as_str().unwrap_or(""), g["fix"].as_str().unwrap_or("")));
             }
-            check(cx, run, "check.fixing", "Fixing the test environment", "The copy lacked something the test needs. The agent adds it, then the test runs again.").await;
+            let message = if startup.is_some() {
+                "The copy did not start. The agent checks whether the recipe can be fixed."
+            } else {
+                "The copy lacked something the test needs. The agent adds it, then the test runs again."
+            };
+            check(cx, run, "check.fixing", "Fixing the test environment", message).await;
             // One repair at a time per project, each on the recipe saved before it. Held for the repair only:
             // the fix is kept apart (`repair.snapshot`) and saved after the report, and only when no other
             // run saved a newer recipe meanwhile (`keep_fixed`).
@@ -515,7 +538,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
                                 Ok(())
                             })
                             .await;
-                        repair(cx, p, run, b, &gaps, from_repo.is_some()).await.unwrap_or_else(|e| { cx.log(&format!("could not repair the copy: {e:#}")); None })
+                        repair(cx, p, run, b, &gaps, startup.as_deref(), from_repo.is_some()).await.unwrap_or_else(|e| { cx.log(&format!("could not repair the copy: {e:#}")); None })
                     }
                 }
             };
@@ -548,8 +571,18 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
                 let second = attempt(cx, p, run, b, &again, &again_dir, pr, 2, fixed.as_ref().and_then(|f| f.data.as_deref()), None, settled.as_ref().map(|s| (s, first_dir.as_str()))).await;
                 crate::timing::boundary(2, "Retest", Some(second.as_ref().map_or("error", |a| if a.counts { a.outcome.as_str() } else { "error" })));
                 let second = second?;
-                // W-1, M-1, M-11: only a second test that counts takes part in today's merge.
-                if let (true, Some(first_judged), Some(second_judged)) = (second.counts, a.judged.as_ref(), second.judged.as_ref()) {
+                if startup.is_some() {
+                    // There was no tester on the first attempt. Use the full retry, including
+                    // its own errors and proof, and never publish an unverified startup fix.
+                    if second.counts && second.clean {
+                        recipe_patch = fixed.as_ref().and_then(|f| f.patch.clone());
+                    } else {
+                        keep = None;
+                    }
+                    a = second;
+                    dir = again_dir;
+                } else if let (true, Some(first_judged), Some(second_judged)) = (second.counts, a.judged.as_ref(), second.judged.as_ref()) {
+                    // W-1, M-1, M-11: only a second test that counts takes part in the merge.
                     let (from, to) = (format!("{first_dir}/out"), format!("{again_dir}/out"));
                     let (merged, copy) = merge_retest(first_judged, second_judged, settled.as_ref().filter(|_| second.retest));
                     let outcome = merged["outcome"].as_str().unwrap_or("FAIL").to_owned();

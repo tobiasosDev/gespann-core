@@ -126,7 +126,7 @@ function runContext(root: string, args: Args, fresh: boolean): RunContext {
  * only to one that does not.
  */
 function cmdVerifyTool(args: Args): void {
-  if (args._[1] === "recipe") return say(recipeLine(need(str(args, "recipe"), "--recipe")));
+  if (args._[1] === "recipe") return say(recipeLine(need(str(args, "recipe"), "--recipe"), str(args, "startup-original")));
   const kind = args._[2] as PromptKind;
   if (!PROMPT_KINDS.includes(kind)) throw new Error(`usage: gespann verify prompt ${PROMPT_KINDS.join("|")} --input <file.json>`);
   const input = JSON.parse(readFileSync(need(str(args, "input"), "--input"), "utf8")) as Record<string, unknown>;
@@ -225,7 +225,8 @@ async function cmdVerify(root: string, args: Args) {
     const previous = str(args, "previous-attempt");
     if (previous) ctx.previousAttempt = resolve(previous);
     const p = await prepare(ctx, loadRecipe(ctx.recipeFile), sizes(args), str(args, "keys"), args.flags.fork === true, str(args, "data"), args.flags["validate-copy"] === true);
-    say(JSON.stringify({ ...p, protocol: 2, run: ctx.run, work: ctx.work, out: ctx.out }));
+    // Older runners also report readiness failures but cannot build or check a startup repair.
+    say(JSON.stringify({ ...p, protocol: 2, run: ctx.run, work: ctx.work, out: ctx.out, ...(p.prepareFailure && { startupRepair: true }) }));
     // The copy runs on without this process: a handle a recipe's daemon left open must not keep the
     // command running, or the orchestrator waits for it until its timeout.
     return exitAfterOutput(p.ok ? 0 : 1);

@@ -56,7 +56,7 @@ These runs end BLOCKED with "Could not test: …". The PR comment says gespann c
 
 | You see | Why | What to do |
 |---|---|---|
-| "Could not test: the app did not start in the test copy" | The copy did not come up for this PR. | If the PR changes dependencies or the build, check those first. Otherwise fix the setup on the project's **Setup** page, then use **Rerun**. |
+| "Could not test: the app did not start in the test copy" | The copy did not come up for this PR. | Check the run log for the failed step and whether gespann tried a recipe repair. Check changes to dependencies or the build first. If the setup is at fault, fix the repository recipe or the project's **Setup** page, then use **Rerun**. |
 | "Could not test: the tester stopped before it finished" | The tester agent stopped: a sign-in, quota or provider problem, or a time limit. | Read the reason on the run page. Sign-in and quota problems: see [below](#tester-sign-in-and-keys). Otherwise use **Rerun**. |
 | "Could not test: the tester wrote no usable report" | The tester ended without a valid `verdict.json`. | Use **Rerun**. If it happens again, the run log shows why. |
 | "Could not test: the test did not finish" | The run ended before the tester reported. | Use **Rerun**. |

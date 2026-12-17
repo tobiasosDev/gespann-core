@@ -922,7 +922,8 @@ async function checkReadiness(ctx: RunContext, r: Recipe, watched: WatchedServic
   return await serviceFailure(ctx, r, watched) ?? results.find((failure) => failure !== undefined);
 }
 
-function readinessMessage(failure: PrepareFailure): string {
+function prepareMessage(failure: PrepareFailure): string {
+  if (failure.stage === "setup") return failure.reason;
   return `readiness check "${failure.name}"${failure.url ? ` at ${failure.url}` : ""}: ${failure.reason}${failure.logTail ? `\n${failure.logTail}` : ""}`;
 }
 
@@ -997,44 +998,47 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
     writeJson(preparedFile(ctx), prepared);
     return prepared;
   };
-  const failReadiness = (issue: PrepareFailure) => {
+  const failPreparation = (issue: PrepareFailure) => {
     const failure = { ...issue, name: scrub(issue.name), reason: scrub(issue.reason), ...(issue.url ? { url: scrub(issue.url) } : {}) };
-    return fail(readinessMessage(failure), failure);
+    return fail(prepareMessage(failure), failure);
   };
+  // Keep command output in the sandbox's filtered run.log. The public failure identifies
+  // the step, while repair can read its diagnostics before the worker removes the log.
+  const failStep = (name: string, reason: string) => failPreparation({ stage: "setup", name, code: "step-failed", reason });
   const stepError = async (step: Step, label: string): Promise<string | undefined> => {
     const result = await runStep(ctx, step, stepTime(), state);
     return result.ok ? undefined : `${label} ${result.timedOut ? "timed out" : "failed"}`;
   };
 
   const proxyError = await proxiesUp(ctx, r, state, watched, keys, modes);
-  if (proxyError) return fail(proxyError);
+  if (proxyError) return failStep("recording proxy", proxyError);
 
   for (const u of r.uses) {
     const error = await startService(ctx, state, watched, { name: kitService(u.kit), run: u.run, ready: u.ready, readyTimeout: u.readyTimeout });
-    if (error) return fail(error.replace(/^service/, "building block"));
+    if (error) return failStep(kitService(u.kit), error.replace(/^service/, "building block"));
     if (u.once) {
       const seed = await stepError({ name: `${kitService(u.kit)} seed`, run: u.once }, `the seed of building block "${u.kit}"`);
-      if (seed) return fail(seed);
+      if (seed) return failStep(`${kitService(u.kit)} seed`, seed);
     }
   }
   if (r.uses.length) writeFileSync(join(ctx.work, KITS_FILE), kitSheet(r.uses, env(ctx)));
 
   for (const s of r.setup) {
     const error = await stepError(s, `setup step "${s.name}"`);
-    if (error) return fail(error);
+    if (error) return failStep(s.name, error);
   }
 
   for (const s of r.services) {
     const error = await startService(ctx, state, watched, s);
     if (error) {
       const stopped = await serviceFailure(ctx, r, watched);
-      return stopped ? failReadiness(stopped) : fail(error);
+      return stopped ? failPreparation(stopped) : failStep(s.name, error);
     }
   }
 
   if (r.flags) {
     const f = await runStep(ctx, { name: "feature flags", run: r.flags.run }, stepTime(), state);
-    if (!f.ok) return fail(`the feature-flag step ${f.timedOut ? "timed out" : "failed"}`);
+    if (!f.ok) return failStep("feature flags", `the feature-flag step ${f.timedOut ? "timed out" : "failed"}`);
     writeFileSync(join(ctx.work, "flags.md"), scrub(f.stdout));
   }
 
@@ -1043,15 +1047,15 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   if (!r.env.url.includes("$") && isCopyUrl(r.env.url)) state.url = r.env.url;
   save(ctx, state);
   const upError = await stepError({ name: "environment up", run: r.env.up }, "env.up");
-  if (upError) return fail(upError);
+  if (upError) return failStep("env.up", upError);
   for (const a of r.access) {
     if (!a.proxy?.ready) continue;
     const probe = await runStep(ctx, { name: `${a.about} consumer proxy check`, run: a.proxy.ready }, Math.min(stepTime(), 30_000), state);
-    if (!probe.ok) return fail(`the consumer of ${a.about} could not reach its recording proxy. Check access.${a.name}.proxy.ready and the service's network (log: ${logFile(ctx)})`);
+    if (!probe.ok) return failStep(`access.${a.name}.proxy.ready`, `the consumer of ${a.about} could not reach its recording proxy. Check access.${a.name}.proxy.ready and the service's network (log: ${logFile(ctx)})`);
   }
   const url = expand(r.env.url, env(ctx));
   state.url = url;
-  if (!isCopyUrl(url)) return failReadiness({ stage: "readiness", name: "env.url", code: "invalid-url", reason: "expected a valid copy URL after env.up" });
+  if (!isCopyUrl(url)) return failPreparation({ stage: "readiness", name: "env.url", code: "invalid-url", reason: "expected a valid copy URL after env.up" });
   save(ctx, state);
   if (data) {
     const loaded = await loadData(ctx, r, state, data, stepTime());
@@ -1060,7 +1064,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
 
   const readyAt = performance.now();
   const unready = await checkReadiness(ctx, r, watched, url, validateCopy);
-  if (unready) return failReadiness(unready);
+  if (unready) return failPreparation(unready);
   log(ctx, `✓ copy readiness verified in ${Math.round(performance.now() - readyAt)} ms`);
 
   if (validateCopy && r.env.validate) {
@@ -1068,7 +1072,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
     const result = await runStep(ctx, check, stepTime(), state, { ...env(ctx), GESPANN_URL: url });
     if (!result.ok) {
       const target = httpUrl(url) ?? tcpUrl(url);
-      return failReadiness({ stage: "readiness", name: check.name, url: target ? probeUrl(target) : url, code: "validation", reason: `setup validation command ${result.status}; see the prepare log` });
+      return failPreparation({ stage: "readiness", name: check.name, url: target ? probeUrl(target) : url, code: "validation", reason: `setup validation command ${result.status}; see the prepare log` });
     }
   }
 
@@ -1085,7 +1089,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   const mirror = mirrorSpan ? await mirrorUp(ctx, state, url, viewports) : undefined;
   mirrorSpan?.(!!mirror);
   const stopped = await serviceFailure(ctx, r, watched);
-  if (stopped) return failReadiness(stopped);
+  if (stopped) return failPreparation(stopped);
   for (const { name, child } of watched) {
     if (child.exitCode === 0) log(ctx, `✓ ${name} exited successfully`);
   }
@@ -1227,7 +1231,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
         protocol: 2, run: ctx.run, doc, rule: rule.map(scrub), verdict: v, kind,
         required: safe.alongside.filter((a) => a.required).map(({ name, exit }) => ({ name, exit })),
         access: safe.judged.access ?? [], teardownErrors: safe.teardownErrors,
-        ...(safe.prepareFailure && { prepareFailure: scrub(readinessMessage(safe.prepareFailure)) }),
+        ...(safe.prepareFailure && { prepareFailure: scrub(prepareMessage(safe.prepareFailure)) }),
       });
     } catch {
       // Without the file the worker counts this finish as not reported (BLOCKED); the summary and exit stay as they are.
@@ -1239,7 +1243,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
   if (state?.prepareFailure) {
     const prepareFailure = state.prepareFailure;
     const teardownErrors = await timing.during(() => teardown(ctx, r));
-    const judged: Judged = { verdict: null, outcome: "BLOCKED", problems: [readinessMessage(prepareFailure)] };
+    const judged: Judged = { verdict: null, outcome: "BLOCKED", problems: [prepareMessage(prepareFailure)] };
     const result: Finished = { judged, outcome: "BLOCKED", alongside: [], teardownErrors, prepareFailure };
     saveResult(result, "none", []);
     return result;

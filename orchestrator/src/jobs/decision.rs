@@ -64,6 +64,18 @@ impl Facts {
     pub fn counts(&self) -> bool {
         self.acked && self.plan_saved && self.tester == "ok" && self.doc == "valid"
     }
+    /// Only an acknowledged, clean startup failure has no test result to preserve.
+    /// Never let a missing tester, a partial report or a required check qualify on its own.
+    pub fn startup_failure(&self) -> Option<&str> {
+        if self.n == 1 && self.protocol == 2 && self.acked && self.cleanup.is_none() && self.plan_saved
+            && self.tester == "none" && self.doc == "none" && self.required.is_empty() && self.judged["verdict"].is_null()
+            && self.receipt.as_ref()?.prepare_failure.is_some()
+        {
+            self.prepare_failure.as_deref().filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        }
+    }
     fn cause(&self) -> String {
         if !self.acked {
             return self.finish_cause.clone();
@@ -206,7 +218,11 @@ pub(super) struct Saved {
 
 /// `uncollected`: why the run's files could not be collected at all (D-10a); `None` when the collection ran.
 pub(super) fn decide(attempts: &[Facts], mut judged: Value, base: &str, notes: &[String], uncollected: Option<&str>) -> Saved {
-    let first = &attempts[0];
+    // After a failed startup, attempt 2 is the first actual test. Apply all the ordinary
+    // gates to it (including an interrupted tester) and keep both attempts in history.
+    let startup = attempts[0].startup_failure();
+    let retry = attempts.get(1).filter(|a| a.n == 2 && startup.is_some());
+    let first = retry.unwrap_or(&attempts[0]);
     let doc = &judged["verdict"];
     let checks = entries(doc, "checks");
     let count = |n, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
@@ -258,7 +274,7 @@ pub(super) fn decide(attempts: &[Facts], mut judged: Value, base: &str, notes: &
     if let Some(reason) = &first.prepare_failure {
         row("D-4", "BLOCKED", "Could not test: the app did not start in the test copy".into(), setup_fix(), vec![reason.clone()]);
     }
-    let interrupted = first.tester != "ok" || !first.plan_saved;
+    let interrupted = first.prepare_failure.is_none() && (first.tester != "ok" || !first.plan_saved);
     if interrupted {
         let mut details = vec![];
         if first.tester != "ok" {
@@ -280,7 +296,7 @@ pub(super) fn decide(attempts: &[Facts], mut judged: Value, base: &str, notes: &
         );
     }
     // Only a finish that reported can say what the tester left: an unreported one is D-3 (`doc` "unknown").
-    if first.protocol == 2 && first.acked && matches!(first.doc.as_str(), "none" | "unreadable") {
+    if first.protocol == 2 && first.acked && first.prepare_failure.is_none() && matches!(first.doc.as_str(), "none" | "unreadable") {
         row(
             "D-7",
             "BLOCKED",
@@ -362,11 +378,14 @@ pub(super) fn decide(attempts: &[Facts], mut judged: Value, base: &str, notes: &
     };
     let (id, outcome, headline, fix) = winner.unwrap_or_else(|| ("D-14".into(), "PASS".into(), passed, String::new()));
     let headline = with_measure(&judged, &id, headline);
+    if let (Some(reason), Some(_)) = (startup, retry) {
+        lines.push(format!("First startup failed before testing ({reason}). The result is from the retry after recipe repair."));
+    }
     lines.extend(repaired_required(attempts));
     let mut history = vec![];
     for a in attempts {
         let mut partial = vec![];
-        if a.n == 2 && !a.counts() {
+        if a.n == 2 && retry.is_none() && !a.counts() {
             // M-11 added this test's failures as rows of the result: they count, the rest is shown as not counted.
             let (failed, seen): (Vec<_>, Vec<_>) =
                 if a.acked { observations(&a.judged["verdict"]).filter(|e| !e["result"].is_null()).partition(|e| failure(e)) } else { Default::default() };
