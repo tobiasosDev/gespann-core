@@ -222,18 +222,18 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], start
     .await?;
     // Codex may have left its own copy up; it may also have touched the checkout.
     tear_down(cx, b, "repair.teardown", None).await?;
+    if cx.stopped() {
+        bail!("cancelled");
+    }
+    if r.timed_out || r.exit_code != Some(0) {
+        bail!("{}", if r.timed_out { format!("the fix took longer than {} minutes", REPAIR_LIMIT.as_secs() / 60) } else { format!("{name} exited {}: {}", js_code(r.exit_code), tail(&r.tail, 500)) });
+    }
     let last = sb.read_file(&b.id, last_file).await?.unwrap_or_default().trim().to_string();
     if !last.is_empty() {
         cx.log(&format!("{name}: {}", cut(&cx.public(&last), 2000)));
     }
-    if cx.stopped() {
-        bail!("cancelled");
-    }
     if last.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("cannot:")) {
         bail!("the copy cannot provide it");
-    }
-    if r.exit_code != Some(0) {
-        bail!("{}", if r.timed_out { format!("the fix took longer than {} minutes", REPAIR_LIMIT.as_secs() / 60) } else { format!("{name} exited {}: {}", js_code(r.exit_code), tail(&r.tail, 500)) });
     }
     // Read once, before any checkout: whether a data script is there and whether the recipe changed.
     let found: Found = cx

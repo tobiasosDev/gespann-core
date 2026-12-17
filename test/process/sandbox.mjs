@@ -262,7 +262,12 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
           assert.equal(input.startup.log, `${RUNS}${prepares[0].prepare}/work/run.log`);
           assert.match(files.get(input.startup.log).toString(), fault.startup === "readiness" ? /expected a valid copy URL/ : /file changed as we read it/);
           assert.deepEqual(input.gaps, []);
-          files.set("/home/user/gespann/repair-last.txt", Buffer.from(local.repairStartup()));
+          assert.ok(process.command.includes("-o '/dev/null'"));
+          assert.ok(process.command.includes("'/home/user/gespann/repair-last.txt' < '/home/user/gespann/repair.jsonl'"));
+          const text = local.repairStartup();
+          if (fault.startup === "interrupted") return exited("could not read the completed repair reply", 1);
+          if (fault.startup === "exit") return exited("repair failed", 1);
+          files.set("/home/user/gespann/repair-last.txt", Buffer.from(text));
           return exited();
         }
         files.set("/home/user/gespann/run-data/data.sh", Buffer.from("echo seeded"));
