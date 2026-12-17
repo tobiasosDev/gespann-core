@@ -143,11 +143,15 @@ pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Op
         r#"if [ ! -s "$raw" ]; then { [ -f recording.mp4 ] && [ ! -L recording.mp4 ] && [ -s recording.mp4 ]; } || exit 0; ln recording.mp4 "$raw" || exit 0; fi"#.to_string(),
         // FFmpeg 9 removed -filter_complex_script; FFmpeg 5 needs it.
         r#"graph_opt=-filter_complex_script; if ffmpeg -nostdin -hide_banner -/filter_complex /dev/null -version >/dev/null 2>&1; then graph_opt=-/filter_complex; fi"#.to_string(),
-        // One decode for the black start, the length and the size. Black means the empty screen: nearly
-        // every pixel at zero. A dark page is not black and stays. The length and size come from the file's
-        // header, so only its start is decoded.
-        format!(r#"info="$(ffmpeg -nostdin -hide_banner -t {BLACK_SCAN} -i "$raw" -vf blackdetect=d=1:pix_th=0.02:pic_th=0.999 -an -f null - 2>&1)""#),
-        r#"b="$(printf '%s\n' "$info" | grep -o 'black_start:0 black_end:[0-9.]*' | head -n 1 | cut -d: -f3)""#.to_string(),
+        // The header and first frame suffice when the screen starts on the app. Only an initially
+        // black recording needs a scan, and the first actual transition ends it.
+        format!(r#"info="$(ffmpeg -nostdin -nostats -hide_banner -i "$raw" -vf 'trim=end_frame=1,{BLACK},metadata=mode=print:key=lavfi.black_start' -frames:v 1 -an -f null - 2>&1)""#),
+        r#"b="#.to_string(),
+        if whole {
+            format!(r#"if printf '%s\n' "$info" | grep -q 'lavfi\.black_start=0$'; then
+  b="$(ffmpeg -nostdin -nostats -hide_banner -t {BLACK_SCAN} -i "$raw" -vf '{BLACK},metadata=mode=select:key=lavfi.black_end' -frames:v 1 -an -f null - 2>&1 | sed -n 's/.*black_start:0 black_end:\([0-9.]*\).*/\1/p' | head -n 1)"
+fi"#)
+        } else { String::new() },
         r#"d="$(printf '%s\n' "$info" | sed -n 's/.*Duration: \([0-9]*\):\([0-9]*\):\([0-9.]*\).*/\1 \2 \3/p' | head -n 1 | awk '{ print $1 * 3600 + $2 * 60 + $3 }')""#.to_string(),
         // A video that is black throughout keeps its start.
         r#"s=0; if [ -n "$b" ] && [ -n "$d" ] && awk -v b="$b" -v d="$d" 'BEGIN { exit !(b < d - 0.5) }'; then s="$b"; fi"#.to_string(),
@@ -290,6 +294,7 @@ pub const MAX_FPS: u32 = 10;
 /// Drops frames closer than 1/`MAX_FPS` s to the last one kept, and never repeats one (the `fps` filter
 /// would double each frame of a 5-frame recording). The output must then be written with variable frame rate.
 const CAP: &str = "select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.099)'";
+const BLACK: &str = "blackdetect=d=1:pix_th=0.02:pic_th=0.999";
 /// `-fps_mode vfr` is ffmpeg 5.1 and later, `-vsync vfr` the same option before it.
 const MODES: &str = r#""-fps_mode vfr" "-vsync vfr""#;
 /// The screen is black only until the tester opens its browser: the first 5 minutes are looked at.
@@ -300,8 +305,10 @@ const OUTRO_FADE: &str = "fade=t=in:st=0.1:d=0.5:alpha=1";
 /// H.264 High at level 5.1, which every iPhone since 2015 decodes in hardware (up to 4096x2304). The level is
 /// set, not derived: with variable frame rate the cards' concat gives a time base of 1/1000000, x264 takes that
 /// for the frame rate and wrote level 6.2, and Safari on iOS refuses to play anything above 5.2.
+/// Use the same quantizer ratio for I and P frames. The forced seek points on a stationary
+/// screen otherwise repeatedly encode the same text at a higher bitrate.
 fn x264(crf: &str) -> String {
-    format!("-c:v libx264 -preset veryfast -crf {crf} -profile:v high -level:v 5.1 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -movflags +faststart -f mp4")
+    format!("-c:v libx264 -preset veryfast -crf {crf} -profile:v high -level:v 5.1 -x264-params ipratio=1 -force_key_frames 'expr:gte(t,n_forced*5)' -pix_fmt yuv420p -movflags +faststart -f mp4")
 }
 
 /// A card: the image `input` fitted into a `bw` x `bh` box at the center of a `w` x `h` field of gespann's

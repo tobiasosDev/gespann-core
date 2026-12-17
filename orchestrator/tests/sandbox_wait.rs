@@ -220,32 +220,34 @@ async fn cancellation_interrupts_a_progress_callback_that_never_answers() {
     assert_eq!(fake.killed(), vec![7]);
 }
 
-/// The default 2 s interval with a process that is already done: the first status poll comes after 25 ms.
 #[tokio::test(start_paused = true)]
-async fn a_process_that_ends_at_once_is_noticed_before_the_first_interval() {
-    let fake = Fake::new(vec![st(ProcState::Exited, Some(0), "done", "")]);
-    let mut o = opts(&never, 60);
-    o.poll = Duration::from_secs(2);
-    let started = tokio::time::Instant::now();
-    let r = wait_long(&fake, "box", 7, o).await.unwrap();
-    assert_eq!(r.exit_code, Some(0));
-    assert_eq!(started.elapsed(), Duration::from_millis(25));
-    assert_eq!(*fake.calls.lock().unwrap(), 1);
+async fn a_finished_process_waits_only_for_the_providers_minimum() {
+    for minimum in [Duration::ZERO, Duration::from_millis(5), Duration::from_secs(3)] {
+        let mut fake = Fake::new(vec![st(ProcState::Exited, Some(0), "done", "")]);
+        fake.min_poll = minimum;
+        let mut o = opts(&never, 60);
+        o.poll = Duration::from_secs(5);
+        let start = tokio::time::Instant::now();
+        let r = wait_long(&fake, "box", 7, o).await.unwrap();
+        assert_eq!(r.exit_code, Some(0));
+        assert_eq!(start.elapsed(), minimum);
+        assert_eq!(*fake.calls.lock().unwrap(), 1);
+    }
 }
 
 /// Polls double from 25 ms up to the interval and stay there.
 #[tokio::test(start_paused = true)]
 async fn polls_double_up_to_the_interval() {
-    let mut answers = vec![st(ProcState::Running, None, "", ""); 8];
+    let mut answers = vec![st(ProcState::Running, None, "", ""); 9];
     answers.push(st(ProcState::Exited, Some(0), "", ""));
     let fake = Fake::new(answers);
     let mut o = opts(&never, 60);
     o.poll = Duration::from_secs(2);
     let started = tokio::time::Instant::now();
     wait_long(&fake, "box", 7, o).await.unwrap();
-    // 25 + 50 + 100 + 200 + 400 + 800 + 1600 + 2000 + 2000 ms
+    // 0 + 25 + 50 + 100 + 200 + 400 + 800 + 1600 + 2000 + 2000 ms
     assert_eq!(started.elapsed(), Duration::from_millis(7175));
-    assert_eq!(*fake.calls.lock().unwrap(), 9);
+    assert_eq!(*fake.calls.lock().unwrap(), 10);
 }
 
 /// A provider's minimum interval (the hosted service asks for 3 s) holds from the first poll on.
