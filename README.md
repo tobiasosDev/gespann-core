@@ -195,6 +195,8 @@ Feature flags the PR touches are tested off and on.
 - Every started check and every check in the final plan needs a result under its original ID, even if the progress file is removed.
 - Testers can reword checks in the verdict. Older testers can omit IDs, but still need matching results for completed checks.
 - A failed check blamed on the base branch still counts against the PR if teardown prevents a test on the base branch.
+- A check of what the PR changes (a focus check) is blamed on the base branch only when it failed at a step the PR does not reach, before the change could show, and failed the same way there. When no other focus check passed, the run is BLOCKED: the change could not be shown.
+- A check that fails on a server error (HTTP 5xx) quotes the error line from the copy's server log.
 
 ### Screen sizes
 

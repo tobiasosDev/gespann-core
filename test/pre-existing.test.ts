@@ -48,18 +48,52 @@ test("the PR comment shows a pre-existing failure as a note of its own, not as a
   assert.doesNotMatch(body, /alt="Failed"/);
 });
 
-test("a focus check is never excused as already on the base: it tests what the PR changes", () => {
-  // Marked focus in verdict.json: the mark is dropped and the PASS over its failure is rejected.
-  const own = judged("PASS", [pass, { ...onBase, focus: true }]);
-  assert.equal(own.outcome, "FAIL");
-  assert.equal(own.verdict?.checks[1]?.pre_existing, undefined);
+test("a focus check that failed before the change could show may be excused, and then the run is BLOCKED, not PASS", () => {
+  // acurio run 1208: the only focus check failed on a shared export endpoint's 500 that the diff does not reach.
+  const focusOnBase = { ...onBase, focus: true, pre_existing: "route.ts line 40 throws before the PR's appendix code runs" };
+  const own = judged("FAIL", [pass, focusOnBase]);
+  assert.equal(own.outcome, "BLOCKED", "the change could not be shown");
+  assert.deepEqual(own.problems, []);
+  assert.equal(own.verdict?.checks[1]?.pre_existing, focusOnBase.pre_existing, "the mark stays for the base test");
   assert.equal(own.verdict?.checks[1]?.focus, true);
+  // A PASS written over it is BLOCKED as well; so is the tester's own BLOCKED, without a blocked check.
+  assert.equal(judged("PASS", [pass, focusOnBase]).outcome, "BLOCKED");
+  assert.deepEqual(judged("BLOCKED", [pass, focusOnBase]).problems, []);
   // Marked focus only in progress.json, there with a screen size in front.
   const fromProgress = judge(verdict("FAIL", [pass, onBase]), () => true, [], [], [], ["[Small phone 375x667]  The citation expanded in the embed stays expanded"]);
-  assert.equal(fromProgress.outcome, "FAIL");
-  assert.equal(fromProgress.verdict?.checks[1]?.pre_existing, undefined);
-  // Another focus check leaves this one's mark alone.
-  assert.equal(judge(verdict("FAIL", [pass, onBase]), () => true, [], [], [], [pass.expect]).outcome, "PASS");
+  assert.equal(fromProgress.outcome, "BLOCKED");
+  assert.equal(fromProgress.verdict?.checks[1]?.pre_existing, onBase.pre_existing);
+  // Another focus check that passed showed the change: the run passes.
+  assert.equal(judge(verdict("FAIL", [pass, onBase]), () => true, [], [], [], [pass.expect, onBase.expect]).outcome, "PASS");
+  // Any real failure still fails it.
+  assert.equal(judged("FAIL", [focusOnBase, { ...pass, result: "fail" }]).outcome, "FAIL");
+});
+
+test("the PR comment says the change could not be shown", () => {
+  const j = judged("BLOCKED", [pass, { ...onBase, focus: true }]);
+  const body = renderComment({ outcome: j.outcome, judged: j, files: ["a.png"], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
+  assert.match(body, /Blocked: the change could not be shown, an earlier step fails on main too<\/h2>/);
+});
+
+test("the tester may excuse a focus check only at a step the diff does not reach, and reads the server log on a 5xx", async () => {
+  const { promptFor } = await import("../src/verify/prompt.ts");
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(join(tmpdir(), "pr-prompt-"));
+  const recipeFile = join(dir, "verify.yml");
+  writeFileSync(recipeFile, 'version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://localhost:3000\n');
+  const work = join(dir, "work");
+  const text = promptFor("tester", { repo: "o/r", pr: 7, head: "b".repeat(40), base: "a".repeat(40), url: "http://localhost:3000", out: join(dir, "out"), work, criteria: "", recipeFile });
+  assert.doesNotMatch(text, /never a focus check/);
+  assert.match(text, /failed at a step the diff does not reach, before the changed behaviour could show/);
+  assert.match(text, /name in it that step and why the diff does not reach it/);
+  assert.match(text, /A focus check whose changed behaviour itself is wrong .* is never pre_existing/);
+  assert.match(text, /no focus check passed because the focus checks failed pre_existing .* the change could not be shown/);
+  assert.match(text, /When a check fails on a server error \(an HTTP 5xx answer/);
+  assert.ok(text.includes(`read the copy's server log (run.log and the services' *.log files in ${work}`));
+  assert.match(text, /Quote the decisive error line .* in observed/);
+  assert.match(text, /Leave out secrets, tokens, passwords and personal data/);
 });
 
 test("the base tester gets exactly the checks to run on the base branch", async () => {

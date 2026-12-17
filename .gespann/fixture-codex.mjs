@@ -625,6 +625,8 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
         proof: canvas || viewport || passed ? [screenshot] : [],
         // Before and after: gespann takes the same view on main and shows it next to this one.
         ...(passed && testMode === beforeAfterMode ? { focus: true, compare: true } : {}),
+        // The focused checkout failure needs a passed focus check beside it, or the change was never shown.
+        ...(passed && testMode === checkoutModes.focus ? { focus: true } : {}),
       };
       headings.push(heading);
       checks.push(heading);

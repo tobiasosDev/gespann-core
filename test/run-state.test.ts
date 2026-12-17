@@ -74,6 +74,10 @@ test("only a result that shows it puts the cause on the PR, the copy or gespann"
   // Without a named prerequisite the band says what happened, not whose fault it is.
   assert.match(bandOf(run({}, { verdict: "BLOCKED", checks: [c("blocked")] })).kicker, /^The tester could not finish 1 check in the test copy and did not say what was missing/);
   assert.match(bandOf(run({}, { verdict: "BLOCKED", checks: [c("blocked", { pre_existing: "x", fix: "y" })] })).kicker, /could not compare it with main/);
+  // Every focus check failed at a step the PR does not reach, the same way on main: the change was never shown.
+  const unshown = bandOf(run({}, { verdict: "BLOCKED", checks: [c("pass"), c("fail", { focus: true, pre_existing: "Ran on main without this PR and failed the same way: 500" })] }));
+  assert.match(unshown.kicker, /^Not a verdict on your code: the change could not be shown\. An earlier step fails on main without your change too\./);
+  assert.equal(unshown.primary?.kind, "rerun");
   assert.match(bandOf(run({ status: "failed", error: "boom" })).kicker, /not a verdict on the PR/);
   assert.match(bandOf(run({ outcome: "FAIL" }, { verdict: "PASS", checks: [c("pass")], problems: ["x"] })).kicker, /^Not a verdict on your PR/);
   // No sentence on the page claims a false alarm, a likely cause, or MCP for everyone.
