@@ -23,9 +23,11 @@ import { openRouterFixtureFetch } from "./openrouter-fixture.mjs";
 const origin = new URL(process.env.ACCEPTANCE_URL);
 const routing = process.env.ACCEPTANCE_ROUTING_PROFILE === "1";
 const openRouter = process.env.ACCEPTANCE_OPENROUTER === "1";
+const webhookReceiverOrigin = process.env.ACCEPTANCE_WEBHOOK_URL && new URL(process.env.ACCEPTANCE_WEBHOOK_URL).origin;
 let linearFixture;
 async function fixtureFetch(input, init = {}) {
   const url = new URL(input);
+  if (url.origin === webhookReceiverOrigin) return fetch(input, init);
   if (cloudEnabled && url.origin === cloudSite) return cloudResponse(url, init.headers);
   if (url.origin === "https://fixture-images.gespann.invalid" && ["/target.png", "/before.png"].includes(url.pathname)) {
     if (process.env.GITHUB_COMPARE_TOKEN) return fetch(input, init);
@@ -298,11 +300,16 @@ const githubReady = () => !!githubApp(config, db);
 const app = createApp({ ...deps, ...appProviders, githubReady });
 appModule.startCiRecovery?.({ ...deps, githubReady });
 if (existsSync("/app/dist/server/jobs.js")) {
-  const { drainRunPublications } = await import("/app/dist/server/jobs.js");
+  const { drainRunPublications, drainRunNotices } = await import("/app/dist/server/jobs.js");
   if (typeof drainRunPublications === "function") {
     const publishRuns = () => void drainRunPublications({ db, github: deps.github, config }).catch((err) => console.error(JSON.stringify({ level: "error", at: "publish runs", message: err.message })));
     publishRuns();
     setInterval(publishRuns, 2000).unref();
+  }
+  if (typeof drainRunNotices === "function") {
+    const announce = () => void drainRunNotices({ db, config, module: serverModule }).catch((err) => console.error(JSON.stringify({ level: "error", at: "announce runs", message: err.message })));
+    announce();
+    setInterval(announce, 5000).unref();
   }
 }
 if (rustOnly) {

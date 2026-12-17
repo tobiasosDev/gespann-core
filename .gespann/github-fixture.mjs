@@ -9,9 +9,10 @@ import { mediaPulls } from "./fixture-media.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
 import { redisDemo } from "./fixture-setup.mjs";
 import { performancePr } from "./fixture-goal.mjs";
-import { checkoutModes } from "./fixture-checkout.mjs";
+import { requestSpeedPulls } from "./fixture-request-speed.mjs";
+import { beforeAfterMode, checkoutModes } from "./fixture-checkout.mjs";
 import { quoteScenarios } from "./fixture-quote.mjs";
-import { mixedRepairPr, setupRepairPr } from "./fixture-repair.mjs";
+import { mixedRepairPr, repoRecipeRepairPr, setupRepairPr, startupRepairPr } from "./fixture-repair.mjs";
 import { cloudEnabled, cloudIssue, cloudPath, cloudSite } from "./jira-cloud-fixture.mjs";
 import { Github } from "/app/dist/server/github.js";
 import { failBaseReadFile, failingDemoTestFile, readOptional } from "./restart-state.mjs";
@@ -40,8 +41,9 @@ export const mailUser = { id: 1003, login: "acceptance-mail", name: "Acceptance 
 export const guest = { id: 1002, login: "acceptance-guest", name: "Acceptance Guest", avatar_url: "" };
 export const writer = { id: 1004, login: "acceptance-writer", name: "Acceptance Writer", avatar_url: "" };
 export const legacyWriter = { id: 1005, login: "acceptance-upgrade", name: "Acceptance Upgrade", avatar_url: "" };
+export const onboardingUser = { id: 1006, login: "acceptance-onboarding", name: "Acceptance Onboarding", avatar_url: "" };
 function permission(account) {
-  if (account.id === user.id) return "admin";
+  if (account.id === user.id || account.id === onboardingUser.id) return "admin";
   return account.id === writer.id || account.id === legacyWriter.id ? "write" : "read";
 }
 const seededRepositories = [
@@ -98,7 +100,10 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   const routing = process.env.ACCEPTANCE_ROUTING_PROFILE === "1" || process.env.ACCEPTANCE_MODULE_QUEUE === "1";
   const ownerCapScenario = process.env.ACCEPTANCE_JOB_CAP === "1";
   const accounts = routing || process.env.ACCEPTANCE_ALLOWLIST === "1" ? [user, guest, mailUser, writer] : [user, mailUser, writer];
+  if (process.env.ACCEPTANCE_MODULE_FIRST_RUN === "1") accounts.push(onboardingUser);
   const lifecycle = createLifecycle(saved.lifecycle ?? {}, repositories, installation);
+  const memberRepos = (id, account) => lifecycle.reposFor(id, account)
+    .filter((repo) => account.id !== onboardingUser.id || repo.id === repoAccess[1].repo_id);
   const oauthCodes = new Map();
   const mediaClosed = new Map(saved.mediaClosed);
   const supportsIssueGoals = process.env.ACCEPTANCE_ISSUE_GOALS === "1";
@@ -107,6 +112,10 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   const supportsApproval = process.env.ACCEPTANCE_COMMIT_APPROVAL === "1" || supportsFork;
   const supportsPreExisting = process.env.ACCEPTANCE_PRE_EXISTING === "1";
   const supportsBaseRetest = process.env.ACCEPTANCE_BASE_RETEST === "1";
+  // Before and after pictures reuse the base retest: the built runner keeps `compare` on a check.
+  const supportsBeforeAfter = supportsBaseRetest && (() => {
+    try { return readFileSync("/app/dist/verify/verdict.js", "utf8").includes("COMPARE_MAX"); } catch { return false; }
+  })();
   const supportsBranches = existsSync("/app/dist/server/branches.js");
   const supportsBaseTip = process.env.ACCEPTANCE_BASE_TIP === "1";
   const supportsReferences = existsSync("/app/dist/server/references.js") && existsSync("/app/dist/verify/verdict.js");
@@ -151,7 +160,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   });
   const [demoPull, ...otherPulls] = pulls;
   const quotePulls = new Map(quoteScenarios.filter(({ number }) => commits.quoteHeads[number]).map((scenario) => [scenario.number, scenario]));
-  const scenarioPulls = new Map([mixedRepairPr, setupRepairPr, performancePr].filter(({ number }) => commits.scenarioHeads[number]).map((scenario) => [scenario.number, scenario]));
+  const scenarioPulls = new Map([mixedRepairPr, setupRepairPr, repoRecipeRepairPr, startupRepairPr, performancePr, ...requestSpeedPulls].filter(({ number }) => commits.scenarioHeads[number]).map((scenario) => [scenario.number, scenario]));
   for (const { id, pr } of pulls) {
     ci.remember(id, commits.base);
     ci.remember(id, pr.base.sha);
@@ -252,11 +261,11 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     const account = accounts.find((account) => bearer === `Bearer ${lifecycle.tokenFor(account)}`);
     if (account && method === "GET") {
       if (path === "/user") return json(account);
-      if (path === "/user/installations") return json({ installations: lifecycle.installationsFor(account) });
+      if (path === "/user/installations") return json({ installations: lifecycle.installationsFor(account).filter(({ id }) => memberRepos(id, account).length) });
       const userRepos = path.match(/^\/user\/installations\/(\d+)\/repositories$/);
       if (userRepos) {
         const role = permission(account);
-        const repos = lifecycle.reposFor(Number(userRepos[1]), account);
+        const repos = memberRepos(Number(userRepos[1]), account);
         return json({ repositories: repos.map((repo) => ({ ...repo, permissions: { admin: role === "admin", push: role !== "read" } })) });
       }
     }
@@ -271,7 +280,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     const accessible = id ? lifecycle.reposFor(id) : [];
     const readable = repositories.filter((repo) =>
       !repo.private || accessible.includes(repo) ||
-      (account && lifecycle.reposFor(lifecycle.idFor(repo), account).includes(repo)));
+      (account && memberRepos(lifecycle.idFor(repo), account).includes(repo)));
     const canReadPull = (pull) => readable.some((repo) => repo.id === pull.id);
     const scopedPull = (pull) => accessible.some((repo) => repo.id === pull.id);
     if (method === "GET" && path === "/installation/repositories") {
@@ -282,7 +291,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     const collaborator = path.match(/^\/repos\/([^/]+\/[^/]+)\/collaborators\/([^/]+)\/permission$/);
     if (method === "GET" && collaborator && accessible.some((repo) => repo.full_name === collaborator[1])) {
       const member = [...accounts, legacyWriter, guest].find((item) => item.login === collaborator[2]);
-      return member && lifecycle.reposFor(id, member).some((repo) => repo.full_name === collaborator[1]) ? json({ permission: permission(member), user: member }) : json({ message: "Not Found" }, 404);
+      return member && memberRepos(id, member).some((repo) => repo.full_name === collaborator[1]) ? json({ permission: permission(member), user: member }) : json({ message: "Not Found" }, 404);
     }
     const repositoryById = path.match(/^\/repositories\/(\d+)$/);
     if (method === "GET" && repositoryById) {
@@ -487,7 +496,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
       const comments = [...demoPull.comments.values()].filter((comment) => comment.pr === number);
       return html(`Fixture pull request #${number}`, `<h1>#${number} ${escape(title)}</h1>${renderCommentMarkdown(body)}
         <p><a href="/projects/1/runs">Test PR #${number} in Runs</a></p><h2>Checks</h2>
-        ${checks.map((check) => `<p>${escape(check.name)}: ${escape(check.conclusion ?? check.status ?? "pending")}</p>`).join("") || "<p>No checks yet.</p>"}
+        ${checks.map((check) => `<p>${escape(check.name)}: ${escape(check.conclusion ?? check.status ?? "pending")}</p>${check.output?.title ? `<p>${escape(check.output.title)}</p>` : ""}`).join("") || "<p>No checks yet.</p>"}
         <h2>Comments</h2>${comments.map(({ body }) => `<div class="comment">${renderCommentMarkdown(body)}</div>`).join("") || "<p>No comments yet.</p>"}`);
     }
     const quotePull = pathname.startsWith(`${prefix}/${demoPull.repo}/pull/`) && quotePulls.get(Number(pathname.split("/").at(-1)));
@@ -651,6 +660,10 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
           description: "Focused checkout failure with a pre-existing claim", button: "Use focused checkout failure",
         },
       );
+      if (hasPreExistingControl && supportsBeforeAfter) testModes.push({
+        action: beforeAfterMode, mode: beforeAfterMode,
+        description: "Heading check with a before picture from main", button: "Use before and after heading",
+      });
       const hasTestControl = testModes.length > 0;
       const hasBranchControl = supportsBranches && pull === demoPull;
       const hasBaseControl = supportsBaseTip && pull === demoPull;

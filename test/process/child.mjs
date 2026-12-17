@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { availableParallelism } from "node:os";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -10,6 +11,13 @@ export const workerBinary = process.env.TEST_ORCHESTRATOR;
 export const root = new URL("../../", import.meta.url);
 
 export const waitMs = 45_000;
+
+/**
+ * How many top-level tests of one suite run at once. node:test runs a file's top-level tests one after another;
+ * each test here starts its own data directory, server, worker and fakes on port 0, so they can overlap. Scaled
+ * to the cores, since cargo runs the five suites side by side and every test holds a few processes.
+ */
+export const concurrency = Math.max(2, Math.floor(availableParallelism() / 8));
 
 export async function until(read, description, timeout = waitMs) {
   const deadline = performance.now() + timeout;

@@ -33,3 +33,17 @@ export function firstRunSteps(agentReady: boolean, installed: boolean, projects:
   const s5: StepState = ready ? "now" : "later";
   return { states: [s1, s2, s3, s4, s5], lead, needsStart: ready && !lead.active };
 }
+
+/**
+ * The step that connects the user's own coding agent (Claude Code, Codex, Cursor) over MCP, so it reads each
+ * verdict. Not the tester: that one signs in for the sandbox in step 1. Open once a repository is added, so the
+ * user can do it while the setup runs; it never holds up testing.
+ */
+export function codingAgentStep(connected: boolean, lead: ProjectRow | undefined): StepState {
+  return connected ? "done" : lead ? "now" : "later";
+}
+
+/** A server module's step (e.g. a plan): open once the GitHub App is installed, so it comes before a repository is added. */
+export function moduleStepState(done: boolean, installed: boolean): StepState {
+  return done ? "done" : installed ? "now" : "later";
+}

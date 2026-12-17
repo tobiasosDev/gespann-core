@@ -10,11 +10,12 @@ use base64::Engine;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::{cut, never, tail, Cx};
 use crate::codex::{Agent, Provider};
 use crate::config::{CheckoutTransport, CodexApi, CODEX_KEY_VAR};
-use crate::db::{AgentRow, Db, LateConfirmation, Project, Slot, SlotCleanup};
+use crate::db::{AgentRow, Db, LateConfirmation, Project, Slot, SlotCleanup, Usage};
 use crate::journal::Long;
 use crate::sandbox::scripts::{install_script, q};
 use crate::sandbox::{CreateOpts, LongResult, Purpose, SharedCleanup};
@@ -158,7 +159,7 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
             if n == 0 {
                 db.update_project(p.id, &[("sandbox_id", crate::db::text(id.clone()))])?;
             }
-            let more = if n > 0 { format!(", the project's sandbox number {}: the others are busy", n + 1) } else { String::new() };
+            let more = if n > 0 { ", an extra sandbox for parallel work: it is deleted when the job ends" } else { "" };
             cx.log(&format!("created sandbox {id} ({}){more}", sb.kind()));
             s
         }
@@ -379,6 +380,7 @@ pub(crate) fn prepare_limit(recipe_minutes: f64) -> Duration {
 /// `prepare_limit` of the recipe at `b.recipe` (an hour when the recipe cannot be read; prepare then says why).
 pub(crate) async fn long_prepare(cx: &Cx<'_>, b: &Sbx, key: &str, command: &str, run: &str, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<LongResult> {
     let timeout = recipe_check(cx, b, &b.recipe).await.map_or(Duration::from_secs(60 * 60), |r| prepare_limit(r.timeout));
+    let timeout = cx.within_job(key, timeout).await?;
     let done = |tail: &str| prepared(tail, run);
     let observe = crate::timing::prepare_observer(key, cx.jr.clone());
     let tick = |tail| { observe(tail); Box::pin(std::future::ready(())) as futures::future::BoxFuture<'_, ()> };
@@ -431,6 +433,7 @@ struct AgentFiles<'a> {
     prompt: &'a str,
     last: &'a str,
     log: &'a str,
+    repair: bool,
 }
 
 /// Runs one agent step (setup, tester, repair, suggestion, release notes) under the journal: `signin` keys
@@ -442,6 +445,42 @@ struct AgentFiles<'a> {
 /// result and never the key instead.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn agent_step(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, signin: &str, launch: &str, files: [&str; 3], effort: &str, wait: Long<'_>) -> Result<LongResult> {
+    let result = agent_step_inner(cx, b, owner, agent, signin, launch, files, effort, wait).await;
+    let Ok(mut r) = result else { return result };
+    let (usage, tail) = take_usage(&r.tail);
+    if let Some(u) = usage {
+        r.tail = tail;
+        let provider = serde_json::to_value(agent.provider).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        if let Err(e) = cx.ctx.db.record_usage(cx.jr.job_id, launch, &provider, agent.model.as_deref(), &u) {
+            cx.log(&format!("✗ could not record the step's tokens: {e:#}"));
+        }
+    }
+    Ok(r)
+}
+
+/// The `turn.completed` line Codex printed last (see `agent_command`), and the output without it.
+pub(crate) fn take_usage(tail: &str) -> (Option<Usage>, String) {
+    #[derive(serde::Deserialize)]
+    struct Turn {
+        r#type: String,
+        usage: Usage,
+    }
+    let mut usage = None;
+    let rest: Vec<&str> = tail
+        .split('\n')
+        .filter(|l| {
+            let found = l.starts_with('{') && l.contains("\"turn.completed\"");
+            if found {
+                usage = serde_json::from_str::<Turn>(l).ok().filter(|t| t.r#type == "turn.completed").map(|t| t.usage).or(usage);
+            }
+            !found
+        })
+        .collect();
+    (usage, rest.join("\n"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn agent_step_inner(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, signin: &str, launch: &str, files: [&str; 3], effort: &str, wait: Long<'_>) -> Result<LongResult> {
     let timeout = wait.timeout;
     // The relay's outcome comes before anything else of the step: a fault the relay recorded (the same write
     // put it here), or the outcome judged at the step's end. On this worker, a takeover or a restarted one,
@@ -458,7 +497,7 @@ pub(crate) async fn agent_step(cx: &Cx<'_>, b: &Sbx, owner: i64, agent: &Agent, 
         crate::delivery::Route::Relay(g) => Some(g),
         _ => None,
     };
-    let files = AgentFiles { prompt: files[0], last: files[1], log: files[2] };
+    let files = AgentFiles { prompt: files[0], last: files[1], log: files[2], repair: launch == "repair.codex" };
     let command = agent_command(b, files, agent, effort, cx.ctx.cfg.codex_api.as_ref(), grant.map(|g| g.url.as_str()));
     let run = || cx.jr.long(cx.sb(), &b.id, launch, &command, wait);
     let step_ms = timeout.as_millis() as i64;
@@ -544,7 +583,7 @@ pub(crate) fn agent_exec(
     effort: &str,
     api: Option<&CodexApi>,
 ) -> String {
-    agent_command(b, AgentFiles { prompt: prompt_file, last: last_file, log: jsonl_file }, agent, effort, api, None)
+    agent_command(b, AgentFiles { prompt: prompt_file, last: last_file, log: jsonl_file, repair: false }, agent, effort, api, None)
 }
 
 /// The command of one agent step: Codex (`codex exec`, on the ChatGPT plan or OpenRouter) or another
@@ -553,7 +592,7 @@ pub(crate) fn agent_exec(
 /// `api`: the instance's own endpoint (`CODEX_BASE_URL`), which Codex then runs against instead of the
 /// ChatGPT sign-in. `relay`: the model relay's address for this step, which replaces the provider's own.
 fn agent_command(b: &Sbx, files: AgentFiles<'_>, agent: &Agent, effort: &str, api: Option<&CodexApi>, relay: Option<&str>) -> String {
-    let AgentFiles { prompt: prompt_file, last: last_file, log: jsonl_file } = files;
+    let AgentFiles { prompt: prompt_file, last: last_file, log: jsonl_file, repair } = files;
     if let Some(cli) = agent.provider.cli() {
         let model = agent.model.as_deref().filter(|m| !m.is_empty()).map(|m| format!(" --model {}", q(m))).unwrap_or_default();
         // Copilot's levels depend on the model, and a level its model lacks fails the run.
@@ -582,14 +621,25 @@ fn agent_command(b: &Sbx, files: AgentFiles<'_>, agent: &Agent, effort: &str, ap
         m.push_str(&format!(" -c {}", q(&format!("model_providers.openrouter.base_url={}", serde_json::json!(url)))));
     }
     let provider = if agent.provider == Provider::Codex { api.map(|a| provider_flags(a, relay)).unwrap_or_default() } else { String::new() };
+    // Codex opens -o before working. If validation replaces that path, even a
+    // successful repair exits 1. Publish the JSONL reply only after a clean exit,
+    // in the same durable step so an older worker can resume with the same file.
+    let (output, finish) = if repair {
+        let script = q(include_str!("repair-reply.mjs"));
+        ("/dev/null", format!(" else node --input-type=module -e {script} {} < {} || exit 1;", q(last_file), q(jsonl_file)))
+    } else {
+        (last_file, String::new())
+    };
     with_env(
         b,
         &format!(
-            "cd {} && {env}codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check{m}{provider} -c model_reasoning_effort={effort} -o {} - < {} > {} 2>&1",
+            // After Codex, its `turn.completed` line (the step's tokens) goes to stdout; on nonzero exit,
+            // include the tail of its log so auth/CLI diagnostics reach the run log; the exit stays Codex's.
+            "cd {} && {env}codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check{m}{provider} -c model_reasoning_effort={effort} -o {} - < {} > {log} 2>&1; s=$?; grep -h '\"type\":\"turn.completed\"' {log} 2>/dev/null | tail -n 1; if [ $s -ne 0 ]; then tail -n 20 {log} 2>/dev/null;{finish} fi; exit $s",
             b.repo,
-            q(last_file),
+            q(output),
             q(prompt_file),
-            q(jsonl_file)
+            log = q(jsonl_file)
         ),
     )
 }
@@ -962,6 +1012,10 @@ pub(crate) async fn retire_fork(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
     retire(cx, slot, true, "it was this fork run's alone").await
 }
 
+pub(crate) async fn retire_overflow(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
+    retire(cx, slot, true, "it was an extra sandbox for parallel work").await
+}
+
 /// A sandbox whose state this job can no longer vouch for goes, unstopped and unbilled: deleted now
 /// or by the cleanup sweep, never handed to another job.
 pub(crate) async fn retire_lost(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
@@ -1248,10 +1302,14 @@ pub(crate) async fn write_prompt(cx: &Cx<'_>, b: &Sbx, kind: &str, input: &Value
 #[derive(Debug, Deserialize)]
 struct RecipeLine {
     ok: bool,
+    #[serde(default, rename = "startupChecked")]
+    startup_checked: bool,
     #[serde(default)]
     timeout: f64,
     #[serde(default)]
     prompt: Option<String>,
+    #[serde(default)]
+    notes: Vec<String>,
     #[serde(default)]
     error: Option<String>,
 }
@@ -1263,14 +1321,48 @@ pub(crate) struct Recipe {
     pub prompt: Option<String>,
 }
 
-/// Checks the recipe at `file` with the CLI (`parseRecipe`); its error says what is wrong.
+/// Checks the recipe at `file` with the CLI (`parseRecipe`); its error says what is wrong. The timeout is at most
+/// `RECIPE_MAX_MINUTES`: the CLI clamps it and says so, and the answer from the sandbox is clamped here again.
 pub(crate) async fn recipe_check(cx: &Cx<'_>, b: &Sbx, file: &str) -> Result<Recipe> {
-    let r = cx.sb().exec(&b.id, &with_env(b, &format!("gespann verify recipe --recipe {}", q(file))), 60).await?;
+    check_recipe(cx, b, file, None).await
+}
+
+pub(crate) async fn startup_recipe_check(cx: &Cx<'_>, b: &Sbx, original: &str) -> Result<()> {
+    check_recipe(cx, b, &b.recipe, Some(original)).await.map(|_| ())
+}
+
+async fn check_recipe(cx: &Cx<'_>, b: &Sbx, file: &str, original: Option<&str>) -> Result<Recipe> {
+    let max = cx.ctx.cfg.recipe_max_minutes();
+    let compare = original.map(|path| format!(" --startup-original {}", q(path))).unwrap_or_default();
+    let r = cx.sb().exec(&b.id, &with_env(b, &format!("RECIPE_MAX_MINUTES={} gespann verify recipe --recipe {}{compare}", js_num(max), q(file))), 60).await?;
     match last_json::<RecipeLine>(&r.stdout) {
-        Some(l) if l.ok => Ok(Recipe { timeout: l.timeout, prompt: l.prompt.filter(|p| !p.is_empty()) }),
+        Some(l) if l.ok => {
+            if original.is_some() && (!l.startup_checked || r.exit_code != Some(0) || r.timed_out) {
+                bail!("the runner could not verify the startup fix against the original recipe");
+            }
+            let (timeout, mut notes) = clamp_timeout(l.timeout, max);
+            notes.extend(l.notes);
+            for note in notes.iter().take(5) {
+                // Once per job: the recipe is checked again before each prepare and the tester.
+                cx.note(&format!("recipe.note.{}", hex::encode(&Sha256::digest(note.as_bytes())[..6])), &format!("recipe: {}", cut(note, 300))).await;
+            }
+            Ok(Recipe { timeout, prompt: l.prompt.filter(|p| !p.is_empty()) })
+        }
         Some(l) => Err(anyhow!(l.error.unwrap_or_else(|| "the recipe is not valid".into()))),
         None => Err(anyhow!("could not check the recipe: {}", tail(&format!("{}{}", r.stdout, r.stderr), 500))),
     }
+}
+
+/// The recipe's timeout as the tester gets it: at most `max` minutes. An older CLI in the sandbox, or one the
+/// recipe replaced, may answer more; the note says what happened.
+pub(crate) fn clamp_timeout(minutes: f64, max: f64) -> (f64, Vec<String>) {
+    if !minutes.is_finite() || minutes <= 0.0 {
+        return (max.min(25.0), vec![format!("timeout: not a positive number; gespann uses {}", js_num(max.min(25.0)))]);
+    }
+    if minutes > max {
+        return (max, vec![format!("timeout: {} minutes is more than this instance allows; gespann uses {} (RECIPE_MAX_MINUTES)", js_num(minutes), js_num(max))]);
+    }
+    (minutes, Vec::new())
 }
 
 /// A number as JavaScript prints it: `30`, `37.5`.
@@ -1459,6 +1551,62 @@ mod tests {
     }
 
     #[test]
+    fn take_usage_reads_and_removes_the_turn_line() {
+        let (u, rest) = take_usage("note\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"cached_input_tokens\":7,\"output_tokens\":2}}");
+        assert_eq!(u, Some(Usage { input: 10, cached: 7, output: 2 }));
+        assert_eq!(rest, "note");
+        assert_eq!(take_usage("exited 1\n{\"ok\":true}"), (None, "exited 1\n{\"ok\":true}".to_string()));
+    }
+
+    #[test]
+    fn codex_prints_its_token_line_and_keeps_its_exit() {
+        let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
+        let codex = Agent { provider: Provider::Codex, model: None, context: None, auth: false };
+        let c = agent_exec(&b, "/p", "/l", "/j", &codex, "medium", None);
+        assert!(c.ends_with(r#"> '/j' 2>&1; s=$?; grep -h '"type":"turn.completed"' '/j' 2>/dev/null | tail -n 1; if [ $s -ne 0 ]; then tail -n 20 '/j' 2>/dev/null; fi; exit $s"#), "{c}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_repair_publishes_only_a_completed_reply_without_following_a_replaced_path() {
+        use std::{fs, process::Command};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let root = dir.to_str().unwrap().to_string();
+        let b = Sbx { gespann: root.clone(), repo: root, ..test_sbx() };
+        let agent = Agent { provider: Provider::Codex, model: None, context: None, auth: false };
+        let files = AgentFiles { prompt: "prompt", last: "repair-last.txt", log: "repair.jsonl", repair: true };
+        let cmd = agent_command(&b, files, &agent, "medium", None, None);
+        // The fake CLI streams its input and replaces the old destination during validation.
+        fs::write(dir.join("env.sh"), r#"codex() {
+            [[ " $* " == *" -o /dev/null "* ]] || return 9
+            ln -sf protected repair-last.txt
+            cat
+            return "$STATUS"
+        }"#).unwrap();
+        fs::write(dir.join("protected"), "untouched").unwrap();
+        let last = dir.join("repair-last.txt");
+        let run = |events: &str, status: &str| {
+            fs::write(dir.join("prompt"), events).unwrap();
+            Command::new("bash").arg("-c").arg(&cmd).env("STATUS", status).output().unwrap()
+        };
+        let events = r#"diagnostic
+{"type":"turn.started"}
+{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"still checking"}}
+{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"cannot: build failed"}}"#;
+        let complete = format!("{events}\n{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":2}}}}\n");
+        assert!(!run(events, "0").status.success(), "an interrupted turn is not a repair");
+        assert_eq!(run(&complete, "17").status.code(), Some(17));
+        assert!(last.is_symlink(), "neither failure published a reply");
+        let out = run(&complete, "0");
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("turn.completed"));
+        assert_eq!(fs::read_to_string(last).unwrap(), "cannot: build failed");
+        assert_eq!(fs::read_to_string(dir.join("protected")).unwrap(), "untouched");
+    }
+
+    #[test]
     fn agent_exec_passes_requested_reasoning_effort() {
         let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
         let codex = |model: Option<&str>| Agent { provider: Provider::Codex, model: model.map(str::to_string), context: None, auth: false };
@@ -1495,7 +1643,7 @@ mod tests {
         let cmd = agent_exec(&b, "/p", "/l", "/j", &codex, "medium", Some(&api));
         assert_eq!(
             cmd,
-            ". /g/env.sh 2>/dev/null; cd /r && codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -m 'qwen3' -c model_provider=gespann -c 'model_providers.gespann={name=\"gespann\",base_url=\"http://host.docker.internal:8080/v1\",env_key=\"GESPANN_CODEX_KEY\",wire_api=\"responses\"}' -c model_reasoning_effort=medium -o '/l' - < '/p' > '/j' 2>&1"
+            ". /g/env.sh 2>/dev/null; cd /r && codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -m 'qwen3' -c model_provider=gespann -c 'model_providers.gespann={name=\"gespann\",base_url=\"http://host.docker.internal:8080/v1\",env_key=\"GESPANN_CODEX_KEY\",wire_api=\"responses\"}' -c model_reasoning_effort=medium -o '/l' - < '/p' > '/j' 2>&1; s=$?; grep -h '\"type\":\"turn.completed\"' '/j' 2>/dev/null | tail -n 1; if [ $s -ne 0 ]; then tail -n 20 '/j' 2>/dev/null; fi; exit $s"
         );
         assert!(!cmd.contains("sk-secret-123"), "the key never appears on the command line");
         let keyless = CodexApi { key: None, ..api.clone() };

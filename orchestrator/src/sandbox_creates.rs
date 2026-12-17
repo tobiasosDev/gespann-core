@@ -143,7 +143,9 @@ impl Ctx {
             } else {
                 None
             };
-            if slot.fork || routed.is_some_and(|p| self.sandbox_scope(p) != scope) {
+            let overflow = !slot.fork
+                && self.db.primary_slot_id(slot.project_id, &scope)?.is_some_and(|primary| primary != slot.id);
+            if slot.fork || overflow || routed.is_some_and(|p| self.sandbox_scope(p) != scope) {
                 self.retire_idle_slot(&slot, provider, &scope)?;
             }
         }
@@ -395,5 +397,50 @@ mod tests {
         ctx.db.with(|c| c.execute("update sandbox_creates set cleanup_after = '2000-01-01T00:00:00.000Z'", [])).unwrap();
         ctx.sweep_sandbox_creates().await;
         assert_eq!(attempts(2), 16, "the same failures are retried when due");
+    }
+
+    #[tokio::test]
+    async fn sweep_deletes_existing_idle_extra_slots_and_keeps_the_primary() {
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sb = cleanup_adapter({
+            let deleted = deleted.clone();
+            move |request| {
+                if request.starts_with("DELETE ") {
+                    deleted.lock().unwrap().push(request.to_string());
+                }
+                "200 OK"
+            }
+        }).await;
+        let db = Db::memory().unwrap();
+        db.with(|c| c.execute_batch("
+            insert into users (id, github_id, login, created) values (1, 1, 'tobi', '2026-01-01');
+            insert into projects (id, owner_id, installation_id, repo, repo_id, default_branch, created)
+                values (1, 1, 1, 'tobi/app', 1, 'main', '2026-01-01');
+        ")).unwrap();
+        let pool = Pool::single(sb.clone(), Parallel { jobs: 1, why: "test".into() });
+        let ctx = cleanup_ctx(db, pool);
+        let scope = ctx.sandbox_scope_of(sb.as_ref()).unwrap();
+        let done = ctx.db.enqueue(1, "run", None).unwrap();
+        ctx.db.end_job(done, "done", None).unwrap();
+        let s1 = ctx.db.add_slot(1, "box-primary", done).unwrap();
+        let s2 = ctx.db.add_slot(1, "box-extra-1", done).unwrap();
+        let s3 = ctx.db.add_slot(1, "box-extra-2", done).unwrap();
+        for s in [&s1, &s2, &s3] {
+            ctx.db.bind_legacy_slot(s.id, &scope).unwrap();
+        }
+        ctx.db.release_slots(done).unwrap();
+
+        ctx.sweep_sandbox_creates().await;
+
+        let mut removed = deleted.lock().unwrap().clone();
+        removed.sort();
+        assert_eq!(
+            removed,
+            ["DELETE /sandboxes/box-extra-1 HTTP/1.1\r\n", "DELETE /sandboxes/box-extra-2 HTTP/1.1\r\n"],
+            "idle extra slots are deleted"
+        );
+        let slots = ctx.db.slots(1).unwrap();
+        assert_eq!(slots.len(), 1, "only the primary slot stays");
+        assert_eq!(slots[0].sandbox_id, "box-primary");
     }
 }

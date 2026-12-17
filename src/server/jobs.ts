@@ -5,7 +5,7 @@ import { alertJobEnded } from "./alerts.ts";
 import { checkTitle, conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
 import { type Db, type Job, MAX_PUBLICATION_ATTEMPTS, type Project, type Run } from "./db.ts";
-import { type AdmitWait, isWait, type ServerModule } from "./extension.ts";
+import { type AdmitWait, isWait, type ModuleRunEnd, type ServerModule } from "./extension.ts";
 import { acceptanceHistory, applyGate, approvedCheck, approvedHead, automaticTestAllowed, ciPageLimitBlocked, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, publishFailedCheck, runComment, trackerTitles, upsertComment, withPrLock } from "./gate.ts";
 import { GithubCiPageLimit, GithubError, GithubRateLimited, type CheckIdentity, type Github, isRateLimit, type LinkedIssue, type OtherChecks, rateLimitUntil } from "./github.ts";
 import type { Mailer } from "./mail.ts";
@@ -14,7 +14,11 @@ import { linearIssues } from "./linear.ts";
 import { isFork } from "./fork.ts";
 import { legacyJiraProjects, readTrackerPolicy, type TrackerIssueTitle } from "./tracker-policy.ts";
 import { type ImageLink, imagesInHtml, imagesInMarkdown } from "./references.ts";
+import { sweepSupersededMedia } from "./retention.ts";
+import { isRuntimeFile } from "../verify/plan.ts";
+import { parseRecipe } from "../verify/recipe.ts";
 import type { Judged } from "../verify/verdict.ts";
+import { runSummary, runWebhook, type WebhookDeps } from "./webhooks.ts";
 
 /**
  * The parts of a job that talk to GitHub or the server module. The orchestrator runs every job
@@ -193,7 +197,11 @@ async function publishOnce(d: ReportDeps, p: Project, run: Run, tries: number, l
   }
   const latest = d.db.run_(run.id) ?? run;
   if (latest.status === "done" || latest.status === "failed") {
-    await reportLocked(d, p, latest, JSON.parse(latest.verdict ?? "null") as Judged | null, JSON.parse(latest.files) as string[], log, { owns, rearm: () => d.db.rearmRunPublication(run.id, tries) }, retry);
+    const judged = JSON.parse(latest.verdict ?? "null") as Judged | null;
+    await reportLocked(d, p, latest, judged, JSON.parse(latest.files) as string[], log, { owns, rearm: () => d.db.rearmRunPublication(run.id, tries) }, retry);
+    if (judged?.verdict) {
+      sweepSupersededMedia(d.db, d.config.dataDir, p.id, latest.pr, latest.id);
+    }
   } else if (latest.status === "cancelled") {
     const reason = latest.error ?? "This run was cancelled.";
     if (reason === "the pull request changed target branch" || reason === "the pull request became a draft") {
@@ -368,10 +376,12 @@ export type CiStep = { kind: "go"; note?: string } | { kind: "wait"; ms: number;
 /**
  * gespann is the last and most expensive stage: types, lint, tests and build run first, and the agent
  * starts only on a head whose other checks passed. A red check ends the run before it takes a sandbox.
+ * With `parallelCi = true` (`PARALLEL_CI=1`), gespann starts in parallel with pending CI checks for faster merges.
  */
-export function ciStep(c: OtherChecks, ageMs: number): CiStep {
+export function ciStep(c: OtherChecks, ageMs: number, parallelCi = false): CiStep {
   const names = (l: string[]) => (l.length > 5 ? `${l.slice(0, 5).join(", ")} and ${l.length - 5} more` : l.join(", "));
   if (c.failed.length) return { kind: "skip", reason: `the PR's other checks failed first (${names(c.failed)}); gespann tests once they pass` };
+  if (parallelCi) return { kind: "go" };
   if (c.pending.length) {
     if (ageMs >= CI_MAX_WAIT_MS) return { kind: "go", note: `other checks still run after ${Math.round(ageMs / 60_000)} min (${names(c.pending)}): testing anyway` };
     return { kind: "wait", ms: ageMs >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, line: `waiting for the PR's other checks: ${names(c.pending)}` };
@@ -534,6 +544,7 @@ export type CiDecision = Exclude<CiStep, { kind: "skip" }> | {
 /** The worker applies this decision under its job lease. */
 export async function ciDecision(d: ReportDeps, job: Job, p: Project, run: Run): Promise<{ decision: CiDecision; rateLimited: boolean }> {
   const created = Date.parse(run.created);
+  const parallelCi = d.config.parallelCi === true;
   let checks: OtherChecks | null = null;
   let unread = "";
   let retryAt = 0;
@@ -550,13 +561,40 @@ export async function ciDecision(d: ReportDeps, job: Job, p: Project, run: Run):
   // Spread retries across jobs that were deferred to the same installation reset time.
   const retryIn = retryAt ? retryAt - now + (job.id % 30) * 1000 : 0;
   const step: CiStep = checks
-    ? ciStep(checks, age)
+    ? ciStep(checks, age, parallelCi)
     : pageLimit
       ? { kind: "skip", blocked: true, reason: unread }
-      : age >= CI_MAX_WAIT_MS
-        ? { kind: "skip", unread: true, reason: `could not read the PR's other checks for an hour (${unread})` }
-        : { kind: "wait", ms: Math.max(age >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, retryIn), line: `could not read the PR's other checks (${unread}): trying again` };
+      : parallelCi
+        ? { kind: "go", note: `could not read the PR's other checks (${unread}): testing in parallel` }
+        : age >= CI_MAX_WAIT_MS
+          ? { kind: "skip", unread: true, reason: `could not read the PR's other checks for an hour (${unread})` }
+          : { kind: "wait", ms: Math.max(age >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, retryIn), line: `could not read the PR's other checks (${unread}): trying again` };
   if (step.kind === "go") {
+    // Pre-boot triage: skip PRs that only touch tests, docs, CI, or recipe-ignored files without starting a sandbox.
+    const gh = d.github();
+    if (typeof gh.matchChangedFiles === "function") {
+      let ignore: string[] = [];
+      let label: string | undefined;
+      if (p.recipe) {
+        try {
+          const trigger = parseRecipe(p.recipe).trigger;
+          ignore = trigger.ignore;
+          label = trigger.label;
+        } catch {
+          ignore = [];
+        }
+      }
+      const forced = label ? await gh.pull(p.installation_id, p.repo, run.pr).then((pr) => pr.labels.some((l) => l.name === label)).catch(() => false) : false;
+      if (!forced) {
+        const matched = await gh.matchChangedFiles(p.installation_id, p.repo, { number: run.pr }, (path) => isRuntimeFile(path, ignore)).catch(() => "incomplete" as const);
+        if (matched === "no-match") {
+          return {
+            decision: { kind: "skip", reason: "only non-runtime files changed (tests, docs, or CI); skipped without starting a sandbox" },
+            rateLimited: false,
+          };
+        }
+      }
+    }
     const notes = [step.note];
     if (checks?.checkRuns === false && !job.log.includes("could not read check runs")) notes.push("the GitHub App could not read check runs: check its Checks permission");
     if (checks && !checks.statuses && !job.log.includes("commit statuses")) notes.push("the GitHub App may not read commit statuses: only check runs count as other checks");
@@ -661,6 +699,61 @@ export async function refusal(d: ModuleDeps, job: Pick<Job, "id" | "kind">, p: P
   } catch (err) {
     throw new Error(`${d.module.name} could not check this job: ${errText(err)}`);
   }
+}
+
+/** Runs this process announces at once; the rest wait in run_notices until one is done. */
+export const NOTICES_IN_FLIGHT = 32;
+/** Queued notices kept at most, e.g. while a receiver is down for days; older ones are dropped. */
+export const MAX_QUEUED_NOTICES = 5_000;
+/** How long the drain waits for a module's `runEnded` before it counts the run as announced. */
+export const RUN_ENDED_MS = 120_000;
+// Per open database, in this process: a notice under way is not taken again by the next tick
+const underWay = new WeakMap<Db, Set<number>>();
+
+/**
+ * Announces each run that ended with an outcome to the project webhook and the server module: from the outcome
+ * the database committed (trigger queue_run_notice), so a run CI ended before any job ran counts too. At least
+ * once: a notice leaves the queue only after the webhook's tries and the module's `runEnded` finished, so a restart
+ * in between sends it again. At most NOTICES_IN_FLIGHT at once; the rest wait for the next tick; only beyond
+ * MAX_QUEUED_NOTICES waiting are the oldest dropped. Resolves when the runs it took are done; the caller need not wait.
+ */
+export async function drainRunNotices(d: WebhookDeps & { module?: ServerModule | null; runEndedMs?: number }): Promise<void> {
+  const dropped = d.db.trimRunNotices(MAX_QUEUED_NOTICES);
+  if (dropped) console.error(JSON.stringify({ level: "error", at: "announce runs", message: `dropped the ${dropped} oldest run notices: more than ${MAX_QUEUED_NOTICES} were waiting` }));
+  let announcing = underWay.get(d.db);
+  if (!announcing) underWay.set(d.db, (announcing = new Set()));
+  const tasks: Promise<void>[] = [];
+  for (const id of d.db.pendingRunNotices(NOTICES_IN_FLIGHT - announcing.size, announcing)) {
+    announcing.add(id);
+    // The notice leaves the queue only when the announcement went through; a failed read or delete keeps it
+    // for the next tick. The slot is freed either way.
+    tasks.push(
+      announce(d, id)
+        .then(() => d.db.doneRunNotice(id))
+        .catch((err: unknown) => console.error(JSON.stringify({ level: "error", at: "announce runs", run: id, message: errText(err) })))
+        .finally(() => announcing!.delete(id)),
+    );
+  }
+  await Promise.all(tasks);
+}
+
+async function announce(d: WebhookDeps & { module?: ServerModule | null; runEndedMs?: number }, id: number): Promise<void> {
+  const run = d.db.run_(id);
+  const p = run && d.db.project(run.project_id);
+  const s = run && p && runSummary(run, p, d.config.baseUrl);
+  if (!run || !p || !s) return;
+  const fail = (at: string) => (err: unknown) => console.error(JSON.stringify({ level: "error", at, run: id, message: errText(err) }));
+  const work: Promise<unknown>[] = [runWebhook(d, p, run).catch(fail("webhook"))];
+  const m = d.module;
+  if (m?.runEnded) {
+    const { passed, failed, blocked, not_applicable: notApplicable } = s.checks;
+    const end: ModuleRunEnd = { projectId: p.id, repo: p.repo, runId: run.id, outcome: s.outcome, pr: s.pr, head: s.head, baseRef: s.base_ref, checks: { passed, failed, blocked, notApplicable }, issues: s.issues, runUrl: s.run_url };
+    const ms = d.runEndedMs ?? RUN_ENDED_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`did not finish within ${ms / 1000} s`)), ms)));
+    work.push(Promise.race([Promise.resolve().then(() => m.runEnded!(end)), late]).catch(fail(`${m.name} runEnded`)).finally(() => clearTimeout(timer)));
+  }
+  await Promise.all(work);
 }
 
 /** Tells the server module a job ended, with its sandbox time; once per job. */

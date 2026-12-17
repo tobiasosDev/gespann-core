@@ -3,10 +3,10 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 /** Why the copy could not reach the tester. Kept with prepare and finish for repair to consume. */
 export interface PrepareFailure {
-  stage: "readiness";
+  stage: "setup" | "readiness";
   name: string;
   url?: string;
-  code: "invalid-url" | "redirect" | "http-status" | "unreachable" | "timeout" | "service-exited" | "simulator" | "validation";
+  code: "step-failed" | "invalid-url" | "redirect" | "http-status" | "unreachable" | "timeout" | "service-exited" | "simulator" | "validation";
   reason: string;
   logTail?: string;
 }

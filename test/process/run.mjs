@@ -2,16 +2,18 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { once } from "node:events";
-import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
-import { listen, until, waitMs } from "./child.mjs";
+import { describe, test } from "node:test";
+import { concurrency, listen, until, waitMs } from "./child.mjs";
 import { a, b, c } from "./github.mjs";
 import { png } from "./sandbox.mjs";
 import { recipe, world } from "./world.mjs";
 import { parseRecipe } from "../../src/verify/recipe.ts";
 import { finish } from "../../src/verify/run.ts";
+
+// One suite so its tests overlap (child.mjs: concurrency); the body keeps its indentation.
+describe("a run through the real server and worker", { concurrency }, () => {
 
 const cases = [
   { name: "legacy worker during the explicit transition", scoped: "transition", outcomes: ["PASS"], conclusion: "success" },
@@ -209,7 +211,8 @@ async function assertVerdict(w, run, outcome) {
   const proof = await fetch(`${proofUrl}/${w.image}`, { signal: AbortSignal.timeout(waitMs) });
   assert.equal(proof.status, 200);
   assert.deepEqual(Buffer.from(await proof.arrayBuffer()), png);
-  const verdict = await fetch(`${proofUrl}/verdict.json`, { signal: AbortSignal.timeout(waitMs) });
+  assert.equal((await fetch(`${proofUrl}/verdict.json`, { signal: AbortSignal.timeout(waitMs) })).status, 404, "text files need a signed-in viewer");
+  const verdict = await fetch(`${proofUrl}/verdict.json`, { headers: { cookie: `gs=${w.session}` }, signal: AbortSignal.timeout(waitMs) });
   assert.equal(verdict.status, 200);
   assert.deepEqual(await verdict.json(), { ...stored.verdict, decision: stored.decision });
   return expected;
@@ -457,9 +460,7 @@ for (const event of ["cancel", "supersede"]) {
       cancelling = true;
       try {
         if (event === "cancel") {
-          const writer = new DatabaseSync(w.sql.prepare("pragma database_list").get().file);
-          try { writer.prepare("update runs set status='cancelled' where id=?").run(w.run(a).id); }
-          finally { writer.close(); }
+          w.write(db => db.prepare("update runs set status='cancelled' where id=?").run(w.run(a).id));
         }
         w.gh.pr.head.sha = c;
         await w.gh.send(w.origin, "synchronize", { payload: { before: a, after: c } });
@@ -534,9 +535,7 @@ for (const scenario of lateStops) {
       await w.gh.send(w.origin, "synchronize", { payload: { before, after } });
     };
     if (scenario.event === "cancel") {
-      const writer = new DatabaseSync(w.sql.prepare("pragma database_list").get().file);
-      try { writer.prepare("update runs set status='cancelled' where id=?").run(w.run(a).id); }
-      finally { writer.close(); }
+      w.write(db => db.prepare("update runs set status='cancelled' where id=?").run(w.run(a).id));
     } else {
       await push(a, c);
     }
@@ -588,3 +587,4 @@ for (const scenario of lateStops) {
     assert.equal(ended().length, 1);
   });
 }
+});

@@ -1,12 +1,12 @@
 # Acceptance copy
 
-Open `/`, choose **Continue with GitHub**, then sign in as `acceptance-tester` with `gespann-fixture-password`. [CHECKS.md](CHECKS.md) lists the checks to follow for each PR. Projects starts with `acceptance-fixture/gespann-demo` active and ready at project 1, with Merge gate off. The landing page, app, and instance setup at `/setup` (administrator token `gespann-fixture-admin`) share the supplied URL.
+Open `/`, choose **Continue with GitHub**, then sign in as `acceptance-tester` with `gespann-fixture-password` (dismiss the optional "Where should we send mail?" dialog with **Skip for now** if shown). [CHECKS.md](CHECKS.md) lists the checks to follow for each PR. Projects starts with `acceptance-fixture/gespann-demo` active and ready at project 1, with Merge gate off. The landing page, app, and instance setup at `/setup` (administrator token `gespann-fixture-admin`) share the supplied URL.
 
 The copy builds the checked-out production React and Node app and the release Rust orchestrator. The app and orchestrator run as separate processes with shared SQLite and local proof storage. The orchestrator uses its production SSH provider against a private local container. Docker builds reuse BuildKit caches for npm and Cargo. The host serves the copy over loopback HTTP, and the containers have no external network access at runtime. Each prepare starts with fresh data. The restart controls preserve SQLite, project sandboxes, and local GitHub checks and comments until finish.
 
 GitHub OAuth, the installed `gespann-fixture` App, repository discovery, local PR #42, checks, and comments all use the local GitHub fixture. Codex starts connected. Its stand-in prepares `extra-demo` and checks the demo PR heading with a real Chromium screenshot. Local PR #42 starts with passing `fixture/ci`. Its page can report pending, passing, or failing CI for the displayed head.
 
-Real GitHub sign-in, real App registration and installation (the manifest flow itself is faked, see First-time GitHub App setup), live webhook delivery, arbitrary repositories and PRs, real ChatGPT authorization and model output, and third-party sandbox provisioning are unavailable. The fixture substitutes local accounts, Git repositories, signed webhook events, deterministic Codex commands, local SSH sandboxes, and a loopback HTTP sandbox adapter on supported revisions. This app uses local proof storage and has no payment or OCR integration.
+Real GitHub sign-in, real App registration and installation (the manifest flow itself is faked, see First-time GitHub App setup), arbitrary repositories and PRs, real ChatGPT authorization and model output, and third-party sandbox provisioning are unavailable. The fixture substitutes local accounts, Git repositories, signed GitHub webhook events, deterministic Codex commands, local SSH sandboxes, and a loopback HTTP sandbox adapter on supported revisions. Project webhooks can deliver to the fixture's loopback receiver. This app uses local proof storage and has no payment or OCR integration.
 
 ## Building blocks and Prepare
 
@@ -16,7 +16,23 @@ The Default fixture also starts with `acceptance-fixture/redis-demo` ready. Its 
 
 ## Checks for specific changes
 
+On revisions with server module onboarding, choose **HTTP sandbox service** from `/fixture/profiles` on Rust-only revisions so the onboarding account can run setup. Use **Default fixture** on older revisions with the built-in module worker. Sign in through the local GitHub fixture as `acceptance-onboarding` with `gespann-fixture-password`. This account starts with no tester, coding-agent token, or project and can add `acceptance-fixture/extra-demo`.
+
+On Projects, check that **Review the fixture plan** follows **Install the GitHub App** and links to the fixture plan in Settings. **Malformed fixture step** should be absent, and **Fixture step with an unsafe action** should appear without its action. Connect the fixture ChatGPT plan in Settings, select **Hold jobs** at `/fixture/restart`, and add `extra-demo` with both module steps still open. Check that the coding-agent row opens Settings → Agent access during preparation. Select **Continue jobs** at `/fixture/restart` and check that setup reaches the pull request step. Then open **Server module** and select **Make firstRun throw**. Reload Projects and check that the module rows disappear while the core checklist stays usable. Select **Restore onboarding steps** to restore the rows. The control persists through restarts and applies to this account in the selected profile. Older revisions skip this scenario.
+
+### Project webhooks
+
+On supported revisions, open `/fixture/restart` in **Default fixture** and copy the receiver URL. In demo **Setup**, confirm the local HTTP URL is refused with the public HTTPS default. In the restart controls select **Restart with WEBHOOK_ALLOW_PRIVATE=1**, wait for the app to be ready, and save that same URL with **PASS** and **SKIP** enabled. Edit the receiver by appending `/edited?fixture=1` to its URL. Setup displays the origin followed by `/…` for the hidden path, and the signing secret is shown only on creation or rotation. The receiver accepts POSTs on any path and returns HTTP 204.
+
+Select **Send test** in Setup and check for HTTP 204. Open `/fixture/webhook-receiver` for the latest 100 deliveries, including request paths, headers, and the original UTF-8 body in `rawBody`. Verify `x-gespann-signature` as `v1=` plus the hex HMAC-SHA256 with the saved signing secret over `x-gespann-timestamp` followed by a period and the exact `rawBody` string. The test header and body identify `webhook.test`.
+
+With the webhook enabled, test demo PR #42 with green upstream CI, then with **Mark upstream CI failed** on the fixture PR page. Refresh the capture endpoint and `/fixture/server-module` after the run ends. The production notice drain checks every five seconds and delivers signed `run.finished` summaries and module `runEnded` records for PASS and CI-ended SKIP. Compare the run IDs, outcomes and check counts. The receiver and captures survive app restarts within the copy. Remove the webhook in Setup, reset upstream CI, and use the restart controls to restore the public HTTPS default when finished.
+
+### Server module Settings
+
 On revisions with server module Settings sections, open `/settings#fixture-plan` while signed in. The Account section **Fixture plan** opens directly and displays its Active badge and `Fixture account: acceptance-tester`. Older revisions without this feature skip the check. The legacy usage meter, Reset fixture usage button and Fixture limit field update local per-user state; save a limit from 1 to 100 and reload to check it persists. On revisions with the newer rows, the summary refreshes usage to 6, and Choose Starter / Choose Team changes the current plan. Check the heading, note, meter and table at desktop and phone widths; HTTPS and mailto links are available, while the javascript and data link buttons must be hidden. These are fixture-only actions and no subscription or external service is involved. Older revisions skip the new row types.
+
+On revisions with Settings text fields, **Fixture note** starts empty. Enter an invented value and select **Save note**. Check that the input clears after success and open `/fixture/server-module` to see the last value recorded for your account.
 
 On revisions with feature flag detection and verdicts, demo PR #42 adds the user-visible `new-welcome` flag. Test PR #42 from Runs and inspect the passing `[new-welcome off]` and `[new-welcome on]` checks and their screenshots: off shows “Welcome to the demo.” as on main, and on shows “Welcome to the new demo experience!”. The local demo recipe exposes `/flags`; the tester switches it off first, then on, and restores it to off. The verdict reports the flag as tested. Older revisions without flag detection skip this scenario.
 
@@ -56,7 +72,8 @@ On revisions that verify pre-existing failures on the base, use the Default fixt
 
 - **Use pre-existing checkout failure** makes the demo checkout reject the order on the PR and on main. The base tester repeats just the claimed checkout check and reports the matching rejection with `same: true`. The run passes, the checkout keeps both Chromium screenshots and the observation from main, and the local PR shows a successful `gespann/verify` check and the failure under **Already on main**. MCP `get_run` shows PASS, an issue of kind `pre_existing`, its observation from main in `base`, and both screenshots in `proof`.
 - **Use checkout failure that passes on main** sends the same claim on the PR. The checkout served by the base copy shows **Order confirmed**. The run fails, and the checkout result records that it passed on main and keeps the base screenshot.
-- **Use focused checkout failure** sends both `focus: true` and `pre_existing` on the failed PR checkout check. The run fails without starting a base test, and the checkout keeps its PR screenshot.
+- **Use focused checkout failure** sends both `focus: true` and `pre_existing` on the failed PR checkout check. On revisions where a focus check may fail at a step the diff does not reach, gespann runs it on main, where it fails the same way, so the mark stays; the heading check is marked as a passed focus check, so the run passes as in the first mode. On older revisions the run fails without starting a base test, and the checkout keeps its PR screenshot.
+- **Use before and after heading** (revisions with before and after pictures) marks the passed heading check `focus: true` and `compare: true`. After the PR test, the base copy on main takes the same view, which shows **Demo main branch**. The run passes. The local PR comment shows a table with **Before: `main`** and **After: this PR**, the main screenshot left and the PR #42 screenshot right. The run page shows the same pair on the heading check, and MCP `get_run` shows `before` with the main observation and a `base-` screenshot on that check and in `show_user.screenshots`. Merge gate can stay Off for this mode.
 
 Select **Restore default test** and turn **Merge gate** Off when done. Older revisions with claim-only support still offer **Use pre-existing checkout failure** and keep the PR observation and its screenshot. The other modes require base-retest support. The recipe uses real Codex when gespann supplies `CODEX_AUTH_JSON`.
 
@@ -286,11 +303,17 @@ In the external worker profile with fixture Codex, select **Fail the next PR #51
 
 For database recovery in the external worker profile, use an idle copy. Select **Fail the next PR #42 job completion write**, then test demo PR #42. The fixture selects one demo job and rejects its completion transaction. It removes the SQLite triggers when the worker logs the failure, retrying cleanup if SQLite is busy. Restarting the fixture supervisor clears an armed fault before the worker starts. The restart page shows **failed once; writes restored**. Give the same orchestrator time to pick up the expired job lease and check that the next run can start without restarting it.
 
+## Startup repair
+
+In the **Default fixture**, test demo PR #59 from **Runs**. Its committed recipe tries to stage the release summary from a missing directory. The run log should show the failed setup step, one repair and one full tester run. The release summary should show three shipped changes. Check the screenshot, the PASS on the local PR and the suggested `recipe-patch.diff` that uses `git archive HEAD`. The project setup stays unchanged. No manual switch or base validation pause is needed.
+
 ## Deferred base validation of a setup repair
 
 In the **Default fixture**, open `/fixture/restart` and test demo PR #52 from **Runs**. Its release-summary check blocks until the repair adds **Load the demo release summary when present** to the candidate recipe. The PR retest passes and publishes its verdict to the local pull request with a screenshot of the summary.
 
 Reload `/fixture/restart` after the report. During the base validation pause, open local PR #52 to confirm the published verdict and reload **Project Setup** to confirm the step is still absent. Choose **Fail base validation** to keep the original recipe and repeat the run. On that run choose **Pass base validation** to let the candidate prepare and tear down on main. The base has no release-summary source to load. After the run log says the recipe was kept, reload **Project Setup** and confirm the new step is present. A later PR #52 run then passes on the first attempt. The published PASS stands in either case. A pause times out after five minutes. To repeat the entire scenario after a successful save, prepare a fresh acceptance copy. On revisions without deferred setup validation, the copy omits this PR.
+
+Demo PR #56 tests the same release-summary setup gap with a committed `.gespann/verify.yml` in the PR itself. Testing PR #56 from **Runs** runs a temporary repair on the PR's copy without touching the project's saved recipe or pausing for base validation, retests to PASS, and publishes `recipe-patch.diff` on the Run page, the local PR #56 comment, and MCP `get_run` / `get_run_file`.
 
 ## CI coverage and acceptance checks
 
@@ -305,6 +328,12 @@ From **Add project**, add `extra-demo` and wait for **Recipe ready**. In Setup, 
 Test demo PR #42 from **Runs** with the default checks or with just the heading check. Compare the completed run summary with the comment at `/fixture/github/acceptance-fixture/gespann-demo/pull/42`. The local tester requires the goal instructions in the actual prompt and reads the expected heading from the PR text and diff. The summary leads with the heading outcome. The CI smoke plan still uses the changed files between the commits named by the prompt's Git command. Its omissions are in the run log.
 
 Test demo PR #53, **Shorten production runs**, and open `/fixture/github/acceptance-fixture/gespann-demo/pull/53` for its comment. The PR serves a pre-rendered run-details page at `/run-details`. The tester checks that the page shows a completed run and reports production speed as untested because the copy has no production workload. Both goal scenarios return **BLOCKED** if the prompt or PR data does not let the fixture exercise the scenario. A missing expected heading or run status returns **FAIL**. The copy always seeds PR #53, so removing the tester prompt instructions cannot hide the scenario.
+
+### Request speed claims
+
+In the Default fixture, turn **Merge gate** On in demo **Setup**, then test [PR #57](/fixture/github/acceptance-fixture/gespann-demo/pull/57) and [PR #58](/fixture/github/acceptance-fixture/gespann-demo/pull/58) from demo **Runs**. Both PRs claim a faster `GET /release-status`. Main and both PRs serve the same published release with independently timed local response delays. The fixture tester checks the page at the selected sizes and runs `gespann measure` once per revision for 100 requests at concurrency 4. PR #57 reduces the delay and should pass. PR #58 increases the delay and should fail even though its page check passes.
+
+Each local PR page shows the `gespann/verify` headline and PR comment with p50, p99 and the success counts. In Settings → Agent access, create a token for `/mcp`, then call `get_run` with `repo: acceptance-fixture/gespann-demo` and `pr: 57` or `pr: 58`. Compare `measure.base` and `measure.pr` (each with `p50`, `p99`, `ok` and `total`) and `measure.supported` with the headline and verdict. Turn **Merge gate** Off again after testing. The recipe skips these two PRs on revisions that lack request measurement.
 
 ### Coverage of changes to Gespann itself
 

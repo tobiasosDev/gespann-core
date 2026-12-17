@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,6 +25,37 @@ test("normal startup leaves working overrides, credentials and sessions alone", 
   assert.equal(db.setting("github_app"), stored);
   assert.ok(db.sessionUser("session"));
   db.sql.close();
+});
+
+test("sessions are stored as hashes; plain sessions from before are rewritten at start and stay signed in", () => {
+  const dir = mkdtempSync(join(tmpdir(), "session-hash-"));
+  const path = join(dir, "main.sqlite");
+  try {
+    const first = new Db(path);
+    const user = first.liteUser();
+    first.createSession("fresh", user.id);
+    assert.deepEqual(first.sql.prepare("select id from sessions").all().map((r) => String(r.id)), [`sha256:${createHash("sha256").update("fresh").digest("hex")}`]);
+    // Rows an older version wrote in plain text, before session_hashes existed.
+    first.sql.prepare("delete from settings where key = 'session_hashes'").run();
+    const expires = new Date(Date.now() + 86_400_000).toISOString();
+    for (const id of ["older-a", "older-b"]) first.sql.prepare("insert into sessions (id, user_id, created, expires) values (?, ?, ?, ?)").run(id, user.id, expires, expires);
+    first.sql.close();
+    for (let start = 0; start < 2; start++) {
+      const db = new Db(path);
+      const ids = db.sql.prepare("select id from sessions order by id").all().map((r) => String(r.id));
+      assert.equal(ids.length, 3, `start ${start + 1}`);
+      for (const id of ids) assert.match(id, /^sha256:[0-9a-f]{64}$/);
+      for (const cookie of ["fresh", "older-a", "older-b"]) assert.equal(db.sessionUser(cookie)?.id, user.id, `${cookie} still signs in`);
+      assert.equal(db.sessionUser(ids[0]!), undefined, "the stored hash is no cookie");
+      assert.equal(db.setting("session_hashes"), "1", "a server from before this change hashes new sessions too");
+      db.deleteSession("older-a");
+      assert.equal(db.sessionUser("older-a"), undefined);
+      db.createSession("older-a", user.id);
+      db.sql.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("maintenance excludes other connections and verifies every batch with the active key", () => {

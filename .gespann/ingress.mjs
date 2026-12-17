@@ -132,7 +132,8 @@ function route(incoming, outgoing, fixedProfile) {
   else delete headers.cookie;
   // Mirror requests arrive with the main ingress origin. Preserve Lite's origin check for other origins.
   if (profile === lite && headers.origin === copyUrl) headers.origin = liteUrl;
-  const socket = pathname === "/fixture/restart" ? "restart.sock" : "app.sock";
+  const control = pathname === "/fixture/restart" || (profile !== lite && pathname === "/fixture/webhook-receiver");
+  const socket = control ? "restart.sock" : "app.sock";
   const app = request({
     socketPath: `./${join(profile.dir, socket)}`,
     path: incoming.url,

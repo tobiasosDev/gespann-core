@@ -95,8 +95,9 @@ export async function world(t, scenario) {
   if (scenario.accessRecipe && !scenario.keyless) {
     for (const name of ["SHOP", "OTHER"]) seeded.setAccessKey(project, name + "_KEY", seal(sessionSecret, "GESPANN_FIXTURE_" + name), "hint");
   }
-  scenario.seed?.(seeded, project);
+  // Before the scenario's seed, which may replace the owner's repositories (versions.mjs: an admin adds the project).
   seeded.setRepos(u.id, [{ repo_id: repo.id, installation_id: 9, account: "owner", full_name: repo.full_name, private: true, default_branch: "main", role: "write" }]);
+  scenario.seed?.(seeded, project);
   // A signed-in owner, in the browser (`session`) and over MCP (`token`).
   const session = "s".repeat(64);
   seeded.createSession(session, u.id);

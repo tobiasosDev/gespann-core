@@ -1,3 +1,4 @@
+import { SIGN_IN_LIMITS, type SignInLimits } from "./config.ts";
 import type { CiDecision } from "./jobs.ts";
 import { evidenceFilter } from "./evidence.ts";
 import { outputFilter } from "../verify/output.ts";
@@ -16,6 +17,13 @@ export type CodexState = "none" | "pending" | "connected" | "failed";
  */
 export type AgentProvider = "codex" | "openrouter" | KeyAgent;
 export const AGENT_PROVIDERS: readonly AgentProvider[] = ["codex", "openrouter", ...KEY_AGENTS];
+/** Each tester's name as users see it. */
+export const TESTER_NAMES: Record<AgentProvider, string> = { codex: "Codex (ChatGPT plan)", openrouter: "Codex on OpenRouter", claude: "Claude Code", copilot: "GitHub Copilot", grok: "Grok" };
+/** Every tester by name: "A, B or C". */
+export const testerList = () => {
+  const names = AGENT_PROVIDERS.map((p) => TESTER_NAMES[p]);
+  return `${names.slice(0, -1).join(", ")} or ${names.at(-1)}`;
+};
 
 /** SQL over `users`: the agent can run, on the provider the user chose. The orchestrator's db.rs has the same. */
 export const AGENT_READY =
@@ -207,6 +215,21 @@ export interface Slot {
  */
 export type AccessOrigin = "manager" | "first-setup" | "carried" | "carried-setup" | "carried-repair";
 
+export interface StoredWebhook {
+  project_id: number;
+  /** Sealed with SESSION_SECRET: the path often carries a token. */
+  url: string;
+  /** The URL's origin, shown on the Setup page. */
+  url_hint: string;
+  /** Sealed signing secret. */
+  secret: string;
+  /** JSON list of the outcomes that fire. */
+  outcomes: string;
+  created: string;
+  /** JSON (webhooks.ts DeliveryResult) of the last delivery; null before the first. */
+  last: string | null;
+}
+
 export interface Run {
   id: number;
   project_id: number;
@@ -240,8 +263,10 @@ export interface Run {
   error: string | null;
   /** JSON: live progress while the run runs (see verify/progress.ts). */
   progress: string | null;
-  /** When the screenshots and recording were deleted after the PR closed; null while they are kept. */
+  /** When the screenshots and recording were deleted; null while they are kept. */
   media_cleared: string | null;
+  /** Why media was cleared ("superseded" or "closed"); null when kept or from older rows (treated as "closed"). */
+  media_cleared_reason?: string | null;
   /**
    * JSON list of the files in conflict when the PR head does not merge onto its base. Such a run is
    * not tested: it has no outcome, and the PR's agent brings the branch up to date.
@@ -264,7 +289,20 @@ export interface Run {
   branch: string | null;
   /** Lite: the calling agent's summary of the change, which the tester reads as the PR text. */
   summary: string | null;
+  /** What a reviewer asked gespann to prove with `/gespann prove <goal>`; the tester reads it after the PR text. */
+  goal?: string | null;
 }
+
+/** Tokens the Codex steps of a run's jobs used (agent_usage). `input` includes `cached`; `steps` counts the steps that reported. */
+export interface Tokens {
+  input: number;
+  cached: number;
+  output: number;
+  steps: number;
+}
+
+/** A run as the overview reads it (Db.runsOfPrsEndedIn): `verdict` only when the run ended in the period. */
+export type OverviewRun = Pick<Run, "id" | "project_id" | "pr" | "title" | "head" | "status" | "outcome" | "conflict" | "finished" | "verdict">;
 
 /** Release notes of a project (releases.ts); `content` is JSON ReleaseContent. */
 export interface Release {
@@ -322,16 +360,6 @@ export interface OrchestratorBeat {
   latest: number;
 }
 
-export interface Rated {
-  user_id: number;
-  login: string;
-  run_id: number;
-  item: string;
-  rating: string | null;
-  note: string | null;
-  updated: string;
-}
-
 const SCHEMA = `
 create table if not exists settings (key text primary key, value text not null);
 create table if not exists github_ci_backoff (
@@ -339,6 +367,9 @@ create table if not exists github_ci_backoff (
 create table if not exists users (
   id integer primary key, github_id integer unique not null, login text not null,
   name text, avatar text, created text not null);
+create table if not exists sign_in_starts (
+  user_id integer not null references users(id) on delete cascade, agent text not null, at text not null);
+create index if not exists sign_in_starts_user on sign_in_starts(user_id, at);
 create table if not exists sessions (
   id text primary key, user_id integer not null references users(id), created text not null, expires text not null);
 create table if not exists user_repos (
@@ -370,6 +401,8 @@ create index if not exists runs_project on runs(project_id, id);
 -- Partial, so they stay small, and the sidebar's poll does not scan every run of every project.
 create index if not exists runs_open on runs(project_id, pr, id) where status != 'cancelled';
 create index if not exists runs_active on runs(status) where status in ('queued', 'running');
+-- Runs that ended in a period (weekly report, overview), without reading every run of a project.
+create index if not exists runs_finished on runs(project_id, finished);
 create table if not exists jobs (
   id integer primary key, project_id integer not null references projects(id), kind text not null,
   status text not null, run_id integer references runs(id),
@@ -383,6 +416,8 @@ create trigger if not exists ignore_duplicate_run_job before insert on jobs
   when new.kind = 'run' and new.run_id is not null
     and exists (select 1 from jobs where run_id = new.run_id and kind = 'run')
   begin select raise(ignore); end;
+-- A run that ended with an outcome, not yet announced to the project webhook and the server module (jobs.ts drainRunNotices).
+create table if not exists run_notices (run_id integer primary key references runs(id) on delete cascade);
 create table if not exists run_publications (
   run_id integer primary key references runs(id) on delete cascade,
   tries integer not null default 0, due text not null default '', error text);
@@ -413,6 +448,11 @@ create table if not exists pulls (
   project_id integer not null references projects(id), pr integer not null,
   closed text not null, merged integer not null default 0,
   primary key (project_id, pr));
+-- The tokens each Codex step of a job used (orchestrator/src/db.rs writes it). input includes cached.
+create table if not exists agent_usage (
+  job_id integer not null references jobs(id) on delete cascade, step text not null,
+  provider text not null, model text, input integer not null, cached integer not null, output integer not null,
+  created text not null, primary key (job_id, step));
 create table if not exists sandbox_intervals (
   id integer primary key, job_id integer not null references jobs(id) on delete cascade,
   ready_ms integer not null, elapsed_ms integer
@@ -421,6 +461,7 @@ create index if not exists sandbox_intervals_job on sandbox_intervals(job_id);
 create table if not exists slots (
   id integer primary key, project_id integer not null references projects(id), sandbox_id text not null,
   job_id integer, bundle integer not null default 0, fork integer not null default 0);
+-- ratings: from the removed Rate checks page; kept so existing ratings stay.
 create table if not exists ratings (
   user_id integer not null references users(id), run_id integer not null references runs(id), item text not null,
   rating text, note text, updated text not null,
@@ -444,6 +485,9 @@ create table if not exists identities (
 create table if not exists project_access (
   project_id integer not null references projects(id), name text not null,
   sealed text not null, hint text not null, updated text not null, primary key (project_id, name));
+create table if not exists project_webhooks (
+  project_id integer primary key references projects(id), url text not null, url_hint text not null,
+  secret text not null, outcomes text not null, created text not null, last text);
 create table if not exists releases (
   id integer primary key autoincrement, project_id integer not null references projects(id), token text not null unique,
   start_day text not null, end_day text not null, instructions text not null default '', content text not null,
@@ -483,6 +527,9 @@ type OAuthTokens = { access: string; refresh: string; scope: OAuthScope };
 export const ACCESS_SECONDS = 3600;
 /** A refresh token stays valid this long after the last renewal. */
 const REFRESH_DAYS = 30;
+
+/** Days a finished webhook delivery's ID and body hash are kept to recognize it again (`pruneWebhooks`). */
+export const WEBHOOK_KEEP_DAYS = 30;
 
 const tokenHash = (raw: string) => createHash("sha256").update(raw).digest("hex");
 /**
@@ -595,6 +642,8 @@ export class Db {
         update webhook_deliveries set created = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') where id = new.id;
       end;
       create index if not exists webhook_retention on webhook_deliveries(created) where due is null`);
+    if (!columns.some((column) => column.name === "body_hash")) this.sql.exec("alter table webhook_deliveries add column body_hash text");
+    this.sql.exec("create unique index if not exists webhook_body_hash on webhook_deliveries(body_hash) where body_hash is not null");
     const role = this.sql.prepare("select dflt_value from pragma_table_info('user_repos') where name = 'role'").get();
     if (!role) this.sql.exec("alter table user_repos add column role text");
     else if (role.dflt_value === "'read'") {
@@ -693,6 +742,7 @@ export class Db {
     if (!rcols.has("ci_failed")) this.sql.exec("alter table runs add column ci_failed text");
     if (!rcols.has("progress")) this.sql.exec("alter table runs add column progress text");
     if (!rcols.has("media_cleared")) this.sql.exec("alter table runs add column media_cleared text");
+    if (!rcols.has("media_cleared_reason")) this.sql.exec("alter table runs add column media_cleared_reason text");
     if (!rcols.has("conflict")) this.sql.exec("alter table runs add column conflict text");
     if (!rcols.has("automatic")) this.sql.exec("alter table runs add column automatic integer not null default 0");
     if (!rcols.has("obsolete")) this.sql.exec("alter table runs add column obsolete integer not null default 0");
@@ -708,6 +758,7 @@ export class Db {
     if (!ucols.has("merged_base_ref")) this.sql.exec("alter table pulls add column merged_base_ref text");
     if (!rcols.has("branch")) this.sql.exec("alter table runs add column branch text");
     if (!rcols.has("summary")) this.sql.exec("alter table runs add column summary text");
+    if (!rcols.has("goal")) this.sql.exec("alter table runs add column goal text");
     const pubCols = this.all<{ name: string }>("pragma table_info(run_publications)");
     if (!pubCols.some((c) => c.name === "revision")) this.sql.exec("alter table run_publications add column revision integer not null default 0");
     // Both the Rust worker and the web process write terminal states. The publication intent
@@ -725,6 +776,14 @@ export class Db {
             tries = case when due = '9999' then 0 else tries end,
             error = case when due = '9999' then null else error end,
             due = case when due = '9999' then '' else due end;
+      end`);
+    // Every run that ends with an outcome is announced once, whoever ended it: a finished job, or CI before any job ran.
+    this.sql.exec(`
+      drop trigger if exists queue_run_notice;
+      create trigger queue_run_notice after update of status on runs
+      when old.status != new.status and new.status = 'done' and new.outcome is not null
+      begin
+        insert into run_notices (run_id) values (new.id) on conflict do nothing;
       end`);
     // A CI skip's check gets its own check-only write, queued in the transaction that ends the run, whoever ends it:
     // the server for an older worker, or the worker under its job lease. A stale worker changes no run, so queues nothing.
@@ -751,6 +810,7 @@ export class Db {
     ] as const) {
       if (!hcols.has(name)) this.sql.exec(`alter table holds add column ${name} ${def}`);
     }
+    this.hashSessions();
     const jcols = new Set((this.sql.prepare("pragma table_info(jobs)").all() as { name: string }[]).map((c) => c.name));
     for (const [name, def] of [
       ["restarts", "integer not null default 0"],
@@ -845,14 +905,33 @@ export class Db {
   }
 
   /** Atomically start a device sign-in, or leave the same request waiting for its code. */
-  requestDeviceLogin(userId: number, agent: "codex" | (typeof SIGN_IN_AGENTS)[number]): void {
+  /**
+   * Asks the orchestrator for a device-code sign-in. One already waiting keeps its sign-in and counts nothing.
+   * A new one counts against `limits` across agents; over a limit nothing starts, and the answer says when the
+   * oldest start in that window leaves it (`retryAt`, ISO time).
+   */
+  requestDeviceLogin(userId: number, agent: "codex" | (typeof SIGN_IN_AGENTS)[number], limits: SignInLimits = SIGN_IN_LIMITS): { ok: true } | { ok: false; window: "hour" | "day"; limit: number; retryAt: string } {
     const state = agent === "codex" ? "codex_state" : `${agent}_login_state`;
-    this.run(
-      `update users set ${state} = 'pending', ${agent}_login = null, ${agent}_login_request = ?
-       where id = ? and (${state} is not 'pending' or ${agent}_login_request is null)`,
-      randomBytes(16).toString("hex"),
-      userId,
-    );
+    return this.write(() => {
+      const waiting = this.one(`select 1 from users where id = ? and ${state} is 'pending' and ${agent}_login_request is not null`, userId);
+      if (waiting) return { ok: true as const };
+      const at = Date.now();
+      for (const [window, limit, ms] of [["hour", limits.hour, 3_600_000], ["day", limits.day, 86_400_000]] as const) {
+        if (limit <= 0) continue;
+        // The limit-th newest start in the window: once it is older than the window, one more may start.
+        const nth = this.one<{ at: string }>("select at from sign_in_starts where user_id = ? and at > ? order by at desc limit 1 offset ?", userId, new Date(at - ms).toISOString(), limit - 1);
+        if (nth) return { ok: false as const, window, limit, retryAt: new Date(Date.parse(nth.at) + ms).toISOString() };
+      }
+      this.run(
+        `update users set ${state} = 'pending', ${agent}_login = null, ${agent}_login_request = ?
+         where id = ? and (${state} is not 'pending' or ${agent}_login_request is null)`,
+        randomBytes(16).toString("hex"),
+        userId,
+      );
+      this.run("delete from sign_in_starts where user_id = ? and at < ?", userId, new Date(at - 86_400_000).toISOString());
+      this.run("insert into sign_in_starts (user_id, agent, at) values (?, ?, ?)", userId, agent, new Date(at).toISOString());
+      return { ok: true as const };
+    });
   }
 
   /** The agent of the user's projects can run: Codex connected, or an OpenRouter key and model. */
@@ -1011,6 +1090,27 @@ export class Db {
     return this.run("delete from project_access where project_id = ? and name = ?", projectId, name) > 0;
   }
 
+  /** The project's outgoing webhook (webhooks.ts): URL and secret sealed, outcomes and the last delivery as JSON. */
+  webhook(projectId: number): StoredWebhook | undefined {
+    return this.one<StoredWebhook>("select * from project_webhooks where project_id = ?", projectId);
+  }
+
+  setWebhook(projectId: number, w: Pick<StoredWebhook, "url" | "url_hint" | "secret" | "outcomes">): void {
+    this.run(
+      `insert into project_webhooks (project_id, url, url_hint, secret, outcomes, created) values (?, ?, ?, ?, ?, ?)
+       on conflict(project_id) do update set url = excluded.url, url_hint = excluded.url_hint, secret = excluded.secret, outcomes = excluded.outcomes`,
+      projectId, w.url, w.url_hint, w.secret, w.outcomes, now(),
+    );
+  }
+
+  deleteWebhook(projectId: number): boolean {
+    return this.run("delete from project_webhooks where project_id = ?", projectId) > 0;
+  }
+
+  noteWebhookDelivery(projectId: number, last: string): void {
+    this.run("update project_webhooks set last = ? where project_id = ?", last, projectId);
+  }
+
   /** Claims the mail with the negated job id, distinct from the old mailed flag (1). */
   claimStreakMail(projectId: number, category: string, jobId: number, threshold: number): boolean {
     const claim = this.sql.prepare("update alert_streaks set mailed = ? where project_id = ? and category = ? and mailed = 0 and count >= ?");
@@ -1021,8 +1121,22 @@ export class Db {
     this.run("update alert_streaks set mailed = 0 where project_id = ? and category = ? and mailed = ?", projectId, category, -jobId);
   }
 
+  /** Sessions are stored only as `sha256:` of the cookie's value; the cookie itself never touches the disk. */
   private sessionId(token: string): string {
-    return this.setting("session_hashes") === "1" ? `sha256:${tokenHash(token)}` : token;
+    return `sha256:${tokenHash(token)}`;
+  }
+
+  /**
+   * Rewrites sessions stored in plain text (before every instance hashed them) to their hash, at every start, so
+   * the browsers holding them stay signed in. `session_hashes` tells a server from before this change, still
+   * running during a rolling upgrade, to hash new sessions too.
+   */
+  private hashSessions(): void {
+    const plain = this.all<{ id: string }>("select id from sessions where id not like 'sha256:%'");
+    const rename = this.sql.prepare("update or ignore sessions set id = ? where id = ?");
+    for (const { id } of plain) rename.run(`sha256:${tokenHash(id)}`, id);
+    if (plain.length) this.run("delete from sessions where id not like 'sha256:%'");
+    if (this.setting("session_hashes") !== "1") this.setSetting("session_hashes", "1");
   }
 
   createSession(id: string, userId: number, days = 7): void {
@@ -1638,8 +1752,18 @@ export class Db {
     }
   }
 
-  storeWebhook(id: string, event: string, body: string): void {
-    this.run("insert into webhook_deliveries (id, event, body) values (?, ?, ?) on conflict do nothing", id, event, body);
+  /**
+   * Stores a signed delivery under its ID and the SHA-256 of its raw body. Returns the delivery ID that holds
+   * this body: `id` itself (new, or GitHub redelivering it), or an earlier delivery's ID when the same signed
+   * body comes again under another delivery ID, which is then not processed again. Deliveries gespann queues
+   * itself (no `bodyHash`) dedupe on their ID alone.
+   */
+  storeWebhook(id: string, event: string, body: string, bodyHash: string | null = null): string {
+    return this.write(() => {
+      this.run("insert into webhook_deliveries (id, event, body, body_hash) values (?, ?, ?, ?) on conflict do nothing", id, event, body, bodyHash);
+      if (bodyHash === null) return id;
+      return this.one<{ id: string }>("select id from webhook_deliveries where body_hash = ?", bodyHash)?.id ?? id;
+    });
   }
 
   dueWebhooks(): string[] {
@@ -1663,8 +1787,9 @@ export class Db {
     return !retry && !!row;
   }
 
+  /** Forgets finished deliveries after `WEBHOOK_KEEP_DAYS`; an event older than that is refused by its own time instead. */
   pruneWebhooks(): void {
-    const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString();
+    const cutoff = new Date(Date.now() - WEBHOOK_KEEP_DAYS * 24 * 60 * 60_000).toISOString();
     this.run("delete from webhook_deliveries where due is null and created < ?", cutoff);
   }
 
@@ -1711,6 +1836,25 @@ export class Db {
         select project_id, id, 'run', 'queued', created from runs r
         where status = 'queued' and not exists (select 1 from jobs where run_id = r.id)`);
     });
+  }
+
+  /** The oldest runs waiting to be announced, without the ones in `skip` (under way); they stay queued until `doneRunNotice`. */
+  pendingRunNotices(limit: number, skip: ReadonlySet<number> = new Set()): number[] {
+    if (limit <= 0) return [];
+    return this.all<{ run_id: number }>("select run_id from run_notices order by run_id limit ?", limit + skip.size)
+      .map((row) => row.run_id)
+      .filter((id) => !skip.has(id))
+      .slice(0, limit);
+  }
+
+  /** The run was announced (or given up on): it leaves the queue. */
+  doneRunNotice(runId: number): void {
+    this.sql.prepare("delete from run_notices where run_id = ?").run(runId);
+  }
+
+  /** Keeps the newest `max` notices and drops the older ones; returns how many it dropped. */
+  trimRunNotices(max: number): number {
+    return this.all<{ run_id: number }>("delete from run_notices where run_id not in (select run_id from run_notices order by run_id desc limit ?) returning run_id", max).length;
   }
 
   dueRunPublications(): number[] {
@@ -1811,10 +1955,10 @@ export class Db {
     return this.run_(runId)?.access_base ?? target;
   }
 
-  createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; automatic?: boolean; branch?: string | null; summary?: string | null }): number {
+  createRun(r: { project_id: number; pr: number; title: string | null; head: string; base: string; base_ref: string; token: string; fork?: boolean; automatic?: boolean; branch?: string | null; summary?: string | null; goal?: string | null }): number {
     const id = this.run(
       // `access_base` is the server's own record of the target the keys are decided against; the worker may move `base` on.
-      "insert into runs (project_id, pr, title, head, base, access_base, base_ref, status, token, created, fork, automatic, branch, summary) values (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+      "insert into runs (project_id, pr, title, head, base, access_base, base_ref, status, token, created, fork, automatic, branch, summary, goal) values (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
       r.project_id,
       r.pr,
       r.title,
@@ -1828,6 +1972,7 @@ export class Db {
       r.automatic ? 1 : 0,
       r.branch ?? null,
       r.summary ?? null,
+      r.goal ?? null,
     );
     waitPhase(this,id,"Queue wait");
     return id;
@@ -1893,6 +2038,17 @@ export class Db {
   }
 
   /** How often this PR head was tested or queued, superseded runs not counted. */
+  /** Minutes from queued to finished of the project's last `limit` finished runs, newest first. */
+  runMinutes(projectId: number, limit = 20): number[] {
+    return this.all<{ m: number }>(
+      "select (julianday(finished) - julianday(created)) * 1440 m from runs where project_id = ? and status = 'done' and finished is not null order by id desc limit ?",
+      projectId,
+      limit,
+    )
+      .map((r) => Number(r.m))
+      .filter((m) => Number.isFinite(m) && m >= 0);
+  }
+
   runsAtHead(projectId: number, pr: number, head: string): number {
     return this.one<{ n: number }>("select count(*) n from runs where project_id = ? and pr = ? and head = ? and status != 'cancelled'", projectId, pr, head)?.n ?? 0;
   }
@@ -2186,6 +2342,16 @@ export class Db {
     );
   }
 
+  /** Older finished/failed/cancelled runs of the same PR that may still hold media on disk. */
+  priorRunsWithMedia(projectId: number, pr: number, keepRunId: number): Pick<Run, "id" | "files">[] {
+    return this.all(
+      "select id, files from runs where project_id = ? and pr = ? and id < ? and media_cleared is null and status in ('done', 'failed', 'cancelled') order by id",
+      projectId,
+      pr,
+      keepRunId,
+    );
+  }
+
   /** The project's PRs merged in [from, to), oldest first, as far as gespann heard. */
   mergedPrs(projectId: number, from: string, to: string): { pr: number; closed: string; title: string | null; merged_head: string | null; merged_base_ref: string | null }[] {
     return this.all("select pr, closed, title, merged_head, merged_base_ref from pulls where project_id = ? and merged = 1 and closed >= ? and closed < ? order by closed, pr", projectId, from, to);
@@ -2194,6 +2360,40 @@ export class Db {
   /** Runs of the project that ended (with a verdict or without) in [from, to), oldest first. */
   endedRuns(projectId: number, from: string, to: string): Run[] {
     return this.all<Run>("select * from runs where project_id = ? and status in ('done', 'failed') and finished >= ? and finished < ? order by id", projectId, from, to);
+  }
+
+  /**
+   * Every run (not cancelled) of the PRs of these projects that have a run which ended in [from, to), oldest
+   * first: the ended runs and the PRs' earlier and later runs, in one query (the overview, overview.ts).
+   * Only what the overview counts with; the verdict only of runs that ended in the period.
+   */
+  runsOfPrsEndedIn(projectIds: number[], from: string, to: string): OverviewRun[] {
+    if (!projectIds.length) return [];
+    const ids = projectIds.map(() => "?").join(", ");
+    return this.all<OverviewRun>(
+      `select id, project_id, pr, title, head, status, outcome, conflict, finished, case when finished >= ? and finished < ? then verdict end as verdict from runs where project_id in (${ids}) and status != 'cancelled' and (project_id, pr) in (select project_id, pr from runs where project_id in (${ids}) and status in ('done', 'failed') and finished >= ? and finished < ?) order by id`,
+      from,
+      to,
+      ...projectIds,
+      ...projectIds,
+      from,
+      to,
+    );
+  }
+
+  /** Tokens per run, for the runs that recorded any. */
+  tokensOfRuns(runIds: number[]): Map<number, Tokens> {
+    const out = new Map<number, Tokens>();
+    for (let i = 0; i < runIds.length; i += 500) {
+      const ids = runIds.slice(i, i + 500);
+      const rows = this.all<Tokens & { run_id: number }>(
+        `select j.run_id, sum(u.input) as input, sum(u.cached) as cached, sum(u.output) as output, count(*) as steps
+         from agent_usage u join jobs j on j.id = u.job_id where j.run_id in (${ids.map(() => "?").join(", ")}) group by j.run_id`,
+        ...ids,
+      );
+      for (const { run_id, ...t } of rows) out.set(run_id, t);
+    }
+    return out;
   }
 
   /** Every run of these PRs, oldest first. */
@@ -2319,25 +2519,6 @@ export class Db {
 
   deleteRelease(id: number): void {
     this.run("delete from releases where id = ?", id);
-  }
-
-  /** One person's rating of one part of a run (see ratings.ts); a second rating of the same part replaces the first. */
-  rate(userId: number, runId: number, item: string, rating: string | null, note: string | null): void {
-    this.run(
-      "insert into ratings (user_id, run_id, item, rating, note, updated) values (?, ?, ?, ?, ?, ?) on conflict (user_id, run_id, item) do update set rating = excluded.rating, note = excluded.note, updated = excluded.updated",
-      userId,
-      runId,
-      item,
-      rating,
-      note,
-      now(),
-    );
-  }
-
-  /** Ratings, oldest first; without userId everyone's. */
-  ratings(userId?: number): Rated[] {
-    const q = "select r.*, u.login from ratings r join users u on u.id = r.user_id";
-    return userId === undefined ? this.all<Rated>(`${q} order by r.updated`) : this.all<Rated>(`${q} where r.user_id = ? order by r.updated`, userId);
   }
 
   runs(projectId: number, limit = 50): Run[] {

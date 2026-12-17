@@ -1,0 +1,44 @@
+version: 1
+timeout: 30
+
+trigger:
+  branches: [main]
+  paths: ["src/**", "worker/**", "package.json", "package-lock.json", ".gespann/**"]
+  ignore: ["**/*.test.ts"]
+
+uses:
+  - postgres          # sets DATABASE_URL
+  - redis             # sets REDIS_URL
+
+setup:
+  - name: install
+    run: npm ci
+  - name: migrate
+    run: npm run db:migrate
+  - name: build
+    run: npm run build
+
+services:
+  - name: web
+    run: PORT=3100 HOST=127.0.0.1 npm start
+    ready: node -e 'fetch("http://127.0.0.1:3100").then(() => process.exit(0), () => process.exit(1))'
+    readyTimeout: 120
+  - name: worker
+    run: npm run worker
+    # Wait for a line your worker prints once it listens. gespann writes its output to $GESPANN_WORK/worker.log.
+    ready: grep -q "worker ready" "$GESPANN_WORK/worker.log"
+
+env:
+  up: echo "WEB_URL=http://127.0.0.1:3100" >> "$GESPANN_ENV"
+  down: "true"   # gespann stops both services and removes the building blocks itself
+  url: $WEB_URL
+  readiness:
+    - name: API
+      url: $WEB_URL/api/health
+
+seeds:
+  - name: busy queue
+    run: npm run seed:jobs -- --count 50
+    about: 50 queued jobs, so the tester can watch the worker process them
+
+prompt: .gespann/verify.md

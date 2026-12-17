@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +7,7 @@ import { Worker } from "node:worker_threads";
 import { test, type TestContext } from "node:test";
 import { createApp, drainWebhooks } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
-import { Db } from "../src/server/db.ts";
+import { Db, WEBHOOK_KEEP_DAYS } from "../src/server/db.ts";
 import { GithubError, type Github, type PullRequest } from "../src/server/github.ts";
 
 import { publishRun } from "../src/server/jobs.ts";
@@ -95,7 +95,8 @@ function setup() {
   const command = (delivery: string, commentBody = "/gespann test") => {
     const body = JSON.stringify({
       repository: { id: 42 }, action: "created", issue: { number: 7, pull_request: {} },
-      comment: { body: commentBody, author_association: "MEMBER", user: { id: 1 } }, sender: { id: 1, login: "x", type: "User" },
+      // A new comment has an id of its own; a redelivery (same delivery ID) repeats the same body.
+      comment: { id: delivery, body: commentBody, author_association: "MEMBER", user: { id: 1 } }, sender: { id: 1, login: "x", type: "User" },
     });
     const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
     return server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": "issue_comment", "x-github-delivery": delivery, "x-hub-signature-256": sig } });
@@ -301,6 +302,45 @@ test("redelivering a test command after its run finishes leaves just the origina
   assert.equal((await command("new-command")).status, 202);
   await new Promise((resolve) => setTimeout(resolve, 70));
   assert.equal(runs().length, 2);
+});
+
+test("a signed body replayed under a new delivery ID is ignored, and an event older than the dedupe window is refused", async () => {
+  const { config, db, gh, runs } = setup();
+  const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true });
+  const post = (delivery: string, body: string) => server.request("/github/webhook", {
+    method: "POST", body,
+    headers: { "x-github-event": "issue_comment", "x-github-delivery": delivery, "x-hub-signature-256": `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}` },
+  });
+  const comment = (id: number, at: string) => JSON.stringify({
+    repository: { id: 42 }, action: "created", issue: { number: 7, pull_request: {} },
+    comment: { id, body: "/gespann test", author_association: "MEMBER", user: { id: 1 }, created_at: at, updated_at: at }, sender: { id: 1, login: "x", type: "User" },
+  });
+  const body = comment(1, new Date().toISOString());
+  const first = await post("delivery-1", body);
+  assert.equal(first.status, 202);
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.equal(runs().length, 1);
+  db.updateRun(runs()[0]!.id, { status: "done" });
+  const replay = await post("delivery-2", body);
+  assert.equal(replay.status, 202);
+  assert.equal((await replay.json()).ignored, "duplicate");
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.equal(runs().length, 1, "no second run");
+  assert.equal(db.sql.prepare("select id from webhook_deliveries where id = 'delivery-2'").get(), undefined, "the replay stores nothing");
+  const row = db.sql.prepare("select body_hash from webhook_deliveries where id = 'delivery-1'").get();
+  assert.equal(row?.body_hash, createHash("sha256").update(body).digest("hex"));
+  // The record outlives the old seven days: a replay three weeks later is still recognized.
+  db.sql.exec(`update webhook_deliveries set created = '${new Date(Date.now() - 21 * 86_400_000).toISOString()}'`);
+  await drainWebhooks({ config, db, github: () => gh as unknown as Github, githubReady: () => true });
+  assert.equal((await (await post("delivery-3", body)).json()).ignored, "duplicate");
+  // Past the window the record goes, and the event's own time refuses it.
+  const old = comment(2, new Date(Date.now() - 31 * 86_400_000).toISOString());
+  const late = await post("delivery-4", old);
+  assert.equal((await late.json()).ignored, "too old");
+  assert.equal(db.sql.prepare("select id from webhook_deliveries where id = 'delivery-4'").get(), undefined);
+  db.sql.exec(`update webhook_deliveries set created = '${new Date(Date.now() - (WEBHOOK_KEEP_DAYS + 1) * 86_400_000).toISOString()}'`);
+  await drainWebhooks({ config, db, github: () => gh as unknown as Github, githubReady: () => true });
+  assert.equal(db.sql.prepare("select count(*) as n from webhook_deliveries").get()?.n, 0);
 });
 
 test("an acknowledged delivery survives a failed PR lookup and a server restart", async () => {

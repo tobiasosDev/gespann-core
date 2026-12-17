@@ -172,6 +172,17 @@ pub const AGENT_COLUMNS: [&str; 14] = [
     "grok_auth text",
 ];
 
+/// Tokens one agent step used, as Codex reports them in its `turn.completed` line. `input` includes `cached`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct Usage {
+    #[serde(rename = "input_tokens", default)]
+    pub input: i64,
+    #[serde(rename = "cached_input_tokens", default)]
+    pub cached: i64,
+    #[serde(rename = "output_tokens", default)]
+    pub output: i64,
+}
+
 /// The owner's agent provider from Settings, with that provider's model (Codex: the Codex model) and,
 /// for OpenRouter, the model's context size. Keys stay in the database (`Db::agent_key`).
 #[derive(Debug, Clone, Default)]
@@ -246,6 +257,12 @@ create table if not exists sandbox_intervals (
 create index if not exists sandbox_intervals_job on sandbox_intervals(job_id);
 create table if not exists ci_check_changes (
   repo_id integer not null, head text not null, revision integer not null, primary key (repo_id, head));
+-- The tokens one Codex step used (its `turn.completed` line), keyed by the step so a takeover records it once.
+-- `input` includes `cached`. Steps of other agents (Claude Code, Copilot, Grok) record nothing.
+create table if not exists agent_usage (
+  job_id integer not null references jobs(id) on delete cascade, step text not null,
+  provider text not null, model text, input integer not null, cached integer not null, output integer not null,
+  created text not null, primary key (job_id, step));
 create table if not exists job_steps (job_id integer not null, key text not null, result text not null, primary key (job_id, key));
 create table if not exists job_procs (job_id integer not null, key text not null, sandbox_id text not null, pid integer not null, started text not null, acked integer not null default 1, primary key (job_id, key));
 create table if not exists outbox (id integer primary key, kind text not null, payload text not null, created text not null, tries integer not null default 0, next_try text, done text);
@@ -825,6 +842,14 @@ impl Db {
         self.with(|c| c.query_row("select log from jobs where id = ?", [id], |r| r.get(0)).optional())
     }
     /// `appendLog`: `HH:MM:SS line\n`, the log kept to its last 200,000 characters.
+    /// The tokens one agent step of the job used. A replayed step overwrites its own row.
+    pub fn record_usage(&self, job_id: i64, step: &str, provider: &str, model: Option<&str>, u: &Usage) -> Result<()> {
+        self.with(|c| c.execute(
+            "insert into agent_usage (job_id, step, provider, model, input, cached, output, created) values (?, ?, ?, ?, ?, ?, ?, ?)
+             on conflict(job_id, step) do update set input = excluded.input, cached = excluded.cached, output = excluded.output",
+            rusqlite::params![job_id, step, provider, model, u.input, u.cached, u.output, now()],
+        ).map(|_| ()))
+    }
     pub fn append_log(&self, id: i64, line: &str) -> Result<()> {
         self.with(|c| c.execute("update jobs set log = substr(log || ?, -200000) where id = ?", rusqlite::params![log_line(line), id]).map(|_| ()))
     }
@@ -1273,7 +1298,7 @@ impl Db {
     pub fn release_untracked(&self, owner: &str, live: &[i64]) -> Result<()> {
         self.with(|c| {
             c.execute(
-                "update jobs set heartbeat = null, owner = null where owner = ? and status = 'running'
+                "update jobs set owner = null where owner = ? and status = 'running'
                  and id not in (select value from json_each(?))",
                 rusqlite::params![owner, serde_json::json!(live).to_string()],
             )
@@ -1281,9 +1306,10 @@ impl Db {
         })
     }
 
-    /// On shutdown: this owner's running jobs lose their lease, so the next orchestrator takes them at once.
+    /// On shutdown: this owner's running jobs lose their lease, so the next orchestrator takes them at once
+    /// (`owner is null` is stale). The heartbeat stays: the server's readiness dates the released lease by it.
     pub fn release_leases(&self, owner: &str) -> Result<()> {
-        self.with(|c| c.execute("update jobs set heartbeat = null, owner = null where owner = ? and status = 'running'", [owner]).map(|_| ()))
+        self.with(|c| c.execute("update jobs set owner = null where owner = ? and status = 'running'", [owner]).map(|_| ()))
     }
 
     // ---- slots
@@ -1432,9 +1458,25 @@ impl Db {
     pub(crate) fn idle_slots_on(&self, provider: &str) -> Result<Vec<Slot>> {
         self.with(|c| {
             let mut st = c.prepare("select * from slots s where provider = ?
-                and not exists (select 1 from jobs where id = s.job_id and status in ('queued','running'))")?;
+                and not exists (select 1 from jobs where id = s.job_id and status in ('queued','running')) order by s.id")?;
             let rows = st.query_map([provider], slot_row)?;
             rows.collect()
+        })
+    }
+
+    /// The project's primary pooled slot on `provider` (the lowest-id non-fork slot not queued for
+    /// removal). Extra slots created for parallel runs are retired when their job ends or while idle.
+    pub(crate) fn primary_slot_id(&self, project_id: i64, provider: &str) -> Result<Option<i64>> {
+        self.with(|c| {
+            c.query_row(
+                "select s.id from slots s
+                 where s.project_id = ?1 and s.fork = 0
+                   and (s.provider is null or s.provider = ?2)
+                   and not exists (select 1 from slot_cleanup q where q.slot_id = s.id and q.sandbox_id = s.sandbox_id and q.remove = 1)
+                 order by s.id limit 1",
+                rusqlite::params![project_id, provider],
+                |r| r.get(0),
+            ).optional()
         })
     }
 
@@ -1706,7 +1748,8 @@ impl Db {
 
     pub(crate) fn release_recipe_source(&self, job: &Job) -> Result<()> {
         let mut conn = self.conn.lock().expect("db lock");
-        let tx = conn.transaction()?;
+        // Immediate: it reads before it writes, and SQLite's busy timeout does not cover a read turning into a write.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let owned: bool = tx.query_row("select exists(select 1 from jobs where id=? and owner is ? and restarts=?)",
             rusqlite::params![job.id, job.owner, job.restarts], |r| r.get(0))?;
         if owned {
@@ -2022,6 +2065,8 @@ mod tests {
         db.release_leases("me").unwrap();
         let j = db.job(j1).unwrap().unwrap();
         assert_eq!((j.owner, j.status.as_str()), (None, "running"));
+        let beat = db.with(|c| c.query_row("select heartbeat from jobs where id = ?", [j1], |r| r.get::<_, Option<String>>(0))).unwrap();
+        assert!(beat.is_some(), "readiness dates a released lease by its last beat");
         assert_eq!(db.job(j2).unwrap().unwrap().owner.as_deref(), Some("other"));
         // Released: the next instance takes it at once, whatever the time.
         let before = ts(chrono::Utc::now() - chrono::Duration::seconds(60));
@@ -2400,6 +2445,29 @@ mod tests {
     }
 
     #[test]
+    fn a_restarted_worker_waits_for_the_write_lock_to_release_its_recipe_source() {
+        // The server or another worker holds the write lock for a moment. A transaction that reads before it
+        // writes is not retried by SQLite's busy timeout: it failed at once with "database is locked".
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.sqlite");
+        let path = path.to_str().unwrap();
+        rusqlite::Connection::open(path).unwrap().execute_batch(UI_SCHEMA).unwrap();
+        let db = Db::open(path).unwrap();
+        let (_, p, _) = owner(&db, 1, "tester");
+        let job = db.enqueue(p, "run", None).unwrap();
+        db.claim_job(job, "worker").unwrap();
+        let job = db.job(job).unwrap().unwrap();
+        let other = rusqlite::Connection::open(path).unwrap();
+        other.execute_batch("begin immediate").unwrap();
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            other.execute_batch("commit").unwrap();
+        });
+        db.release_recipe_source(&job).expect("waits for the lock instead of failing");
+        held.join().unwrap();
+    }
+
+    #[test]
     fn slots_keep_their_job_and_the_old_sandbox_becomes_the_first() {
         let db = Db::memory().unwrap();
         let (_, p, _) = owner(&db, 1, "t");
@@ -2433,6 +2501,32 @@ mod tests {
 
         assert_eq!(db.take_slot(p, next).unwrap().map(|slot| slot.id), Some(clean.id));
         assert_eq!(db.slot(dirty.id).unwrap().unwrap().job_id, Some(ended));
+    }
+
+    #[test]
+    fn primary_slot_id_picks_the_first_non_fork_slot_not_queued_for_removal() {
+        let db = Db::memory().unwrap();
+        let (_, p, _) = owner(&db, 1, "t");
+        let j1 = db.enqueue(p, "run", None).unwrap();
+        let j2 = db.enqueue(p, "run", None).unwrap();
+        let _fork = db.add_slot_as(p, "fork-sb", j1, true).unwrap();
+        let s1 = db.add_slot_as(p, "primary-sb", j1, false).unwrap();
+        let s2 = db.add_slot_as(p, "extra-sb", j2, false).unwrap();
+        db.bind_legacy_slot(s1.id, "linux:remote").unwrap();
+        db.bind_legacy_slot(s2.id, "linux:remote").unwrap();
+
+        assert_eq!(db.primary_slot_id(p, "linux:remote").unwrap(), Some(s1.id));
+        // A stop-only quarantine keeps s1 as primary; a removal quarantine promotes s2.
+        db.quarantine_slot(&SlotCleanup {
+            scope: Some("linux:remote".into()),
+            slot_id: s1.id, sandbox_id: s1.sandbox_id.clone(), provider: "linux:remote".into(), remove: false, teardown: None,
+        }).unwrap();
+        assert_eq!(db.primary_slot_id(p, "linux:remote").unwrap(), Some(s1.id));
+        db.quarantine_slot(&SlotCleanup {
+            scope: Some("linux:remote".into()),
+            slot_id: s1.id, sandbox_id: s1.sandbox_id, provider: "linux:remote".into(), remove: true, teardown: None,
+        }).unwrap();
+        assert_eq!(db.primary_slot_id(p, "linux:remote").unwrap(), Some(s2.id));
     }
 
     #[test]

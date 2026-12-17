@@ -4,6 +4,9 @@ export const checkoutModes = {
   focus: "pre-existing-focus",
 };
 
+/** Demo PR #42's heading check asks for a before picture from main (`compare`); main shows its own heading. */
+export const beforeAfterMode = "before-after";
+
 export const checkoutExpect = "Checkout shows an order confirmation.";
 export const checkoutConfirmed = "Order confirmed";
 

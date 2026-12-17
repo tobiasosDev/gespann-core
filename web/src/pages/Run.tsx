@@ -252,7 +252,7 @@ export function Run({ id }: { id: number }) {
     }))
     .filter((f) => f.states.some((st) => st.files.length));
   // Screenshots no check, goal or target names still show, each on its own.
-  const named = new Set([...checks.flatMap((c) => c.proof ?? []), ...goals.flatMap((g) => g.proof ?? []), ...targets.flatMap((x) => x.proof ?? [])]);
+  const named = new Set([...checks.flatMap((c) => [...(c.proof ?? []), ...(c.before?.proof ?? [])]), ...goals.flatMap((g) => g.proof ?? []), ...targets.flatMap((x) => x.proof ?? [])]);
   const loose = images.filter((f) => !named.has(f));
   const fromLabel = (x: Reference) => (!x.from || x.from === "PR" ? "the PR text" : x.from);
 
@@ -289,9 +289,10 @@ export function Run({ id }: { id: number }) {
   /** The sizes a check names ("[Small phone 375x667] ..."): its proof shows that size. */
   const namedOf = (it: Item) => sizesNamed(it.check?.expect ?? it.title, it.observed);
   const lost = (it: Item) => it.proof.filter((f) => isImageName(f) && !has(f));
+  const clearedWhy = r.media_cleared_reason === "superseded" ? "after a newer run reported for this pull request" : "after the pull request closed";
   const missingText = (it: Item) =>
     r.media_cleared
-      ? `The screenshots were deleted ${ago(r.media_cleared)}, after the pull request closed. The result stands.`
+      ? `The screenshots were deleted ${ago(r.media_cleared)}, ${clearedWhy}. The result stands.`
       : lost(it).length
         ? `The screenshot ${lost(it)[0]} could not be shown. The tester's finding stands without it.`
         : "The tester saved no screenshot for this one.";
@@ -392,6 +393,9 @@ export function Run({ id }: { id: number }) {
     </>
   );
 
+  /** Before and after: the same steps on the base branch without the PR, shown next to the PR's screenshot. */
+  const beforeOf = (it: Item) => (shotsOf(it).length ? it.check?.before?.proof?.find((f) => has(f)) : undefined);
+
   /** The proof beside an item: its screenshot on the mat, or a frame that says why there is none. */
   const proofOf = (it: Item, compact = false) => {
     const shots = shotsOf(it);
@@ -408,6 +412,21 @@ export function Run({ id }: { id: number }) {
           <div className="min-w-0">
             <p className="mb-1.5 text-small font-medium">The copy</p>
             {shots.length ? <ProofPreview shots={shots} files={r.files} src={src} named={named} short={many} /> : <MissingProof>{missingText(it)}</MissingProof>}
+          </div>
+        </div>
+      );
+    }
+    const before = beforeOf(it);
+    if (!compact && before && shots.length) {
+      return (
+        <div className="grid grid-cols-2 gap-3">
+          <div className="min-w-0">
+            <p className="mb-1.5 text-small font-medium">Before: {r.base_ref}</p>
+            <ProofPreview shots={[{ file: before, caption: `Before, on ${r.base_ref}: ${it.check?.before?.observed ?? ""}` }]} files={r.files} src={src} named={named} short={many} />
+          </div>
+          <div className="min-w-0">
+            <p className="mb-1.5 text-small font-medium">After: this PR</p>
+            <ProofPreview shots={shots} files={r.files} src={src} named={named} short={many} />
           </div>
         </div>
       );
@@ -616,7 +635,11 @@ export function Run({ id }: { id: number }) {
               )}
               {it.result !== "pass" && it.observed && <p className="mt-0.5 text-small break-words text-muted-foreground">{it.observed}</p>}
             </div>
-            <div className="col-start-2 row-start-2 w-32 sm:col-start-3 sm:row-start-1 sm:w-auto">{proofOf(it, true)}</div>
+            {beforeOf(it) ? (
+              <div className="col-start-2 col-end-4 row-start-2 sm:col-end-5">{proofOf(it)}</div>
+            ) : (
+              <div className="col-start-2 row-start-2 w-32 sm:col-start-3 sm:row-start-1 sm:w-auto">{proofOf(it, true)}</div>
+            )}
             <div className="col-start-3 row-start-1 sm:col-start-4">{copyLink(it)}</div>
           </li>
         ))}
@@ -909,11 +932,16 @@ export function Run({ id }: { id: number }) {
     body = (
       <div className="flex flex-col gap-8">
         {index}
+        {r.media_cleared && (look.length > 0 || passed.length > 0) && (
+          <p className="text-small text-muted-foreground">
+            Screenshots and recordings were deleted {ago(r.media_cleared)}, {clearedWhy}. The verdict stands.
+          </p>
+        )}
         {group(band.form === "untested" ? "Reported as failed" : "What failed", failed, band.form === "untested" ? "What the tester reported. gespann did not accept the report, so these are no verdict on the PR." : undefined)}
         {group("Blocked", blocked, "The tester could not finish these in the test copy; each says what it lacked where the tester named it.")}
         {group(`Already broken on ${r.base_ref}`, onBase, `These fail on ${r.base_ref} too, without this PR, so they do not count against it.`)}
         {look.length === 0 && !passed.length && !hasVideo && !flagShots.length && !loose.length && (
-          <Empty>{r.media_cleared ? `The recording and screenshots were deleted ${ago(r.media_cleared)}, after the pull request closed.` : "The tester reported no checks. The log says why."}</Empty>
+          <Empty>{r.media_cleared ? `The recording and screenshots were deleted ${ago(r.media_cleared)}, ${clearedWhy}.` : "The tester reported no checks. The log says why."}</Empty>
         )}
         {look.length === 0 && recordingSection}
         {passedFold}
@@ -1005,14 +1033,6 @@ export function Run({ id }: { id: number }) {
             </div>
           ))}
         </dl>
-        {r.status === "done" && (v?.checks.length ?? 0) > 0 && (
-          <p className="mt-2 text-small print:hidden">
-            <Link to={`/rate?run=${r.id}`} className="font-medium underline underline-offset-2">
-              Rate these checks
-            </Link>
-            <span className="text-muted-foreground"> for evals of the test plan</span>
-          </p>
-        )}
         {r.files.some((f) => isImageName(f) || /\.(mp4|webm)$/i.test(f)) && <p className="mt-2 text-small text-muted-foreground">Screenshots and recordings can show credentials visible on the test screen.</p>}
       </div>
 
@@ -1025,6 +1045,15 @@ export function Run({ id }: { id: number }) {
       {r.access_mode === "legacy-worker" && (
         <Notice tone="warn" className="mb-4">
           Key rules from the pull request applied to this run: the worker that ran it is older than the server, so the pull request's own recipe decided which stored keys it used and where they went. This stays so until the worker is upgraded.
+        </Notice>
+      )}
+      {r.files.includes("recipe-patch.diff") && (
+        <Notice tone="info" className="mb-4">
+          gespann patched <Mono>.gespann/</Mono> for this run only to unblock a check. Review and apply{" "}
+          <a href={src("recipe-patch.diff")} target="_blank" rel="noreferrer" className="font-medium underline underline-offset-2">
+            recipe-patch.diff
+          </a>{" "}
+          in a PR to keep this fix in the repository.
         </Notice>
       )}
       {r.verdict?.decision && <DecisionCard decision={r.verdict.decision} />}

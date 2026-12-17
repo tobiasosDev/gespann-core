@@ -30,11 +30,13 @@ import {
   OutcomeBadge,
   OutcomeIcon,
   PageHeader,
+  PairTrend,
   Picker,
   RadioList,
   Section,
   Segmented,
   Select,
+  StatTile,
   Switch,
   tabPanelId,
   Tabs,
@@ -92,6 +94,7 @@ const SECTIONS = [
   ["layout", "PageHeader, Section, Toolbar"],
   ["lists", "List, DataTable"],
   ["cards", "Card"],
+  ["stats", "StatTile, PairTrend"],
   ["tabs", "Tabs"],
   ["states", "States"],
   ["dialog", "Dialog"],
@@ -381,6 +384,23 @@ function Gallery() {
               { key: "took", header: "Took", align: "right", cell: (p) => p.took },
             ]}
           />
+        </Spec>
+
+        <Spec id="stats" name="StatTile, PairTrend" use="A report's head: one number per tile, a share as a count with its total (3 / 20), never a bare percentage. PairTrend sets two counts per week side by side: solid for the first, striped for the second, so they differ in shape and place.">
+          <div className="mb-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <StatTile label="Real bugs found" value={3} of={20} note="of FAIL and BLOCKED" />
+            <StatTile label="PRs tested" value={41} note="in 3 projects" />
+            <StatTile label="Verdicts" value={58} note="PASS 38, FAIL 12, BLOCKED 8, SKIP 0" />
+            <StatTile label="Still failing" value={0} note="every FAIL was fixed or passed on a rerun" />
+          </div>
+          <Card className="p-4">
+            <PairTrend
+              label="Real bugs and environment gaps per week"
+              a="Real bugs"
+              b="Environment gaps"
+              points={[0, 1, 0, 2, 1, 0, 3, 1, 0, 0, 2, 1].map((a, i) => ({ key: String(i), label: `Week ${i + 1}`, a, b: [4, 3, 5, 2, 2, 1, 3, 0, 1, 2, 1, 0][i] ?? 0 }))}
+            />
+          </Card>
         </Spec>
 
         <Spec id="cards" name="Card, CardHeader" use="A bordered surface for one thing. Not for every block on a page.">

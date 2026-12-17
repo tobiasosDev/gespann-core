@@ -1,3 +1,4 @@
+import { MAX_OVERVIEW_WEEKS, OVERVIEW_WEEKS, overview as statsOf, overviewWeeks } from "./overview.ts";
 import { filterArtifact, filterEvidence } from "../verify/output.ts";
 import { managesAccess } from "./access-policy.ts";
 import { runSpans } from "./timings.ts";
@@ -7,12 +8,12 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { sizeOfFile } from "../verify/sizes.ts";
 import { parseRecipe } from "../verify/recipe.ts";
-import { preExisting, untestedFlagFix, type Judged } from "../verify/verdict.ts";
-import { CLIP, conflictNote, FORK_FAKES } from "./comment.ts";
-import { type AgentProvider, type Db, type Project, type Run, SIGN_IN_AGENTS } from "./db.ts";
+import { preExisting, type Before, type Judged } from "../verify/verdict.ts";
+import { conflictOf, issuesOf } from "./issues.ts";
+import { CLIP, conflictNote, FORK_FAKES, RECIPE_PATCH } from "./comment.ts";
+import { type AgentProvider, type Db, type Project, type Run, SIGN_IN_AGENTS, TESTER_NAMES } from "./db.ts";
 import { runComment, withPrLock } from "./gate.ts";
 import type { PullRequest } from "./github.ts";
-import { exportRatings } from "./ratings.ts";
 import { SKILL_ENTRY, SKILL_MD, SKILL_RESOURCE, SKILL_URI } from "./skill.ts";
 import { LiteError, liteProject, queueLite, readTarget, rereadTarget } from "./local.ts";
 
@@ -70,7 +71,7 @@ export const MAX_RUNS_PER_HEAD = 3;
 const INSTRUCTIONS =
   "gespann tests pull requests in a production-near copy of the app and writes a verdict (PASS, FAIL, BLOCKED, SKIP) with checks, screenshots and a recording. " +
   `After you open or push to a pull request in a repository gespann tests, read the skill ${SKILL_URI} (resources/read) and follow it: wait for the result, fix what the tester found, then show the user the result with screenshots. ` +
-  "Start with get_run (repo + pr gives the newest run of a PR); its `issues` list what failed or blocked. An issue of kind pre_existing failed the same way on the base branch: it did not fail the run and is no fault of the PR, so fix it only when the PR is meant to. An issue of kind merge_conflict means the PR was not tested because its branch conflicts with the base: update the branch and resolve the conflicts yourself, then push. Otherwise do not rebase or merge the base just to catch up: every run merges the PR into its base branch as it is when the run starts. When the base got changes after a PASS that may affect the PR, use rerun. get_review returns the PR comment, get_run_file a screenshot (as an image) or the recording (as a link), get_run_log the job log. rerun tests the PR's current head again, e.g. after a run failed on something outside the PR or after you pushed a fix that did not start a run; it does nothing while a run of the PR is queued or running, and stops after " +
+  "Start with get_run (repo + pr gives the newest run of a PR); its `issues` list what failed or blocked. For check_blocked or flag_untested in a repository with `.gespann/verify.yml` or repo test fixtures, update the recipe or fixture in the PR (read `recipe-patch.diff` with get_run_file when `recipe_patch` is present) rather than changing product code. An issue of kind pre_existing failed the same way on the base branch: it did not fail the run and is no fault of the PR, so fix it only when the PR is meant to. An issue of kind merge_conflict means the PR was not tested because its branch conflicts with the base: update the branch and resolve the conflicts yourself, then push. Otherwise do not rebase or merge the base just to catch up: every run merges the PR into its base branch as it is when the run starts. When the base got changes after a PASS that may affect the PR, use rerun. get_review returns the PR comment, get_run_file a screenshot (as an image) or the recording (as a link), get_run_log the job log, get_stats what gespann found over the last weeks (real bugs, environment gaps, still failing) for one project or all. rerun tests the PR's current head again, e.g. after a run failed on something outside the PR or after you pushed a fix that did not start a run; it does nothing while a run of the PR is queued or running, and stops after " +
   `${MAX_RUNS_PER_HEAD} runs of the same head. A pull request from a fork is tested only after a maintainer comments \`/gespann test <full commit SHA of its head>\` on it, once per pushed head (the gespann/verify check names the exact command); rerun cannot start it, so tell the user instead. No tool cancels or approves anything. ` +
   "To set gespann up for a person or a repository it does not test yet, call setup_status and follow its `next` one step at a time (list_repos, add_project, connect_tester, prepare_project, start_pr_testing). connect_tester returns a link and a code: show both to the person. Never ask the person for a key or token in the chat; keys are pasted only in gespann's Settings or on the project page.";
 
@@ -149,43 +150,6 @@ function runRow(d: McpDeps, run: Run) {
   return filterEvidence({ run_id: run.id, pr: run.pr, ...(run.branch ? { branch: run.branch } : {}), title: run.title, head: run.head, base_ref: run.base_ref, status: run.status, outcome: run.outcome, created: run.created, finished: run.finished, error: run.error, conflict: conflictOf(run), url: runUrl(d, run) }, d.db.evidence(run.id));
 }
 
-const conflictOf = (run: Run): string[] | null => (run.conflict ? (JSON.parse(run.conflict) as string[]) : null);
-
-/**
- * What a coding agent has to act on: merge conflicts with the base, gespann's own failure, a rejected verdict, every check that did not pass.
- * A failed check that failed the same way when gespann ran it on the base branch is a `pre_existing` issue: noted, not the PR's fault, and never what failed the run.
- */
-function issuesOf(run: Run, judged: Judged | null) {
-  const issues: { kind: string; text: string; observed?: string; base?: string; fix?: string; proof?: string[] }[] = [];
-  const conflict = conflictOf(run);
-  if (conflict) {
-    const n = conflictNote(run.base_ref, conflict);
-    issues.push({ kind: "merge_conflict", text: n.title, fix: n.fix });
-  }
-  if (run.error) issues.push({ kind: judged?.verdict ? "run_note" : "run_error", text: run.error });
-  for (const p of judged?.problems ?? []) issues.push({ kind: "verdict_rejected", text: p });
-  for (const c of judged?.verdict?.checks ?? []) {
-    if (c.result === "pass" || c.result === "not_applicable") continue;
-    const kind = preExisting(c) ? "pre_existing" : c.result === "fail" ? "check_failed" : "check_blocked";
-    issues.push({ kind, text: c.expect, observed: c.observed, ...(c.pre_existing ? { base: c.pre_existing } : {}), ...(c.fix ? { fix: c.fix } : {}), ...(c.proof?.length ? { proof: c.proof } : {}) });
-  }
-  // A flag never switched on, without a valid exception: what keeps the run BLOCKED (`untestedFlags` in verdict.ts).
-  for (const flag of judged?.verdict?.untestedFlags ?? []) {
-    const why = judged?.verdict?.flags?.find((f) => f.flag === flag)?.why;
-    issues.push({ kind: "flag_untested", text: `Feature flag ${flag} was never switched on in the test copy, and no exception quoting the diff applies`, ...(why ? { observed: why } : {}), fix: untestedFlagFix(flag) });
-  }
-  for (const g of judged?.verdict?.goals ?? []) {
-    if (g.result === "met") continue;
-    issues.push({ kind: g.result === "missed" ? "goal_missed" : "goal_blocked", text: `${g.issue}: ${g.goal}`, observed: g.observed, ...(g.proof?.length ? { proof: g.proof } : {}) });
-  }
-  for (const r of judged?.verdict?.references ?? []) {
-    if (!r.target || r.result === "met") continue;
-    // The target image itself is a run file too: get_run_file shows it next to the copy's screenshot.
-    issues.push({ kind: r.result === "missed" ? "target_missed" : "target_blocked", text: `Target image ${r.image} from ${r.from || "the PR"}: ${r.why}`, observed: r.observed, proof: [r.image, ...(r.proof ?? [])] });
-  }
-  return issues;
-}
-
 const SHOW_SCREENSHOTS = 3;
 
 /**
@@ -195,19 +159,22 @@ const SHOW_SCREENSHOTS = 3;
 function showUser(d: McpDeps, run: Run, judged: Judged | null) {
   const files = filesOf(run);
   const v = judged?.verdict;
-  const items = [
+  const items: { check: string; result: string; observed: string; proof?: string[] | undefined; before?: Before | undefined }[] = [
     ...(v?.checks ?? []).filter((c) => (c.result === "fail" || c.result === "blocked") && !preExisting(c)).map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof })),
+    // A passed check with its before picture from the base branch comes next: the pair shows the change.
+    ...(v?.checks ?? []).filter((c) => c.result === "pass" && c.before).map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof, before: c.before })),
     ...(v?.goals ?? []).map((g) => ({ check: `${g.issue}: ${g.goal}`, result: g.result as string, observed: g.observed, proof: g.proof })),
     ...(v?.references ?? []).filter((r) => r.target).map((r) => ({ check: `Looks like the target image from ${r.from || "the PR"}`, result: (r.result ?? "blocked") as string, observed: r.observed, proof: r.proof })),
-    ...(v?.checks ?? []).filter((c) => c.result === "pass").map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof })),
+    ...(v?.checks ?? []).filter((c) => c.result === "pass" && !c.before).map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof })),
   ];
   const seen = new Set<string>();
-  const screenshots: { url: string; check: string; result: string; observed: string }[] = [];
+  const screenshots: { url: string; check: string; result: string; observed: string; before?: { url: string; observed: string } }[] = [];
   for (const it of items) {
     const file = (it.proof ?? []).find((f) => kindOf(f) === "image" && files.includes(f) && !seen.has(f));
     if (!file) continue;
     seen.add(file);
-    screenshots.push({ url: fileUrl(d, run, file), check: it.check, result: it.result, observed: it.observed });
+    const before = it.before?.proof?.find((f) => kindOf(f) === "image" && files.includes(f));
+    screenshots.push({ url: fileUrl(d, run, file), check: it.check, result: it.result, observed: it.observed, ...(before ? { before: { url: fileUrl(d, run, before), observed: it.before?.observed ?? "" } } : {}) });
     if (screenshots.length === SHOW_SCREENSHOTS) break;
   }
   // A video cut to one screen size (`change.size-phone-s.mp4`) is not the run's video.
@@ -231,7 +198,6 @@ function mergeGate(d: McpDeps, p: Project, run: Run) {
 
 const SIGN_IN_TESTERS = ["codex", ...SIGN_IN_AGENTS] as const;
 type SignInTester = (typeof SIGN_IN_TESTERS)[number];
-const TESTER_NAMES: Record<AgentProvider, string> = { codex: "Codex (ChatGPT plan)", openrouter: "Codex on OpenRouter", claude: "Claude Code", copilot: "GitHub Copilot", grok: "Grok" };
 const REPOS_NOTE = "After the app is installed on more repositories, GitHub sends the person back to gespann, whose sign-in reads the repository list again; repository access is also checked at least every five minutes while in use.";
 const SETUP_LOG_LINES = 60;
 
@@ -400,10 +366,29 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "get_stats",
+    title: "Get stats",
+    description:
+      "What gespann found over the last weeks (default 12, at most 52), for one project or all projects you can see: per week and per project the PRs tested, verdicts (PASS, FAIL, BLOCKED, SKIP), the cause of each FAIL and BLOCKED (real_bug: a later commit of the PR passed; environment_gap: the test copy lacked data, a service or a key; false_alarm: the same head passed on a rerun; other: the run broke; unclear: no evidence yet), FAIL verdicts no later run passed yet (still_failing), the tokens the runs' Codex steps used (tokens: input includes cached), and the latest real bugs with their run. Use it to answer \"what did gespann find this month\". Report each share with its total (3 / 20) and the period, never as a bare percentage.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project: { type: "string", description: "project id or owner/repo; leave out for all projects" },
+        weeks: { type: "integer", minimum: 1, maximum: MAX_OVERVIEW_WEEKS, description: `default ${OVERVIEW_WEEKS}, this week included` },
+      },
+      additionalProperties: false,
+    },
+    call: (a, v, d) => {
+      const projects = a.project !== undefined ? [projectOf(d, v, a.project)] : visible(d, v);
+      const o = statsOf(d.db, projects, overviewWeeks(a.weeks));
+      return json({ ...o, latest_bugs: o.latest_bugs.map((b) => ({ ...b, url: `${d.baseUrl}${b.url}` })), how_counted: "https://github.com/tobiasosDev/gespann-core/blob/main/docs/measure.md" });
+    },
+  },
+  {
     name: "get_run",
     title: "Get run",
     description:
-      "Status, verdict, summary, every check (expected, observed, result, proof files, suggested fix), per linked issue (GitHub, or Linear or Jira when connected) whether its goal was met or missed, which outside services ran as fakes (access: real false) or with the project's key, which records gespann's repair wrote straight into the copy for the test (data_set_up: what and where its shape comes from), the issues to act on, and show_user: up to three screenshot URLs with what the tester saw, the video and the run page, to show the user. Give run_id, or repo and pr for the newest run of that pull request.",
+      "Status, verdict, summary, every check (expected, observed, result, proof files, suggested fix), per linked issue (GitHub, or Linear or Jira when connected) whether its goal was met or missed, which outside services ran as fakes (access: real false) or with the project's key, the tokens its Codex steps used (tokens: input includes cached), which records gespann's repair wrote straight into the copy for the test (data_set_up: what and where its shape comes from), a speed claim timed on the base and on the PR (measure: p50, p99 and successes of both sides), the issues to act on, wait while it is queued or running (how long this project's runs usually take and when to ask again), and show_user: up to three screenshot URLs with what the tester saw (with before: the same view on the base branch without the PR, to show next to it), the video and the run page, to show the user. Give run_id, or repo and pr for the newest run of that pull request.",
     inputSchema: {
       type: "object",
       properties: { run_id: { type: "integer" }, repo: { type: "string", description: "owner/repo or project id" }, pr: { type: "integer", minimum: 1 } },
@@ -417,7 +402,10 @@ const TOOLS: Tool[] = [
         ...runRow(d, run),
         repo: project.repo,
         started: run.started,
+        ...(run.status === "queued" || run.status === "running" ? { wait: waitHint(d.db.runMinutes(project.id), run, Date.now(), d.lite ? `get_run with run_id ${run.id}` : "get_run", !d.lite) } : {}),
         spans: runSpans(d.db, run.id),
+        // Tokens the run's Codex steps used (tester, repair, base test); null before any reported.
+        tokens: d.db.tokensOfRuns([run.id]).get(run.id) ?? null,
         merge_gate: mergeGate(d, project, run),
         verdict_written: judged?.verdict?.verdict ?? null,
         summary: judged?.verdict?.summary ?? null,
@@ -430,11 +418,29 @@ const TOOLS: Tool[] = [
         ...(judged?.access?.length ? { access: judged.access } : {}),
         // Records the repair wrote straight into the copy for this test (docs/recipe.md): checks on them ran on set-up data.
         ...(judged?.data?.length ? { data_set_up: judged.data } : {}),
+        // A speed claim timed on the base and on the PR in the same sandbox: p50, p99 and successes of both sides.
+        ...(judged?.measure ? { measure: judged.measure } : {}),
+        ...(files.includes(RECIPE_PATCH)
+          ? {
+              recipe_patch: {
+                file: RECIPE_PATCH,
+                url: fileUrl(d, run, RECIPE_PATCH),
+                note: "gespann patched .gespann/ for this run only to unblock a check; read this diff with get_run_file and commit it to the PR to keep the fix in the repository.",
+              },
+            }
+          : {}),
         ...(run.fork ? { from_fork: `Every outside service ran as a fake: ${FORK_FAKES}.` } : {}),
         proof: judged?.verdict?.proof ?? [],
         files: files.map((f) => ({ name: f, kind: kindOf(f), url: fileUrl(d, run, f) })),
         show_user: showUser(d, run, judged),
-        ...(run.media_cleared ? { media_deleted: `${run.media_cleared}: screenshots and recording were deleted after the PR closed` } : {}),
+        ...(run.media_cleared
+          ? {
+              media_deleted:
+                run.media_cleared_reason === "superseded"
+                  ? `${run.media_cleared}: screenshots and recording were deleted after a newer run reported for this PR`
+                  : `${run.media_cleared}: screenshots and recording were deleted after the PR closed`,
+            }
+          : {}),
       };
       return json(filterEvidence(result, d.db.evidence(run.id)));
     },
@@ -481,7 +487,7 @@ const TOOLS: Tool[] = [
       const ext = extname(file).toLowerCase();
       const image = IMAGE_TYPES[ext];
       const video = VIDEO_TYPES[ext];
-      const link: Content = { type: "resource_link", uri: url, name: file, mimeType: image ?? video ?? "application/json", size };
+      const link: Content = { type: "resource_link", uri: url, name: file, mimeType: image ?? video ?? (ext === ".diff" ? "text/x-diff" : "application/json"), size };
       if (image && size <= MAX_INLINE_IMAGE) return { content: [{ type: "image", data: readFileSync(path).toString("base64"), mimeType: image }, { type: "text", text: `${file} (${size} bytes): ${url}` }] };
       if (image || video)
         return {
@@ -511,14 +517,6 @@ const TOOLS: Tool[] = [
       const shown = lines.slice(-tail - 1).join("\n");
       return { content: [{ type: "text", text: shown.trim() ? shown : `Run ${run.id} has no log (status ${run.status}).` }] };
     },
-  },
-  {
-    name: "list_ratings",
-    title: "List ratings",
-    description:
-      "How people rated the tester's checks on the Rate page, for evals of the test plan: per check good (had to be tested), bad (not needed or wrong) or neutral, with the check, its result and what the diff changed; item missing holds a note on what the tester should have checked. Yours, or everyone's with the admin token.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
-    call: (_a, v, d) => json({ ratings: exportRatings(d.db, "operator" in v ? undefined : v.userId) }),
   },
   {
     name: "rerun",
@@ -780,10 +778,33 @@ function uncommittedNote(t: { uncommitted: number; checkedOut: string | null; br
   return `The work tree has ${t.uncommitted} uncommitted or untracked file(s)${where}. They are not tested: only commits are. Commit them and call verify again if they belong to the change.`;
 }
 
+/** A run whose project has no finished runs yet: what runs usually take, in minutes. */
+const USUAL_RANGE = "15 to 40";
+
+/**
+ * How long to wait before asking get_run again, from the project's own finished runs (median, queued to finished).
+ * Only for a run that is queued or running. `watchable`: the run publishes a PR check a host can watch (not lite).
+ */
+export function waitHint(minutes: number[], run: Pick<Run, "status" | "created">, now = Date.now(), call = "get_run", watchable = true) {
+  if (run.status !== "queued" && run.status !== "running") return null;
+  const sorted = [...minutes].sort((a, b) => a - b);
+  const usual = sorted.length ? Math.max(1, Math.round((sorted[Math.floor((sorted.length - 1) / 2)]! + sorted[Math.floor(sorted.length / 2)]!) / 2)) : null;
+  const elapsed = Math.max(0, Math.round((now - Date.parse(run.created)) / 60_000));
+  const left = usual === null ? null : usual - elapsed;
+  const askAgain = left === null ? 5 : Math.min(10, Math.max(3, Math.ceil(left)));
+  return {
+    usual_minutes: usual,
+    elapsed_minutes: elapsed,
+    ask_again_in_minutes: askAgain,
+    how: `${usual === null ? `Runs usually take ${USUAL_RANGE} minutes.` : `This project's runs usually take about ${usual} minutes.`} ${watchable ? "If your host wakes you when the PR's checks change, use that and do not poll. Otherwise wait" : "Wait"} ${askAgain} minutes, then call ${call} once. Keep each wait shorter than your command timeout.`,
+  };
+}
+
 function nextSteps(d: McpDeps, p: Project, run: Run): string {
   const first = p.setup !== "ready" ? " On a first run, gespann uses the committed recipe if present. Generating a missing recipe can take up to two hours." : "";
   const waiting = d.orchestratorUp && !d.orchestratorUp() ? " The orchestrator is not running right now: the run waits in the queue until it is (gespann lite status)." : "";
-  return `Call get_run with run_id ${run.id} every few minutes until status is done or failed, then act on its issues.${first}${waiting} Run page: ${runUrl(d, run)}`;
+  const wait = waitHint(d.db.runMinutes(p.id), run, Date.now(), `get_run with run_id ${run.id}`, !d.lite);
+  return `${wait ? wait.how : `Call get_run with run_id ${run.id} to read the result.`} Act on its issues when status is done or failed.${first}${waiting} Run page: ${runUrl(d, run)}`;
 }
 
 /** Errors from reading the repository are the calling agent's to fix. */
@@ -833,7 +854,7 @@ async function handle(msg: RpcRequest, v: Viewer, d: McpDeps): Promise<unknown> 
         protocolVersion: PROTOCOLS.includes(asked) ? asked : PROTOCOLS[0],
         capabilities: { tools: { listChanged: false }, resources: { listChanged: false }, extensions: { "io.modelcontextprotocol/skills": {} } },
         serverInfo: { name: "gespann", title: "gespann", version: VERSION },
-        instructions: d.lite ? LITE_INSTRUCTIONS : canWrite ? INSTRUCTIONS : "Read pull request test results with get_run, get_review, get_run_file and get_run_log. This sign-in only has read access.",
+        instructions: d.lite ? LITE_INSTRUCTIONS : canWrite ? INSTRUCTIONS : "Read pull request test results with get_run, get_review, get_run_file and get_run_log, and what gespann found over the last weeks with get_stats. This sign-in only has read access.",
       });
     }
     case "ping":

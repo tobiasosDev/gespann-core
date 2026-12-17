@@ -38,9 +38,6 @@ fn st(state: ProcState, exit_code: Option<i32>, stdout: &str, stderr: &str) -> A
 
 #[async_trait]
 impl Sandboxes for Fake {
-    fn min_poll(&self) -> Duration {
-        self.min_poll
-    }
     fn kind(&self) -> &str {
         "fake"
     }
@@ -106,6 +103,9 @@ impl Sandboxes for Fake {
     async fn stop_recording(&self, _: &str) -> Result<()> {
         Ok(())
     }
+    fn min_poll(&self) -> Duration {
+        self.min_poll
+    }
 }
 
 fn never() -> bool {
@@ -114,20 +114,6 @@ fn never() -> bool {
 
 fn opts(cancelled: &(dyn Fn() -> bool + Send + Sync), secs: i64) -> WaitOpts<'_> {
     WaitOpts { deadline: chrono::Utc::now() + chrono::Duration::seconds(secs), cancelled, on_tick: None, poll: Duration::from_millis(5), done: None }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_finished_process_waits_only_for_the_providers_minimum() {
-    for minimum in [Duration::ZERO, Duration::from_secs(3)] {
-        let mut fake = Fake::new(vec![st(ProcState::Exited, Some(0), "done", "")]);
-        fake.min_poll = minimum;
-        let mut o = opts(&never, 60);
-        o.poll = Duration::from_secs(5);
-        let start = tokio::time::Instant::now();
-        let r = wait_long(&fake, "box", 7, o).await.unwrap();
-        assert_eq!(r.exit_code, Some(0));
-        assert!((minimum..minimum + Duration::from_millis(10)).contains(&start.elapsed()));
-    }
 }
 
 #[tokio::test]
@@ -232,4 +218,47 @@ async fn cancellation_interrupts_a_progress_callback_that_never_answers() {
         .await.expect("a stuck progress callback blocked cancellation").unwrap();
     assert!(r.timed_out);
     assert_eq!(fake.killed(), vec![7]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_process_waits_only_for_the_providers_minimum() {
+    for minimum in [Duration::ZERO, Duration::from_millis(5), Duration::from_secs(3)] {
+        let mut fake = Fake::new(vec![st(ProcState::Exited, Some(0), "done", "")]);
+        fake.min_poll = minimum;
+        let mut o = opts(&never, 60);
+        o.poll = Duration::from_secs(5);
+        let start = tokio::time::Instant::now();
+        let r = wait_long(&fake, "box", 7, o).await.unwrap();
+        assert_eq!(r.exit_code, Some(0));
+        assert_eq!(start.elapsed(), minimum);
+        assert_eq!(*fake.calls.lock().unwrap(), 1);
+    }
+}
+
+/// Polls double from 25 ms up to the interval and stay there.
+#[tokio::test(start_paused = true)]
+async fn polls_double_up_to_the_interval() {
+    let mut answers = vec![st(ProcState::Running, None, "", ""); 9];
+    answers.push(st(ProcState::Exited, Some(0), "", ""));
+    let fake = Fake::new(answers);
+    let mut o = opts(&never, 60);
+    o.poll = Duration::from_secs(2);
+    let started = tokio::time::Instant::now();
+    wait_long(&fake, "box", 7, o).await.unwrap();
+    // 0 + 25 + 50 + 100 + 200 + 400 + 800 + 1600 + 2000 + 2000 ms
+    assert_eq!(started.elapsed(), Duration::from_millis(7175));
+    assert_eq!(*fake.calls.lock().unwrap(), 10);
+}
+
+/// A provider's minimum interval (the hosted service asks for 3 s) holds from the first poll on.
+#[tokio::test(start_paused = true)]
+async fn a_providers_minimum_interval_holds_from_the_first_poll() {
+    let mut fake = Fake::new(vec![st(ProcState::Running, None, "", ""), st(ProcState::Exited, Some(0), "", "")]);
+    fake.min_poll = Duration::from_secs(3);
+    let mut o = opts(&never, 60);
+    o.poll = Duration::from_secs(2);
+    let started = tokio::time::Instant::now();
+    wait_long(&fake, "box", 7, o).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::from_secs(6));
+    assert_eq!(*fake.calls.lock().unwrap(), 2);
 }

@@ -45,6 +45,15 @@ export function EmptyState({ title, children, action, icon, className }: { title
   );
 }
 
+let support: string | null = null;
+/**
+ * The instance's help address (from /me), shown under failures nobody but the instance can fix; null for none.
+ * The app sets it while rendering, before any page below it renders, so a plain value is enough.
+ */
+export function setSupport(email: string | null | undefined): void {
+  support = email ?? null;
+}
+
 /** Why a request failed, from its HTTP status (0: the server was not reached; null or undefined: not known). */
 export type Failure = "offline" | "server" | "missing" | "signedOut" | "denied" | "other";
 
@@ -118,6 +127,7 @@ export function ErrorState({
   className?: string;
 }) {
   const [busy, setBusy] = useState(false);
+  const help = support;
   const failure = failureOf(status);
   const Icon = FAILURE_ICON[failure];
   const said = failureText(failure, what);
@@ -166,6 +176,15 @@ export function ErrorState({
           </div>
         )}
         {small && <p className="mt-4 font-mono text-small break-words text-muted-foreground">{small}</p>}
+        {help && (failure === "server" || failure === "other") && (
+          <p className="mt-3 text-small text-muted-foreground">
+            Still stuck? Write to{" "}
+            <a href={`mailto:${help}`} className="text-foreground underline underline-offset-4">
+              {help}
+            </a>
+            .
+          </p>
+        )}
       </div>
     </div>
   );

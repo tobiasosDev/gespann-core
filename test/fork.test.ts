@@ -136,8 +136,10 @@ function setup(providers: OrchestratorProvider[] = [DOCKER]) {
   const gh = new FakeGithub();
   const tasks: Promise<void>[] = [];
   const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true, webhookTask: (task) => { tasks.push(task); } });
+  // Every event GitHub sends has a body of its own (ids, times); the same signed body again is a replay.
+  let sent = 0;
   const send = async (event: string, payload: Record<string, unknown>) => {
-    const body = JSON.stringify({ repository: { id: 42 }, ...payload });
+    const body = JSON.stringify({ repository: { id: 42 }, ...payload, fixture_event: ++sent });
     const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
     assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": event, "x-hub-signature-256": sig } })).status, 202);
     await Promise.all(tasks.splice(0));

@@ -2,7 +2,7 @@ import { waitPhase } from "./timings.ts";
 import { outputFilter } from "../verify/output.ts";
 import { seal } from "./openrouter.ts";
 import { openStoredSecret } from "./rotate-secrets.ts";
-import { assignedRoute, workerAssignment } from "./assignment.ts";
+import { assignedRoute, bodyHash, workerAssignment } from "./assignment.ts";
 import { managesAccess, PolicyUnavailable, projectAccessPolicy } from "./access-policy.ts";
 import { noteWorker } from "./worker-protocol.ts";
 import { ACCESS_FORMAT, ACCESS_FORMAT_HEADER } from "../verify/access.ts";
@@ -16,12 +16,13 @@ import { isLoopbackHostname } from "./config.ts";
 import type { Db, Job, OrchestratorBeat, Project, Run } from "./db.ts";
 import { automaticTestAllowed, matchesPull, neutralizeObsoleteCheck, withPrLock } from "./gate.ts";
 import { sameRepository } from "./fork.ts";
-import { GithubError } from "./github.ts";
+import { GithubError, type LinkedIssue } from "./github.ts";
 import { isWait, priorityFor } from "./extension.ts";
 import { awaitChecks, CI_DECISION_PROTOCOL, ciDecision, ended, issuesText, pendingCheck, prContext, publishCiWait, publishRun, refusal } from "./jobs.ts";
-import { type JiraAccess, jiraAuth, type JiraNet, onJira } from "./jira.ts";
-import { type ImageNet, saveImages } from "./references.ts";
+import { type JiraAccess, jiraAuth, jiraIssues, type JiraNet, onJira } from "./jira.ts";
+import { type ImageNet, type SavedImage, saveImages } from "./references.ts";
 import { liteContext, writeBundle } from "./local.ts";
+import { withGoal } from "../verify/prompt.ts";
 import { removeTrackerInputs } from "./retention.ts";
 
 /**
@@ -235,6 +236,33 @@ export function orchestratorPresent(db: Db, now = Date.now(), since = -Infinity)
   return Number.isFinite(beat) && beat >= since && now - beat < PRESENT_MS;
 }
 
+/**
+ * A running job whose lease nobody renewed for this long: its orchestrator stopped beating it, and no other
+ * orchestrator took it over (that happens after 60 s, orchestrator `STALE_SECS`).
+ */
+export const STUCK_LEASE_MS = 5 * 60_000;
+
+/** The server's readiness: the database answers, an orchestrator beats, and no running job has a dead lease. */
+export function serverReadiness(db: Db, now = Date.now()): { ok: boolean; database: boolean; orchestrator: boolean; jobs: boolean } {
+  try {
+    db.sql.prepare("select 1").get();
+  } catch {
+    return { ok: false, database: false, orchestrator: false, jobs: false };
+  }
+  let orchestrator = false;
+  let jobs = false;
+  try {
+    orchestrator = orchestratorPresent(db, now);
+    // Uses the jobs_status index; only running rows are read.
+    const cutoff = new Date(now - STUCK_LEASE_MS).toISOString();
+    const stuck = db.sql.prepare("select count(*) as n from jobs where status = 'running' and (heartbeat is null or heartbeat < ?)").get(cutoff) as { n: number };
+    jobs = stuck.n === 0;
+  } catch {
+    return { ok: false, database: false, orchestrator: false, jobs: false };
+  }
+  return { ok: orchestrator && jobs, database: true, orchestrator, jobs };
+}
+
 /** The project owner's Linear key, null without one, or an Error when the stored key no longer opens. */
 function linearKeyOf(d: AppDeps, p: Project): string | Error | null {
   const sealed = d.db.linear(p.owner_id)?.linear_key;
@@ -255,6 +283,27 @@ function jiraOf(d: AppDeps, p: Project): JiraAccess | Error | null {
   } catch {
     return new Error("the Jira token cannot be opened with this SESSION_SECRET; connect Jira again in Settings");
   }
+}
+
+/**
+ * A lite run's Jira issues, named like a PR names them: the key in the branch, in the summary's first
+ * line, or after a closing word (`Fixes RAP-123`). Read with the local user's Jira from Settings.
+ * When Jira does not answer, the tester judges from the summary alone and `unread` says why.
+ */
+async function liteIssues(d: AppDeps, p: Project, run: Run): Promise<{ issues: LinkedIssue[]; issuesMd: string; references: SavedImage[]; unread: string | null }> {
+  const jira = jiraOf(d, p);
+  if (!jira) return { issues: [], issuesMd: "", references: [], unread: null };
+  const unread: string[] = [];
+  const pull = { title: run.title ?? "", body: run.summary ?? "", head: { ref: run.branch ?? "", sha: run.head, repo: null } };
+  const found = await (jira instanceof Error ? Promise.reject(jira) : jiraIssues(jira, pull, jiraNet(d), { local: true, unread })).catch((err: Error) => {
+    unread.push(`Jira issue goals not checked: ${err.message.slice(0, 300)}`);
+    return [];
+  });
+  const images = p.target_images === 0 ? [] : found.flatMap((i) => i.images ?? []);
+  const saved = await saveImages(join(d.config.dataDir, "runs", String(run.id)), images, imageNet(d, null, jira));
+  const issues = found.map(({ images: _, ...i }) => i);
+  unread.push(...saved.failed.map((f) => `could not read ${f}`));
+  return { issues, issuesMd: issuesText(issues), references: saved.images, unread: unread.join("; ") || null };
 }
 
 /** How this instance calls Jira. */
@@ -319,7 +368,9 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     }
     const git = path === "/internal/git-token/revoke" || /^\/internal\/projects\/[^/]+\/(?:git-token|bundle)$/.test(path);
     if (matches(git ? checkout : control) && scoped) {
-      const assignment = workerAssignment(c.req.header("x-gespann-assignment"), config.sessionSecret, git ? scoped.checkout : scoped.control, c.req.method, path);
+      // Hono keeps the body it read here for the route's own `c.req.json()`.
+      const body = bodyHash(new Uint8Array(await c.req.arrayBuffer()));
+      const assignment = workerAssignment(c.req.header("x-gespann-assignment"), config.sessionSecret, git ? scoped.checkout : scoped.control, c.req.method, path, body);
       if (!assignedRoute(db, assignment, path)) return c.json({ error: "worker assignment expired or does not cover this request" }, 403);
     } else if (!(config.sessionSecret && (!scoped || scoped.allowLegacy) && matches(legacy))) {
       return c.json({ error: "unauthorized" }, 401);
@@ -541,8 +592,8 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     // before, and the run, the Setup page and the server log say that the policy is not in force.
     noteWorker(db, c.req.header(ACCESS_FORMAT_HEADER), found.run.id);
     // `accessFormat` tells a current worker that this server serves the approved key policy.
-    // The calling agent's summary stands in for the PR text; a local branch links no issues.
-    if (found.p.source) return c.json({ prText: liteContext(found.run), issues: [], issuesMd: "", references: [], unread: null, accessFormat: ACCESS_FORMAT });
+    // The calling agent's summary stands in for the PR text; the Jira issues the branch or summary names set the goal.
+    if (found.p.source) return c.json({ ...(await liteIssues(d, found.p, found.run)), prText: liteContext(found.run), accessFormat: ACCESS_FORMAT });
     try {
       const linear = found.run.fork === 1 ? null : linearKeyOf(d, found.p);
       const jira = found.run.fork === 1 ? null : jiraOf(d, found.p);
@@ -555,7 +606,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
       // Saved next to the run's screenshots; the orchestrator hands them to the tester.
       const saved = await saveImages(join(config.dataDir, "runs", String(found.run.id)), ctx.images, imageNet(d, linear, jira), (u) => isOwnProof(config.baseUrl, u), !found.p.private);
       const unread = [ctx.unread, ...saved.failed.map((f) => `could not read ${f}`)].filter(Boolean).join("; ") || null;
-      return c.json({ prText, issues, issuesMd: issuesText(issues), references: saved.images, unread, accessFormat: ACCESS_FORMAT });
+      return c.json({ prText: withGoal(prText, found.run.goal), issues, issuesMd: issuesText(issues), references: saved.images, unread, accessFormat: ACCESS_FORMAT });
     } catch (err) {
       return upstream(c, err);
     }

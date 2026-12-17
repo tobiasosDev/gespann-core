@@ -1,7 +1,7 @@
 import { Check, Circle, ExternalLink, Loader2, X } from "lucide-react";
 import { type ReactNode, useState } from "react";
-import { api, attempt, type Me, type ProjectRow, type RepoGroup, type Settings } from "../api.ts";
-import { firstRunSteps, type StepState as State } from "../firstRun.ts";
+import { api, attempt, type Me, type ModuleStep, type ProjectRow, type RepoGroup, type Settings, type Tokens } from "../api.ts";
+import { codingAgentStep, firstRunSteps, moduleStepState, type StepState as State } from "../firstRun.ts";
 import { navigate, useResource } from "../live.ts";
 import { agentReady } from "../pages/Settings.tsx";
 import { Button, Card, CardHeader, cn, ErrorState, LinkButton, Loading, Notice } from "./ui.tsx";
@@ -38,7 +38,8 @@ function Step({ n, title, state, children, action }: { n: number; title: string;
 /**
  * The way from sign-in to the first verdict, shown on Projects until a project has its first run: connect a
  * tester, install the GitHub App, add a repository, let the setup build the copy, test a pull request.
- * Each step says what happens and leads to the one action it needs. Whether testing starts on its own after
+ * Each step says what happens and leads to the one action it needs. A server module may add steps after the GitHub
+ * App (e.g. a plan), and the user's own coding agent gets a step while the setup runs. Whether testing starts on its own after
  * the setup or needs the Start button, the last step reads the project's state and fits either.
  */
 export function FirstRun({ projects, onChange }: { projects: ProjectRow[]; onChange: () => Promise<void> }) {
@@ -47,6 +48,9 @@ export function FirstRun({ projects, onChange }: { projects: ProjectRow[]; onCha
   const [startError, setStartError] = useState<string | null>(null);
   const settings = useResource<Settings>("/settings");
   const repos = useResource<{ groups: RepoGroup[] }>("/repos");
+  // Both optional: a failure leaves out the module's steps, or shows the coding-agent step as not done yet.
+  const extra = useResource<{ steps: ModuleStep[] }>("/first-run").data?.steps ?? [];
+  const tokens = useResource<Tokens>("/tokens").data;
   // This card is the whole page for a new user (Projects hides its empty list), so it never renders nothing:
   // a failed request says so with Try again, a slow one shows the card's shape.
   const failed = [
@@ -69,6 +73,10 @@ export function FirstRun({ projects, onChange }: { projects: ProjectRow[]; onCha
     lead,
     needsStart,
   } = firstRunSteps(agent, installed, projects);
+  // Done only once an agent called the MCP endpoint: a token made but never used is no connection.
+  const coding = codingAgentStep(!!tokens?.tokens.some((t) => t.last_used), lead);
+  // A module's steps (e.g. a plan) go after the GitHub App: the numbers after them move on by as many.
+  const after = 2 + extra.length;
 
   return (
     <Card className="mb-6">
@@ -80,7 +88,7 @@ export function FirstRun({ projects, onChange }: { projects: ProjectRow[]; onCha
           state={s1}
           action={<Button onClick={() => navigate("/settings")}>Connect in Settings</Button>}
         >
-          {agent ? "Your tester is connected. It is used for all your projects." : "The tester is an AI agent on your own account: a ChatGPT plan, Claude Code, Copilot, Grok or an OpenRouter key. Connect one once; it is used for all your projects."}
+          {agent ? "Your tester is connected. It is used for all your projects." : "The tester is the AI agent that clicks through each pull request in a copy of your app. It runs on your own account: a ChatGPT plan, Claude Code, Copilot, Grok or an OpenRouter key. Connect one once; it is used for all your projects."}
         </Step>
         <Step
           n={2}
@@ -100,11 +108,29 @@ export function FirstRun({ projects, onChange }: { projects: ProjectRow[]; onCha
               ? "gespann sees only the repositories you install its GitHub App on. Pick one or more on GitHub; you come back here after."
               : "This gespann has no GitHub App yet. Ask its owner to set one up."}
         </Step>
-        <Step n={3} title="Add a repository" state={s3} action={<Button onClick={() => navigate("/projects/new")}>Add a repository</Button>}>
+        {extra.map((m, i) => (
+          <Step
+            key={m.id}
+            n={3 + i}
+            title={m.title}
+            state={moduleStepState(m.done, installed)}
+            action={
+              m.action ? (
+                <LinkButton href={m.action.href} rel={m.action.href.startsWith("/") ? undefined : "noreferrer"}>
+                  {m.action.label}
+                  {!m.action.href.startsWith("/") && <ExternalLink className="size-3.5" />}
+                </LinkButton>
+              ) : undefined
+            }
+          >
+            {m.done ? (m.doneText ?? m.text) : m.text}
+          </Step>
+        ))}
+        <Step n={after + 1} title="Add a repository" state={s3} action={<Button onClick={() => navigate("/projects/new")}>Add a repository</Button>}>
           {lead ? `${lead.repo} is added.` : "Pick the repository whose pull requests gespann should test."}
         </Step>
         <Step
-          n={4}
+          n={after + 2}
           title="Let gespann set up a copy of your app"
           state={s4}
           action={
@@ -124,7 +150,17 @@ export function FirstRun({ projects, onChange }: { projects: ProjectRow[]; onCha
                 : "The tester reads your repository and writes scripts that start a production-near copy: a build, a database with a test user, fakes for payment and mail. This runs on its own and can take up to an hour; you can leave this page."}
         </Step>
         <Step
-          n={5}
+          n={after + 3}
+          title="Connect your coding agent"
+          state={coding}
+          action={<Button variant="outline" onClick={() => navigate("/settings#access")}>Show how to connect</Button>}
+        >
+          {coding === "done"
+            ? "Your coding agent reads each verdict over MCP and fixes what the tester found."
+            : "Add gespann to the agent that writes your code: Claude Code, Codex, Cursor or any MCP client. It then reads each verdict, fixes what the tester found and shows you the screenshots in its chat. This is your own agent, not the tester from step 1."}
+        </Step>
+        <Step
+          n={after + 4}
           title="Test a pull request"
           state={s5}
           action={

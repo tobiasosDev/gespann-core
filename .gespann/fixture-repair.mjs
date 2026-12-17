@@ -28,11 +28,38 @@ export const setupRepairPr = {
   title: "Show the release summary",
   body: "The release summary should show three shipped changes when the copy loads its release summary.",
 };
+export const repoRecipeRepairPr = {
+  number: 56,
+  title: "Show the release summary with a repository recipe",
+  body: "The release summary should show three shipped changes when the repository's committed .gespann/verify.yml loads it.",
+};
+export const startupRepairPr = {
+  number: 59,
+  title: "Stage the release summary from the merged revision",
+  body: "The release summary should show three shipped changes. This recipe mistakenly reads from a missing staging directory.",
+};
 export const setupReleaseFile = "setup-release.json";
 export const setupReleasePath = "/release-summary";
 export const setupFix = "Add a recipe step that loads the demo release summary on revisions that include it.";
 export const setupStep = "Load the demo release summary when present";
 export const releaseSummary = "Three changes shipped";
+const brokenStage = `tar -C missing-stage -cf - ${setupReleaseFile}`;
+export function startupRecipe(recipe) {
+  return recipe.replace("\nsetup:\n", `\nsetup:\n  - name: Stage release files\n    run: 'set -o pipefail; ${brokenStage} | tar -xf - -C "$GESPANN_WORK"'\n`);
+}
+
+export function repairStartup(gespann, prompt) {
+  const input = JSON.parse(readFileSync(join(gespann, "repair-prompt.input.json"), "utf8"));
+  const log = input.startup?.log;
+  if (!log?.startsWith(join(gespann, "runs") + "/") || !prompt.includes(log) || !readFileSync(log, "utf8").includes("missing-stage")) {
+    throw new Error("Missing the first attempt's startup diagnostics");
+  }
+  const file = join(gespann, "repo-recipe", "verify.yml");
+  const original = readFileSync(file, "utf8");
+  if (!original.includes(brokenStage)) throw new Error("Expected the failed release staging step");
+  writeFileSync(file, original.replace(brokenStage, `git archive HEAD -- ${setupReleaseFile}`));
+}
+
 const setupCommand = 'if [ -f /acceptance/fixture-repair.mjs ]; then node /acceptance/fixture-repair.mjs prepare; fi';
 const pendingFile = (gespann) => join(gespann, "fixture-setup-repair");
 const stateDir = process.env.ACCEPTANCE_STATE_DIR ?? process.env.DATA_DIR;
@@ -55,8 +82,8 @@ const validationPrefix = "fixture-setup-validation-";
 const validationFile = (id) => join(stateDir, validationPrefix + id);
 const validationWait = 5 * 60_000;
 
-export function repairSetup(gespann) {
-  const project = join(gespann, "project");
+export function repairSetup(gespann, fromRepo = false) {
+  const project = join(gespann, fromRepo ? "repo-recipe" : "project");
   const file = join(project, "verify.yml");
   const recipe = readFileSync(file, "utf8");
   if (!recipe.includes("\nsetup:\n") || recipe.includes(setupCommand)) {
@@ -64,7 +91,7 @@ export function repairSetup(gespann) {
   }
   writeFileSync(file, recipe.replace("\nsetup:\n", `\nsetup:\n  - name: ${setupStep}\n    run: '${setupCommand}'\n`));
   appendFileSync(join(project, "NOTES.md"), "The recipe loads the release summary when the checked-out revision includes setup-release.json.\n");
-  writeFileSync(pendingFile(gespann), randomUUID());
+  if (!fromRepo) writeFileSync(pendingFile(gespann), randomUUID());
 }
 
 export function pausedValidations() {

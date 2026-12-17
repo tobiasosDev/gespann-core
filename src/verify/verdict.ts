@@ -1,3 +1,5 @@
+import type { Measured } from "./measure.ts";
+
 export type VerdictKind = "PASS" | "FAIL" | "BLOCKED" | "SKIP";
 export type CheckResult = "pass" | "fail" | "blocked" | "not_applicable";
 export type GoalResult = "met" | "missed" | "blocked";
@@ -24,16 +26,35 @@ export interface Check {
    * the mark only when it fails there the same way (`base` in orchestrator/src/verify.rs).
    */
   pre_existing?: string;
-  /** The check shows what this PR changes (marked focus in progress.json). It is never pre_existing. */
+  /**
+   * The check shows what this PR changes (marked focus in progress.json). It is pre_existing only when it
+   * failed at a step the diff does not reach, before the change could show; the base test checks that too.
+   */
   focus?: boolean;
   /** Written by the tester of the base branch (basePrompt): the check failed there the way the PR's tester saw it. */
   same?: boolean;
+  /**
+   * A passed focus check whose change shows on screen: the tester asks for the same steps on the base
+   * branch, so a reviewer sees before and after side by side. Kept on at most `COMPARE_MAX` checks.
+   */
+  compare?: boolean;
+  /** Added by the orchestrator (`confirm_on_base`): what the same steps showed on the base branch, without the PR. */
+  before?: Before;
   /** For a check of a feature flag the PR touches: the flag's key, and the state the copy ran it in. */
   flag?: string;
   state?: FlagState;
 }
 
 export type FlagState = "off" | "on";
+
+/** A compared check on the base branch: what its tester saw there and its screenshots (named `base-…`). */
+export interface Before {
+  observed: string;
+  proof?: string[];
+}
+
+/** At most this many checks get a before picture: each one is a step the base tester takes. */
+export const COMPARE_MAX = 2;
 export type GapKind = "setup" | "data";
 
 /**
@@ -94,6 +115,11 @@ export const untestedFlagFix = (flag: string) => `add a flags.switch command to 
 export const preExisting = (c: Check) => c.result === "fail" && !!c.pre_existing;
 /** A failed check the PR is to blame for. */
 const failed = (c: Check) => c.result === "fail" && !c.pre_existing;
+/**
+ * The change could not be shown: a focus check failed at a step the diff does not reach (`pre_existing`) and no
+ * focus check passed. Never a PASS: the run is BLOCKED (`unshown` in orchestrator/src/verify.rs).
+ */
+export const unshown = (checks: Check[]) => checks.some((c) => c.focus && preExisting(c)) && !checks.some((c) => c.focus && c.result === "pass");
 
 /** Whether the PR reaches what a linked issue asks for, judged against the issue's description. */
 export interface Goal {
@@ -132,7 +158,7 @@ export interface Reference {
 export interface Verdict {
   verdict: VerdictKind;
   summary: string;
-  /** What a user can observe that the diff changes, 2 to 4 short lines; absent in older verdicts. Data for plan evals (src/server/ratings.ts). */
+  /** What a user can observe that the diff changes, 2 to 4 short lines; absent in older verdicts. */
   changes?: string[];
   checks: Check[];
   /** One per issue the PR resolves; absent when it links none. */
@@ -209,6 +235,30 @@ export interface Judged {
   access?: AccessUse[];
   /** Data the repair set up for this run; absent when it set up none. */
   data?: DataState[];
+  /** One side of a speed claim, as `gespann measure` wrote it on this copy (`finish` in run.ts). */
+  measured?: Measured;
+  /**
+   * The speed claim compared: the same request on the copy of the base and of the PR, in the same sandbox
+   * (`measure` in orchestrator/src/verify.rs). `line` leads the PR comment's title.
+   */
+  measure?: MeasureResult;
+}
+
+type Side = Pick<Measured, "p50" | "p99" | "ok" | "total">;
+export interface MeasureResult {
+  what: string;
+  expect: Measured["expect"];
+  method: string;
+  path: string;
+  requests: number;
+  concurrency: number;
+  pr: Side;
+  /** Absent when the base could not be measured (`why`). */
+  base?: Side;
+  why?: string;
+  /** null: not compared, the base has no numbers. */
+  supported: boolean | null;
+  line: string;
 }
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
@@ -263,7 +313,7 @@ function validateEntries(v: Entry, problems: string[]): void {
         for (const field of ["flag", "state"]) {
           if (e[field] != null) requiredText(e, name, [field]);
         }
-        for (const field of ["focus", "same"]) {
+        for (const field of ["focus", "same", "compare"]) {
           if (e[field] !== undefined && typeof e[field] !== "boolean") problems.push(`${name} ${field} must be true or false`);
         }
       } else if (key === "goals") {
@@ -372,21 +422,26 @@ function validateSkip(v: Entry, problems: string[]): void {
   if (checks.some((c) => c.result === "blocked")) problems.push("SKIP with a blocked check. Report BLOCKED if no check failed.");
 }
 
-/** Discount only failures already on the base when interpreting the tester's verdict word. */
+/**
+ * Discount only failures already on the base when interpreting the tester's verdict word. A run whose change
+ * could not be shown (`unshown`) is BLOCKED, never PASS.
+ */
 export function adjustedKind(written: string, checks: Check[], missed: boolean, blockedGoal: boolean): string {
+  let kind = written;
   if (written === "FAIL" && !missed && !checks.some(failed) && checks.some(preExisting)) {
-    return checks.some((c) => c.result === "blocked") || blockedGoal ? "BLOCKED" : "PASS";
+    kind = checks.some((c) => c.result === "blocked") || blockedGoal ? "BLOCKED" : "PASS";
   }
-  return written;
+  return kind === "PASS" && unshown(checks) ? "BLOCKED" : kind;
 }
 
 /**
  * Validates `verdict.json`. A verdict that breaks its own rules (PASS without proof,
  * BLOCKED with a failed check, proof files that do not exist) counts as FAIL. `issues` are the
  * linked issues the tester was given: each needs a goal, and a missed goal fails the PR. A failed
- * check marked `pre_existing` behaves the same on the base branch: it never fails the PR, unless it is a
- * focus check (`focus` there, or its text among `focus`, the focus checks of progress.json): a check of
- * what the PR changes is the PR's to pass, whatever the base does. `flags` are
+ * check marked `pre_existing` behaves the same on the base branch: it never fails the PR. A focus check
+ * (`focus` there, or its text among `focus`, the focus checks of progress.json) may carry the mark only
+ * when it failed at a step the diff does not reach; with no focus check passed, the run is BLOCKED
+ * (`unshown`). `flags` are
  * the feature flags found in the diff: each needs an entry, and a tested flag needs checks with it
  * off and on, with a screenshot in each state the copy could reach. `references` are the images of the
  * PR text and the issues the tester was given: each needs an entry, and a target the copy does not
@@ -422,7 +477,9 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     const gap = fix && c.gap !== undefined && c.gap !== null ? string(c.gap) : undefined;
     if (gap !== undefined && !GAPS.has(gap)) problems.push(`check gap ${JSON.stringify(gap)} is not setup or data`);
     const isFocus = c.focus === true || focused.has(sameCheck(string(c.expect)));
-    const base = result === "fail" && !isFocus && typeof c.pre_existing === "string" && c.pre_existing.trim() ? c.pre_existing.trim() : undefined;
+    const base = result === "fail" && typeof c.pre_existing === "string" && c.pre_existing.trim() ? c.pre_existing.trim() : undefined;
+    // Before and after only for a change that passed: on a failure the PR's own screenshot is what counts.
+    const compare = c.compare === true && isFocus && result === "pass" && !!proof?.some((x) => IMAGE.test(x)) && checks.filter((x) => x.compare).length < COMPARE_MAX;
     const flag = typeof c.flag === "string" && c.flag.trim() ? c.flag.trim() : undefined;
     const state = c.state === undefined || c.state === null ? undefined : string(c.state);
     if (state !== undefined && !STATES.has(state)) problems.push(`check state ${JSON.stringify(state)} is not off or on`);
@@ -438,6 +495,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
       ...(base ? { pre_existing: base } : {}),
       ...(isFocus ? { focus: true } : {}),
       ...(typeof c.same === "boolean" ? { same: c.same } : {}),
+      ...(compare ? { compare: true } : {}),
       ...(flag && state && STATES.has(state) ? { flag, state: state as FlagState } : {}),
     });
   }
@@ -510,7 +568,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     if (targets.some((r) => r.result !== "met")) problems.push("PASS with a target image the copy does not match");
     if (!proof.some((f) => IMAGE.test(f))) problems.push("PASS without a screenshot in proof");
   } else if (kind === "BLOCKED") {
-    if (!checks.some((c) => c.result === "blocked") && !blockedGoal) problems.push("BLOCKED without a blocked check");
+    if (!checks.some((c) => c.result === "blocked") && !blockedGoal && !unshown(checks)) problems.push("BLOCKED without a blocked check");
     if (checks.some(failed)) problems.push("BLOCKED with a failed check");
     if (goals.some((g) => g.result === "missed")) problems.push("BLOCKED with a missed issue goal");
     if (targets.some((r) => r.result === "missed")) problems.push("BLOCKED with a target image the copy does not match");

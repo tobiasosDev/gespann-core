@@ -17,6 +17,7 @@ import { PROMPT_KINDS, type PromptKind, promptFor } from "./verify/prompt.ts";
 import { loadRecipe, RECIPE_PATH, recipeLine } from "./verify/recipe.ts";
 import { startMirror } from "./verify/mirror.ts";
 import { PRESETS, type ProxyConfig, startProxy } from "./verify/proxy.ts";
+import { measure, measureLine, parseMeasureArgs } from "./verify/measure.ts";
 import { contextOf, FACTS, finish, prepare, type RunContext, screenshot, switchFlag } from "./verify/run.ts";
 import { VIEWPORTS, viewportsOf } from "./verify/viewports.ts";
 
@@ -27,7 +28,7 @@ interface Args {
   flags: Record<string, string | boolean>;
 }
 
-const BOOL = new Set(["yes", "help", "version", "fork", "build", "follow", "validate-copy"]);
+const BOOL = new Set(["yes", "help", "version", "fork", "build", "follow", "validate-copy", "headless"]);
 
 export function parseArgs(argv: string[]): Args {
   const out: Args = { _: [], flags: Object.create(null) };
@@ -125,7 +126,7 @@ function runContext(root: string, args: Args, fresh: boolean): RunContext {
  * only to one that does not.
  */
 function cmdVerifyTool(args: Args): void {
-  if (args._[1] === "recipe") return say(recipeLine(need(str(args, "recipe"), "--recipe")));
+  if (args._[1] === "recipe") return say(recipeLine(need(str(args, "recipe"), "--recipe"), str(args, "startup-original")));
   const kind = args._[2] as PromptKind;
   if (!PROMPT_KINDS.includes(kind)) throw new Error(`usage: gespann verify prompt ${PROMPT_KINDS.join("|")} --input <file.json>`);
   const input = JSON.parse(readFileSync(need(str(args, "input"), "--input"), "utf8")) as Record<string, unknown>;
@@ -224,7 +225,8 @@ async function cmdVerify(root: string, args: Args) {
     const previous = str(args, "previous-attempt");
     if (previous) ctx.previousAttempt = resolve(previous);
     const p = await prepare(ctx, loadRecipe(ctx.recipeFile), sizes(args), str(args, "keys"), args.flags.fork === true, str(args, "data"), args.flags["validate-copy"] === true);
-    say(JSON.stringify({ ...p, protocol: 2, run: ctx.run, work: ctx.work, out: ctx.out }));
+    // Older runners also report readiness failures but cannot build or check a startup repair.
+    say(JSON.stringify({ ...p, protocol: 2, run: ctx.run, work: ctx.work, out: ctx.out, ...(p.prepareFailure && { startupRepair: true }) }));
     // The copy runs on without this process: a handle a recipe's daemon left open must not keep the
     // command running, or the orchestrator waits for it until its timeout.
     return exitAfterOutput(p.ok ? 0 : 1);
@@ -289,6 +291,12 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
                                          (used by the orchestrator)
   shot <file.png>                        save a screenshot of the desktop (for the tester)
   progress <work>                        timestamp and save tester progress from JSON on stdin
+  batch <work> <out> [--url u] [--viewport WxH] [--file f] [--headless]
+                                         run batched browser checks from JSON (stdin or --file),
+                                         updating progress.json and saving screenshots (for the tester)
+  measure <out> --url u --what text --expect faster|not_slower [--method m] [-H "Name: value"]... [--data body] [-n 100] [-c 4]
+                                         time one request n times, c at a time, on the copy; writes
+                                         p50, p99 and successes to <out>/measure.json (for the tester)
   repair-github-secret <field>           replace an overridden GitHub App field on the current key
   rotate-secrets                         migrate stored credentials with the services stopped
   serve                                  run the gespann web service (see docs/self-host.md)
@@ -305,6 +313,7 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
 Agents call: gespann hook <claude|codex> stop`;
 
 export async function main(argv: string[]): Promise<void> {
+  if (argv[0] === "measure") return say(measureLine(await measure(parseMeasureArgs(argv.slice(1)))));
   const args = parseArgs(argv);
   const cmd = args._[0];
   if (args.flags.version || cmd === "version") return say(VERSION);
@@ -316,6 +325,26 @@ export async function main(argv: string[]): Promise<void> {
   if (!cmd || cmd === "help" || args.flags.help) return say(HELP);
   if (cmd === "hook") return runHook(need(args._[1], "agent"), need(args._[2], "event"));
   if (cmd === "progress") return writeProgress(need(args._[1], "work directory"), readFileSync(0, "utf8"));
+  if (cmd === "batch") {
+    const work = need(args._[1], "work directory");
+    const out = need(args._[2], "out directory");
+    const file = str(args, "file");
+    const raw = file ? readFileSync(file, "utf8") : await readStdin();
+    if (!raw.trim()) throw new Error("batch plan JSON is required on stdin or via --file");
+    const { runBatch } = await import("./verify/batch.ts");
+    const url = str(args, "url");
+    const viewport = str(args, "viewport");
+    const report = await runBatch(JSON.parse(raw), {
+      work,
+      out,
+      ...(url ? { url } : {}),
+      ...(viewport ? { viewport } : {}),
+      ...(args.flags.headless === true ? { headless: true } : {}),
+    });
+    say(JSON.stringify(report, null, 2));
+    if (!report.ok) process.exitCode = 1;
+    return;
+  }
   if (cmd === "shot") {
     if (!screenshot(need(args._[1], "file"))) throw new Error("no screenshot tool worked (import, scrot, ffmpeg, xwd)");
     return say(resolve(args._[1] as string));

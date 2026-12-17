@@ -14,11 +14,12 @@ import { captureMirror, captureViewport, displayWindow, requestedScreens } from 
 import { fixtureRecipe } from "./fixture-access.mjs";
 import { redisDemo, setupKitNames } from "./fixture-setup.mjs";
 import { blockedFixture, goalPromptGap, performancePr, readHeadingGoal, readPerformanceGoal, testsDemoPr, testsHeadingFixture } from "./fixture-goal.mjs";
-import { checkoutExpect, checkoutModes, observeCheckout } from "./fixture-checkout.mjs";
+import { requestSpeedDetail, requestSpeedPath, requestSpeedPulls, requestSpeedSupported, requestSpeedWhat } from "./fixture-request-speed.mjs";
+import { beforeAfterMode, checkoutExpect, checkoutModes, observeCheckout } from "./fixture-checkout.mjs";
 import { cloudIssue } from "./jira-cloud-fixture.mjs";
 import { requestOpenRouterAction } from "./openrouter-fixture.mjs";
 import { quoteEntries, quoteProxySupported, quoteScenarios } from "./fixture-quote.mjs";
-import { failRestoreAfterRepair, mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repairSetup, setupFix, setupReleasePath, setupRepairPr, setupRepairSupported } from "./fixture-repair.mjs";
+import { failRestoreAfterRepair, mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repairSetup, repoRecipeRepairPr, setupFix, setupReleasePath, setupRepairPr, setupRepairSupported, repairStartup, startupRepairPr } from "./fixture-repair.mjs";
 
 const captureProfile = process.env.ACCEPTANCE_CAPTURE_PROFILE;
 const secondTrySupported = process.env.ACCEPTANCE_SECOND_TRY === "1";
@@ -54,37 +55,70 @@ async function checkPerformance(prompt, url, mirror, work, out) {
   } catch (error) {
     return blockedFixture(expect, error.message);
   }
-  const { goal, path, heading, detail } = plan;
-  const target = new URL(path, url);
-  const response = await fetch(target);
-  const page = await response.text();
-  const showsDetails = response.ok && page.includes(`<h1>${heading}</h1>`) && page.includes(`<p>${detail}</p>`);
-  const { viewports, canvas } = requestedScreens(prompt, mirror);
-  const checks = [];
-  for (const viewport of viewports.length && !canvas ? viewports : [null]) {
-    const suffix = canvas ? "-mirror" : viewport ? `-${viewport.slug}` : "";
-    const screenshot = `run-details${suffix}.png`;
-    const file = join(out, screenshot);
-    let visible = showsDetails;
-    if (canvas) {
-      const headings = await captureMirror(mirror, path, file, canvas, viewports);
-      visible = showsDetails && headings.every((text) => text === heading);
-    } else if (viewport) {
-      visible = (await captureViewport(target.href, file, viewport)) === heading && showsDetails;
-    } else {
-      capture(target.href, file);
-    }
-    checks.push({
-      expect: `${viewport ? `[${viewport.label}] ` : ""}The run details page shows a completed run.`,
-      observed: visible ? "The run details page showed a completed run." : "The run details page did not show a completed run.",
-      result: visible ? "pass" : "fail",
-      proof: [screenshot],
-    });
-  }
+  const { goal } = plan;
+  const checks = await checkPageAtSizes(prompt, url, mirror, out, {
+    ...plan, screenshotName: "run-details", expect: "The run details page shows a completed run.",
+    visibleText: "The run details page showed a completed run.", missingText: "The run details page did not show a completed run.",
+  });
   const passed = checks.every(({ result }) => result === "pass");
   const observation = passed ? "The run details page showed a completed run." : "The run details page did not show a completed run at every tested size.";
   const summary = `Whether the change can ${goal} was not tested because this copy has no production workload. ${observation}`;
   return { verdict: passed ? "PASS" : "FAIL", summary, checks, proof: checks.flatMap(({ proof }) => proof) };
+}
+
+async function checkPageAtSizes(prompt, url, mirror, out, {
+  path, heading, detail, screenshotName, expect, visibleText, missingText,
+}) {
+  const target = new URL(path, url);
+  const response = await fetch(target);
+  const page = await response.text();
+  const matches = response.ok && page.includes(`<h1>${heading}</h1>`) && page.includes(`<p>${detail}</p>`);
+  const { viewports, canvas } = requestedScreens(prompt, mirror);
+  const checks = [];
+  for (const viewport of viewports.length && !canvas ? viewports : [null]) {
+    const suffix = canvas ? "-mirror" : viewport ? `-${viewport.slug}` : "";
+    const screenshot = `${screenshotName}${suffix}.png`;
+    const file = join(out, screenshot);
+    let visible = matches;
+    if (canvas) {
+      const headings = await captureMirror(mirror, path, file, canvas, viewports);
+      visible = matches && headings.every((text) => text === heading);
+    } else if (viewport) {
+      visible = (await captureViewport(target.href, file, viewport)) === heading && matches;
+    } else {
+      capture(target.href, file);
+    }
+    checks.push({
+      expect: viewport ? `[${viewport.label}] ${expect}` : expect,
+      observed: visible ? visibleText : missingText,
+      result: visible ? "pass" : "fail",
+      proof: [screenshot],
+    });
+  }
+  return checks;
+}
+
+function measureReleaseStatus(url, out, samples = []) {
+  execFileSync(process.execPath, [
+    "/app/dist/bin.js", "measure", out, "--url", new URL(requestSpeedPath, url).href,
+    "--what", requestSpeedWhat, "--expect", "faster", "--method", "GET", ...samples,
+  ], { timeout: 60_000 });
+}
+
+async function checkRequestSpeed(prompt, url, mirror, out) {
+  const expect = "The release status page shows the demo release as published.";
+  if (!prompt.includes("gespann measure ") || !prompt.includes("--expect faster|not_slower")) {
+    return blockedFixture(expect, "The PR tester prompt is missing request measurement instructions.");
+  }
+  const visibleText = "The release status page showed the demo release as published.";
+  const missingText = "The release status page did not show the demo release as published.";
+  const checks = await checkPageAtSizes(prompt, url, mirror, out, {
+    path: requestSpeedPath, heading: requestSpeedWhat, detail: requestSpeedDetail,
+    screenshotName: "release-status", expect, visibleText, missingText,
+  });
+  measureReleaseStatus(url, out);
+  const passed = checks.every(({ result }) => result === "pass");
+  return { verdict: passed ? "PASS" : "FAIL", summary: passed ? visibleText : missingText, checks, proof: checks.flatMap(({ proof }) => proof) };
 }
 
 async function checkRelease(url, out, shot, fix = dataRepairFix) {
@@ -181,12 +215,26 @@ async function checkQuote(scenario, url, work, out) {
 
 async function retestCheckoutOnBase(prompt, url, mirror, out) {
   const claimText = prompt.split("\nThe checks, as the PR's tester wrote them:\n")[1]?.split("\n\nSteps:")[0] ?? "";
-  const claims = [...claimText.matchAll(/^\d+\. Expected: (.+)\n   The PR's tester saw: (.+)\n   Why it believes the base fails the same way: .+$/gm)];
+  const claims = [...claimText.matchAll(/^\d+\. Expected: (.+)\n   The PR's tester saw: (.+)\n   (Why it believes the base fails the same way|Before and after): .+$/gm)];
   if (!claims.length) throw new Error("Missing claims in the demo base tester prompt");
   const { viewports, canvas } = requestedScreens(prompt, mirror);
   const checkoutUrl = new URL("/checkout", url);
   const checks = [];
-  for (const [, expect, prObserved] of claims) {
+  for (const [, expect, prObserved, kind] of claims) {
+    if (kind === "Before and after") {
+      // The heading check of demo PR #42: main shows its own heading, which is the before picture.
+      const viewport = viewports.find(({ label }) => expect.startsWith(`[${label}] `));
+      if (!expect.endsWith("The demo page displays Demo PR #42.")) throw new Error(`Unsupported fixture before check: ${expect}`);
+      const screenshot = `demo-main-heading${canvas ? "-mirror" : viewport ? `-${viewport.slug}` : ""}.png`;
+      const file = join(out, screenshot);
+      if (canvas) await captureMirror(mirror, "/", file, canvas, viewports);
+      else if (viewport) await captureViewport(url, file, viewport);
+      else capture(url, file);
+      const page = await (await fetch(url)).text();
+      const shown = page.match(/<h1>([^<]*)<\/h1>/)?.[1] ?? "no heading";
+      checks.push({ expect, observed: `The demo page on main displays ${shown}.`, result: "pass", proof: [screenshot] });
+      continue;
+    }
     const viewport = viewports.find(({ label }) => expect === `[${label}] ${checkoutExpect}`);
     if (expect !== checkoutExpect && !viewport) throw new Error(`Unsupported fixture base check: ${expect}`);
     const observation = await observeCheckout(checkoutUrl);
@@ -280,9 +328,17 @@ if (args[0] === "app-server") {
   writeFileSync(path, JSON.stringify(auth), { mode: 0o600 });
   console.log("Fixture Codex refreshed its sign-in.");
 } else if (args[0] === "exec") {
-  const last = args[args.indexOf("-o") + 1];
+  const output = args[args.indexOf("-o") + 1];
+  const input = output === "/dev/null" ? readlinkSync("/proc/self/fd/0") : "";
+  const streamedRepair = input.endsWith("/repair-prompt.txt");
+  const last = streamedRepair ? join(dirname(input), "repair-last.txt") : output;
+  const reply = (text) => {
+    if (!streamedRepair) return writeFileSync(last, text);
+    console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", phase: "final_answer", text } }));
+    console.log(JSON.stringify({ type: "turn.completed" }));
+  };
   const job = last === "/dev/null" ? "last.txt" : basename(last);
-  const testerWork = () => (last === "/dev/null" ? dirname(readlinkSync("/proc/self/fd/0")) : dirname(last));
+  const testerWork = () => (last === "/dev/null" ? dirname(input) : dirname(last));
   if (process.env.ACCEPTANCE_LITE_SANDBOX === "1") {
     // The local branch fixture uses the same setup and tester entry points as real Codex.
     readFileSync(0, "utf8");
@@ -364,13 +420,16 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       writeFileSync(join(dir, "data.sh"), script);
       writeFileSync(join(dir, "data.json"), JSON.stringify(mode === "empty" ? [] : [{ what: "Demo 47 published release", source: "release-47.mjs:3" }, { what: "Demo 48 draft release", source: "release-47.mjs:4" }]) + "\n");
       if (mixedData) failRestoreAfterRepair();
-      writeFileSync(last, `Prepared ${mode} run-only data fixture.\n`);
+      reply(`Prepared ${mode} run-only data fixture.\n`);
+    } else if (setupRepairSupported && prompt.includes("Stage release files")) {
+      repairStartup(dirname(last), prompt);
+      reply("Staged the release files from the merged commit.\n");
     } else if (setupRepairSupported && prompt.includes(`The copy lacks: ${setupFix}`)) {
-      repairSetup(dirname(last));
-      writeFileSync(last, "Added the release summary setup step to the demo recipe.\n");
+      repairSetup(dirname(last), prompt.includes("suggested `recipe-patch.diff`"));
+      reply("Added the release summary setup step to the demo recipe.\n");
     } else if (secondTrySupported && prompt.split("\n").includes(`  The copy lacks: ${retryFix}`)) {
       repairRetry(dirname(last));
-      writeFileSync(last, "Added a local release seed to the demo retry recipe.\n");
+      reply("Added a local release seed to the demo retry recipe.\n");
     } else throw new Error("Unsupported fixture repair");
   } else if (job === "last.txt") {
     const work = testerWork();
@@ -380,7 +439,8 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     const out = join(dirname(work), "out");
     if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(url)) throw new Error("Expected the local demo URL");
     const prompt = readFileSync(0, "utf8");
-    if (prompt.startsWith("You check whether failures are already on the base branch of acceptance-fixture/gespann-demo. The tester of pull request #42 ")) {
+    if (prompt.startsWith("You check whether failures are already on the base branch of acceptance-fixture/gespann-demo. The tester of pull request #42 ") ||
+        prompt.startsWith("You show how the base branch of acceptance-fixture/gespann-demo looked before pull request #42.")) {
       const verdict = await retestCheckoutOnBase(prompt, url, mirror, out);
       writeFileSync(join(out, "verdict.json"), JSON.stringify(verdict) + "\n");
       writeFileSync(last, verdict.summary + "\n");
@@ -400,13 +460,30 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       process.exit(0);
     }
     const testsPr = (number) => testsDemoPr(prompt, number);
+    if (requestSpeedSupported) {
+      if (requestSpeedPulls.some(({ number }) => testsPr(number))) {
+        finishFixture(await checkRequestSpeed(prompt, url, mirror, out));
+      }
+      const measuresBase = requestSpeedPulls.some(({ number }) => prompt.startsWith(
+        `You measure how fast the base branch of acceptance-fixture/gespann-demo answers one request, so gespann can compare it with pull request #${number}.`,
+      ));
+      if (measuresBase) {
+        const request = prompt.split("\n").find((line) => line.startsWith(
+          `The PR's tester timed this request on the PR's copy: GET ${requestSpeedPath} (${requestSpeedWhat}).`,
+        ));
+        const samples = request?.match(/--expect faster --method GET -n (\d+) -c (\d+)`/);
+        if (!samples) throw new Error("The base tester prompt must ask for the same release status request.");
+        measureReleaseStatus(url, out, ["-n", samples[1], "-c", samples[2]]);
+        finishFixture({ verdict: "SKIP", summary: "Timed the release status request on main.", checks: [], proof: [] });
+      }
+    }
     if (testsPr(performancePr.number)) {
       finishFixture(await checkPerformance(prompt, url, mirror, work, out));
     }
     let repairVerdict;
     if (mixedRepairSupported && testsPr(mixedRepairPr.number)) {
       repairVerdict = await checkMixedRepair(prompt, url, out);
-    } else if (setupRepairSupported && testsPr(setupRepairPr.number)) {
+    } else if (setupRepairSupported && (testsPr(setupRepairPr.number) || testsPr(repoRecipeRepairPr.number) || testsPr(startupRepairPr.number))) {
       repairVerdict = await checkSetupRepair(url, out);
     } else if (process.env.ACCEPTANCE_DATA_REPAIR === "1" && testsPr(47)) {
       const check = await checkRelease(url, out, "release-47.png");
@@ -557,6 +634,10 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
         observed: observed + display,
         result: passed ? "pass" : "fail",
         proof: canvas || viewport || passed ? [screenshot] : [],
+        // Before and after: gespann takes the same view on main and shows it next to this one.
+        ...(passed && testMode === beforeAfterMode ? { focus: true, compare: true } : {}),
+        // The focused checkout failure needs a passed focus check beside it, or the change was never shown.
+        ...(passed && testMode === checkoutModes.focus ? { focus: true } : {}),
       };
       headings.push(heading);
       checks.push(heading);

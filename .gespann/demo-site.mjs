@@ -9,6 +9,7 @@ import { failingDemoTestFile, readOptional, sharedDisplayOnlyFile } from "./rest
 import { mixedRetrySupported, retrySeedPath } from "./fixture-retry.mjs";
 import { mixedRepairPages, setupReleaseFile, setupReleasePath } from "./fixture-repair.mjs";
 import { runDetailsFile, runDetailsPath } from "./fixture-goal.mjs";
+import { requestSpeedDetail, requestSpeedFile, requestSpeedPath, requestSpeedWhat } from "./fixture-request-speed.mjs";
 import { checkoutConfirmed, checkoutModes } from "./fixture-checkout.mjs";
 import { quoteEntries, quoteKey, quoteScenarioFile } from "./fixture-quote.mjs";
 
@@ -72,8 +73,17 @@ if (process.argv[2] === "check") {
   const smokeModule = join(process.cwd(), "smoke", "server.mjs");
   const smokePage = existsSync(smokeModule) ? (await import(pathToFileURL(smokeModule).href)).smokePage : null;
   const runDetails = existsSync(runDetailsFile) ? readFileSync(runDetailsFile) : null;
+  const speedModule = join(process.cwd(), requestSpeedFile);
+  const requestSpeed = existsSync(speedModule) ? await import(pathToFileURL(speedModule).href) : null;
   const server = createServer(async (req, res) => {
     if (smokePage?.(req, res)) return;
+    if (req.method === "GET" && req.url === requestSpeedPath && requestSpeed) {
+      // Model local request work with a stable latency margin between revisions.
+      await setTimeout(requestSpeed.delayMs);
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(`<!doctype html><meta charset="utf-8"><title>${requestSpeedWhat}</title><main><h1>${requestSpeedWhat}</h1><p>${requestSpeedDetail}</p></main>`);
+      return;
+    }
     if (req.url === runDetailsPath && runDetails) {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       res.end(runDetails);

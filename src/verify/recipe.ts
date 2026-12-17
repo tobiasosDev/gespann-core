@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 import { useKit, type KitUse } from "./kits.ts";
 import { PRESETS, type ProxySpec } from "./proxy.ts";
@@ -17,8 +18,10 @@ import { PRESETS, type ProxySpec } from "./proxy.ts";
 export interface Recipe {
   version: 1;
   trigger: Trigger;
-  /** Minutes for setup. The orchestrator also uses it as the base tester budget. */
+  /** Minutes for setup. The orchestrator also uses it as the base tester budget. At most `recipeMaxMinutes()`. */
   timeout: number;
+  /** What gespann changed in the recipe instead of refusing it, e.g. a timeout above the instance's maximum. */
+  notes?: string[];
   /** Building blocks from gespann's catalog (src/verify/kits.ts): started first, before `setup`, removed at the end. */
   uses: KitUse[];
   /** Runs in order before anything else: install, build images, fetch fixtures. */
@@ -401,8 +404,19 @@ export function parseAccess(text: string): { access: Access[]; ignored: { name: 
   return { access, ignored };
 }
 
-export function parseRecipe(text: string): Recipe {
+/** The default for `RECIPE_MAX_MINUTES`: the longest `timeout` a recipe may set. */
+export const RECIPE_MAX_MINUTES = 120;
+
+/** `RECIPE_MAX_MINUTES`: the longest `timeout` this instance allows, in minutes (default 120). */
+export function recipeMaxMinutes(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.RECIPE_MAX_MINUTES?.trim();
+  const n = raw ? Number(raw) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : RECIPE_MAX_MINUTES;
+}
+
+export function parseRecipe(text: string, maxMinutes = recipeMaxMinutes()): Recipe {
   const problems: string[] = [];
+  const notes: string[] = [];
   let raw: unknown;
   try {
     raw = parse(text);
@@ -477,6 +491,11 @@ export function parseRecipe(text: string): Recipe {
     access: top.list("access").map((a) => accessEntry(a, problems)),
     cleanup: top.list("cleanup").map((s) => step(s)),
   };
+  if (recipe.timeout > maxMinutes) {
+    notes.push(`timeout: ${recipe.timeout} minutes is more than this instance allows; gespann uses ${maxMinutes} (RECIPE_MAX_MINUTES)`);
+    recipe.timeout = maxMinutes;
+  }
+  if (notes.length) recipe.notes = notes;
   problems.push(...accessListProblems(recipe.access));
   const access = recipe.access.map((a) => a.name).filter(Boolean);
   const urls = recipe.access.flatMap((a) => (a.proxy?.url ? [a.proxy.url] : []));
@@ -516,14 +535,39 @@ export function loadRecipe(file: string): Recipe {
 }
 
 /**
- * `gespann verify recipe`: one JSON line for the orchestrator, the recipe's timeout (minutes) and
- * prompt addendum, or why the file is no valid recipe.
+ * `gespann verify recipe`: one JSON line for the orchestrator, the recipe's timeout (minutes, at most
+ * `RECIPE_MAX_MINUTES`), prompt addendum and what gespann changed (`notes`), or why the file is no valid recipe.
  */
-export function recipeLine(file: string): string {
+export function recipeLine(file: string, startupOriginal?: string): string {
   try {
     const r = loadRecipe(file);
-    return JSON.stringify({ ok: true, timeout: r.timeout, prompt: r.prompt ?? null });
+    if (startupOriginal) checkStartupRepair(loadRecipe(startupOriginal), r);
+    return JSON.stringify({ ok: true, timeout: r.timeout, prompt: r.prompt ?? null, ...(r.notes ? { notes: r.notes } : {}), ...(startupOriginal && { startupChecked: true }) });
   } catch (err) {
     return JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+/** A startup fix can change how the copy starts. It cannot redefine the test to pass it. */
+function checkStartupRepair(before: Recipe, after: Recipe): void {
+  for (const field of ["trigger", "access", "alongside", "prompt"] as const) {
+    if (!isDeepStrictEqual(before[field], after[field])) throw new Error(`startup repair changed ${field}`);
+  }
+  if (!isDeepStrictEqual(before.env.validate, after.env.validate)) throw new Error("startup repair changed env.validate");
+  if (before.flags && (!after.flags || (before.flags.switch && !after.flags.switch) || (before.flags.admin && !after.flags.admin))) throw new Error("startup repair removed feature flag coverage");
+  if (before.env.entryProbe !== false && after.env.entryProbe === false) throw new Error("startup repair disabled the entry probe");
+  for (const probe of before.env.readiness ?? []) {
+    if (probe.url && !after.env.readiness?.some(p => p.name === probe.name && p.url)) throw new Error(`startup repair disabled readiness check "${probe.name}"`);
+  }
+  for (const block of before.uses) {
+    if (!after.uses.some(b => b.kit === block.kit)) throw new Error(`startup repair removed building block "${block.kit}"`);
+  }
+  for (const field of ["setup", "services", "cleanup"] as const) {
+    for (const step of before[field]) {
+      if (!after[field].some(s => s.name === step.name)) throw new Error(`startup repair removed ${field} step "${step.name}"`);
+    }
+  }
+  for (const service of before.services) {
+    if (service.ready && !after.services.some(s => s.name === service.name && s.ready)) throw new Error(`startup repair removed the ready check for "${service.name}"`);
   }
 }

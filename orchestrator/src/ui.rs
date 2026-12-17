@@ -164,12 +164,14 @@ impl Ui {
 
     async fn attempt(&self, post: bool, path: &str, body: &Value) -> std::result::Result<Value, Failure> {
         let url = format!("{}{path}", self.base);
-        let req = if post { self.http.post(&url).json(body) } else { self.http.get(&url) };
+        // The proof signs these exact bytes, so the body goes as they are.
+        let bytes = if post { serde_json::to_vec(body).map_err(|e| Failure::Fatal(e.into()))? } else { Vec::new() };
+        let req = if post { self.http.post(&url).header(reqwest::header::CONTENT_TYPE, "application/json").body(bytes.clone()) } else { self.http.get(&url) };
         let checkout = path == "/internal/git-token/revoke"
             || (path.starts_with("/internal/projects/") && (path.ends_with("/git-token") || path.ends_with("/bundle")));
         let token = if checkout { self.checkout_token.as_ref().unwrap_or(&self.token) } else { &self.token };
         let req = if self.checkout_token.is_some() {
-            req.header("x-gespann-assignment", crate::authority::proof(&self.signing_secret, token, if post { "POST" } else { "GET" }, path))
+            req.header("x-gespann-assignment", crate::authority::proof(&self.signing_secret, token, if post { "POST" } else { "GET" }, path, &bytes))
         } else { req };
         let res = req.bearer_auth(token).header(ACCESS_FORMAT_HEADER, ACCESS_FORMAT).send().await.map_err(|e| Failure::Retry(anyhow!("{} {path}: {e}", if post { "POST" } else { "GET" })))?;
         let status = res.status();

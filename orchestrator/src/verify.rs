@@ -438,6 +438,10 @@ pub fn with_aliases(j: &Value, alias: &BTreeMap<String, String>) -> Value {
                 if c.get("proof").is_some_and(|p| !p.is_null()) {
                     c["proof"] = map(&c["proof"]);
                 }
+                // The base's picture of a compared check: a screenshot equal to the PR's is kept once too.
+                if c.pointer("/before/proof").is_some_and(|p| !p.is_null()) {
+                    c["before"]["proof"] = map(&c["before"]["proof"]);
+                }
             }
         }
     }
@@ -776,7 +780,7 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     // A failure marked as already on the base branch is not the PR's (`judge` in verdict.ts); the base test checks the mark later.
     let failed = checks.iter().any(|c| c["result"] == "fail" && c.get("pre_existing").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()));
     let mut problems: Vec<Value> = list(second, "problems");
-    let mut outcome = if missed || failed { "FAIL" } else if blocked { "BLOCKED" } else { "PASS" };
+    let mut outcome = if missed || failed { "FAIL" } else if blocked || unshown(&checks) { "BLOCKED" } else { "PASS" };
     if outcome == "PASS" {
         let image = |f: &Value| f.as_str().is_some_and(|f| [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| f.to_ascii_lowercase().ends_with(e)));
         let mut problem = |p: &str| {
@@ -868,23 +872,38 @@ fn is_claim(c: &Value) -> bool {
     c["result"] == "fail" && c.get("pre_existing").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
 }
 
-/// The failed checks the tester put down to the base branch (`pre_existing`), as the base tester gets
-/// them. Empty when there are none, or when the run fails anyway: then the mark changes nothing.
+/// The change could not be shown (`unshown` in src/verify/verdict.ts): a focus check failed at a step the diff
+/// does not reach (`pre_existing`) and no focus check passed. Such a run is BLOCKED, never PASS.
+pub(crate) fn unshown(checks: &[Value]) -> bool {
+    checks.iter().any(|c| c["focus"] == true && is_claim(c)) && !checks.iter().any(|c| c["focus"] == true && c["result"] == "pass")
+}
+
+/// At most this many checks get a before picture (`COMPARE_MAX` in src/verify/verdict.ts).
+const COMPARE_MAX: usize = 2;
+
+/// A passed focus check the tester marked `compare`: its change shows on screen, so the base tester
+/// takes the same steps for a before picture. It changes no outcome.
+fn is_compare(c: &Value) -> bool {
+    c["compare"] == true && c["focus"] == true && c["result"] == "pass"
+}
+
+/// The checks the base tester runs, as it gets them: the failed checks the tester put down to the base
+/// branch (`pre_existing`), then at most `COMPARE_MAX` checks marked `compare`. Empty when there are
+/// none, or when the run fails anyway: then the mark changes nothing, and a reviewer looks at the failure.
 pub fn base_claims(j: Option<&Value>) -> Vec<Value> {
     let Some(j) = j.filter(|j| j["outcome"] != "FAIL") else { return vec![] };
-    j["verdict"]["checks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| is_claim(c))
-        .map(|c| serde_json::json!({ "expect": c["expect"], "observed": c["observed"], "pre_existing": c["pre_existing"] }))
-        .collect()
+    let checks = j["verdict"]["checks"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let claims = checks.iter().filter(|c| is_claim(c)).map(|c| serde_json::json!({ "expect": c["expect"], "observed": c["observed"], "pre_existing": c["pre_existing"] }));
+    let compares = checks.iter().filter(|c| is_compare(c)).take(COMPARE_MAX).map(|c| serde_json::json!({ "expect": c["expect"], "observed": c["observed"], "compare": true }));
+    claims.chain(compares).collect()
 }
 
 /// The PR's result once its `pre_existing` checks ran on a copy of the base without the PR (`base`, the
 /// base test's judged result; None when it produced none, `why` says why). A mark stays only when that
 /// check failed there the same way, with the base's observation and proof; every other one counts
-/// against the PR and the run fails. `on` names the base (`main at 0d742738`). The list names the base
+/// against the PR and the run fails. When every mark stays but it leaves no focus check passed (`unshown`),
+/// the change could not be shown: the run is BLOCKED, never PASS, and its summary says why. A check marked
+/// `compare` gets the base's observation and screenshots as `before`, and its outcome stays. `on` names the base (`main at 0d742738`). The list names the base
 /// test's proof files to keep, renamed with `BASE`.
 pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str) -> (Value, Vec<String>) {
     let mut judged = judged.clone();
@@ -936,6 +955,25 @@ pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
             let observed = c["observed"].as_str().unwrap_or("").trim().to_string();
             c["observed"] = Value::String(format!("{observed} Not confirmed on {on} without this PR: {what}"));
         }
+        // Before and after: the base's screenshot goes next to the PR's, never into the check's own proof.
+        // An answer that is missing or has no screenshot leaves the check as it was.
+        for c in checks.iter_mut().filter(|c| is_compare(c)).take(COMPARE_MAX) {
+            let Some(j) = base_checks.iter().enumerate().position(|(j, b)| !used[j] && same_check(&b["expect"], &c["expect"])) else { continue };
+            used[j] = true;
+            let b = &base_checks[j];
+            let proof: Vec<String> = b["proof"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+            // The base lacks the change, so its tester may call that a failure: a picture is a picture.
+            if !matches!(b["result"].as_str(), Some("pass" | "fail")) || proof.is_empty() {
+                continue;
+            }
+            for f in &proof {
+                if !carried.contains(f) {
+                    carried.push(f.clone());
+                }
+            }
+            let seen = b["observed"].as_str().unwrap_or("").trim();
+            c["before"] = serde_json::json!({ "observed": seen, "proof": proof.iter().map(|f| format!("{BASE}{f}")).collect::<Vec<_>>() });
+        }
     }
     if unconfirmed > 0 {
         judged["outcome"] = "FAIL".into();
@@ -947,8 +985,200 @@ pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
         };
         // The tester's own summary was written before this test and may say the opposite.
         judged["verdict"]["summary"] = Value::String(note);
+    } else if judged["outcome"] != "FAIL" && judged["verdict"]["checks"].as_array().is_some_and(|c| unshown(c)) {
+        judged["outcome"] = "BLOCKED".into();
+        judged["verdict"]["verdict"] = "BLOCKED".into();
+        // Only when nothing else blocks the run: a blocked check's or an untested flag's own explanation stays.
+        let v = &judged["verdict"];
+        let open = ["checks", "goals", "references"].iter().flat_map(|k| v[*k].as_array().into_iter().flatten()).any(|e| e["result"] == "blocked")
+            || v["untestedFlags"].as_array().is_some_and(|u| !u.is_empty());
+        if !open {
+            judged["verdict"]["summary"] = Value::String(format!(
+                "The change could not be shown: its focus checks failed at a step this PR does not reach, and the same way on {on} without this PR. Fix that step on {on}, then test this PR again."
+            ));
+        }
     }
     (judged, carried)
+}
+
+/// The speed claim the PR's tester measured on its copy (`measured`, written by `gespann measure`, src/verify/measure.ts),
+/// to be measured on the base too. None without one, or when the run fails anyway.
+pub fn base_measure(j: Option<&Value>) -> Option<Value> {
+    let j = j.filter(|j| j["outcome"] != "FAIL")?;
+    side(&j["measured"])?;
+    Some(j["measured"].clone())
+}
+
+/// The base test asks: the claimed checks, and the speed claim as `{"measure": …}` after them.
+pub fn base_asks(claims: Vec<Value>, measure: Option<Value>) -> Vec<Value> {
+    claims.into_iter().chain(measure.map(|m| serde_json::json!({ "measure": m }))).collect()
+}
+
+/// The base test's input from its asks: the checks for `claims`, the speed claim for `measure`.
+pub fn split_asks(asks: &[Value]) -> (Vec<Value>, Option<Value>) {
+    let measure = asks.iter().find_map(|a| a.get("measure").cloned());
+    (asks.iter().filter(|a| a.get("measure").is_none()).cloned().collect(), measure)
+}
+
+/// One side's numbers: p50 and p99 in ms, successes and requests.
+fn side(m: &Value) -> Option<(f64, f64, u64, u64)> {
+    let s = (m["p50"].as_f64()?, m["p99"].as_f64()?, m["ok"].as_u64()?, m["total"].as_u64()?);
+    (s.0 >= 0.0 && s.1 >= 0.0 && s.3 > 0 && s.2 <= s.3).then_some(s)
+}
+
+/// `1,786 ms`, `254 ms`, `4.2 ms`.
+pub fn ms(v: f64) -> String {
+    if v < 100.0 {
+        let t = format!("{:.1}", (v * 10.0).round() / 10.0);
+        return format!("{} ms", t.strip_suffix(".0").unwrap_or(&t));
+    }
+    let digits = (v.round() as u64).to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("{out} ms")
+}
+
+/// p50 needs to fall by this much for a claim of faster; a claim of not slower allows this much more.
+const MARGIN: f64 = 0.10;
+
+/// The PR's speed claim compared with the base (`base`: the base test's `measured`; None when it has none, `why`
+/// says why). The comparison is the same call only: method, path, requests and concurrency. Adds `measure` with
+/// both sides and one line for the PR comment's title (`decide`), and a check `gespann:measure`: pass when the
+/// numbers support the claim, fail when they do not (the run fails), blocked when the base has no numbers.
+pub fn compare_measure(judged: &Value, base: Option<&Value>, base_ref: &str, why: &str) -> Value {
+    let mut judged = judged.clone();
+    let m = judged["measured"].clone();
+    let Some((p50, p99, ok, total)) = side(&m) else { return judged };
+    let same = |b: &&Value| ["method", "path", "data", "otherOrigin", "requests", "concurrency"].iter().all(|k| b[*k] == m[*k]);
+    // A base where no request succeeded (the path is new, the sign-in was missing) has no time to compare with.
+    let b = base.filter(same).and_then(|b| side(b).map(|s| (b, s))).filter(|(_, s)| s.2 > 0);
+    let what = m["what"].as_str().unwrap_or("").trim().chars().take(60).collect::<String>();
+    let what = if what.is_empty() { format!("{} {}", m["method"].as_str().unwrap_or(""), m["path"].as_str().unwrap_or("")) } else { what };
+    let faster = m["expect"] == "faster";
+    let pr = serde_json::json!({ "p50": p50, "p99": p99, "ok": ok, "total": total });
+    let mut out = serde_json::json!({ "what": what, "expect": m["expect"], "method": m["method"], "path": m["path"], "requests": m["requests"], "concurrency": m["concurrency"], "pr": pr });
+    let (line, supported, reason) = match b {
+        Some((_, (b50, b99, bok, btotal))) => {
+            let moved = |from: f64, to: f64| if to < from { "fell" } else if to > from { "rose" } else { "stayed" };
+            let (v50, v99) = (moved(b50, p50), moved(b99, p99));
+            let first = if v50 == "stayed" { format!("p50 stayed at {}", ms(p50)) } else { format!("p50 {v50} from {} to {}", ms(b50), ms(p50)) };
+            let second = if v99 == "stayed" { format!("p99 stayed at {}", ms(p99)) } else if v99 == v50 { format!("p99 from {} to {}", ms(b99), ms(p99)) } else { format!("p99 {v99} from {} to {}", ms(b99), ms(p99)) };
+            let ok_line = if bok == btotal && ok == total && btotal == total { format!("{total} of {total} requests succeeded on each side") } else { format!("{bok} of {btotal} requests succeeded on {base_ref}, {ok} of {total} on this PR") };
+            out["base"] = serde_json::json!({ "p50": b50, "p99": b99, "ok": bok, "total": btotal });
+            let supported = ok == total && if faster { p50 <= b50 * (1.0 - MARGIN) } else { p50 <= b50 * (1.0 + MARGIN) };
+            let reason = if ok < total {
+                format!("{} of {total} requests failed on this PR.", total - ok)
+            } else if faster {
+                format!("The PR says this request gets faster: p50 has to fall by at least {} %.", (MARGIN * 100.0) as u32)
+            } else {
+                format!("The PR says its change costs no speed: p50 may rise by at most {} %.", (MARGIN * 100.0) as u32)
+            };
+            (format!("{what}: {first} and {second}; {ok_line}"), Some(supported), reason)
+        }
+        None => {
+            let why = match base {
+                Some(b) if !same(&b) => "it timed another request there".to_string(),
+                Some(_) => "no request succeeded there".to_string(),
+                None => why.trim().trim_end_matches('.').to_string(),
+            };
+            out["why"] = Value::String(why.clone());
+            (format!("{what}: p50 {} and p99 {} on this PR, {ok} of {total} requests succeeded; not measured on {base_ref}: {why}", ms(p50), ms(p99)), None, String::new())
+        }
+    };
+    out["supported"] = supported.map_or(Value::Null, Value::Bool);
+    out["line"] = Value::String(line.clone());
+    let n = m["requests"].as_u64().unwrap_or(total);
+    let c = m["concurrency"].as_u64().unwrap_or(1);
+    let expect = format!("{what} answers {} on {base_ref} ({n} requests, {c} at a time)", if faster { "faster than" } else { "no slower than" });
+    let (result, observed) = match supported {
+        Some(true) => ("pass", format!("{line}.")),
+        Some(false) => ("fail", format!("{line}. {reason}")),
+        None => ("blocked", format!("{line}.")),
+    };
+    if let Some(checks) = judged["verdict"]["checks"].as_array_mut() {
+        checks.retain(|c| c["id"] != "gespann:measure");
+        checks.push(serde_json::json!({ "id": "gespann:measure", "expect": expect, "observed": observed, "result": result }));
+        let outcome = judged["outcome"].as_str().unwrap_or("FAIL").to_string();
+        let next = match (result, outcome.as_str()) {
+            ("fail", _) => "FAIL",
+            ("blocked", "PASS" | "SKIP") => "BLOCKED",
+            // A measured claim is tested, never skipped.
+            ("pass", "SKIP") => "PASS",
+            (_, o) => if o == "PASS" { "PASS" } else if o == "BLOCKED" { "BLOCKED" } else { "FAIL" },
+        };
+        judged["outcome"] = next.into();
+        judged["verdict"]["verdict"] = next.into();
+    }
+    judged["measure"] = out;
+    judged
+}
+
+/// Keeps large `NOTES.md` files from bloating every agent turn (mirrors `compactNotes` in `src/verify/notes.ts`).
+/// Short notes stay inline; large ones keep their overview and a line-numbered heading index pointing to `file_path`.
+pub fn compact_notes(text: &str, file_path: &str) -> String {
+    const MAX_INLINE: usize = 4000;
+    const MAX_PREAMBLE: usize = 2400;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() <= MAX_INLINE || file_path.is_empty() {
+        return trimmed.to_string();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let mut headings: Vec<(usize, String, usize)> = vec![];
+    let mut in_fence = false;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("### ") {
+            let t = rest.trim();
+            if !t.is_empty() {
+                headings.push((3, t.to_string(), i + 1));
+            }
+        } else if let Some(rest) = line.strip_prefix("## ") {
+            let t = rest.trim();
+            if !t.is_empty() {
+                headings.push((2, t.to_string(), i + 1));
+            }
+        }
+    }
+    let first_heading = headings.first().map_or(lines.len() + 1, |h| h.2);
+    let preamble = lines[..first_heading.saturating_sub(1)].join("\n");
+    let preamble = preamble.trim();
+    let mut parts: Vec<String> = vec![];
+    if !preamble.is_empty() {
+        if preamble.len() <= MAX_PREAMBLE {
+            parts.push(preamble.to_string());
+        } else {
+            let mut end = MAX_PREAMBLE;
+            while end > 0 && !preamble.is_char_boundary(end) {
+                end -= 1;
+            }
+            parts.push(format!("{}\n…", preamble[..end].trim_end()));
+        }
+    }
+    if headings.is_empty() {
+        parts.push(format!("Full project notes are in {file_path} ({} lines). Search only what matches the PR diff with `rg -n <term> {file_path}`.", lines.len()));
+    } else {
+        parts.push(format!(
+            "Additional sections in {file_path} ({} lines total — read only sections relevant to this PR with `sed -n 'START,ENDp' {file_path}` or `rg -n <term> {file_path}`):",
+            lines.len()
+        ));
+        for (idx, (level, title, start)) in headings.iter().enumerate() {
+            let end = headings.get(idx + 1).map_or(lines.len(), |n| n.2 - 1);
+            let indent = "  ".repeat(level.saturating_sub(2));
+            parts.push(format!("{indent}- {title} (L{start}-{end})"));
+        }
+    }
+    parts.join("\n")
 }
 
 #[cfg(test)]
@@ -965,6 +1195,19 @@ mod tests {
 
     fn check(expect: &str, result: Option<&str>) -> LiveCheck {
         LiveCheck { expect: expect.into(), result: result.map(String::from), active: None, observed: None, at: None, started: None, focus: None, state: None }
+    }
+
+    #[test]
+    fn compact_notes_keeps_short_files_and_indexes_large_ones() {
+        assert_eq!(compact_notes("Short notes.", "/p/NOTES.md"), "Short notes.");
+        let big_body = "Detail line about a specific fixture scenario.\n".repeat(120);
+        let raw = format!("# Copy\n\nOverview line.\n\n## Alpha\n{big_body}\n### Beta\nMore details.\n");
+        let out = compact_notes(&raw, "/p/NOTES.md");
+        assert!(out.len() < 1000, "indexed notes stay compact: {}", out.len());
+        assert!(out.contains("Overview line."));
+        assert!(out.contains("- Alpha (L5-126)"));
+        assert!(out.contains("  - Beta (L127-128)"));
+        assert!(out.contains("sed -n 'START,ENDp' /p/NOTES.md"));
     }
 
     #[test]
@@ -1731,6 +1974,102 @@ mod tests {
         assert!(j["verdict"]["checks"][2].get("pre_existing").is_none());
     }
 
+    /// acurio run 1208: the PR's only focus check failed on an HTTP 500 of a shared endpoint the diff does not reach.
+    fn focus_claimed() -> Value {
+        json!({ "outcome": "BLOCKED", "problems": [], "verdict": { "verdict": "BLOCKED", "summary": "The export failed.", "checks": [
+            {"expect": "Sign in works", "observed": "it does", "result": "pass", "proof": ["a.png"]},
+            {"expect": "The downloaded DOCX lists both findings", "observed": "POST /api/export-docx answered 500: TypeError in buildDocument", "result": "fail", "focus": true, "pre_existing": "the export route fails before the PR's appendix code runs", "proof": ["export.png"]}
+        ], "proof": ["a.png", "export.png"] } })
+    }
+
+    #[test]
+    fn a_focus_check_that_fails_the_same_way_on_the_base_blocks_the_run_instead_of_failing_it() {
+        assert_eq!(base_claims(Some(&focus_claimed())).len(), 1, "the focus claim goes to the base");
+        let mut base = on_base("fail", true);
+        base["verdict"]["checks"][0]["expect"] = json!("The downloaded DOCX lists both findings");
+        let (j, _) = confirm_on_base(&focus_claimed(), Some(&base), "main at 0d742738", "");
+        assert_eq!(j["outcome"], "BLOCKED", "the change could not be shown: never PASS, never FAIL");
+        assert_eq!(j["verdict"]["verdict"], "BLOCKED");
+        assert!(j["verdict"]["checks"][1]["pre_existing"].as_str().unwrap().starts_with("Ran on main at 0d742738"));
+        assert!(j["verdict"]["summary"].as_str().unwrap().starts_with("The change could not be shown"));
+        // Another focus check that passed showed the change: the excused one does not hold the run back.
+        let mut shown = focus_claimed();
+        shown["outcome"] = json!("PASS");
+        shown["verdict"]["checks"][0]["focus"] = json!(true);
+        let (j, _) = confirm_on_base(&shown, Some(&base), "main at 0d742738", "");
+        assert_eq!(j["outcome"], "PASS");
+    }
+
+    #[test]
+    fn a_focus_check_the_base_does_not_confirm_fails_the_run() {
+        let mut base = on_base("pass", false);
+        base["verdict"]["checks"][0]["expect"] = json!("The downloaded DOCX lists both findings");
+        let (j, _) = confirm_on_base(&focus_claimed(), Some(&base), "main at 0d742738", "");
+        assert_eq!(j["outcome"], "FAIL");
+        assert!(j["verdict"]["checks"][1].get("pre_existing").is_none());
+        let (j, _) = confirm_on_base(&focus_claimed(), None, "main", "the copy did not come up");
+        assert_eq!(j["outcome"], "FAIL", "no base answer, no excuse");
+    }
+
+    #[test]
+    fn a_repair_round_keeps_a_run_whose_change_could_not_be_shown_blocked() {
+        let first = judged_of(json!({"verdict": "BLOCKED", "summary": "", "proof": ["export.png"], "checks": [
+            {"expect": "The downloaded DOCX lists both findings", "observed": "500", "result": "fail", "focus": true, "pre_existing": "shared route", "proof": ["export.png"]},
+            {"expect": "Mail arrives", "observed": "no fake", "result": "blocked", "fix": "add a mail fake"}
+        ]}));
+        let s = settle(&first).unwrap();
+        let second = judged_of(json!({"verdict": "PASS", "summary": "", "proof": ["mail.png"], "checks": [{"expect": "Mail arrives", "observed": "it does", "result": "pass", "proof": ["mail.png"]}]}));
+        assert_eq!(merge_settled(&s.verdict, &second)["outcome"], "BLOCKED");
+    }
+
+    fn compared(outcome: &str) -> Value {
+        json!({ "outcome": outcome, "problems": [], "verdict": { "verdict": outcome, "summary": "", "checks": [
+            {"expect": "The page shows the new heading", "observed": "Demo PR #42", "result": "pass", "focus": true, "compare": true, "proof": ["after.png"]},
+            {"expect": "Not focus", "observed": "ok", "result": "pass", "compare": true, "proof": ["b.png"]},
+            {"expect": "Second", "observed": "ok", "result": "pass", "focus": true, "compare": true, "proof": ["c.png"]},
+            {"expect": "Third", "observed": "ok", "result": "pass", "focus": true, "compare": true, "proof": ["d.png"]}
+        ], "proof": ["after.png"] } })
+    }
+
+    #[test]
+    fn passed_focus_checks_marked_compare_go_to_the_base_for_a_before_picture_at_most_two() {
+        let claims = base_claims(Some(&compared("PASS")));
+        assert_eq!(claims, vec![
+            json!({"expect": "The page shows the new heading", "observed": "Demo PR #42", "compare": true}),
+            json!({"expect": "Second", "observed": "ok", "compare": true}),
+        ], "a check that is not focus is skipped, and a third waits");
+        assert!(base_claims(Some(&compared("FAIL"))).is_empty(), "a failed run gets no before picture");
+        // Failures to confirm come first, then the pictures.
+        let mut both = claimed("PASS");
+        both["verdict"]["checks"][0] = compared("PASS")["verdict"]["checks"][0].clone();
+        let claims = base_claims(Some(&both));
+        assert_eq!(claims.len(), 2);
+        assert!(claims[0].get("pre_existing").is_some());
+        assert_eq!(claims[1]["compare"], true);
+    }
+
+    #[test]
+    fn the_base_picture_goes_next_to_the_check_and_never_changes_the_outcome() {
+        let base = json!({ "outcome": "PASS", "problems": [], "verdict": { "verdict": "PASS", "summary": "", "checks": [
+            {"expect": "the page shows the new  heading", "observed": "Demo main branch", "result": "pass", "proof": ["before.png"]},
+            {"expect": "Second", "observed": "could not open it", "result": "blocked"}
+        ], "proof": ["before.png"] } });
+        let (j, carried) = confirm_on_base(&compared("PASS"), Some(&base), "main at 0d742738", "");
+        assert_eq!(j["outcome"], "PASS");
+        let c = &j["verdict"]["checks"][0];
+        assert_eq!(c["before"], json!({"observed": "Demo main branch", "proof": ["base-before.png"]}));
+        assert_eq!(c["proof"], json!(["after.png"]), "the PR's own proof stays its own");
+        assert!(j["verdict"]["checks"][2].get("before").is_none(), "blocked on the base: no picture");
+        assert_eq!(carried, vec!["before.png".to_string()]);
+        // No base answer at all: nothing changes.
+        let (none, carried) = confirm_on_base(&compared("PASS"), None, "main at 0d742738", "the copy did not come up");
+        assert_eq!(none, compared("PASS"));
+        assert!(carried.is_empty());
+        // A kept duplicate is named once, also in the before picture.
+        let alias: BTreeMap<String, String> = [("base-before.png".to_string(), "after.png".to_string())].into();
+        assert_eq!(with_aliases(&j, &alias)["verdict"]["checks"][0]["before"]["proof"], json!(["after.png"]));
+    }
+
     #[test]
     fn an_answer_for_another_size_never_confirms_a_claim_by_its_place() {
         let mut base = on_base("fail", true);
@@ -1748,5 +2087,98 @@ mod tests {
         assert_eq!(j["outcome"], "FAIL");
         assert!(carried.is_empty(), "its screenshot is no proof for this check");
         assert_eq!(j["verdict"]["checks"][1]["observed"], "the right side is black Not confirmed on main at 0d742738 without this PR: it could not be run there (the test there gave no answer for this check)");
+    }
+}
+
+#[cfg(test)]
+mod measure_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn measured(p50: f64, p99: f64, ok: u64, expect: &str) -> Value {
+        json!({"what": "sidebar session list", "expect": expect, "method": "GET", "url": "http://127.0.0.1:3000/api/sessions", "path": "/api/sessions", "headers": ["Cookie"], "requests": 100, "concurrency": 4, "p50": p50, "p99": p99, "ok": ok, "total": 100})
+    }
+
+    fn passed(pr: Value) -> Value {
+        json!({"outcome": "PASS", "verdict": {"verdict": "PASS", "summary": "s", "checks": [{"id": "check-1", "expect": "e", "observed": "o", "result": "pass", "proof": ["a.png"]}], "proof": ["a.png"]}, "problems": [], "measured": pr})
+    }
+
+    #[test]
+    fn milliseconds_read_like_the_comment() {
+        assert_eq!(ms(1786.4), "1,786 ms");
+        assert_eq!(ms(254.0), "254 ms");
+        assert_eq!(ms(4.24), "4.2 ms");
+        assert_eq!(ms(12.0), "12 ms");
+        assert_eq!(ms(1_234_567.0), "1,234,567 ms");
+    }
+
+    #[test]
+    fn a_supported_speed_up_passes_with_both_sides_in_one_line() {
+        let j = compare_measure(&passed(measured(254.0, 264.0, 100, "faster")), Some(&measured(1786.0, 1802.0, 100, "faster")), "main", "");
+        assert_eq!(j["measure"]["line"], "sidebar session list: p50 fell from 1,786 ms to 254 ms and p99 from 1,802 ms to 264 ms; 100 of 100 requests succeeded on each side");
+        assert_eq!(j["measure"]["supported"], true);
+        assert_eq!(j["measure"]["base"]["p50"], 1786.0);
+        assert_eq!(j["outcome"], "PASS");
+        let c = &j["verdict"]["checks"][1];
+        assert_eq!((c["id"].as_str(), c["result"].as_str()), (Some("gespann:measure"), Some("pass")));
+        assert_eq!(c["expect"], "sidebar session list answers faster than on main (100 requests, 4 at a time)");
+    }
+
+    #[test]
+    fn numbers_that_do_not_support_the_claim_fail_the_run() {
+        // 5 % faster is noise, not the speed-up the PR claims.
+        let j = compare_measure(&passed(measured(237.5, 300.0, 100, "faster")), Some(&measured(250.0, 290.0, 100, "faster")), "main", "");
+        assert_eq!(j["outcome"], "FAIL");
+        assert_eq!(j["verdict"]["verdict"], "FAIL");
+        assert_eq!(j["measure"]["supported"], false);
+        assert_eq!(j["measure"]["line"], "sidebar session list: p50 fell from 250 ms to 238 ms and p99 rose from 290 ms to 300 ms; 100 of 100 requests succeeded on each side");
+        assert!(j["verdict"]["checks"][1]["observed"].as_str().unwrap().ends_with("p50 has to fall by at least 10 %."));
+        // Faster but with failed requests is no speed-up either.
+        let j = compare_measure(&passed(measured(100.0, 120.0, 97, "faster")), Some(&measured(250.0, 290.0, 100, "faster")), "main", "");
+        assert_eq!(j["outcome"], "FAIL");
+        assert!(j["measure"]["line"].as_str().unwrap().ends_with("100 of 100 requests succeeded on main, 97 of 100 on this PR"));
+        // Not slower allows 10 % either way.
+        let j = compare_measure(&passed(measured(270.0, 300.0, 100, "not_slower")), Some(&measured(250.0, 290.0, 100, "not_slower")), "main", "");
+        assert_eq!(j["outcome"], "PASS");
+        let j = compare_measure(&passed(measured(280.0, 300.0, 100, "not_slower")), Some(&measured(250.0, 290.0, 100, "not_slower")), "main", "");
+        assert_eq!(j["outcome"], "FAIL");
+    }
+
+    #[test]
+    fn without_numbers_from_the_base_the_claim_is_blocked() {
+        let j = compare_measure(&passed(measured(254.0, 264.0, 100, "faster")), None, "main", "the copy of the base did not come up.");
+        assert_eq!(j["outcome"], "BLOCKED");
+        assert_eq!(j["measure"]["supported"], Value::Null);
+        assert_eq!(j["measure"]["line"], "sidebar session list: p50 254 ms and p99 264 ms on this PR, 100 of 100 requests succeeded; not measured on main: the copy of the base did not come up");
+        // Another request on the base compares nothing.
+        let mut other = measured(1786.0, 1802.0, 100, "faster");
+        other["path"] = json!("/api/other");
+        let j = compare_measure(&passed(measured(254.0, 264.0, 100, "faster")), Some(&other), "main", "");
+        assert_eq!(j["measure"]["why"], "it timed another request there");
+        assert_eq!(j["outcome"], "BLOCKED");
+        // 100 answers of 404 on the base are no time to compare with.
+        let j = compare_measure(&passed(measured(254.0, 264.0, 100, "faster")), Some(&measured(3.0, 4.0, 0, "faster")), "main", "");
+        assert_eq!(j["measure"]["why"], "no request succeeded there");
+        assert_eq!(j["outcome"], "BLOCKED");
+        // The API's /search on the PR and the frontend's /search on the base are two requests.
+        let mut api = measured(254.0, 264.0, 100, "faster");
+        api["otherOrigin"] = json!(true);
+        let j = compare_measure(&passed(api), Some(&measured(1786.0, 1802.0, 100, "faster")), "main", "");
+        assert_eq!(j["measure"]["why"], "it timed another request there");
+    }
+
+    #[test]
+    fn the_base_is_asked_only_for_a_run_that_did_not_fail() {
+        let j = passed(measured(254.0, 264.0, 100, "faster"));
+        assert!(base_measure(Some(&j)).is_some());
+        let mut failed = j.clone();
+        failed["outcome"] = json!("FAIL");
+        assert!(base_measure(Some(&failed)).is_none());
+        let mut broken = j;
+        broken["measured"]["ok"] = json!(101);
+        assert!(base_measure(Some(&broken)).is_none());
+        let asks = base_asks(vec![json!({"expect": "e"})], Some(json!({"p50": 1})));
+        let (claims, m) = split_asks(&asks);
+        assert_eq!((claims, m), (vec![json!({"expect": "e"})], Some(json!({"p50": 1}))));
     }
 }

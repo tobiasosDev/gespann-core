@@ -64,6 +64,18 @@ impl Facts {
     pub fn counts(&self) -> bool {
         self.acked && self.plan_saved && self.tester == "ok" && self.doc == "valid"
     }
+    /// Only an acknowledged, clean startup failure has no test result to preserve.
+    /// Never let a missing tester, a partial report or a required check qualify on its own.
+    pub fn startup_failure(&self) -> Option<&str> {
+        if self.n == 1 && self.protocol == 2 && self.acked && self.cleanup.is_none() && self.plan_saved
+            && self.tester == "none" && self.doc == "none" && self.required.is_empty() && self.judged["verdict"].is_null()
+            && self.receipt.as_ref()?.prepare_failure.is_some()
+        {
+            self.prepare_failure.as_deref().filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        }
+    }
     fn cause(&self) -> String {
         if !self.acked {
             return self.finish_cause.clone();
@@ -162,6 +174,9 @@ fn stop_fix(cause: &str) -> String {
     let has = |pattern: &str| regex::Regex::new(pattern).is_ok_and(|r| r.is_match(&e));
     if regex::Regex::new(r"^Sandbox cleanup on the (Linux SSH host \(SSH_HOST\)|macOS SSH host \(MACOS_SSH_HOST\)) failed").is_ok_and(|r| r.is_match(cause)) {
         format!("Ask the operator to confirm cleanup on the SSH host, {RERUN_PAGE}.")
+    } else if e.contains("the tester's account") {
+        // `tester_exit_cause` in run.rs: the agent's own message after it may say anything, billing too.
+        format!("Check the tester's sign-in and usage limit in gespann's Settings, {RERUN_PAGE}.")
     } else if has(r"spending limit|test minutes|trial (has )?ended|billing") {
         format!("Raise the spending limit or change the plan in gespann's Settings, {RERUN_PAGE}.")
     } else if has(r"sandbox|\bvm\b|out of memory|\boom\b|no space left|docker") {
@@ -181,6 +196,20 @@ fn label(e: &Value) -> String {
     format!("\"{}\"", name.trim().chars().take(120).collect::<String>())
 }
 
+/// A measured speed claim (`compare_measure` in verify.rs) leads the title with its numbers: alone when it decides
+/// the outcome, after the title's own count when other checks do.
+fn with_measure(judged: &Value, id: &str, headline: String) -> String {
+    let Some(line) = judged["measure"]["line"].as_str().filter(|l| !l.trim().is_empty()) else { return headline };
+    let open: Vec<&Value> = observations(&judged["verdict"]).filter(|e| failure(e) || e["result"] == "blocked").collect();
+    let only = !open.is_empty() && open.iter().all(|c| c["id"] == "gespann:measure");
+    match id {
+        "D-14" => format!("Passed: {line}"),
+        "D-1" if only => format!("Failed: {line}"),
+        "D-12" if only => format!("Blocked: {line}"),
+        _ => format!("{headline}; {line}"),
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Saved {
     pub judged: Value,
@@ -189,7 +218,11 @@ pub(super) struct Saved {
 
 /// `uncollected`: why the run's files could not be collected at all (D-10a); `None` when the collection ran.
 pub(super) fn decide(attempts: &[Facts], mut judged: Value, base: &str, notes: &[String], uncollected: Option<&str>) -> Saved {
-    let first = &attempts[0];
+    // After a failed startup, attempt 2 is the first actual test. Apply all the ordinary
+    // gates to it (including an interrupted tester) and keep both attempts in history.
+    let startup = attempts[0].startup_failure();
+    let retry = attempts.get(1).filter(|a| a.n == 2 && startup.is_some());
+    let first = retry.unwrap_or(&attempts[0]);
     let doc = &judged["verdict"];
     let checks = entries(doc, "checks");
     let count = |n, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
@@ -241,7 +274,7 @@ pub(super) fn decide(attempts: &[Facts], mut judged: Value, base: &str, notes: &
     if let Some(reason) = &first.prepare_failure {
         row("D-4", "BLOCKED", "Could not test: the app did not start in the test copy".into(), setup_fix(), vec![reason.clone()]);
     }
-    let interrupted = first.tester != "ok" || !first.plan_saved;
+    let interrupted = first.prepare_failure.is_none() && (first.tester != "ok" || !first.plan_saved);
     if interrupted {
         let mut details = vec![];
         if first.tester != "ok" {
@@ -263,7 +296,7 @@ pub(super) fn decide(attempts: &[Facts], mut judged: Value, base: &str, notes: &
         );
     }
     // Only a finish that reported can say what the tester left: an unreported one is D-3 (`doc` "unknown").
-    if first.protocol == 2 && first.acked && matches!(first.doc.as_str(), "none" | "unreadable") {
+    if first.protocol == 2 && first.acked && first.prepare_failure.is_none() && matches!(first.doc.as_str(), "none" | "unreadable") {
         row(
             "D-7",
             "BLOCKED",
@@ -316,6 +349,21 @@ pub(super) fn decide(attempts: &[Facts], mut judged: Value, base: &str, notes: &
             vec![],
         );
     }
+    // Every focus check failed at a step the PR does not reach, the same way on the base (`unshown` in verify.rs):
+    // nothing showed the change, so the run is not a PASS.
+    if crate::verify::unshown(checks) {
+        row(
+            "D-12a",
+            "BLOCKED",
+            format!("Blocked: the change could not be shown, an earlier step fails on {base} too"),
+            format!("Fix the failing step on {base}, then use Rerun."),
+            checks
+                .iter()
+                .filter(|c| c["focus"] == true && c["result"] == "fail")
+                .map(|c| format!("{}: {}", label(c), c["pre_existing"].as_str().unwrap_or("").trim()))
+                .collect(),
+        );
+    }
     if doc["verdict"] == "SKIP" {
         row("D-13", "SKIP", "Skipped: nothing to test in this change".into(), String::new(), vec![]);
     }
@@ -329,11 +377,15 @@ pub(super) fn decide(attempts: &[Facts], mut judged: Value, base: &str, notes: &
         format!("Passed: {}", count(checks.len(), "check"))
     };
     let (id, outcome, headline, fix) = winner.unwrap_or_else(|| ("D-14".into(), "PASS".into(), passed, String::new()));
+    let headline = with_measure(&judged, &id, headline);
+    if let (Some(reason), Some(_)) = (startup, retry) {
+        lines.push(format!("First startup failed before testing ({reason}). The result is from the retry after recipe repair."));
+    }
     lines.extend(repaired_required(attempts));
     let mut history = vec![];
     for a in attempts {
         let mut partial = vec![];
-        if a.n == 2 && !a.counts() {
+        if a.n == 2 && retry.is_none() && !a.counts() {
             // M-11 added this test's failures as rows of the result: they count, the rest is shown as not counted.
             let (failed, seen): (Vec<_>, Vec<_>) =
                 if a.acked { observations(&a.judged["verdict"]).filter(|e| !e["result"].is_null()).partition(|e| failure(e)) } else { Default::default() };
@@ -435,6 +487,32 @@ mod tests {
     fn req(a: &mut Facts, code: Option<i32>) {
         a.required.push(Required { name: "tests".into(), exit: code });
     }
+    #[test]
+    fn a_measured_speed_claim_leads_the_title_with_its_numbers() {
+        let line = "sidebar: p50 fell from 1,786 ms to 254 ms and p99 from 1,802 ms to 264 ms; 100 of 100 requests succeeded on each side";
+        let measure = |a: &mut Facts, result: &str| {
+            a.judged["measure"] = json!({ "line": line });
+            a.judged["verdict"]["checks"].as_array_mut().unwrap().push(json!({"id":"gespann:measure","expect":"sidebar answers faster than on main","observed":"o","result":result}));
+        };
+        let mut a = first();
+        measure(&mut a, "pass");
+        assert_eq!(result(&a)["decision"]["headline"], format!("Passed: {line}"));
+        let mut a = first();
+        measure(&mut a, "fail");
+        a.judged["verdict"]["verdict"] = "FAIL".into();
+        assert_eq!(result(&a)["decision"]["headline"], format!("Failed: {line}"));
+        let mut a = first();
+        measure(&mut a, "blocked");
+        assert_eq!(result(&a)["decision"]["headline"], format!("Blocked: {line}"));
+        // Another failed check keeps its count first.
+        let mut a = first();
+        measure(&mut a, "pass");
+        failed_check(&mut a);
+        assert_eq!(result(&a)["decision"]["headline"], format!("Failed: 1 of 2 checks; {line}"));
+        // Without a measurement the title is unchanged.
+        assert_eq!(result(&first())["decision"]["headline"], "Passed: 1 check");
+    }
+
     /// One test per row: the row that wins, its outcome and headline, and that the stored outcome is the decision's.
     macro_rules! decision_row {
         ($name:ident, $id:literal, $outcome:literal, $headline:literal, $setup:expr) => {
@@ -481,6 +559,15 @@ mod tests {
         json!(["cart"]));
     decision_row!(d_12_blocked_check, "D-12", "BLOCKED", "Blocked: 1 of 1 check", |a: &mut Facts| a.judged["verdict"]["checks"][0]
         ["result"] = "blocked".into());
+    decision_row!(d_12a_change_not_shown, "D-12a", "BLOCKED", "Blocked: the change could not be shown, an earlier step fails on main too", |a: &mut Facts| {
+        let claim = json!({"expect":"export","result":"fail","focus":true,"observed":"500","pre_existing":"Ran on main without this PR and failed the same way: 500"});
+        a.judged["verdict"]["checks"].as_array_mut().unwrap().push(claim);
+    });
+    decision_row!(d_14_excused_focus_claim_beside_a_shown_change, "D-14", "PASS", "Passed: 1 check, 1 already broken on main", |a: &mut Facts| {
+        a.judged["verdict"]["checks"][0]["focus"] = json!(true);
+        let claim = json!({"expect":"export","result":"fail","focus":true,"observed":"500","pre_existing":"Ran on main without this PR and failed the same way: 500"});
+        a.judged["verdict"]["checks"].as_array_mut().unwrap().push(claim);
+    });
     decision_row!(d_13_skip, "D-13", "SKIP", "Skipped: nothing to test in this change", |a: &mut Facts| {
         a.judged["verdict"]["verdict"] = "SKIP".into();
         a.judged["verdict"]["checks"] = json!([]);
@@ -542,6 +629,7 @@ mod tests {
         // One cause per branch of `stopCause`, in its order: each fix must be the server's own, run by Node.
         let causes = [
             "Sandbox cleanup on the Linux SSH host (SSH_HOST) failed: exit 1",
+            "exit 1: the tester's account is out of credits or over its usage limit (check your billing details)",
             "exit 1: billing: test minutes used up",
             "exit 1: sandbox service POST /exec: 500",
             "exit 1: HTTP 429",

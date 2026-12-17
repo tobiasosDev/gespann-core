@@ -505,6 +505,11 @@ export function bandOf(r: RunDetail): Band {
           band.primary = fix;
           band.secondary = [rerun, ...open];
         }
+      } else if (!blocked.length && !flags.length && checks.some((c) => c.focus && c.result === "fail" && c.pre_existing) && !checks.some((c) => c.focus && c.result === "pass")) {
+        // Every focus check failed at a step the PR does not reach, the same way on the base (`unshown` in src/verify/verdict.ts).
+        band.kicker = `Not a verdict on your code: the change could not be shown. An earlier step fails on ${r.base_ref} without your change too.`;
+        band.primary = rerun;
+        band.secondary = open;
       } else {
         band.kicker = `The tester could not finish ${plural(t.blocked + t.goalsBlocked || 1, "check", "checks")} in the test copy and did not say what was missing.`;
         band.secondary = [{ kind: "setup", label: "Open setup", section: "environment" }, ...(r.fork && fake ? [] : [rerun]), ...open];

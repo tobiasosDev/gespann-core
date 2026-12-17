@@ -359,13 +359,15 @@ pub(crate) async fn until_cancelled(cancelled: &(dyn Fn() -> bool + Send + Sync)
 async fn poll_long(sb: &dyn Sandboxes, id: &str, pid: u64, opts: &WaitOpts<'_>, tail: &mut String) -> Result<LongResult> {
     let mut last_alive = Instant::now();
     let mut failing_since: Option<Instant> = None;
-    // The start was acknowledged. A short command may already have exited, especially on
-    // takeover. Respect the provider's minimum on the first read and pace subsequent reads normally.
-    let mut delay = sb.min_poll();
-    let poll = if opts.poll.is_zero() { Duration::from_secs(2) } else { opts.poll }.max(delay);
+    // A short command may have finished by the time its start is acknowledged.
+    // Read at the provider's minimum, then back off up to the configured interval.
+    let mut wait = sb.min_poll();
+    let poll = if opts.poll.is_zero() { Duration::from_secs(2) } else { opts.poll }.max(wait);
     loop {
-        tokio::time::sleep(delay).await;
-        delay = poll;
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        wait = wait.saturating_mul(2).max(FIRST_RETRY).min(poll);
         let status_budget = failing_since.map_or(STATUS_GRACE, |since| STATUS_GRACE.saturating_sub(since.elapsed()));
         let status = tokio::time::timeout(status_budget.min(Duration::from_secs(30)), sb.status(id, pid, 16_000)).await
             .context("The sandbox did not answer the process status request").and_then(|result| result);
@@ -400,6 +402,9 @@ async fn poll_long(sb: &dyn Sandboxes, id: &str, pid: u64, opts: &WaitOpts<'_>, 
         }
     }
 }
+
+/// The first delay after an immediate status check.
+const FIRST_RETRY: Duration = Duration::from_millis(25);
 
 /// How long `status` may keep failing before `wait_long` gives up.
 const STATUS_GRACE: Duration = Duration::from_secs(5 * 60);

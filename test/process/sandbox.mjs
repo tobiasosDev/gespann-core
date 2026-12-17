@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { listen } from "./child.mjs";
 import { b } from "./github.mjs";
+import { recipeLine } from "../../src/verify/recipe.ts";
 
 export const sandboxToken = "local-test-sandbox-token-not-a-credential";
 export const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgaHD4DwADBAHAqetaQwAAAABJRU5ErkJggg==", "base64");
@@ -152,6 +153,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
         files.set(`${input}.txt`, Buffer.from("fixture prompt"));
         return result();
       }
+      if (command.includes(" --startup-original ")) return result(local.startupCheck());
       if (command.includes("gespann verify recipe")) return result('{"ok":true,"timeout":30,"prompt":null}');
       if (command.includes("curl -s -o /dev/null")) return result("200");
       if (command.includes("git cat-file -e HEAD:.gespann/verify.yml") || command.includes("test -f .gespann/verify.yml || exit 3")) return result("", 3);
@@ -175,7 +177,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
         return result("", exists ? 0 : 1);
       }
       if (command.includes("rev-parse")) return result(b + "\n");
-      if (command.includes("diff -rq")) return result();
+      if (command.includes("diff -rq")) return result("", fault.startup && fault.startup !== "unchanged" && repairs.length ? 1 : 0);
       if (command.includes("2>/dev/null && {") && command.includes("wc -c")) {
         const dir = command.match(/^cd '?([^' ]+)/)?.[1];
         // `emptyList`: the list works and names no file.
@@ -255,6 +257,19 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
         return exited("", testerExitCode);
       }
       if (repairs.includes(process)) {
+        if (fault.startup) {
+          const input = JSON.parse(files.get("/home/user/gespann/repair-prompt.input.json"));
+          assert.equal(input.startup.log, `${RUNS}${prepares[0].prepare}/work/run.log`);
+          assert.match(files.get(input.startup.log).toString(), fault.startup === "readiness" ? /expected a valid copy URL/ : /file changed as we read it/);
+          assert.deepEqual(input.gaps, []);
+          assert.ok(process.command.includes("-o '/dev/null'"));
+          assert.ok(process.command.includes("'/home/user/gespann/repair-last.txt' < '/home/user/gespann/repair.jsonl'"));
+          const text = local.repairStartup();
+          if (fault.startup === "interrupted") return exited("could not read the completed repair reply", 1);
+          if (fault.startup === "exit") return exited("repair failed", 1);
+          files.set("/home/user/gespann/repair-last.txt", Buffer.from(text));
+          return exited();
+        }
         files.set("/home/user/gespann/run-data/data.sh", Buffer.from("echo seeded"));
         files.set("/home/user/gespann/run-data/data.json", Buffer.from('{"states":[]}'));
         return exited();
@@ -308,11 +323,32 @@ async function localRunner(t, runner, fault) {
   mkdirSync(repo);
   await new Promise((resolve, reject) => execFile("git", ["init", "-q"], { cwd: repo }, (e) => (e ? reject(e) : resolve())));
   const recipe = join(dir, "verify.yml");
-  writeFileSync(recipe, `version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "${fault.cleanup ? "false" : "true"}"\n  url: http://127.0.0.1:${copy.address().port}/\n`);
+  const original = join(dir, "before.yml");
+  const build = join(dir, "build.sh");
+  const setup = fault.startup ? 'setup:\n  - { name: build, run: \'bash "$GESPANN_PROJECT/build.sh"\' }\n' : "";
+  const contents = `version: 1\ntrigger: { paths: ["**"] }\n${setup}env:\n  up: "true"\n  down: "${fault.cleanup ? "false" : "true"}"\n  url: http://127.0.0.1:${copy.address().port}/\n`;
+  const initial = fault.startup === "readiness" ? contents.replace(/url: http:.*/, "url: $MISSING_URL") : contents;
+  writeFileSync(recipe, initial);
+  if (fault.startup) {
+    writeFileSync(original, initial);
+    writeFileSync(build, fault.startup === "readiness" ? "exit 0" : "echo 'tar: README: file changed as we read it' >&2; exit 1");
+  }
   const flag = (command, name) => command.match(new RegExp(` --${name} '?([^' ]+)'?`))?.[1];
   const finishes = [];
   return {
     finishes,
+    startupCheck: () => recipeLine(recipe, original),
+    repairStartup() {
+      if (fault.startup === "refuse") return "cannot: the build itself is broken";
+      if (fault.startup === "unchanged") return "It should work now.";
+      if (fault.startup === "readiness") {
+        writeFileSync(recipe, contents);
+        return "Use the local service URL.";
+      }
+      if (fault.startup === "weaken") writeFileSync(recipe, contents.replace(setup, ""));
+      writeFileSync(build, fault.startup === "again" ? "exit 2" : "exit 0");
+      return "Changed the build context.";
+    },
     async run(process, files, attempt) {
       const command = process.command;
       const run = flag(command, "run");

@@ -1,5 +1,5 @@
 import { sizeFile, sizeOfFile } from "../verify/sizes.ts";
-import { preExisting, untestedFlagFix, type AccessUse, type Check, type DataState, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
+import { preExisting, unshown, untestedFlagFix, type AccessUse, type Check, type DataState, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
 import type { TrackerIssueTitle } from "./tracker-policy.ts";
 import { VIEWPORTS, type Viewport } from "../verify/viewports.ts";
 
@@ -257,6 +257,8 @@ const CLIPS = new Set<string>([CLIP, ...Object.values(FLAG_CLIP)]);
 /** A short sped-up GIF of the tester's path, made from the leading video (`gif_fn` in orchestrator/src/sandbox/scripts.rs). */
 export const GIF = "change.gif";
 export const RECORDING = "recording.mp4";
+/** Suggested `.gespann/` diff produced when a repair fixed a repository recipe for this run only. */
+export const RECIPE_PATCH = "recipe-patch.diff";
 /** What the sandbox's recorder makes, never the tester: the comment links all of it, so its proof link is public. */
 export const RECORDED = new Set<string>([...CLIPS, RECORDING, GIF]);
 
@@ -289,6 +291,34 @@ function flagShots(v: Verdict, c: CommentInput): { lines: string[]; shown: Set<s
     lines.push("</table>");
     for (const x of [...off, ...on]) shown.add(x);
   }
+  return { lines, shown };
+}
+
+/**
+ * Before and after, per check the tester marked `compare`: the same steps on the base branch without the PR
+ * (`before`, orchestrator/src/verify.rs) next to the PR's screenshot, kept files only.
+ */
+export function beforeAfter(checks: Check[], files: string[]): { check: Check; before: string; after: string }[] {
+  const kept = (list: string[] | undefined) => (list ?? []).find((f) => IMAGE.test(f) && files.includes(f));
+  return checks.flatMap((check) => {
+    const before = kept(check.before?.proof);
+    const after = kept(check.proof);
+    return before && after ? [{ check, before, after }] : [];
+  });
+}
+
+/** The before and after pairs, always in the open: they show at a glance what the PR changes. */
+function beforeAfterShots(v: Verdict, c: CommentInput): { lines: string[]; shown: Set<string> } {
+  const lines: string[] = [];
+  const shown = new Set<string>();
+  const td = (f: string, alt: string) => `<td width="50%" valign="top"><a href="${esc(c.fileUrl(f))}"><img src="${esc(c.fileUrl(f))}" width="100%" alt="${esc(alt)}"></a></td>`;
+  for (const { check, before, after } of beforeAfter(v.checks, c.files)) {
+    if (!lines.length) lines.push("", "<table>", `<tr><th>Before: <code>${esc(c.baseRef)}</code></th><th>After: this PR</th></tr>`);
+    const text = checkText(check, 120).replace(/\\\|/g, "|");
+    lines.push(`<tr>${td(before, `Before: ${text}`)}${td(after, `After: ${text}`)}</tr>`, `<tr><td colspan="2"><b>${esc(text)}</b><br><sub>Before: ${esc(cell(check.before?.observed ?? "", 160).replace(/\\\|/g, "|"))} · After: ${esc(cell(check.observed, 160).replace(/\\\|/g, "|"))}</sub></td></tr>`);
+    shown.add(before).add(after);
+  }
+  if (lines.length) lines.push("</table>");
   return { lines, shown };
 }
 
@@ -333,6 +363,8 @@ export function stopCause(error: string): { title: string; what: string } {
   const rerun = "then use Rerun on the run page";
   const ssh = /^Sandbox cleanup on the (Linux SSH host \(SSH_HOST\)|macOS SSH host \(MACOS_SSH_HOST\)) failed/.exec(error)?.[1];
   if (ssh) return { title: `Could not test: cleanup failed on the ${ssh}`, what: `Ask the operator to confirm cleanup on the SSH host, ${rerun}.` };
+  // `tester_exit_cause` in orchestrator/src/jobs/run.rs: the agent's own message after it may say anything, billing too.
+  if (e.includes("the tester's account")) return { title: "Could not test: the tester could not run", what: `Check the tester's sign-in and usage limit in gespann's Settings, ${rerun}.` };
   if (/spending limit|test minutes|trial (has )?ended|billing/.test(e)) return { title: "Could not test: the plan's test minutes are used up", what: `Raise the spending limit or change the plan in gespann's Settings, ${rerun}.` };
   if (/sandbox|\bvm\b|out of memory|\boom\b|no space left|docker/.test(e)) return { title: "Could not test: the test machine failed", what: `This is usually brief: use Rerun on the run page. If it fails again, the run page shows the log.` };
   if (/codex|claude|openrouter|anthropic|openai|sign-?in|usage limit|rate limit|\b429\b|unauthori[sz]ed|\b401\b/.test(e)) return { title: "Could not test: the tester could not run", what: `Check the tester's sign-in and usage limit in gespann's Settings, ${rerun}.` };
@@ -374,6 +406,8 @@ export function headline(c: TitleInput): { status: Status; text: string } {
       return { status, text: "Failed" };
     }
     case "BLOCKED":
+      // Every focus check failed at a step the PR does not reach, the same way on the base (`unshown`).
+      if (!blocked.length && unshown(checks)) return { status, text: `${WORDS.blocked}: the change could not be shown, an earlier step fails on ${c.baseRef} too` };
       return { status, text: blocked.length ? `${WORDS.blocked}: ${blocked.length} of ${count(checks.length, "check")}` : "Blocked: not everything could be tested" };
     case "PASS":
       if (onBase.length) return { status, text: `Passed: ${count(passed.length, "check")}, ${onBase.length} already broken on ${c.baseRef}` };
@@ -515,9 +549,14 @@ export function renderComment(c: CommentInput): string {
   const full = [CLIP, FLAG_CLIP.on, RECORDING].find((f) => videos.includes(f)) ?? whole;
   if (c.files.includes(GIF) && !c.conflict?.length) top.push("", `<a href="${esc(full ? c.fileUrl(full) : c.runUrl)}"><img src="${esc(c.fileUrl(GIF))}" alt="The tester's path, sped up"></a>`);
   top.push(...openList(base, "Failed checks", failed, c), ...openList(base, "Blocked checks", blocked, c));
+  if (c.files.includes(RECIPE_PATCH)) {
+    top.push("", `**Suggested recipe patch:** gespann patched \`.gespann/\` for this run only to unblock a check. Review and commit [\`${RECIPE_PATCH}\`](${c.fileUrl(RECIPE_PATCH)}) to keep this fix in the repository.`);
+  }
   if (v?.goals?.length) top.push("", "<h3>Issue goals</h3>", "", ...goalTable(base, v.goals, c.runUrl));
   const compared = v ? referenceLines(v, c) : { lines: [], shown: new Set<string>() };
   top.push(...compared.lines);
+  const pairs = v ? beforeAfterShots(v, c) : { lines: [], shown: new Set<string>() };
+  top.push(...pairs.lines);
   const sideBySide = v ? flagShots(v, c) : { lines: [], shown: new Set<string>() };
   if (v?.flags?.length) top.push("", ...flagLines(base, v), ...sideBySide.lines);
   // Neutral notes about the flags (a failed scan, a switch that restarted services): they change no outcome.
@@ -552,7 +591,7 @@ export function renderComment(c: CommentInput): string {
   parts.push({ lines: media });
 
   // Screenshots already side by side above are not repeated here.
-  const proofs = [...new Set([...checks.flatMap((x) => x.proof ?? []), ...(v?.goals ?? []).flatMap((g) => g.proof ?? []), ...(v?.proof ?? [])])].filter((f) => IMAGE.test(f) && c.files.includes(f) && !sideBySide.shown.has(f) && !compared.shown.has(f));
+  const proofs = [...new Set([...checks.flatMap((x) => x.proof ?? []), ...(v?.goals ?? []).flatMap((g) => g.proof ?? []), ...(v?.proof ?? [])])].filter((f) => IMAGE.test(f) && c.files.includes(f) && !sideBySide.shown.has(f) && !compared.shown.has(f) && !pairs.shown.has(f));
   const caption = (f: string, max = 48) => {
     const check = checks.find((x) => x.proof?.includes(f));
     return esc(cell(check ? splitTag(check).text : (v?.goals?.find((g) => g.proof?.includes(f))?.goal ?? f), max).replace(/\\\|/g, "|"));

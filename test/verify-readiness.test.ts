@@ -142,20 +142,28 @@ services:
   assert.equal(f.outcome, "BLOCKED");
 });
 
-test("a noisy service that crashes past the log limit still reports its last lines", async (t) => {
+// Keep env.up open until the worker has exited. Its pipe can fill up while the log readers
+// start, so a fixed delay can let a slow machine pass readiness before the intended crash.
+async function prepareCrashingWorker(t: TestContext, c: RunContext, output: string) {
   const limits = { ...serviceLog };
   Object.assign(serviceLog, { bytes: 256 * 1024, headBytes: 16 * 1024 });
   t.after(() => Object.assign(serviceLog, limits));
   const web = await server(t, (_, res) => { res.end("ok"); });
-  const c = context(t);
   const r = parseRecipe(recipe(web, `  readiness:
     - {name: Worker, url: ${web}/worker/health}
+timeout: 0.5
 services:
   - name: Worker
-    run: 'touch "$GESPANN_WORK/ready"; while [ ! -f "$GESPANN_WORK/up" ]; do sleep 0.02; done; seq -f "noise line %g" 1 60000; echo "FATAL: database connection refused" >&2; exit 3'
-    ready: 'test -f "$GESPANN_WORK/ready"'
-`).replace('touch "$GESPANN_WORK/up"', 'touch "$GESPANN_WORK/up"; sleep 1'));
-  const p = await prepare(c, r);
+    run: 'echo $$ > "$GESPANN_WORK/pid"; while [ ! -f "$GESPANN_WORK/up" ]; do sleep 0.02; done; ${output}; exit 3'
+    ready: 'test -s "$GESPANN_WORK/pid"'
+`));
+  r.env.up += '; pid=$(cat "$GESPANN_WORK/pid"); while kill -0 "$pid" 2>/dev/null; do sleep 0.02; done';
+  return prepare(c, r);
+}
+
+test("a noisy service that crashes past the log limit still reports its last lines", async (t) => {
+  const c = context(t);
+  const p = await prepareCrashingWorker(t, c, 'seq -f "noise line %g" 1 60000; echo "FATAL: database connection refused" >&2');
   assert.equal(p.prepareFailure?.code, "service-exited");
   assert.match(p.error ?? "", /exit 3.*FATAL: database connection refused/s);
   const log = readFileSync(join(c.work, "Worker.log"), "utf8");
@@ -231,19 +239,8 @@ for (const [broken, script] of [["fails", "exit 1"], ["answers too late", "exec 
 }
 
 test("a service whose last output is one line longer than the tail it reads still reports its end", async (t) => {
-  const limits = { ...serviceLog };
-  Object.assign(serviceLog, { bytes: 256 * 1024, headBytes: 16 * 1024 });
-  t.after(() => Object.assign(serviceLog, limits));
-  const web = await server(t, (_, res) => { res.end("ok"); });
   const c = context(t);
-  const r = parseRecipe(recipe(web, `  readiness:
-    - {name: Worker, url: ${web}/worker/health}
-services:
-  - name: Worker
-    run: 'touch "$GESPANN_WORK/ready"; while [ ! -f "$GESPANN_WORK/up" ]; do sleep 0.02; done; head -c 524288 /dev/zero | tr "\\0" x; echo " FATAL: database connection refused"; exit 3'
-    ready: 'test -f "$GESPANN_WORK/ready"'
-`).replace('touch "$GESPANN_WORK/up"', 'touch "$GESPANN_WORK/up"; sleep 1'));
-  const p = await prepare(c, r);
+  const p = await prepareCrashingWorker(t, c, 'head -c 524288 /dev/zero | tr "\\0" x; echo " FATAL: database connection refused"');
   assert.equal(p.prepareFailure?.code, "service-exited");
   assert.match(p.prepareFailure?.logTail ?? "", /x FATAL: database connection refused$/);
 });
@@ -259,10 +256,19 @@ test("a hung probe reports the URL when its own deadline runs out", async (t) =>
 test("readiness and setup validation can run after the shared setup clock expires", async (t) => {
   const c = context(t);
   const web = await server(t, (_, res) => { res.end("ok"); });
+  // Let env.up finish before exhausting its budget, even if spawning bash takes a while.
+  const now = performance.now.bind(performance);
+  const log = join(c.work, "run.log");
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => {
+    if (!elapsed && existsSync(log) && readFileSync(log, "utf8").includes("✓ environment up")) elapsed = 60_000;
+    return now() + elapsed;
+  });
   const r = parseRecipe(recipe(web, `  validate: { name: smoke, run: 'test "$GESPANN_URL" = "${web}"' }
-timeout: 0.005
-`).replace(`touch "$GESPANN_WORK/up"`, `sleep 0.5; touch "$GESPANN_WORK/up"`));
+timeout: 0.5
+`));
   const p = await prepare(c, r, [], undefined, false, undefined, true);
+  assert.ok(elapsed > r.timeout * 60_000);
   assert.equal(p.ok, true, p.error);
   await finish(c, r, 0);
 });

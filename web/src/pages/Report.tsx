@@ -2,7 +2,7 @@ import { spanTime } from "../components/Timeline.tsx";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import type { Cause, Outcome, WeeklyReport } from "../api.ts";
 import { PageState } from "../components/states.tsx";
-import { Badge, Card, CardHeader, EmptyState, OutcomeIcon, PageHeader } from "../components/ui.tsx";
+import { Badge, Card, CardHeader, EmptyState, OutcomeIcon, PageHeader, StatTile } from "../components/ui.tsx";
 import { OUTCOMES as OUTCOME_WORDS, verdictKey } from "../outcome.ts";
 import { useResource } from "../live.ts";
 import { Link } from "../nav.tsx";
@@ -26,19 +26,6 @@ const OUTCOMES: { id: Outcome; tone: string }[] = [
 ];
 // The bar's parts are told apart by the gap between them and by the legend's glyphs, not only by colour.
 const BAR: Record<(typeof CAUSES)[number]["tone"], string> = { bad: "bg-bad", warn: "bg-warn", info: "bg-info", muted: "bg-muted-foreground/40" };
-
-function Tile({ label, value, of, note }: { label: string; value: number; of?: number; note: string }) {
-  return (
-    <div className="rounded-lg border border-border bg-card px-4 py-3">
-      <div className="text-small text-muted-foreground">{label}</div>
-      <div className="mt-1 text-title font-semibold tabular-nums">
-        {value}
-        {of !== undefined && <span className="text-body font-normal text-muted-foreground"> / {of}</span>}
-      </div>
-      <div className="mt-0.5 text-small text-muted-foreground">{note}</div>
-    </div>
-  );
-}
 
 /** A project's weekly report: what gespann tested and why tests failed, counted as docs/measure.md says. */
 export function Report({ id, week }: { id: number; week: string | null }) {
@@ -86,10 +73,10 @@ export function Report({ id, week }: { id: number; week: string | null }) {
       ) : (
         <>
           <div className="mb-6 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <Tile label="PRs tested" value={r.prs} note={`${r.merged} merged this week`} />
-            <Tile label="Verdicts" value={v.total} note={`${r.errors + r.conflicts} more runs did not test`} />
-            <Tile label="Real bugs found" value={r.causes.real_bug} of={bad} note="of FAIL and BLOCKED" />
-            <Tile label="Gaps gespann fixed" value={h.fixed} of={h.tried} note={h.tried ? "of repairs tried" : "no repair needed"} />
+            <StatTile label="PRs tested" value={r.prs} note={`${r.merged} merged this week`} />
+            <StatTile label="Verdicts" value={v.total} note={`${r.errors + r.conflicts} more runs did not test`} />
+            <StatTile label="Real bugs found" value={r.causes.real_bug} of={bad} note="of FAIL and BLOCKED" />
+            <StatTile label="Gaps gespann fixed" value={h.fixed} of={h.tried} note={h.tried ? "of repairs tried" : "no repair needed"} />
           </div>
 
           <Card className="mb-6">

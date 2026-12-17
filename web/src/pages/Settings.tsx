@@ -1,6 +1,6 @@
 import { Copy, ExternalLink, Loader2 } from "lucide-react";
-import { type ReactNode, useRef, useState } from "react";
-import { type AgentProvider, ago, api, type Boxes, type CodexModel, type KeyAgent, type MailSettings, type OpenRouterModel, type Settings, type SettingsSection, type Tokens } from "../api.ts";
+import { Fragment, type ReactNode, useRef, useState } from "react";
+import { type AgentProvider, ago, api, type Boxes, type CodexModel, type KeyAgent, type MailSettings, type Me, type OpenRouterModel, type Settings, type SettingsSection, type Tokens } from "../api.ts";
 import { ModuleSection } from "../components/ModuleSection.tsx";
 import { Block, Connected, Rows, SettingsPane } from "../components/settings.tsx";
 import { setHash, useHash, useResource, useTick } from "../live.ts";
@@ -554,19 +554,24 @@ function AgentSection({ d, reload }: { d: Settings; reload: () => Promise<void> 
 
 /* --------------------------------------------------------- Agent access */
 
-/** Commands for Claude Code and Codex, each under its name. */
-function Commands({ claude, codex }: { claude: string; codex: string }) {
+/** How to add gespann to each coding agent, each under its name. */
+function Commands({ items }: { items: { name: string; text: string }[] }) {
   return (
     <div className="space-y-1">
-      <span className="text-small text-muted-foreground">Claude Code</span>
-      <Log text={claude} />
-      <span className="text-small text-muted-foreground">Codex</span>
-      <Log text={codex} />
+      {items.map((i) => (
+        <Fragment key={i.name}>
+          <span className="text-small text-muted-foreground">{i.name}</span>
+          <Log text={i.text} />
+        </Fragment>
+      ))}
     </div>
   );
 }
 
-/** Agent sign-ins and personal tokens for the MCP endpoint, and how to connect Claude Code or Codex. */
+/** Cursor reads remote MCP servers from .cursor/mcp.json (one project) or ~/.cursor/mcp.json (every project). */
+const cursorJson = (url: string, headers?: Record<string, string>) => JSON.stringify({ mcpServers: { gespann: { url, ...(headers ? { headers } : {}) } } }, null, 2);
+
+/** Agent sign-ins and personal tokens for the MCP endpoint, and how to connect Claude Code, Codex, Cursor or another MCP client. */
 function AgentAccess() {
   const { data, reload } = useResource<Tokens>("/tokens");
   const [name, setName] = useState("");
@@ -587,22 +592,35 @@ function AgentAccess() {
     }
   };
   const token = fresh ?? "<token>";
-  const claude = `claude mcp add --transport http gespann ${data.mcpUrl}\n\n# then in Claude Code: /mcp → gespann → Authenticate`;
-  const codex = `codex mcp add gespann --url ${data.mcpUrl}\ncodex mcp login gespann`;
-  const claudeToken = `claude mcp add --transport http gespann ${data.mcpUrl} --header "Authorization: Bearer ${token}"`;
-  const codexToken = `export GESPANN_TOKEN=${token}\n\n# ~/.codex/config.toml\n[mcp_servers.gespann]\nurl = "${data.mcpUrl}"\nbearer_token_env_var = "GESPANN_TOKEN"`;
+  const signIn = [
+    { name: "Claude Code", text: `claude mcp add --transport http gespann ${data.mcpUrl}\n\n# then in Claude Code: /mcp → gespann → Authenticate` },
+    { name: "Codex", text: `codex mcp add gespann --url ${data.mcpUrl}\ncodex mcp login gespann` },
+    { name: "Cursor: .cursor/mcp.json in your project, or ~/.cursor/mcp.json", text: cursorJson(data.mcpUrl) },
+  ];
+  const withToken = [
+    { name: "Claude Code", text: `claude mcp add --transport http gespann ${data.mcpUrl} --header "Authorization: Bearer ${token}"` },
+    { name: "Codex", text: `export GESPANN_TOKEN=${token}\n\n# ~/.codex/config.toml\n[mcp_servers.gespann]\nurl = "${data.mcpUrl}"\nbearer_token_env_var = "GESPANN_TOKEN"` },
+    { name: "Cursor (set GESPANN_TOKEN in your shell first)", text: cursorJson(data.mcpUrl, { Authorization: "Bearer ${env:GESPANN_TOKEN}" }) },
+    { name: "Any other MCP client", text: `URL:    ${data.mcpUrl}\nHeader: Authorization: Bearer ${token}` },
+  ];
   if (data.lite)
     return (
       <SettingsPane title="Agent access" lead="gespann lite answers only on this machine, so the MCP endpoint needs no sign-in and no token. Your agent calls verify to test a branch and reads the result with get_run.">
         <Block title="Connect your coding agent">
-          <Commands claude={`claude mcp add --transport http gespann ${data.mcpUrl}`} codex={`codex mcp add gespann --url ${data.mcpUrl}`} />
+          <Commands
+            items={[
+              { name: "Claude Code", text: `claude mcp add --transport http gespann ${data.mcpUrl}` },
+              { name: "Codex", text: `codex mcp add gespann --url ${data.mcpUrl}` },
+              { name: "Cursor: .cursor/mcp.json in your project, or ~/.cursor/mcp.json", text: cursorJson(data.mcpUrl) },
+            ]}
+          />
         </Block>
       </SettingsPane>
     );
   return (
     <SettingsPane
       title="Agent access"
-      lead="Lets Claude Code or Codex read your runs over MCP, rerun a pull request and set gespann up for you."
+      lead="Lets your coding agent (Claude Code, Codex, Cursor or any MCP client) read each verdict, fix what the tester found, rerun a pull request and set gespann up for you."
       moreTitle="What a connected agent can do"
       more={
         <>
@@ -638,8 +656,8 @@ function AgentAccess() {
       )}
       {failed && <Notice tone="bad">{failed}</Notice>}
       <Block title="Add gespann to your agent">
-        <p className="mb-3 text-body text-muted-foreground">It opens this site in your browser; you allow it once and are connected, no token to copy.</p>
-        <Commands claude={claude} codex={codex} />
+        <p className="mb-3 text-body text-muted-foreground">It opens this site in your browser; you allow it once and are connected, no token to copy. Any other client that speaks MCP over HTTP with OAuth connects to {data.mcpUrl} the same way.</p>
+        <Commands items={signIn} />
       </Block>
       <Fold title="Use a token instead (CI, scripts, agents without OAuth)" open={fresh ? true : undefined}>
         <div className="space-y-3 px-4 py-4">
@@ -670,7 +688,7 @@ function AgentAccess() {
               </Button>
             </div>
           )}
-          <Commands claude={claudeToken} codex={codexToken} />
+          <Commands items={withToken} />
         </div>
       </Fold>
     </SettingsPane>
@@ -683,7 +701,7 @@ function AgentAccess() {
 const TRACKER_GOAL = "The goal of each issue appears in the PR comment, which is public on a public repository. Used for all your projects.";
 
 /** Linear: issues a PR names (branch, title, "Fixes ENG-123") set its goal like GitHub issues do. */
-function LinearSection({ linear, reload }: { linear: Settings["linear"]; reload: () => Promise<void> }) {
+function LinearSection({ linear, lite, reload }: { linear: Settings["linear"]; lite: boolean; reload: () => Promise<void> }) {
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
@@ -704,7 +722,7 @@ function LinearSection({ linear, reload }: { linear: Settings["linear"]; reload:
   return (
     <SettingsPane
       title="Linear"
-      lead="The tester reads the Linear issue a pull request names and checks that the PR does what it asks."
+      lead={lite ? "gespann lite does not read Linear issues yet: a local run reads Jira issues only. Linear works for pull requests on the hosted service." : "The tester reads the Linear issue a pull request names and checks that the PR does what it asks."}
       action={w ? <Badge tone="ok">connected</Badge> : <Badge>off</Badge>}
       more={
         <>
@@ -753,7 +771,7 @@ function LinearSection({ linear, reload }: { linear: Settings["linear"]; reload:
 }
 
 /** Jira, in the cloud or self-hosted: issues a PR names (branch, title, "Fixes ENG-123") set its goal like GitHub issues do. */
-function JiraSection({ jira, reload }: { jira: Settings["jira"]; reload: () => Promise<void> }) {
+function JiraSection({ jira, lite, reload }: { jira: Settings["jira"]; lite: boolean; reload: () => Promise<void> }) {
   const [url, setUrl] = useState("");
   const [user, setUser] = useState("");
   const [token, setToken] = useState("");
@@ -777,13 +795,21 @@ function JiraSection({ jira, reload }: { jira: Settings["jira"]; reload: () => P
   return (
     <SettingsPane
       title="Jira"
-      lead="The tester reads the Jira issue a pull request names and checks that the PR does what it asks. Jira Cloud and self-hosted Jira both work."
+      lead={
+        lite
+          ? "The tester reads the Jira issue a branch names and checks that the change does what it asks. Jira Cloud and self-hosted Jira both work."
+          : "The tester reads the Jira issue a pull request names and checks that the PR does what it asks. Jira Cloud and self-hosted Jira both work."
+      }
       action={s ? <Badge tone="ok">connected</Badge> : <Badge>off</Badge>}
       more={
-        <>
-          <p>A PR names an issue with ENG-123 in its branch or title, or Fixes ENG-123 in its description, as for GitHub issues. Self-hosted means Jira Server or Data Center. On Jira Cloud, a Confluence page the issue links counts too: the tester reads it as the issue's spec.</p>
-          <p>{TRACKER_GOAL}</p>
-        </>
+        lite ? (
+          <p>A local run names an issue with ENG-123 in its branch name or in the first line of the verify summary, or with Fixes ENG-123 further down the summary. Every Jira project this account can read counts; nothing leaves this machine except to the tester. Self-hosted means Jira Server or Data Center, also inside your company network. On Jira Cloud, a Confluence page the issue links counts too: the tester reads it as the issue's spec.</p>
+        ) : (
+          <>
+            <p>A PR names an issue with ENG-123 in its branch or title, or Fixes ENG-123 in its description, as for GitHub issues. Self-hosted means Jira Server or Data Center. On Jira Cloud, a Confluence page the issue links counts too: the tester reads it as the issue's spec.</p>
+            <p>{TRACKER_GOAL}</p>
+          </>
+        )
       }
     >
       <Block title="Site">
@@ -809,13 +835,13 @@ function JiraSection({ jira, reload }: { jira: Settings["jira"]; reload: () => P
               void act("/settings/jira", { url, user, token });
             }}
           >
-            <Field label="Jira address" hint="Must be reachable from the internet over https, or run gespann yourself inside your network.">
+            <Field label="Jira address" hint={lite ? "Must be reachable from this machine." : "Must be reachable from the internet over https, or run gespann yourself inside your network."}>
               <Input autoComplete="off" className="font-mono" placeholder="https://acme.atlassian.net or https://jira.acme.com" value={url} onChange={(e) => setUrl(e.target.value)} />
             </Field>
             <Field label="Jira user" hint={cloud ? "The email of your Atlassian account." : "Leave it empty for a personal access token (Profile → Personal Access Tokens), or give a username with its password."}>
               <Input autoComplete="off" placeholder={cloud ? "Email of your Atlassian account" : "Username (leave empty for a personal access token)"} value={user} onChange={(e) => setUser(e.target.value)} />
             </Field>
-            <Field label="Jira token" hint="Read access is enough. gespann keeps it encrypted and only reads the issues a PR names and the Confluence pages they link.">
+            <Field label="Jira token" hint={`Read access is enough. gespann keeps it encrypted and only reads the issues ${lite ? "a branch" : "a PR"} names and the Confluence pages they link.`}>
               <Input type="password" autoComplete="off" className="font-mono" placeholder={cloud ? "API token" : "Personal access token or password"} value={token} onChange={(e) => setToken(e.target.value)} />
             </Field>
             <div className="flex flex-wrap items-center gap-2">
@@ -892,6 +918,7 @@ export function SettingsPage() {
   const modules = useResource<{ sections: SettingsSection[]; error?: string }>("/settings/sections");
   const boxes = useResource<Boxes>("/boxes", boxesLive, 5000).data;
   const tokens = useResource<Tokens>("/tokens").data;
+  const lite = !!useResource<Me>("/me").data?.lite;
   const mail = useResource<MailSettings>("/settings/mail").data;
   if (!data) return <PageState path="/settings" what="your settings" />;
   const sections = modules.data?.sections ?? [];
@@ -971,9 +998,9 @@ export function SettingsPage() {
           ) : current === "access" ? (
             <AgentAccess />
           ) : current === "linear" ? (
-            <LinearSection linear={data.linear} reload={reload} />
+            <LinearSection linear={data.linear} lite={lite} reload={reload} />
           ) : current === "jira" ? (
-            <JiraSection jira={data.jira} reload={reload} />
+            <JiraSection jira={data.jira} lite={lite} reload={reload} />
           ) : current === "mail" ? (
             <MailSection />
           ) : module ? (

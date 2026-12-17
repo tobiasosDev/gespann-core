@@ -22,23 +22,25 @@ gespann tests each pull request in a production-near copy of the app. An indepen
 
 ## 1. Wait for the result
 
-Opening a PR or pushing to it starts a gespann run (the check \`gespann/verify\`). It takes several minutes.
+Opening a PR or pushing to it starts a gespann run (the check \`gespann/verify\`). A run usually takes 15 to 40 minutes. While it runs, \`get_run\` returns \`wait\`: how long this project's runs usually take and when to ask again.
 
-- If your host wakes you when a PR's checks change (T3 Code: \`watch_pull_request\`), use it and end your turn.
-- Otherwise wait once with \`gh pr checks <pr> --watch\`. Do not write a polling loop.
-- On every wake, call \`get_run\` with repo and pr. Go on to step 2 only when its \`head\` is the commit you pushed and its \`status\` is \`done\`. A run that is \`queued\` or \`running\`, or one for an older commit, means wait again; another check may have woken you.
-- If gespann has no run of the PR yet, keep waiting: a first run can take a moment to appear. When every other check of the PR has finished and it still has no \`gespann/verify\` check, tell the user that no gespann test has appeared (gespann skips drafts and PRs outside the recipe's triggers); do not claim it passed. If an earlier commit was tested but yours started no run, call \`rerun\` once.
+- If your host wakes you when a PR's checks change (T3 Code: \`watch_pull_request\`, or any PR watcher of its own), use it and end your turn. Do not poll as well.
+- Otherwise call \`get_run\` with repo and pr, wait \`wait.ask_again_in_minutes\`, and call it once more. Repeat until its status is \`done\`, \`failed\` or \`cancelled\`. Keep each wait shorter than your command timeout, and never call it in a tight loop.
+- On every wake, call \`get_run\` with repo and pr. Go on to step 2 only when its \`head\` is the commit you pushed and its \`status\` is \`done\` or \`failed\` (a failed run will not change). A run that is \`queued\` or \`running\` means wait again; another check may have woken you. A \`cancelled\` run of your commit was stopped: tell the user and stop waiting. A run of an older commit, cancelled or not, is the next point's case.
+- If \`get_run\` says gespann has no run of the PR, or its run is for an older commit, ask again after 2 minutes, at most 5 times: a first run can take a moment to appear. If there is still none of your commit, tell the user that no gespann test has appeared (gespann skips drafts and PRs outside the recipe's triggers); do not claim it passed. If an earlier commit was tested but yours started no run, call \`rerun\` once.
 - If the \`gespann/verify\` check says it waits for a maintainer, the PR comes from a fork: gespann tests it only after a maintainer reads the change and comments \`/gespann test <full commit SHA>\` with the exact command the check names, again after each push (with \` anyway\` appended when gespann's scan says the commit looks malicious). \`rerun\` cannot start it. Tell the user and stop waiting.
 
 ## 2. Act on it
 
 Read \`outcome\` and \`issues\` from \`get_run\`. Look at gespann's own problems first: \`verdict_rejected\` (the tester wrote no valid verdict, so the run counts as FAIL) and \`run_error\` (gespann failed) are not bugs anyone saw in the app. Do not change product code for them: call \`rerun\` once when the cause looks transient, otherwise report the text. A \`run_note\` is context only.
 
-- **PASS**: go to step 3.
+- **PASS**: go to step 3. If \`get_run\` includes \`recipe_patch\`, gespann patched \`.gespann/\` for this run only to unblock a check: read \`recipe-patch.diff\` with \`get_run_file\` and commit the recipe fix to the PR (or tell the user) so future runs do not hit the same gap.
 - **FAIL** (\`check_failed\`, \`goal_missed\`, \`target_missed\`): the tester saw the change not work, or not look like the target image in the PR or its issue (its \`proof\` names the target first, then the copy's screenshot). Read \`observed\`; when the text is not enough, look at the screenshot with \`get_run_file\`. Fix the cause in the product code, run the repo's own checks and push. The push starts a new run: back to step 1. After two fix rounds, stop and tell the user what is still open.
 - When you are sure the tester is wrong (it misread the PR or the app), do not change code to please it. Say so in step 3 and show the screenshot.
-- **BLOCKED** (\`check_blocked\`, \`goal_blocked\`, \`flag_untested\`): the tester could not test, mostly because the copy of the app lacks something (a fake service, seed data, a flag), not because of the PR. Never change product code to get around the test environment. If the cause looks transient (a timeout, a sandbox that did not start), call \`rerun\` once; otherwise report it.
-- **pre_existing**: gespann ran it on the base branch without the PR and it failed there the same way. Mention it; fix it only when the PR is meant to.
+- **BLOCKED** (\`check_blocked\`, \`goal_blocked\`, \`flag_untested\`): the tester could not test because the copy of the app lacked something (a fake service, seed data, a fixture scenario, a flag), not because of the PR. Never change product code to get around the test environment.
+  - When the repository keeps its own recipe in \`.gespann/verify.yml\` or test fixtures in the repo and the issue has a setup gap (\`fix\` describes a missing demo scenario, fake, or seed): update \`.gespann/\` or the test fixture in this PR (read \`recipe-patch.diff\` with \`get_run_file\` first if \`recipe_patch\` is present), run the repo's own checks, and push. The push starts a new run: back to step 1.
+  - Otherwise, if the cause looks transient (a timeout, a sandbox that did not start), call \`rerun\` once; if not, report it in step 3.
+- **pre_existing**: gespann ran it on the base branch without the PR and it failed there the same way. Mention it; fix it only when the PR is meant to. A BLOCKED run whose only issues are \`pre_existing\` could not show the change at all: a step before it fails on the base branch too. Tell the user which step (\`observed\` quotes the server's error), and \`rerun\` once the base is fixed.
 - **merge_conflict**: the PR was not tested. Resolve the conflict, push, back to step 1.
 - **SKIP**: the PR changes nothing gespann tests. Say so in one sentence.
 
@@ -59,6 +61,8 @@ Then show the screenshots from \`show_user.screenshots\` of the newest run, at m
 ![<check>](<url>)
 <observed>
 \`\`\`
+
+When a screenshot has \`before\` (the same view on the base branch without the PR), show that image first with "Before:", then the PR's with "After:".
 
 Use the URLs as they are: they are public behind an unguessable token and render in chat apps and on GitHub. Do not download them. End with the video (\`show_user.video\`, when it is not null) and the run page (\`show_user.run\`) as links. Without screenshots, say so; \`media_deleted\` says when they were deleted after the PR closed.
 `;
