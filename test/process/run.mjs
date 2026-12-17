@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { once } from "node:events";
-import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
@@ -431,9 +430,7 @@ for (const event of ["cancel", "supersede"]) {
       cancelling = true;
       try {
         if (event === "cancel") {
-          const writer = new DatabaseSync(w.sql.prepare("pragma database_list").get().file);
-          try { writer.prepare("update runs set status='cancelled' where id=?").run(w.run(a).id); }
-          finally { writer.close(); }
+          w.write(db => db.prepare("update runs set status='cancelled' where id=?").run(w.run(a).id));
         }
         w.gh.pr.head.sha = c;
         await w.gh.send(w.origin, "synchronize", { payload: { before: a, after: c } });
@@ -508,9 +505,7 @@ for (const scenario of lateStops) {
       await w.gh.send(w.origin, "synchronize", { payload: { before, after } });
     };
     if (scenario.event === "cancel") {
-      const writer = new DatabaseSync(w.sql.prepare("pragma database_list").get().file);
-      try { writer.prepare("update runs set status='cancelled' where id=?").run(w.run(a).id); }
-      finally { writer.close(); }
+      w.write(db => db.prepare("update runs set status='cancelled' where id=?").run(w.run(a).id));
     } else {
       await push(a, c);
     }

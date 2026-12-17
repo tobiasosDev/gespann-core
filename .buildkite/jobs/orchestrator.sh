@@ -82,7 +82,15 @@ echo "+++ tests: ${#binaries[@]} test binaries side by side, then doc tests"
 mkdir "$previous/logs"
 pids=()
 for i in "${!binaries[@]}"; do
-  (cd orchestrator && exec "${binaries[$i]}") >"$previous/logs/$i" 2>&1 &
+  (
+    cd orchestrator
+    # Each process suite launches several server, worker and runner triples of its
+    # own. Bound their overlap while the browser and package jobs share the host.
+    if [[ ${BUILDKITE:-} == true && ${binaries[$i]##*/} == process_integration-* ]]; then
+      export RUST_TEST_THREADS=2
+    fi
+    exec "${binaries[$i]}"
+  ) >"$previous/logs/$i" 2>&1 &
   pids+=("$!")
 done
 # The relay's in-container proof (below) needs only the lib test binary, so it runs beside the tests too.
