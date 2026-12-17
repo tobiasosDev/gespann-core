@@ -250,7 +250,47 @@ restTest("D-4 and D-5 give the server's own stop texts as their fix", async (t) 
   });
 });
 
-restTest("A-1: a first test that does not count gets no repair", async (t) => {
+restTest("a failed startup gets one repair and the full test on the same PR", async (t) => {
+  const { w, d } = await decided(t, {}, { startup: "fix" }, "PASS", "D-14");
+  assert.equal(w.sb.repairs.length, 1);
+  assert.equal(w.sb.testers.length, 1);
+  assert.equal(w.run().error, null);
+  assert.deepEqual(d.attempts.map(a => [a.tester, a.counts]), [["none", false], ["ok", true]]);
+  assert.match(d.lines.join("\n"), /setup step "build" failed/);
+  assert.doesNotMatch(JSON.stringify(d), /file changed as we read it|wrote no verdict/);
+  assert.ok(w.sb.prepares.some(p => p.command.includes("--validate-copy")), w.job().log);
+});
+
+restTest("a failed startup without a finish receipt never starts a repair", async (t) => {
+  const { w } = await decided(t, {}, { startup: "fix", dieEarly: true }, "BLOCKED", "D-3");
+  assert.equal(w.sb.repairs.length, 0);
+  assert.equal(w.sb.testers.length, 0);
+});
+
+for (const [startup, tests, row, outcome, scenario] of [
+  ["refuse", 0, "D-4", "BLOCKED", {}],
+  ["interrupted", 0, "D-4", "BLOCKED", {}],
+  ["exit", 0, "D-4", "BLOCKED", {}],
+  ["weaken", 0, "D-4", "BLOCKED", {}],
+  ["again", 0, "D-4", "BLOCKED", {}],
+  ["unchanged", 0, "D-4", "BLOCKED", {}],
+  ["readiness", 1, "D-14", "PASS", {}],
+  ["fix", 1, "D-1", "FAIL", { outcomes: ["FAIL"] }],
+  ["fix", 1, "D-5", "BLOCKED", { testerExits: [17] }],
+  ["fix", 1, "D-12", "BLOCKED", { outcomes: ["BLOCKED"] }],
+]) restTest(`startup repair ${startup} preserves ${row}`, async (t) => {
+  const { w, d } = await decided(t, scenario, { startup }, outcome, row);
+  assert.equal(w.sb.repairs.length, 1);
+  assert.equal(w.sb.testers.length, tests);
+  assert.equal(d.attempts.length, tests || startup === "again" ? 2 : 1);
+  if (!tests || row === "D-5") assert.ok(!w.sb.prepares.some(p => p.command.includes("--validate-copy")), w.job().log);
+  if (startup === "interrupted") assert.match(w.job().log, /could not read the completed repair reply/);
+  if (startup === "exit") assert.match(w.job().log, /Codex exited 1/);
+  if (startup === "refuse") assert.match(w.job().log, /cannot: the build itself is broken/);
+  if (startup === "weaken") assert.match(w.job().log, /removed setup step/);
+});
+
+restTest("A-1: an interrupted tester gets no repair", async (t) => {
   const { w } = await decided(t, { outcomes: ["BLOCKED"], testerExits: [17] }, {}, "BLOCKED", "D-5");
   assert.equal(w.sb.repairs.length, 0);
   assert.equal(w.sb.testers.length, 1);

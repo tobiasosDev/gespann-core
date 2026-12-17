@@ -92,6 +92,8 @@ struct State {
     cancel_base: bool,
     /// What the first test's result is (`judged`), instead of the one `gap` and `mixed` give.
     first: Option<serde_json::Value>,
+    /// Override the tester's exit code and stdout tail (e.g. to verify non-zero exit diagnostics).
+    tester_exit: Option<(i32, String)>,
     timing_detail: Option<String>,
     /// What the second test's result is (`judged`), instead of a PASS.
     second: Option<serde_json::Value>,
@@ -334,8 +336,12 @@ impl Sandboxes for FakeSandboxes {
             } else if is_tester(&command) {
                 s.tester_polls += 1;
                 if s.tester_done && !(s.hold_second && command.contains("cdef01234567")) {
-                    // What Codex's step prints after it: its `turn.completed` line (boxes::agent_command).
-                    exited(if command.contains("codex exec") { r#"{"type":"turn.completed","usage":{"input_tokens":1200,"cached_input_tokens":1000,"output_tokens":30}}"# } else { "" })
+                    if let Some((code, ref out)) = s.tester_exit {
+                        ProcessStatus { state: ProcState::Exited, exit_code: Some(code), stdout: out.clone(), stderr: String::new() }
+                    } else {
+                        // What Codex's step prints after it: its `turn.completed` line (boxes::agent_command).
+                        exited(if command.contains("codex exec") { r#"{"type":"turn.completed","usage":{"input_tokens":1200,"cached_input_tokens":1000,"output_tokens":30}}"# } else { "" })
+                    }
                 } else {
                     ProcessStatus { state: ProcState::Running, exit_code: None, stdout: String::new(), stderr: String::new() }
                 }
@@ -1520,7 +1526,8 @@ async fn after_a_repair_the_second_test_runs_only_the_blocked_check_and_the_fixe
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
     assert_eq!(w.sb.started("repair-prompt.txt"), 1, "the copy was repaired: {log}");
-    assert!(w.sb.started("repair-prompt.txt") == w.sb.started("model_reasoning_effort=medium -o '/sb/1/gespann/repair-last.txt'"), "the repair thinks at medium effort");
+    assert_eq!(w.sb.started("model_reasoning_effort=medium -o '/dev/null' - < '/sb/1/gespann/repair-prompt.txt'"), 1, "the repair uses medium effort without holding a mutable output path open");
+    assert_eq!(w.sb.started("'/sb/1/gespann/repair-last.txt' < '/sb/1/gespann/repair.jsonl'"), 1);
     assert!(log.contains("the second test runs the 1 blocked check again; the first test's other 2 stand"), "{log}");
     // The second tester gets only the blocked check; the first test's pass and failure stand, with their proof.
     let again = format!("{SB}/gespann/runs/cdef01234567");
@@ -2280,6 +2287,18 @@ async fn the_tester_records_the_tokens_codex_reported() {
         [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?)))).unwrap();
     assert!(rows.0 >= 1, "one row per Codex step: {rows:?}");
     assert_eq!((rows.1 / rows.0, rows.2 / rows.0, rows.3 / rows.0, rows.4.as_str()), (1200, 1000, 30, "codex"));
+}
+
+#[tokio::test]
+async fn nonzero_tester_exit_logs_redacted_diagnostic() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.tester_exit = Some((23, "Error: auth failed with token sk-ant-secret123".into()));
+    });
+    process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert!(log.contains("the tester finished (exit 23): Error: auth failed"), "{log}");
 }
 
 #[tokio::test]

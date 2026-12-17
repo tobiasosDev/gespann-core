@@ -1,6 +1,6 @@
 # Acceptance copy
 
-Open `/`, choose **Continue with GitHub**, then sign in as `acceptance-tester` with `gespann-fixture-password`. [CHECKS.md](CHECKS.md) lists the checks to follow for each PR. Projects starts with `acceptance-fixture/gespann-demo` active and ready at project 1, with Merge gate off. The landing page, app, and instance setup at `/setup` (administrator token `gespann-fixture-admin`) share the supplied URL.
+Open `/`, choose **Continue with GitHub**, then sign in as `acceptance-tester` with `gespann-fixture-password` (dismiss the optional "Where should we send mail?" dialog with **Skip for now** if shown). [CHECKS.md](CHECKS.md) lists the checks to follow for each PR. Projects starts with `acceptance-fixture/gespann-demo` active and ready at project 1, with Merge gate off. The landing page, app, and instance setup at `/setup` (administrator token `gespann-fixture-admin`) share the supplied URL.
 
 The copy builds the checked-out production React and Node app and the release Rust orchestrator. The app and orchestrator run as separate processes with shared SQLite and local proof storage. The orchestrator uses its production SSH provider against a private local container. Docker builds reuse BuildKit caches for npm and Cargo. The host serves the copy over loopback HTTP, and the containers have no external network access at runtime. Each prepare starts with fresh data. The restart controls preserve SQLite, project sandboxes, and local GitHub checks and comments until finish.
 
@@ -72,7 +72,7 @@ On revisions that verify pre-existing failures on the base, use the Default fixt
 
 - **Use pre-existing checkout failure** makes the demo checkout reject the order on the PR and on main. The base tester repeats just the claimed checkout check and reports the matching rejection with `same: true`. The run passes, the checkout keeps both Chromium screenshots and the observation from main, and the local PR shows a successful `gespann/verify` check and the failure under **Already on main**. MCP `get_run` shows PASS, an issue of kind `pre_existing`, its observation from main in `base`, and both screenshots in `proof`.
 - **Use checkout failure that passes on main** sends the same claim on the PR. The checkout served by the base copy shows **Order confirmed**. The run fails, and the checkout result records that it passed on main and keeps the base screenshot.
-- **Use focused checkout failure** sends both `focus: true` and `pre_existing` on the failed PR checkout check. The run fails without starting a base test, and the checkout keeps its PR screenshot.
+- **Use focused checkout failure** sends both `focus: true` and `pre_existing` on the failed PR checkout check. On revisions where a focus check may fail at a step the diff does not reach, gespann runs it on main, where it fails the same way, so the mark stays; the heading check is marked as a passed focus check, so the run passes as in the first mode. On older revisions the run fails without starting a base test, and the checkout keeps its PR screenshot.
 - **Use before and after heading** (revisions with before and after pictures) marks the passed heading check `focus: true` and `compare: true`. After the PR test, the base copy on main takes the same view, which shows **Demo main branch**. The run passes. The local PR comment shows a table with **Before: `main`** and **After: this PR**, the main screenshot left and the PR #42 screenshot right. The run page shows the same pair on the heading check, and MCP `get_run` shows `before` with the main observation and a `base-` screenshot on that check and in `show_user.screenshots`. Merge gate can stay Off for this mode.
 
 Select **Restore default test** and turn **Merge gate** Off when done. Older revisions with claim-only support still offer **Use pre-existing checkout failure** and keep the PR observation and its screenshot. The other modes require base-retest support. The recipe uses real Codex when gespann supplies `CODEX_AUTH_JSON`.
@@ -302,6 +302,10 @@ Open the completed run and inspect **Log** for `the second test runs the 1 block
 In the external worker profile with fixture Codex, select **Fail the next PR #51 repair restore** at `/fixture/restart`. The data repair still succeeds, but the next merged checkout fails once. Check the restore error, the first verdict and its proof, and the absence of a second tester attempt.
 
 For database recovery in the external worker profile, use an idle copy. Select **Fail the next PR #42 job completion write**, then test demo PR #42. The fixture selects one demo job and rejects its completion transaction. It removes the SQLite triggers when the worker logs the failure, retrying cleanup if SQLite is busy. Restarting the fixture supervisor clears an armed fault before the worker starts. The restart page shows **failed once; writes restored**. Give the same orchestrator time to pick up the expired job lease and check that the next run can start without restarting it.
+
+## Startup repair
+
+In the **Default fixture**, test demo PR #59 from **Runs**. Its committed recipe tries to stage the release summary from a missing directory. The run log should show the failed setup step, one repair and one full tester run. The release summary should show three shipped changes. Check the screenshot, the PASS on the local PR and the suggested `recipe-patch.diff` that uses `git archive HEAD`. The project setup stays unchanged. No manual switch or base validation pause is needed.
 
 ## Deferred base validation of a setup repair
 

@@ -184,7 +184,8 @@ prepares the environment (`auto_setup` skips projects with a `source`). The UI a
 - `gespann verify prompt <tester|base|setup|repair|suggest|release> --input <file.json>` prints the prompt. The input
   matches the corresponding prompt type in `src/verify/prompt.ts`. Tester input uses
   `recipeFile` instead of an inline `recipe`.
-- `gespann verify prepare|finish` as before.
+- A runner that can repair startup includes `startupRepair: true` with a failed `prepare` and a structured `prepareFailure`. The worker requires the matching protocol 2 finish receipt and clean teardown before repair. Older runners keep reporting the original failure.
+- During startup repair, `gespann verify recipe` also takes `--startup-original <file>`. The worker requires `startupChecked: true` before retrying. This confirms the recipe comparison ran and accepted the changes. The full test still has to run.
 
 ## Health and readiness
 

@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 import { useKit, type KitUse } from "./kits.ts";
 import { PRESETS, type ProxySpec } from "./proxy.ts";
@@ -537,11 +538,36 @@ export function loadRecipe(file: string): Recipe {
  * `gespann verify recipe`: one JSON line for the orchestrator, the recipe's timeout (minutes, at most
  * `RECIPE_MAX_MINUTES`), prompt addendum and what gespann changed (`notes`), or why the file is no valid recipe.
  */
-export function recipeLine(file: string): string {
+export function recipeLine(file: string, startupOriginal?: string): string {
   try {
     const r = loadRecipe(file);
-    return JSON.stringify({ ok: true, timeout: r.timeout, prompt: r.prompt ?? null, ...(r.notes ? { notes: r.notes } : {}) });
+    if (startupOriginal) checkStartupRepair(loadRecipe(startupOriginal), r);
+    return JSON.stringify({ ok: true, timeout: r.timeout, prompt: r.prompt ?? null, ...(r.notes ? { notes: r.notes } : {}), ...(startupOriginal && { startupChecked: true }) });
   } catch (err) {
     return JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+/** A startup fix can change how the copy starts. It cannot redefine the test to pass it. */
+function checkStartupRepair(before: Recipe, after: Recipe): void {
+  for (const field of ["trigger", "access", "alongside", "prompt"] as const) {
+    if (!isDeepStrictEqual(before[field], after[field])) throw new Error(`startup repair changed ${field}`);
+  }
+  if (!isDeepStrictEqual(before.env.validate, after.env.validate)) throw new Error("startup repair changed env.validate");
+  if (before.flags && (!after.flags || (before.flags.switch && !after.flags.switch) || (before.flags.admin && !after.flags.admin))) throw new Error("startup repair removed feature flag coverage");
+  if (before.env.entryProbe !== false && after.env.entryProbe === false) throw new Error("startup repair disabled the entry probe");
+  for (const probe of before.env.readiness ?? []) {
+    if (probe.url && !after.env.readiness?.some(p => p.name === probe.name && p.url)) throw new Error(`startup repair disabled readiness check "${probe.name}"`);
+  }
+  for (const block of before.uses) {
+    if (!after.uses.some(b => b.kit === block.kit)) throw new Error(`startup repair removed building block "${block.kit}"`);
+  }
+  for (const field of ["setup", "services", "cleanup"] as const) {
+    for (const step of before[field]) {
+      if (!after[field].some(s => s.name === step.name)) throw new Error(`startup repair removed ${field} step "${step.name}"`);
+    }
+  }
+  for (const service of before.services) {
+    if (service.ready && !after.services.some(s => s.name === service.name && s.ready)) throw new Error(`startup repair removed the ready check for "${service.name}"`);
   }
 }

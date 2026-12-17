@@ -1,5 +1,5 @@
 import { sizeFile, sizeOfFile } from "../verify/sizes.ts";
-import { preExisting, untestedFlagFix, type AccessUse, type Check, type DataState, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
+import { preExisting, unshown, untestedFlagFix, type AccessUse, type Check, type DataState, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
 import type { TrackerIssueTitle } from "./tracker-policy.ts";
 import { VIEWPORTS, type Viewport } from "../verify/viewports.ts";
 
@@ -363,6 +363,8 @@ export function stopCause(error: string): { title: string; what: string } {
   const rerun = "then use Rerun on the run page";
   const ssh = /^Sandbox cleanup on the (Linux SSH host \(SSH_HOST\)|macOS SSH host \(MACOS_SSH_HOST\)) failed/.exec(error)?.[1];
   if (ssh) return { title: `Could not test: cleanup failed on the ${ssh}`, what: `Ask the operator to confirm cleanup on the SSH host, ${rerun}.` };
+  // `tester_exit_cause` in orchestrator/src/jobs/run.rs: the agent's own message after it may say anything, billing too.
+  if (e.includes("the tester's account")) return { title: "Could not test: the tester could not run", what: `Check the tester's sign-in and usage limit in gespann's Settings, ${rerun}.` };
   if (/spending limit|test minutes|trial (has )?ended|billing/.test(e)) return { title: "Could not test: the plan's test minutes are used up", what: `Raise the spending limit or change the plan in gespann's Settings, ${rerun}.` };
   if (/sandbox|\bvm\b|out of memory|\boom\b|no space left|docker/.test(e)) return { title: "Could not test: the test machine failed", what: `This is usually brief: use Rerun on the run page. If it fails again, the run page shows the log.` };
   if (/codex|claude|openrouter|anthropic|openai|sign-?in|usage limit|rate limit|\b429\b|unauthori[sz]ed|\b401\b/.test(e)) return { title: "Could not test: the tester could not run", what: `Check the tester's sign-in and usage limit in gespann's Settings, ${rerun}.` };
@@ -404,6 +406,8 @@ export function headline(c: TitleInput): { status: Status; text: string } {
       return { status, text: "Failed" };
     }
     case "BLOCKED":
+      // Every focus check failed at a step the PR does not reach, the same way on the base (`unshown`).
+      if (!blocked.length && unshown(checks)) return { status, text: `${WORDS.blocked}: the change could not be shown, an earlier step fails on ${c.baseRef} too` };
       return { status, text: blocked.length ? `${WORDS.blocked}: ${blocked.length} of ${count(checks.length, "check")}` : "Blocked: not everything could be tested" };
     case "PASS":
       if (onBase.length) return { status, text: `Passed: ${count(passed.length, "check")}, ${onBase.length} already broken on ${c.baseRef}` };

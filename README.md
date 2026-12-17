@@ -106,7 +106,7 @@ Details: [docs/recipe.md](docs/recipe.md).
 
 ### Recipe repair
 
-When a clean run finds a gap in the test copy, the selected tester can fix a generated recipe and retry the blocked checks.
+If a recipe step fails or the test copy never becomes ready, the selected agent can inspect the setup log, repair the recipe and run the full PR test. When the tester finds a gap later, only the blocked checks need a retry. Both paths share one repair attempt per run.
 
 1. The retest runs on the same verified merge.
 2. If gespann cannot restore that merge, the first result stands.
@@ -195,6 +195,8 @@ Feature flags the PR touches are tested off and on.
 - Every started check and every check in the final plan needs a result under its original ID, even if the progress file is removed.
 - Testers can reword checks in the verdict. Older testers can omit IDs, but still need matching results for completed checks.
 - A failed check blamed on the base branch still counts against the PR if teardown prevents a test on the base branch.
+- A check of what the PR changes (a focus check) is blamed on the base branch only when it failed at a step the PR does not reach, before the change could show, and failed the same way there. When no other focus check passed, the run is BLOCKED: the change could not be shown.
+- A check that fails on a server error (HTTP 5xx) quotes the error line from the copy's server log.
 
 ### Screen sizes
 

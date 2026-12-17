@@ -3,6 +3,7 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import type { Config } from "./config.ts";
 import type { Db, Project, Run, StoredWebhook } from "./db.ts";
+import { unshown } from "../verify/verdict.ts";
 import { issuesOf, judgedOf } from "./issues.ts";
 import { isPrivate, type Lookup, publicFetch } from "./jira.ts";
 import { seal } from "./openrouter.ts";
@@ -117,8 +118,10 @@ export function runSummary(run: Run, p: Pick<Project, "repo" | "source">, baseUr
     else checks.not_applicable++;
   }
   // A failure that also happened on the base branch is no fault of the PR: a receiver should not page anyone for it.
+  // Unless it is why the run is BLOCKED: no focus check passed, so it is the only thing to act on.
+  const reason = run.outcome === "BLOCKED" && unshown(judged?.verdict?.checks ?? []);
   const issues = issuesOf(run, judged)
-    .filter((i) => i.kind !== "pre_existing")
+    .filter((i) => reason || i.kind !== "pre_existing")
     .slice(0, MAX_ISSUES)
     .map((i) => ({ kind: i.kind, text: cut(i.text) }));
   return {

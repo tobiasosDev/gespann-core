@@ -19,7 +19,7 @@ import { beforeAfterMode, checkoutExpect, checkoutModes, observeCheckout } from 
 import { cloudIssue } from "./jira-cloud-fixture.mjs";
 import { requestOpenRouterAction } from "./openrouter-fixture.mjs";
 import { quoteEntries, quoteProxySupported, quoteScenarios } from "./fixture-quote.mjs";
-import { failRestoreAfterRepair, mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repairSetup, repoRecipeRepairPr, setupFix, setupReleasePath, setupRepairPr, setupRepairSupported } from "./fixture-repair.mjs";
+import { failRestoreAfterRepair, mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repairSetup, repoRecipeRepairPr, setupFix, setupReleasePath, setupRepairPr, setupRepairSupported, repairStartup, startupRepairPr } from "./fixture-repair.mjs";
 
 const captureProfile = process.env.ACCEPTANCE_CAPTURE_PROFILE;
 const secondTrySupported = process.env.ACCEPTANCE_SECOND_TRY === "1";
@@ -328,9 +328,17 @@ if (args[0] === "app-server") {
   writeFileSync(path, JSON.stringify(auth), { mode: 0o600 });
   console.log("Fixture Codex refreshed its sign-in.");
 } else if (args[0] === "exec") {
-  const last = args[args.indexOf("-o") + 1];
+  const output = args[args.indexOf("-o") + 1];
+  const input = output === "/dev/null" ? readlinkSync("/proc/self/fd/0") : "";
+  const streamedRepair = input.endsWith("/repair-prompt.txt");
+  const last = streamedRepair ? join(dirname(input), "repair-last.txt") : output;
+  const reply = (text) => {
+    if (!streamedRepair) return writeFileSync(last, text);
+    console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", phase: "final_answer", text } }));
+    console.log(JSON.stringify({ type: "turn.completed" }));
+  };
   const job = last === "/dev/null" ? "last.txt" : basename(last);
-  const testerWork = () => (last === "/dev/null" ? dirname(readlinkSync("/proc/self/fd/0")) : dirname(last));
+  const testerWork = () => (last === "/dev/null" ? dirname(input) : dirname(last));
   if (process.env.ACCEPTANCE_LITE_SANDBOX === "1") {
     // The local branch fixture uses the same setup and tester entry points as real Codex.
     readFileSync(0, "utf8");
@@ -412,13 +420,16 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       writeFileSync(join(dir, "data.sh"), script);
       writeFileSync(join(dir, "data.json"), JSON.stringify(mode === "empty" ? [] : [{ what: "Demo 47 published release", source: "release-47.mjs:3" }, { what: "Demo 48 draft release", source: "release-47.mjs:4" }]) + "\n");
       if (mixedData) failRestoreAfterRepair();
-      writeFileSync(last, `Prepared ${mode} run-only data fixture.\n`);
+      reply(`Prepared ${mode} run-only data fixture.\n`);
+    } else if (setupRepairSupported && prompt.includes("Stage release files")) {
+      repairStartup(dirname(last), prompt);
+      reply("Staged the release files from the merged commit.\n");
     } else if (setupRepairSupported && prompt.includes(`The copy lacks: ${setupFix}`)) {
       repairSetup(dirname(last), prompt.includes("suggested `recipe-patch.diff`"));
-      writeFileSync(last, "Added the release summary setup step to the demo recipe.\n");
+      reply("Added the release summary setup step to the demo recipe.\n");
     } else if (secondTrySupported && prompt.split("\n").includes(`  The copy lacks: ${retryFix}`)) {
       repairRetry(dirname(last));
-      writeFileSync(last, "Added a local release seed to the demo retry recipe.\n");
+      reply("Added a local release seed to the demo retry recipe.\n");
     } else throw new Error("Unsupported fixture repair");
   } else if (job === "last.txt") {
     const work = testerWork();
@@ -472,7 +483,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     let repairVerdict;
     if (mixedRepairSupported && testsPr(mixedRepairPr.number)) {
       repairVerdict = await checkMixedRepair(prompt, url, out);
-    } else if (setupRepairSupported && (testsPr(setupRepairPr.number) || testsPr(repoRecipeRepairPr.number))) {
+    } else if (setupRepairSupported && (testsPr(setupRepairPr.number) || testsPr(repoRecipeRepairPr.number) || testsPr(startupRepairPr.number))) {
       repairVerdict = await checkSetupRepair(url, out);
     } else if (process.env.ACCEPTANCE_DATA_REPAIR === "1" && testsPr(47)) {
       const check = await checkRelease(url, out, "release-47.png");
@@ -625,6 +636,8 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
         proof: canvas || viewport || passed ? [screenshot] : [],
         // Before and after: gespann takes the same view on main and shows it next to this one.
         ...(passed && testMode === beforeAfterMode ? { focus: true, compare: true } : {}),
+        // The focused checkout failure needs a passed focus check beside it, or the change was never shown.
+        ...(passed && testMode === checkoutModes.focus ? { focus: true } : {}),
       };
       headings.push(heading);
       checks.push(heading);

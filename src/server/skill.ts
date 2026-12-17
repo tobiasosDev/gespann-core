@@ -40,7 +40,7 @@ Read \`outcome\` and \`issues\` from \`get_run\`. Look at gespann's own problems
 - **BLOCKED** (\`check_blocked\`, \`goal_blocked\`, \`flag_untested\`): the tester could not test because the copy of the app lacked something (a fake service, seed data, a fixture scenario, a flag), not because of the PR. Never change product code to get around the test environment.
   - When the repository keeps its own recipe in \`.gespann/verify.yml\` or test fixtures in the repo and the issue has a setup gap (\`fix\` describes a missing demo scenario, fake, or seed): update \`.gespann/\` or the test fixture in this PR (read \`recipe-patch.diff\` with \`get_run_file\` first if \`recipe_patch\` is present), run the repo's own checks, and push. The push starts a new run: back to step 1.
   - Otherwise, if the cause looks transient (a timeout, a sandbox that did not start), call \`rerun\` once; if not, report it in step 3.
-- **pre_existing**: gespann ran it on the base branch without the PR and it failed there the same way. Mention it; fix it only when the PR is meant to.
+- **pre_existing**: gespann ran it on the base branch without the PR and it failed there the same way. Mention it; fix it only when the PR is meant to. A BLOCKED run whose only issues are \`pre_existing\` could not show the change at all: a step before it fails on the base branch too. Tell the user which step (\`observed\` quotes the server's error), and \`rerun\` once the base is fixed.
 - **merge_conflict**: the PR was not tested. Resolve the conflict, push, back to step 1.
 - **SKIP**: the PR changes nothing gespann tests. Say so in one sentence.
 

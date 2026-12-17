@@ -1,5 +1,5 @@
-//! One PR run: copy up, tester, verdict, copy down; then the check and the PR comment. When the tester
-//! was blocked only by gaps in the copy (a site not built, a provider not faked), Codex fixes the copy
+//! One PR run: copy up, tester, verdict, copy down; then the check and the PR comment. When startup
+//! fails or a gap in the copy blocks the tester, the agent can fix the copy
 //! once and the tester starts again; the PR gets the result of the second attempt. A failed check the
 //! tester put down to the base branch (`pre_existing`) then runs on a copy of the base without the PR:
 //! the mark stays only when it fails there the same way.
@@ -24,7 +24,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, base_asks, base_claims, base_measure, compare_measure, confirm_on_base, split_asks, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, base_asks, base_claims, base_measure, compact_notes, compare_measure, confirm_on_base, split_asks, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -191,6 +191,19 @@ fn repairs(judged: Option<&Value>, clean: bool) -> bool {
     clean && !copy_gaps(judged).is_empty()
 }
 
+/// Require both the runner's failed prepare for this run and its matching finish receipt.
+/// A timeout, a transport error or a tester that never started for another reason is not enough.
+fn startup_failure(cx: &Cx<'_>, gid: &str) -> Result<Option<String>> {
+    let Some(prep) = cx.jr.stored::<LongResult>("a1.prepare")? else { return Ok(None) };
+    let Some(line) = last_json::<Value>(&prep.tail) else { return Ok(None) };
+    if prep.timed_out || line["run"] != gid || line["protocol"] != 2 || line["ok"] != false || line["startupRepair"] != true
+        || !matches!(line["prepareFailure"]["stage"].as_str(), Some("setup" | "readiness"))
+    {
+        return Ok(None);
+    }
+    Ok(cx.jr.stored::<Facts>("a1.facts")?.and_then(|f| f.startup_failure().map(str::to_owned)))
+}
+
 /// The parts of a test's recording that become clips, from the run's progress while it is that test's:
 /// kept with a test whose videos are made later, after the second test replaced the progress.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -332,12 +345,16 @@ struct Journaled {
 fn fallback_input(attempts: &[Facts], j: Journaled, base_ref: &str, note: String) -> Option<FinalInput> {
     let first = attempts.first().filter(|a| a.n == 1 && a.acked)?;
     let (mut judged, mut counts, mut outcome) = (first.judged.clone(), first.counts(), first.outcome.clone());
-    if let Some(second) = attempts.iter().find(|a| a.n == 2 && a.acked) {
-        if second.counts() {
+    if let Some(second) = attempts.iter().find(|a| a.n == 2) {
+        if first.startup_failure().is_some() {
+            judged = second.judged.clone();
+            counts = second.counts();
+            outcome.clone_from(&second.outcome);
+        } else if second.counts() {
             judged = merge_retest(&judged, &second.judged, j.settled.as_ref().filter(|_| j.handed_over)).0;
             counts = true;
             judged["outcome"].as_str().unwrap_or("FAIL").clone_into(&mut outcome);
-        } else if judged["verdict"].is_object() {
+        } else if second.acked && judged["verdict"].is_object() {
             add_partial(&mut judged["verdict"], &second.judged["verdict"]);
         }
     }
@@ -482,16 +499,22 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
         a = attempt(cx, p, run, b, &first, &dir, pr, 1, None, None, None).await?;
         first_videos = a.videos.take();
-        let gaps = copy_gaps(a.judged.as_ref());
+        let startup = if !a.counts && a.clean && !cancelled() { startup_failure(cx, &first)? } else { None };
+        let gaps = if a.counts { copy_gaps(a.judged.as_ref()) } else { vec![] };
         // The repository's own recipe changes through PRs only: repair runs on the run's copy and emits a suggested diff.
-        if gaps.iter().any(|g| !is_data_gap(g)) && from_repo.is_some() {
-            cx.log("blocked by the copy, not the change: the recipe comes from .gespann/ in the repository; trying a run-only fix to suggest recipe-patch.diff");
+        if (startup.is_some() || gaps.iter().any(|g| !is_data_gap(g))) && from_repo.is_some() {
+            cx.log("the recipe comes from .gespann/ in the repository; trying a run-only fix to suggest recipe-patch.diff");
         }
-        if a.counts && repairs(a.judged.as_ref(), a.clean) && !cancelled() {
+        if (startup.is_some() || !gaps.is_empty()) && a.clean && !cancelled() {
             for g in &gaps {
                 cx.log(&format!("blocked by the copy, not the change: {} → {}", g["expect"].as_str().unwrap_or(""), g["fix"].as_str().unwrap_or("")));
             }
-            check(cx, run, "check.fixing", "Fixing the test environment", "The copy lacked something the test needs. The agent adds it, then the test runs again.").await;
+            let message = if startup.is_some() {
+                "The copy did not start. The agent checks whether the recipe can be fixed."
+            } else {
+                "The copy lacked something the test needs. The agent adds it, then the test runs again."
+            };
+            check(cx, run, "check.fixing", "Fixing the test environment", message).await;
             // One repair at a time per project, each on the recipe saved before it. Held for the repair only:
             // the fix is kept apart (`repair.snapshot`) and saved after the report, and only when no other
             // run saved a newer recipe meanwhile (`keep_fixed`).
@@ -515,7 +538,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
                                 Ok(())
                             })
                             .await;
-                        repair(cx, p, run, b, &gaps, from_repo.is_some()).await.unwrap_or_else(|e| { cx.log(&format!("could not repair the copy: {e:#}")); None })
+                        repair(cx, p, run, b, &gaps, startup.as_deref(), from_repo.is_some()).await.unwrap_or_else(|e| { cx.log(&format!("could not repair the copy: {e:#}")); None })
                     }
                 }
             };
@@ -548,8 +571,18 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
                 let second = attempt(cx, p, run, b, &again, &again_dir, pr, 2, fixed.as_ref().and_then(|f| f.data.as_deref()), None, settled.as_ref().map(|s| (s, first_dir.as_str()))).await;
                 crate::timing::boundary(2, "Retest", Some(second.as_ref().map_or("error", |a| if a.counts { a.outcome.as_str() } else { "error" })));
                 let second = second?;
-                // W-1, M-1, M-11: only a second test that counts takes part in today's merge.
-                if let (true, Some(first_judged), Some(second_judged)) = (second.counts, a.judged.as_ref(), second.judged.as_ref()) {
+                if startup.is_some() {
+                    // There was no tester on the first attempt. Use the full retry, including
+                    // its own errors and proof, and never publish an unverified startup fix.
+                    if second.counts && second.clean {
+                        recipe_patch = fixed.as_ref().and_then(|f| f.patch.clone());
+                    } else {
+                        keep = None;
+                    }
+                    a = second;
+                    dir = again_dir;
+                } else if let (true, Some(first_judged), Some(second_judged)) = (second.counts, a.judged.as_ref(), second.judged.as_ref()) {
+                    // W-1, M-1, M-11: only a second test that counts takes part in the merge.
                     let (from, to) = (format!("{first_dir}/out"), format!("{again_dir}/out"));
                     let (merged, copy) = merge_retest(first_judged, second_judged, settled.as_ref().filter(|_| second.retest));
                     let outcome = merged["outcome"].as_str().unwrap_or("FAIL").to_owned();
@@ -883,7 +916,7 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
         // prepare and finish see the base as head too: nothing in the copy is the PR's.
         let base_run = Run { head: run.base.clone(), ..run.clone() };
         let tested = match &unavailable {
-            None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some(&asks), None).await?),
+            None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some((&asks, dir)), None).await?),
             Some(_) => None,
         };
         Ok::<_, anyhow::Error>((unavailable, tested))
@@ -1362,7 +1395,7 @@ async fn read_facts(
         // The model relay failed under the tester: what it got to is no verdict on the PR, whatever it exited with.
         Some(_) if relay_fault => ("abnormal", "its model calls failed".into()),
         Some(t) if t.exit_code == Some(0) => ("ok", String::new()),
-        Some(t) => ("abnormal", format!("exit {}", js_code(t.exit_code))),
+        Some(t) => ("abnormal", cx.public(&tester_exit_cause(t.exit_code, &t.tail))),
         None => ("none", "the tester never started".into()),
     };
     if let Some(e) = error {
@@ -1459,9 +1492,9 @@ async fn read_facts(
 /// Copy up, tester, then always finish: verdict and teardown, even when the copy or the tester failed.
 #[allow(clippy::too_many_arguments)]
 /// `data`: the data script the repair wrote for this run, set up on the copy before the tester starts.
-/// `claims`: the test on the base branch, of these checks only (`on_base`); it leaves the run's progress alone.
+/// `claims`: the test on the base branch, of these checks only (`on_base`), with the PR attempt dir for batch-plan reuse; leaves the run's progress alone.
 /// `settled`: what the first test settled and its dir, for a second test that runs only what the copy blocked (`settle`).
-async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<&[Value]>, settled: Option<(&Settled, &str)>) -> Result<Attempt> {
+async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<(&[Value], &str)>, settled: Option<(&Settled, &str)>) -> Result<Attempt> {
     let sb = cx.sb();
     let k = |s: &str| format!("a{n}.{s}");
     let (mut recording, mut retest) = (false, false);
@@ -1700,7 +1733,7 @@ async fn clips_to_make<F: std::future::Future<Output = bool>>(w: &Windows, has: 
 
 /// The part of an attempt that may fail: the copy up, the prompt, the tester and its recording.
 #[allow(clippy::too_many_arguments)]
-async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<&[Value]>, settled: Option<(&Settled, &str)>, recording_out: &mut bool, retest_out: &mut bool) -> Result<()> {
+async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<(&[Value], &str)>, settled: Option<(&Settled, &str)>, recording_out: &mut bool, retest_out: &mut bool) -> Result<()> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
     let k = |s: &str| format!("a{n}.{s}");
     // Fresh each time: a run that starts again must not show a lost attempt's proof. Once per attempt:
@@ -1834,7 +1867,42 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         String::new()
     };
     let prepare = with_env(b, &format!("cd {} && GESPANN_STREAM_TIMINGS=1 gespann verify prepare --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir}{sizes}{fork}{data}{previous} --keys {}", b.repo, b.recipe, run.pr, run.head, run.base, q(keys_file)));
-    let prep = long_prepare(cx, b, &k("prepare"), &prepare, gid, &cancelled).await;
+    // Pre-read recipe metadata and NOTES.md while the copy builds so prompt assembly adds no serial RPC wait.
+    // Skip on journal replay after prompt is done, and cancel immediately if prepare returns first (e.g. failure/cancel).
+    let notes_path = format!("{}/NOTES.md", b.project);
+    let prompt_key = k("prompt");
+    let prepare_key = k("prepare");
+    let need_prompt = !cx.jr.step_done(&prompt_key).unwrap_or(false);
+    let (prep, pre_recipe, pre_notes, pre_addendum) = if need_prompt {
+        let pre_read = async {
+            let (recipe, notes) = tokio::join!(
+                recipe_check(cx, b, &b.recipe),
+                sb.read_file(&b.id, &notes_path),
+            );
+            let recipe = recipe.ok();
+            let prompt_addendum = match recipe.as_ref().and_then(|r| r.prompt.as_deref()) {
+                Some(file) => match sb.read_file(&b.id, &format!("{}/{file}", b.project)).await.ok().flatten() {
+                    Some(t) => Some(t),
+                    None => sb.read_file(&b.id, &format!("{}/{file}", b.repo)).await.ok().flatten(),
+                },
+                None => None,
+            };
+            (recipe, notes.ok().flatten(), prompt_addendum)
+        };
+        let mut prep_fut = std::pin::pin!(long_prepare(cx, b, &prepare_key, &prepare, gid, &cancelled));
+        let mut read_fut = std::pin::pin!(pre_read);
+        let mut pre = (None, None, None);
+        let prep = tokio::select! {
+            p = &mut prep_fut => p,
+            r = &mut read_fut => {
+                pre = r;
+                prep_fut.await
+            }
+        };
+        (prep, pre.0, pre.1, pre.2)
+    } else {
+        (long_prepare(cx, b, &prepare_key, &prepare, gid, &cancelled).await, None, None, None)
+    };
     // prepare deleted it when it started; this covers a prepare that never ran.
     let _ = sb.exec(&b.id, &format!("rm -f {}", q(keys_file)), 30).await;
     let prep = prep?;
@@ -1857,20 +1925,30 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     } else if viewports.len() > 1 {
         cx.note(&k("log.mirror"), "the mirror did not start: the tester checks the screen sizes one after the other").await;
     }
-    let (url, viewports, mirror) = (&url, &viewports, &mirror);
+    let (url, viewports, mirror, notes_path) = (&url, &viewports, &mirror, &notes_path);
     let minutes: f64 = cx
         .jr
-        .step(&k("prompt"), || async move {
+        .step(&prompt_key, || async move {
             let current = db.project(p.id)?.unwrap_or_else(|| p.clone());
-            let recipe = recipe_check(cx, b, &b.recipe).await?;
-            let addendum = match &recipe.prompt {
-                Some(file) => match sb.read_file(&b.id, &format!("{}/{file}", b.project)).await? {
-                    Some(t) => t,
-                    None => sb.read_file(&b.id, &format!("{}/{file}", b.repo)).await?.unwrap_or_default(),
-                },
-                None => String::new(),
+            let recipe = match pre_recipe {
+                Some(r) => r,
+                None => recipe_check(cx, b, &b.recipe).await?,
             };
-            let notes = sb.read_file(&b.id, &format!("{}/NOTES.md", b.project)).await?.unwrap_or_default();
+            let addendum = match pre_addendum {
+                Some(t) => t,
+                None => match &recipe.prompt {
+                    Some(file) => match sb.read_file(&b.id, &format!("{}/{file}", b.project)).await? {
+                        Some(t) => t,
+                        None => sb.read_file(&b.id, &format!("{}/{file}", b.repo)).await?.unwrap_or_default(),
+                    },
+                    None => String::new(),
+                },
+            };
+            let raw_notes = match pre_notes {
+                Some(t) => t,
+                None => sb.read_file(&b.id, notes_path).await?.unwrap_or_default(),
+            };
+            let notes = compact_notes(&raw_notes, notes_path);
             // Every further screen size takes longer: a quarter of the recipe's time more for each when the
             // mirror shows them all at once, half when the tester repeats the checks size by size.
             let extra = if mirror.is_some() { 0.25 } else { 0.5 };
@@ -1895,6 +1973,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
                 // The PR merged onto its base: the prompt reads the feature flags its diff touches from there.
                 "repoDir": b.repo,
                 "addendum": addendum,
+                "notesFile": notes_path,
                 "issues": issues,
                 "viewports": viewports,
             });
@@ -1907,9 +1986,10 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             if let Some(note) = sb.tester_note() {
                 input["testerNote"] = json!(note);
             }
-            if let Some(asks) = claims {
+            if let Some((asks, pr_dir)) = claims {
                 let (claims, measure) = split_asks(asks);
                 input["claims"] = json!(claims);
+                input["prBatchPlan"] = json!(format!("{pr_dir}/work/batch-plan.json"));
                 if let Some(m) = measure {
                     input["measure"] = m;
                 }
@@ -1921,41 +2001,47 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             Ok(minutes)
         })
         .await?;
+    // Every run should come with a video of the tester's screen; when there is none, the log says why.
+    // Started once: a second recording would end the first. Overlapped with transcript reset after prompt succeeds.
     let rec = format!("{dir}/out/recording.mp4");
     let rec = &rec;
     let multi_size = viewports.len() > 1;
-    // Every run should come with a video of the tester's screen; when there is none, the log says why.
-    // Started once: a second recording would end the first.
-    let recording: bool = cx
-        .jr
-        .step(&k("record"), || async move {
-            // The base test proves with screenshots; its video would only take the place of the PR's.
-            if claims.is_some() {
-                return Ok(false);
+    let transcript = format!("{dir}/work/codex.jsonl");
+    let record_key = k("record");
+    let record_fut = cx.jr.step(&record_key, || async move {
+        // The base test proves with screenshots; its video would only take the place of the PR's.
+        if claims.is_some() {
+            return Ok(false);
+        }
+        if viewports.len() > 1 {
+            sb.mark_recording_time(&b.id, &format!("{dir}/work/recording.before")).await;
+        }
+        let at = now();
+        match sb.start_recording(&b.id, rec).await {
+            Ok(()) => {
+                // The clip of the change counts its window from here.
+                set_progress(db, run.id, |x| Progress { recording_at: Some(at), ..x });
+                Ok(true)
             }
-            if viewports.len() > 1 {
-                sb.mark_recording_time(&b.id, &format!("{dir}/work/recording.before")).await;
-            }
-            let at = now();
-            match sb.start_recording(&b.id, rec).await {
-                Ok(()) => {
-                    // The clip of the change counts its window from here.
-                    set_progress(db, run.id, |x| Progress { recording_at: Some(at), ..x });
-                    Ok(true)
-                }
-                Err(e) => {
-                    cx.log(&format!("✗ no recording of this run: {e:#}"));
-                    if viewports.len() > 1 {
-                        for v in viewports {
-                            cx.log(&format!("size video {} no-recording", v.id));
-                        }
+            Err(e) => {
+                cx.log(&format!("✗ no recording of this run: {e:#}"));
+                if viewports.len() > 1 {
+                    for v in viewports {
+                        cx.log(&format!("size video {} no-recording", v.id));
                     }
-                    Ok(false)
                 }
+                Ok(false)
             }
-        })
-        .await?;
+        }
+    });
+    let sink_fut = async { sb.exec(&b.id, &format!("rm -f {}", q(&transcript)), 30).await };
+    let (recording, sinks) = tokio::join!(record_fut, sink_fut);
+    let recording: bool = recording?;
     *recording_out = recording;
+    let sinks = sinks?;
+    if sinks.exit_code != Some(0) {
+        bail!("could not prepare the tester's transcript file: {}", sinks.stderr.trim());
+    }
     cx.note(&k("log.tester"), if claims.is_some() { "the tester runs those checks on the base branch" } else { "the tester is working" }).await;
     let progress_file = format!("{dir}/work/progress.json");
     let progress_file = &progress_file;
@@ -1973,13 +2059,27 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     // The transcript is a fresh file under work/: the step reads its token count from it, `gespann agent`
     // places its MCP config in dirname(logFile), and the run's clean-up removes it with work/.
     let last_file = "/dev/null";
-    let transcript = format!("{dir}/work/codex.jsonl");
-    let sinks = sb.exec(&b.id, &format!("rm -f {}", q(&transcript)), 30).await?;
-    if sinks.exit_code != Some(0) {
-        bail!("could not prepare the tester's transcript file: {}", sinks.stderr.trim());
-    }
     if claims.is_none() { crate::timing::planning(n); }
     let tester_time = cx.within_job(&k("tester"), Duration::from_secs_f64(minutes * 60.0)).await?;
+    // Base comparisons replay already-specified steps mechanically, and small clean PRs (<=4 KB diff,
+    // no linked issues, no reference targets, no feature flags, not a retest) need only low reasoning
+    // effort; larger or higher-complexity PRs keep medium effort to preserve bug-finding depth.
+    let effort = if claims.is_some() {
+        "low"
+    } else if !retest && pr.issues.is_empty() && pr.references.is_empty() {
+        let diff_path = format!("{dir}/work/diff.patch");
+        let flags_path = format!("{dir}/work/flag-changes.json");
+        let (diff, flags) = tokio::join!(sb.read_file(&b.id, &diff_path), sb.read_file(&b.id, &flags_path));
+        let diff_bytes = diff.ok().flatten().map(|s| s.len());
+        let has_flags = flags
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_none_or(|v| !matches!(v, Value::Array(ref a) if a.is_empty()));
+        tester_effort(false, retest, false, diff_bytes, has_flags)
+    } else {
+        "medium"
+    };
     let tester = agent_step(
         cx,
         b,
@@ -1988,7 +2088,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         &k("signin"),
         &k("tester"),
         [&format!("{dir}/work/prompt.txt"), last_file, &transcript],
-        "medium",
+        effort,
         Long { timeout: tester_time, cancelled: &cancelled, on_tick: Some(&tick), done: None },
     )
     .await;
@@ -2010,11 +2110,66 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         "the tester was stopped".to_string()
     } else if tester.timed_out {
         format!("the tester ran out of time ({} min)", js_num((tester_time.as_secs_f64() / 60.0).round()))
+    } else if tester.exit_code != Some(0) {
+        let raw_detail = if !tester.tail.trim().is_empty() {
+            tester.tail.clone()
+        } else {
+            sb.read_file(&b.id, &transcript).await.ok().flatten().unwrap_or_default()
+        };
+        let detail = cx.jr.text(tail(&raw_detail, 400).trim());
+        if detail.is_empty() {
+            format!("the tester finished (exit {})", js_code(tester.exit_code))
+        } else {
+            format!("the tester finished (exit {}): {}", js_code(tester.exit_code), cut(&detail.replace('\n', " "), 360))
+        }
     } else {
         format!("the tester finished (exit {})", js_code(tester.exit_code))
     })
     .await;
     Ok(())
+}
+
+/// Why the tester exited nonzero, from the tail of its output (`agent_command`): the agent's own error (Codex's
+/// `error` or `turn.failed` event, else the last line it printed), led by what it means when it is the account's
+/// usage limit or its sign-in. Without it the run said only "exit 1" (13 to 15 Dec 2026: two dozen runs, while the
+/// tester's ChatGPT workspace was out of credits).
+fn tester_exit_cause(code: Option<i32>, tail: &str) -> String {
+    let exit = format!("exit {}", js_code(code));
+    let lines: Vec<&str> = tail.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let event = lines.iter().rev().find_map(|l| {
+        let v = serde_json::from_str::<Value>(l).ok()?;
+        match v["type"].as_str()? {
+            "error" => v["message"].as_str(),
+            "turn.failed" => v["error"]["message"].as_str(),
+            _ => None,
+        }
+        .map(str::to_string)
+    });
+    let Some(said) = event.or_else(|| lines.iter().rev().find(|l| !l.starts_with('{')).map(|l| l.to_string())) else { return exit };
+    let said = cut(&said, 240);
+    let e = said.to_lowercase();
+    let has = |pattern: &str| regex::Regex::new(pattern).is_ok_and(|r| r.is_match(&e));
+    if has(r"credits?\b|usage.?limit|rate.?limit|quota|\b(402|429)\b|payment required|too many requests|hit your [a-z0-9 -]{0,20}limit") {
+        format!("{exit}: the tester's account is out of credits or over its usage limit ({said})")
+    } else if has(r"\b401\b|unauthori[sz]ed|refresh.?token|invalid_grant|not (logged|signed) in|log ?in again|sign ?in again|token[^\n]{0,30}(expired|revoked|invalid)|authenticat") {
+        format!("{exit}: the tester's account sign-in was rejected or has expired ({said})")
+    } else {
+        format!("{exit}: {said}")
+    }
+}
+
+/// Picks Codex reasoning effort for a tester step: `"low"` for base comparisons and small,
+/// self-contained PRs (`<= 4 KiB` diff with no linked issues, reference targets, or feature flags),
+/// and `"medium"` for everything else to preserve bug-finding depth.
+fn tester_effort(is_base: bool, retest: bool, has_issues_or_refs: bool, diff_bytes: Option<usize>, has_flags: bool) -> &'static str {
+    if is_base {
+        return "low";
+    }
+    if !retest && !has_issues_or_refs && !has_flags && diff_bytes.is_some_and(|n| n <= 4096) {
+        "low"
+    } else {
+        "medium"
+    }
 }
 
 const MAX_FILE: u64 = 100 * 1024 * 1024;
@@ -2540,5 +2695,31 @@ mod fallback_tests {
         let j = decided(&[first, second], journal(Some((files(&["cart.png"]), None)), None));
         assert_eq!((j["outcome"].as_str(), j["decision"]["row"].as_str()), (Some("FAIL"), Some("D-1")), "{j:#}");
         assert_eq!(j["verdict"]["checks"].as_array().unwrap().len(), 2, "the first test's row and the second test's failure");
+    }
+
+    #[test]
+    fn tester_exit_cause_names_the_accounts_limit_or_sign_in() {
+        use super::tester_exit_cause;
+        let usage = r#"{"type":"turn.completed","usage":{"input_tokens":1}}"#;
+        let credits = format!("{{\"type\":\"thread.started\"}}\n{{\"type\":\"turn.failed\",\"error\":{{\"message\":\"Your workspace is out of credits.\"}}}}\n{usage}");
+        assert_eq!(tester_exit_cause(Some(1), &credits), "exit 1: the tester's account is out of credits or over its usage limit (Your workspace is out of credits.)");
+        let expired = r#"{"type":"error","message":"unexpected status 401 Unauthorized: refresh token expired"}"#;
+        assert_eq!(tester_exit_cause(Some(1), expired), "exit 1: the tester's account sign-in was rejected or has expired (unexpected status 401 Unauthorized: refresh token expired)");
+        assert_eq!(tester_exit_cause(Some(2), "Error: cannot find module x"), "exit 2: Error: cannot find module x");
+        assert_eq!(tester_exit_cause(Some(1), &format!("{usage}\n")), "exit 1");
+        assert_eq!(tester_exit_cause(None, ""), "exit null");
+    }
+
+    #[test]
+    fn tester_effort_uses_low_for_base_and_small_clean_prs_only() {
+        use super::tester_effort;
+        assert_eq!(tester_effort(true, false, true, Some(50_000), true), "low");
+        assert_eq!(tester_effort(false, false, false, Some(600), false), "low");
+        assert_eq!(tester_effort(false, false, false, Some(4096), false), "low");
+        assert_eq!(tester_effort(false, false, false, Some(4097), false), "medium");
+        assert_eq!(tester_effort(false, false, false, None, false), "medium");
+        assert_eq!(tester_effort(false, true, false, Some(600), false), "medium");
+        assert_eq!(tester_effort(false, false, true, Some(600), false), "medium");
+        assert_eq!(tester_effort(false, false, false, Some(600), true), "medium");
     }
 }

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { performancePr } from "./fixture-goal.mjs";
 import { requestSpeedBaseDelay, requestSpeedFile, requestSpeedPulls, requestSpeedSource, requestSpeedSupported } from "./fixture-request-speed.mjs";
 import { smokeFiles } from "./fixture-ci.mjs";
-import { mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repoRecipeRepairPr, setupReleaseFile, setupRepairPr, setupRepairSupported } from "./fixture-repair.mjs";
+import { mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repoRecipeRepairPr, setupReleaseFile, setupRepairPr, setupRepairSupported, startupRecipe, startupRepairPr } from "./fixture-repair.mjs";
 import { quoteProxySupported, quoteRecordingDir, quoteScenarioFile, quoteScenarios } from "./fixture-quote.mjs";
 
 const stateDir = process.env.ACCEPTANCE_STATE_DIR ?? "/data";
@@ -184,12 +184,14 @@ function seedScenarioPulls(base, dataHead) {
   });
   if (setupRepairSupported) {
     const releaseBody = JSON.stringify({ summary: releaseSummary }, null, 2) + "\n";
+    const recipe = readFileSync(new URL("./fixture-recipe.yml", import.meta.url), "utf8");
+    scenarios.push({ ...startupRepairPr, files: { [setupReleaseFile]: releaseBody, ".gespann/verify.yml": startupRecipe(recipe) } });
     scenarios.push({ ...setupRepairPr, files: { [setupReleaseFile]: releaseBody } });
     scenarios.push({
       ...repoRecipeRepairPr,
       files: {
         [setupReleaseFile]: releaseBody,
-        ".gespann/verify.yml": readFileSync(new URL("./fixture-recipe.yml", import.meta.url), "utf8"),
+        ".gespann/verify.yml": recipe,
       },
     });
   }

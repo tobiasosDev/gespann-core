@@ -780,7 +780,7 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     // A failure marked as already on the base branch is not the PR's (`judge` in verdict.ts); the base test checks the mark later.
     let failed = checks.iter().any(|c| c["result"] == "fail" && c.get("pre_existing").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()));
     let mut problems: Vec<Value> = list(second, "problems");
-    let mut outcome = if missed || failed { "FAIL" } else if blocked { "BLOCKED" } else { "PASS" };
+    let mut outcome = if missed || failed { "FAIL" } else if blocked || unshown(&checks) { "BLOCKED" } else { "PASS" };
     if outcome == "PASS" {
         let image = |f: &Value| f.as_str().is_some_and(|f| [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| f.to_ascii_lowercase().ends_with(e)));
         let mut problem = |p: &str| {
@@ -872,6 +872,12 @@ fn is_claim(c: &Value) -> bool {
     c["result"] == "fail" && c.get("pre_existing").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
 }
 
+/// The change could not be shown (`unshown` in src/verify/verdict.ts): a focus check failed at a step the diff
+/// does not reach (`pre_existing`) and no focus check passed. Such a run is BLOCKED, never PASS.
+pub(crate) fn unshown(checks: &[Value]) -> bool {
+    checks.iter().any(|c| c["focus"] == true && is_claim(c)) && !checks.iter().any(|c| c["focus"] == true && c["result"] == "pass")
+}
+
 /// At most this many checks get a before picture (`COMPARE_MAX` in src/verify/verdict.ts).
 const COMPARE_MAX: usize = 2;
 
@@ -895,8 +901,9 @@ pub fn base_claims(j: Option<&Value>) -> Vec<Value> {
 /// The PR's result once its `pre_existing` checks ran on a copy of the base without the PR (`base`, the
 /// base test's judged result; None when it produced none, `why` says why). A mark stays only when that
 /// check failed there the same way, with the base's observation and proof; every other one counts
-/// against the PR and the run fails. A check marked `compare` gets the base's observation and screenshots
-/// as `before`, and its outcome stays. `on` names the base (`main at 0d742738`). The list names the base
+/// against the PR and the run fails. When every mark stays but it leaves no focus check passed (`unshown`),
+/// the change could not be shown: the run is BLOCKED, never PASS, and its summary says why. A check marked
+/// `compare` gets the base's observation and screenshots as `before`, and its outcome stays. `on` names the base (`main at 0d742738`). The list names the base
 /// test's proof files to keep, renamed with `BASE`.
 pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str) -> (Value, Vec<String>) {
     let mut judged = judged.clone();
@@ -978,6 +985,18 @@ pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
         };
         // The tester's own summary was written before this test and may say the opposite.
         judged["verdict"]["summary"] = Value::String(note);
+    } else if judged["outcome"] != "FAIL" && judged["verdict"]["checks"].as_array().is_some_and(|c| unshown(c)) {
+        judged["outcome"] = "BLOCKED".into();
+        judged["verdict"]["verdict"] = "BLOCKED".into();
+        // Only when nothing else blocks the run: a blocked check's or an untested flag's own explanation stays.
+        let v = &judged["verdict"];
+        let open = ["checks", "goals", "references"].iter().flat_map(|k| v[*k].as_array().into_iter().flatten()).any(|e| e["result"] == "blocked")
+            || v["untestedFlags"].as_array().is_some_and(|u| !u.is_empty());
+        if !open {
+            judged["verdict"]["summary"] = Value::String(format!(
+                "The change could not be shown: its focus checks failed at a step this PR does not reach, and the same way on {on} without this PR. Fix that step on {on}, then test this PR again."
+            ));
+        }
     }
     (judged, carried)
 }
@@ -1099,6 +1118,69 @@ pub fn compare_measure(judged: &Value, base: Option<&Value>, base_ref: &str, why
     judged
 }
 
+/// Keeps large `NOTES.md` files from bloating every agent turn (mirrors `compactNotes` in `src/verify/notes.ts`).
+/// Short notes stay inline; large ones keep their overview and a line-numbered heading index pointing to `file_path`.
+pub fn compact_notes(text: &str, file_path: &str) -> String {
+    const MAX_INLINE: usize = 4000;
+    const MAX_PREAMBLE: usize = 2400;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() <= MAX_INLINE || file_path.is_empty() {
+        return trimmed.to_string();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let mut headings: Vec<(usize, String, usize)> = vec![];
+    let mut in_fence = false;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("### ") {
+            let t = rest.trim();
+            if !t.is_empty() {
+                headings.push((3, t.to_string(), i + 1));
+            }
+        } else if let Some(rest) = line.strip_prefix("## ") {
+            let t = rest.trim();
+            if !t.is_empty() {
+                headings.push((2, t.to_string(), i + 1));
+            }
+        }
+    }
+    let first_heading = headings.first().map_or(lines.len() + 1, |h| h.2);
+    let preamble = lines[..first_heading.saturating_sub(1)].join("\n");
+    let preamble = preamble.trim();
+    let mut parts: Vec<String> = vec![];
+    if !preamble.is_empty() {
+        if preamble.len() <= MAX_PREAMBLE {
+            parts.push(preamble.to_string());
+        } else {
+            let mut end = MAX_PREAMBLE;
+            while end > 0 && !preamble.is_char_boundary(end) {
+                end -= 1;
+            }
+            parts.push(format!("{}\n…", preamble[..end].trim_end()));
+        }
+    }
+    if headings.is_empty() {
+        parts.push(format!("Full project notes are in {file_path} ({} lines). Search only what matches the PR diff with `rg -n <term> {file_path}`.", lines.len()));
+    } else {
+        parts.push(format!(
+            "Additional sections in {file_path} ({} lines total — read only sections relevant to this PR with `sed -n 'START,ENDp' {file_path}` or `rg -n <term> {file_path}`):",
+            lines.len()
+        ));
+        for (idx, (level, title, start)) in headings.iter().enumerate() {
+            let end = headings.get(idx + 1).map_or(lines.len(), |n| n.2 - 1);
+            let indent = "  ".repeat(level.saturating_sub(2));
+            parts.push(format!("{indent}- {title} (L{start}-{end})"));
+        }
+    }
+    parts.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1113,6 +1195,19 @@ mod tests {
 
     fn check(expect: &str, result: Option<&str>) -> LiveCheck {
         LiveCheck { expect: expect.into(), result: result.map(String::from), active: None, observed: None, at: None, started: None, focus: None, state: None }
+    }
+
+    #[test]
+    fn compact_notes_keeps_short_files_and_indexes_large_ones() {
+        assert_eq!(compact_notes("Short notes.", "/p/NOTES.md"), "Short notes.");
+        let big_body = "Detail line about a specific fixture scenario.\n".repeat(120);
+        let raw = format!("# Copy\n\nOverview line.\n\n## Alpha\n{big_body}\n### Beta\nMore details.\n");
+        let out = compact_notes(&raw, "/p/NOTES.md");
+        assert!(out.len() < 1000, "indexed notes stay compact: {}", out.len());
+        assert!(out.contains("Overview line."));
+        assert!(out.contains("- Alpha (L5-126)"));
+        assert!(out.contains("  - Beta (L127-128)"));
+        assert!(out.contains("sed -n 'START,ENDp' /p/NOTES.md"));
     }
 
     #[test]
@@ -1877,6 +1972,54 @@ mod tests {
         assert_eq!(j["outcome"], "FAIL", "the phone claim got no answer of its own");
         assert!(j["verdict"]["checks"][1]["pre_existing"].as_str().unwrap().starts_with("Ran on main"));
         assert!(j["verdict"]["checks"][2].get("pre_existing").is_none());
+    }
+
+    /// acurio run 1208: the PR's only focus check failed on an HTTP 500 of a shared endpoint the diff does not reach.
+    fn focus_claimed() -> Value {
+        json!({ "outcome": "BLOCKED", "problems": [], "verdict": { "verdict": "BLOCKED", "summary": "The export failed.", "checks": [
+            {"expect": "Sign in works", "observed": "it does", "result": "pass", "proof": ["a.png"]},
+            {"expect": "The downloaded DOCX lists both findings", "observed": "POST /api/export-docx answered 500: TypeError in buildDocument", "result": "fail", "focus": true, "pre_existing": "the export route fails before the PR's appendix code runs", "proof": ["export.png"]}
+        ], "proof": ["a.png", "export.png"] } })
+    }
+
+    #[test]
+    fn a_focus_check_that_fails_the_same_way_on_the_base_blocks_the_run_instead_of_failing_it() {
+        assert_eq!(base_claims(Some(&focus_claimed())).len(), 1, "the focus claim goes to the base");
+        let mut base = on_base("fail", true);
+        base["verdict"]["checks"][0]["expect"] = json!("The downloaded DOCX lists both findings");
+        let (j, _) = confirm_on_base(&focus_claimed(), Some(&base), "main at 0d742738", "");
+        assert_eq!(j["outcome"], "BLOCKED", "the change could not be shown: never PASS, never FAIL");
+        assert_eq!(j["verdict"]["verdict"], "BLOCKED");
+        assert!(j["verdict"]["checks"][1]["pre_existing"].as_str().unwrap().starts_with("Ran on main at 0d742738"));
+        assert!(j["verdict"]["summary"].as_str().unwrap().starts_with("The change could not be shown"));
+        // Another focus check that passed showed the change: the excused one does not hold the run back.
+        let mut shown = focus_claimed();
+        shown["outcome"] = json!("PASS");
+        shown["verdict"]["checks"][0]["focus"] = json!(true);
+        let (j, _) = confirm_on_base(&shown, Some(&base), "main at 0d742738", "");
+        assert_eq!(j["outcome"], "PASS");
+    }
+
+    #[test]
+    fn a_focus_check_the_base_does_not_confirm_fails_the_run() {
+        let mut base = on_base("pass", false);
+        base["verdict"]["checks"][0]["expect"] = json!("The downloaded DOCX lists both findings");
+        let (j, _) = confirm_on_base(&focus_claimed(), Some(&base), "main at 0d742738", "");
+        assert_eq!(j["outcome"], "FAIL");
+        assert!(j["verdict"]["checks"][1].get("pre_existing").is_none());
+        let (j, _) = confirm_on_base(&focus_claimed(), None, "main", "the copy did not come up");
+        assert_eq!(j["outcome"], "FAIL", "no base answer, no excuse");
+    }
+
+    #[test]
+    fn a_repair_round_keeps_a_run_whose_change_could_not_be_shown_blocked() {
+        let first = judged_of(json!({"verdict": "BLOCKED", "summary": "", "proof": ["export.png"], "checks": [
+            {"expect": "The downloaded DOCX lists both findings", "observed": "500", "result": "fail", "focus": true, "pre_existing": "shared route", "proof": ["export.png"]},
+            {"expect": "Mail arrives", "observed": "no fake", "result": "blocked", "fix": "add a mail fake"}
+        ]}));
+        let s = settle(&first).unwrap();
+        let second = judged_of(json!({"verdict": "PASS", "summary": "", "proof": ["mail.png"], "checks": [{"expect": "Mail arrives", "observed": "it does", "result": "pass", "proof": ["mail.png"]}]}));
+        assert_eq!(merge_settled(&s.verdict, &second)["outcome"], "BLOCKED");
     }
 
     fn compared(outcome: &str) -> Value {

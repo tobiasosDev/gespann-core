@@ -7,7 +7,8 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::boxes::{agent_for, agent_step, js_code, recipe_check, save_bundle_if, write_prompt, Sbx};
+use super::boxes::{agent_for, agent_step, js_code, recipe_check, save_bundle_if, startup_recipe_check, write_prompt, Sbx};
+use super::run::gespann_ids;
 use super::setup::{check_copy, tear_down};
 use super::{cut, tail, Cx};
 use crate::db::{opt_text, text, Project, Run};
@@ -54,7 +55,7 @@ pub(crate) fn is_data_gap(g: &Value) -> bool {
 /// changed it too. When anything fails, the previous recipe comes back, so a bad fix never breaks later runs.
 /// Leaves the checkout at the PR merge. Every step that changes the sandbox runs once: after a
 /// takeover in the second attempt, none of them may touch its copy or checkout again.
-pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], from_repo: bool) -> Result<Option<Fixed>> {
+pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], startup: Option<&str>, from_repo: bool) -> Result<Option<Fixed>> {
     let sb = cx.sb();
     let backup = format!("{}/project.before-repair", b.gespann);
     let backup = &backup;
@@ -77,7 +78,7 @@ pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &
         }
     };
     let mut saved = false;
-    let fixed = fix(cx, p, run, b, gaps, backup, from_repo, &mut saved).await;
+    let fixed = fix(cx, p, run, b, gaps, startup, backup, from_repo, &mut saved).await;
     let ok = match fixed {
         Ok(f) => Some(f),
         Err(e) => {
@@ -135,12 +136,12 @@ pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backup: &str, from_repo: bool, saved: &mut bool) -> Result<Fixed> {
+async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], startup: Option<&str>, backup: &str, from_repo: bool, saved: &mut bool) -> Result<Fixed> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
     let data_dir = data_dir(b);
     let data_dir = &data_dir;
     let wants_data = gaps.iter().any(is_data_gap);
-    let wants_setup = gaps.iter().any(|g| !is_data_gap(g));
+    let wants_setup = startup.is_some() || gaps.iter().any(|g| !is_data_gap(g));
     cx.jr
         .step("repair.backup", || async move {
             let save = sb.exec(&b.id, &format!("rm -rf {backup}.tmp && cp -a {} {backup}.tmp && rm -rf {backup} && mv {backup}.tmp {backup} 2>&1", b.project), 120).await?;
@@ -178,6 +179,12 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
                 .map(|g| json!({ "expect": g["expect"].as_str().unwrap_or(""), "observed": g["observed"].as_str().unwrap_or(""), "fix": g["fix"].as_str().unwrap_or(""), "gap": if is_data_gap(g) { "data" } else { "setup" } }))
                 .collect();
             let mut input = json!({ "repo": p.repo, "repoDir": b.repo, "projectDir": b.project, "gaps": gaps });
+            if let Some(reason) = startup {
+                // The worker supplies the path, never a path from a recipe or a failed command.
+                let log = format!("{}/runs/{}/work/run.log", b.gespann, gespann_ids(run).0);
+                input["startup"] = json!({ "reason": reason, "log": log });
+                input["base"] = json!(run.base);
+            }
             if wants_data {
                 input["dataDir"] = json!(data_dir);
                 input["base"] = json!(run.base);
@@ -215,25 +222,29 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
     .await?;
     // Codex may have left its own copy up; it may also have touched the checkout.
     tear_down(cx, b, "repair.teardown", None).await?;
+    if cx.stopped() {
+        bail!("cancelled");
+    }
+    if r.timed_out || r.exit_code != Some(0) {
+        bail!("{}", if r.timed_out { format!("the fix took longer than {} minutes", REPAIR_LIMIT.as_secs() / 60) } else { format!("{name} exited {}: {}", js_code(r.exit_code), tail(&r.tail, 500)) });
+    }
     let last = sb.read_file(&b.id, last_file).await?.unwrap_or_default().trim().to_string();
     if !last.is_empty() {
         cx.log(&format!("{name}: {}", cut(&cx.public(&last), 2000)));
     }
-    if cx.stopped() {
-        bail!("cancelled");
-    }
     if last.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("cannot:")) {
         bail!("the copy cannot provide it");
-    }
-    if r.exit_code != Some(0) {
-        bail!("{}", if r.timed_out { format!("the fix took longer than {} minutes", REPAIR_LIMIT.as_secs() / 60) } else { format!("{name} exited {}: {}", js_code(r.exit_code), tail(&r.tail, 500)) });
     }
     // Read once, before any checkout: whether a data script is there and whether the recipe changed.
     let found: Found = cx
         .jr
         .step("repair.found", || async move {
             let data = sb.exec(&b.id, &format!("test -s {data_dir}/data.sh && test -s {data_dir}/data.json"), 30).await?.exit_code == Some(0);
-            let changed = sb.exec(&b.id, &format!("diff -rq -x NOTES.md {backup} {} >/dev/null 2>&1", b.project), 60).await?.exit_code != Some(0);
+            let diff = sb.exec(&b.id, &format!("diff -rq -x NOTES.md {backup} {} >/dev/null 2>&1", b.project), 60).await?;
+            if startup.is_some() && (diff.timed_out || !matches!(diff.exit_code, Some(0 | 1))) {
+                bail!("could not compare the startup fix with the original recipe");
+            }
+            let changed = diff.exit_code != Some(0);
             Ok(Found { data, changed })
         })
         .await?;
@@ -265,7 +276,16 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], backu
         cx.log("the data for this test is set up for this run only; the recipe is unchanged; the test runs again");
         return Ok(Fixed { data, keep: false, base, patch: None });
     }
-    recipe_check(cx, b, &b.recipe).await?;
+    if startup.is_some() {
+        if !found.changed {
+            bail!("{name} made no startup fix");
+        }
+        cx.jr.step("repair.startup.check", || async {
+            startup_recipe_check(cx, b, &format!("{backup}/{}", recipe_name(b))).await
+        }).await?;
+    } else {
+        recipe_check(cx, b, &b.recipe).await?;
+    }
     // A recipe from `.gespann/` in the repository changes through PRs only: never saved to the project DB.
     // Instead, capture the unified diff rooted at `.gespann/` as a suggested patch (`recipe-patch.diff`) and
     // run the second attempt on the repaired copy for this run only.

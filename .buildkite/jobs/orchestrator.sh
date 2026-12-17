@@ -73,13 +73,24 @@ wait "$previous_build" || previous_ok=$?
 cat "$previous/build.log"
 if (( previous_ok != 0 )); then echo "^^^ +++"; echo "The previous release did not build."; exit 1; fi
 export TEST_OLD_ORCHESTRATOR="$previous_target/debug/gespann-orchestrator" TEST_OLD_SERVER="$previous_tree"
+# The version matrix (test/process/versions.mjs) reads the same checkout as TEST_OLD_ROOT. Without it its 11
+# mixed-version tests skipped on every build.
+export TEST_OLD_ROOT="$previous_tree"
 echo "+++ tests: ${#binaries[@]} test binaries side by side, then doc tests"
 # cargo test runs one binary after another; the process suites alone take a minute, the rest about as long
 # again. Each binary runs from orchestrator/, as under cargo test, and writes its own log.
 mkdir "$previous/logs"
 pids=()
 for i in "${!binaries[@]}"; do
-  (cd orchestrator && exec "${binaries[$i]}") >"$previous/logs/$i" 2>&1 &
+  (
+    cd orchestrator
+    # Each process suite launches several server, worker and runner triples of its
+    # own. Bound their overlap while the browser and package jobs share the host.
+    if [[ ${BUILDKITE:-} == true && ${binaries[$i]##*/} == process_integration-* ]]; then
+      export RUST_TEST_THREADS=2
+    fi
+    exec "${binaries[$i]}"
+  ) >"$previous/logs/$i" 2>&1 &
   pids+=("$!")
 done
 # The relay's in-container proof (below) needs only the lib test binary, so it runs beside the tests too.

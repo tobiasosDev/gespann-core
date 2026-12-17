@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { parseRecipe } from "../src/verify/recipe.ts";
+import { parseRecipe, recipeLine } from "../src/verify/recipe.ts";
 import { contextOf, expand, finish, prepare, readEnvFile, runCaptured, switchFlag, type RunContext } from "../src/verify/run.ts";
 import { judge, mergeSettled } from "../src/verify/verdict.ts";
 import { DEFAULT_CHECKS, setupPrompt, suggestPrompt, testerPrompt } from "../src/verify/prompt.ts";
@@ -114,11 +114,55 @@ test("the tester switches a flag with the recipe's command, in the run's environ
 
 test("a failing setup step tears down and reports, without env.down for a copy never started", async () => {
   const c = ctx();
-  const r = parseRecipe(RECIPE.replace(`echo "PORT=4321" >> "$GESPANN_ENV"; `, "exit 3; "));
+  const r = parseRecipe(RECIPE.replace(`echo "PORT=4321" >> "$GESPANN_ENV"; `, "echo private-diagnostic >&2; exit 3; "));
   const p = await prepare(c, r);
   assert.equal(p.ok, false);
   assert.match(p.error ?? "", /setup step "port" failed/);
+  assert.deepEqual(p.prepareFailure, { stage: "setup", name: "port", code: "step-failed", reason: p.error });
+  const f = await finish(c, r, 0, true);
+  assert.equal(f.outcome, "BLOCKED");
+  assert.deepEqual(f.prepareFailure, p.prepareFailure);
+  const receipt = JSON.parse(readFileSync(join(c.work, "facts.json"), "utf8"));
+  assert.equal(receipt.prepareFailure, p.error);
+  assert.equal(receipt.doc, "none");
+  assert.match(readFileSync(join(c.work, "run.log"), "utf8"), /private-diagnostic/);
+  assert.doesNotMatch(JSON.stringify({ p, f, receipt }), /private-diagnostic/);
   assert.equal(readFileSync(join(c.work, "order"), "utf8"), "cleanup\n");
+});
+
+test("startup repair gets the local log and base, and must decline application failures", async () => {
+  const { repairPrompt } = await import("../src/verify/prompt.ts");
+  const startup = { reason: "env.up failed", log: "/runs/first/work/run.log" };
+  const prompt = repairPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", gaps: [], startup, base: "abc", fromRepo: true });
+  for (const text of [startup.log, startup.reason, "git diff abc HEAD", "cannot:", "git archive HEAD", "--validate-copy", "recipe-patch.diff"]) {
+    assert.ok(prompt.includes(text), text);
+  }
+  assert.doesNotMatch(prompt, /A tester just ran/);
+});
+
+test("a startup repair can fix a command while preserving checks, policy and readiness", () => {
+  const c = ctx();
+  const before = join(c.root, "before.yml");
+  const recipe = RECIPE.replace("env:\n", "env:\n  readiness: [{ name: api, url: /healthy }]\n  validate: { name: smoke, run: 'check' }\n");
+  writeFileSync(before, recipe);
+  const compare = (changed: string) => {
+    writeFileSync(c.recipeFile, changed);
+    return JSON.parse(recipeLine(c.recipeFile, before));
+  };
+  assert.equal(compare(recipe.replace("PORT=4321", "PORT=5555")).startupChecked, true);
+  for (const [from, to, pattern] of [
+    ["golden ok", "skipped", /alongside/],
+    ["paths: [\"**\"]", "paths: [\"docs/**\"]", /trigger/],
+    ["url: /healthy", "url: false", /readiness/],
+    ["run: 'check'", "run: 'true'", /env.validate/],
+    ["name: svc", "name: another", /services/],
+    [`ready: 'test -f "$GESPANN_WORK/svc.txt"'`, "", /ready check/],
+    ["name: bye", "name: another", /cleanup/],
+  ] as const) {
+    const result = compare(recipe.replace(from, to));
+    assert.equal(result.ok, false, from);
+    assert.match(result.error, pattern);
+  }
 });
 
 test("a fake screenshot does not count as proof", async () => {

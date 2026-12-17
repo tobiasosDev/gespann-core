@@ -53,7 +53,14 @@ tests() {
   curl --fail --silent --show-error --retry 2 --max-time 30 \
     --output "$work/cla-signer.js" \
     https://raw.githubusercontent.com/contributor-assistant/github-action/ca4a40a7d1004f18d9960b404b97e5f30a505a08/dist/index.js
-  CLA_SIGNER_BUNDLE="$work/cla-signer.js" npm test
+  # Both Buildkite jobs share a host. Node sees all its cores even while the
+  # orchestrator tests launch their own servers and browsers start up.
+  export CLA_SIGNER_BUNDLE="$work/cla-signer.js"
+  if [[ ${BUILDKITE:-} == true ]]; then
+    node --test --test-concurrency=6 'test/**/*.test.ts'
+  else
+    npm test
+  fi
 }
 
 viewport() {
@@ -77,7 +84,11 @@ build() {
 
 browser() {
   echo "browser layout, keyboard and accessibility"
-  npm run test:browser
+  if [[ ${BUILDKITE:-} == true ]]; then
+    npm run test:browser -- --workers=3
+  else
+    npm run test:browser
+  fi
 }
 
 check_installed_cli() {
