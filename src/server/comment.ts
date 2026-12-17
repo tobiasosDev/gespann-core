@@ -1,5 +1,5 @@
 import { sizeFile, sizeOfFile } from "../verify/sizes.ts";
-import { preExisting, untestedFlagFix, type AccessUse, type Check, type DataState, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
+import { preExisting, unshown, untestedFlagFix, type AccessUse, type Check, type DataState, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
 import type { TrackerIssueTitle } from "./tracker-policy.ts";
 import { VIEWPORTS, type Viewport } from "../verify/viewports.ts";
 
@@ -406,6 +406,8 @@ export function headline(c: TitleInput): { status: Status; text: string } {
       return { status, text: "Failed" };
     }
     case "BLOCKED":
+      // Every focus check failed at a step the PR does not reach, the same way on the base (`unshown`).
+      if (!blocked.length && unshown(checks)) return { status, text: `${WORDS.blocked}: the change could not be shown, an earlier step fails on ${c.baseRef} too` };
       return { status, text: blocked.length ? `${WORDS.blocked}: ${blocked.length} of ${count(checks.length, "check")}` : "Blocked: not everything could be tested" };
     case "PASS":
       if (onBase.length) return { status, text: `Passed: ${count(passed.length, "check")}, ${onBase.length} already broken on ${c.baseRef}` };

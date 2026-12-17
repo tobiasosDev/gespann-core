@@ -780,7 +780,7 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     // A failure marked as already on the base branch is not the PR's (`judge` in verdict.ts); the base test checks the mark later.
     let failed = checks.iter().any(|c| c["result"] == "fail" && c.get("pre_existing").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()));
     let mut problems: Vec<Value> = list(second, "problems");
-    let mut outcome = if missed || failed { "FAIL" } else if blocked { "BLOCKED" } else { "PASS" };
+    let mut outcome = if missed || failed { "FAIL" } else if blocked || unshown(&checks) { "BLOCKED" } else { "PASS" };
     if outcome == "PASS" {
         let image = |f: &Value| f.as_str().is_some_and(|f| [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| f.to_ascii_lowercase().ends_with(e)));
         let mut problem = |p: &str| {
@@ -872,6 +872,12 @@ fn is_claim(c: &Value) -> bool {
     c["result"] == "fail" && c.get("pre_existing").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
 }
 
+/// The change could not be shown (`unshown` in src/verify/verdict.ts): a focus check failed at a step the diff
+/// does not reach (`pre_existing`) and no focus check passed. Such a run is BLOCKED, never PASS.
+fn unshown(checks: &[Value]) -> bool {
+    checks.iter().any(|c| c["focus"] == true && is_claim(c)) && !checks.iter().any(|c| c["focus"] == true && c["result"] == "pass")
+}
+
 /// At most this many checks get a before picture (`COMPARE_MAX` in src/verify/verdict.ts).
 const COMPARE_MAX: usize = 2;
 
@@ -895,8 +901,9 @@ pub fn base_claims(j: Option<&Value>) -> Vec<Value> {
 /// The PR's result once its `pre_existing` checks ran on a copy of the base without the PR (`base`, the
 /// base test's judged result; None when it produced none, `why` says why). A mark stays only when that
 /// check failed there the same way, with the base's observation and proof; every other one counts
-/// against the PR and the run fails. A check marked `compare` gets the base's observation and screenshots
-/// as `before`, and its outcome stays. `on` names the base (`main at 0d742738`). The list names the base
+/// against the PR and the run fails. When every mark stays but it leaves no focus check passed (`unshown`),
+/// the change could not be shown: the run is BLOCKED, never PASS, and its summary says why. A check marked
+/// `compare` gets the base's observation and screenshots as `before`, and its outcome stays. `on` names the base (`main at 0d742738`). The list names the base
 /// test's proof files to keep, renamed with `BASE`.
 pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str) -> (Value, Vec<String>) {
     let mut judged = judged.clone();
@@ -978,6 +985,12 @@ pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
         };
         // The tester's own summary was written before this test and may say the opposite.
         judged["verdict"]["summary"] = Value::String(note);
+    } else if judged["outcome"] != "FAIL" && judged["verdict"]["checks"].as_array().is_some_and(|c| unshown(c)) {
+        judged["outcome"] = "BLOCKED".into();
+        judged["verdict"]["verdict"] = "BLOCKED".into();
+        judged["verdict"]["summary"] = Value::String(format!(
+            "The change could not be shown: its focus checks failed at a step this PR does not reach, and the same way on {on} without this PR. Fix that step on {on}, then test this PR again."
+        ));
     }
     (judged, carried)
 }
@@ -1953,6 +1966,54 @@ mod tests {
         assert_eq!(j["outcome"], "FAIL", "the phone claim got no answer of its own");
         assert!(j["verdict"]["checks"][1]["pre_existing"].as_str().unwrap().starts_with("Ran on main"));
         assert!(j["verdict"]["checks"][2].get("pre_existing").is_none());
+    }
+
+    /// acurio run 1208: the PR's only focus check failed on an HTTP 500 of a shared endpoint the diff does not reach.
+    fn focus_claimed() -> Value {
+        json!({ "outcome": "BLOCKED", "problems": [], "verdict": { "verdict": "BLOCKED", "summary": "The export failed.", "checks": [
+            {"expect": "Sign in works", "observed": "it does", "result": "pass", "proof": ["a.png"]},
+            {"expect": "The downloaded DOCX lists both findings", "observed": "POST /api/export-docx answered 500: TypeError in buildDocument", "result": "fail", "focus": true, "pre_existing": "the export route fails before the PR's appendix code runs", "proof": ["export.png"]}
+        ], "proof": ["a.png", "export.png"] } })
+    }
+
+    #[test]
+    fn a_focus_check_that_fails_the_same_way_on_the_base_blocks_the_run_instead_of_failing_it() {
+        assert_eq!(base_claims(Some(&focus_claimed())).len(), 1, "the focus claim goes to the base");
+        let mut base = on_base("fail", true);
+        base["verdict"]["checks"][0]["expect"] = json!("The downloaded DOCX lists both findings");
+        let (j, _) = confirm_on_base(&focus_claimed(), Some(&base), "main at 0d742738", "");
+        assert_eq!(j["outcome"], "BLOCKED", "the change could not be shown: never PASS, never FAIL");
+        assert_eq!(j["verdict"]["verdict"], "BLOCKED");
+        assert!(j["verdict"]["checks"][1]["pre_existing"].as_str().unwrap().starts_with("Ran on main at 0d742738"));
+        assert!(j["verdict"]["summary"].as_str().unwrap().starts_with("The change could not be shown"));
+        // Another focus check that passed showed the change: the excused one does not hold the run back.
+        let mut shown = focus_claimed();
+        shown["outcome"] = json!("PASS");
+        shown["verdict"]["checks"][0]["focus"] = json!(true);
+        let (j, _) = confirm_on_base(&shown, Some(&base), "main at 0d742738", "");
+        assert_eq!(j["outcome"], "PASS");
+    }
+
+    #[test]
+    fn a_focus_check_the_base_does_not_confirm_fails_the_run() {
+        let mut base = on_base("pass", false);
+        base["verdict"]["checks"][0]["expect"] = json!("The downloaded DOCX lists both findings");
+        let (j, _) = confirm_on_base(&focus_claimed(), Some(&base), "main at 0d742738", "");
+        assert_eq!(j["outcome"], "FAIL");
+        assert!(j["verdict"]["checks"][1].get("pre_existing").is_none());
+        let (j, _) = confirm_on_base(&focus_claimed(), None, "main", "the copy did not come up");
+        assert_eq!(j["outcome"], "FAIL", "no base answer, no excuse");
+    }
+
+    #[test]
+    fn a_repair_round_keeps_a_run_whose_change_could_not_be_shown_blocked() {
+        let first = judged_of(json!({"verdict": "BLOCKED", "summary": "", "proof": ["export.png"], "checks": [
+            {"expect": "The downloaded DOCX lists both findings", "observed": "500", "result": "fail", "focus": true, "pre_existing": "shared route", "proof": ["export.png"]},
+            {"expect": "Mail arrives", "observed": "no fake", "result": "blocked", "fix": "add a mail fake"}
+        ]}));
+        let s = settle(&first).unwrap();
+        let second = judged_of(json!({"verdict": "PASS", "summary": "", "proof": ["mail.png"], "checks": [{"expect": "Mail arrives", "observed": "it does", "result": "pass", "proof": ["mail.png"]}]}));
+        assert_eq!(merge_settled(&s.verdict, &second)["outcome"], "BLOCKED");
     }
 
     fn compared(outcome: &str) -> Value {

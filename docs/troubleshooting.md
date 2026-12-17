@@ -46,6 +46,7 @@ BLOCKED means the tester could not test everything, usually because the copy of 
 | `recipe_patch` in `get_run`, or a file `recipe-patch.diff` on the run | Your repository keeps its own recipe. gespann fixed the copy for this run only. | Read the diff and commit it to `.gespann/` in a PR, so later runs do not hit the same gap. Your coding agent does this when it follows the `gespann` skill. |
 | `flag_untested`: "Feature flag … was never switched on in the test copy" | The PR touches a feature flag the copy never switched on. | Add a `flags.switch` command to the recipe that switches the flag on the copy: [feature flags](recipe.md#feature-flags). |
 | `pre_existing` | The check failed the same way on the base branch, without the PR. | Nothing for this PR. It does not fail the run. |
+| "Blocked: the change could not be shown, an earlier step fails on main too" | Every check of what the PR changes (its focus checks) failed at a step the PR does not reach, for example a shared endpoint that answered HTTP 500, and gespann saw that step fail the same way on the base branch without the PR. The `pre_existing` issue names the step and, for a server error, quotes the server log. | Fix that step on the base branch, then use **Rerun**. If you think the PR does reach it, say so on the PR: the run did not test the change. |
 
 Never change product code to get around a gap in the test copy. Details: [when the copy lacks something](recipe.md#when-the-copy-lacks-something).
 
