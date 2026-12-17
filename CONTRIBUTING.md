@@ -26,6 +26,20 @@ and that two connections competing for the last slot can claim only one job.
 The process test takes about 90 seconds and prints upstream CI wait, sandbox
 queue wait, execution time, rate-limit requests and terminal result counts.
 
+`cargo test` runs the six process suites (real server, worker and sandbox fakes) side by side. On a laptop
+that load alone can make tests fail with `Timed out waiting for finished job`, `error sending request for url`
+or `repository unavailable`, although they pass on Buildkite. When one of those fails locally, run its suite
+on its own before you look for a bug:
+
+```bash
+cargo test --manifest-path orchestrator/Cargo.toml --locked --test process_integration <suite>
+```
+
+The suites are `webhook_to_github`, `github_burst`, `cross_process_migrations`, `mixed_versions`,
+`verdict_versions` and `verdict_decisions`. `mixed_versions` needs the previous release:
+`scripts/version-matrix.sh` builds it and runs the suite. A test that fails on its own as well is a real failure
+([#297](https://github.com/tobiasosDev/gespann-core/issues/297)).
+
 The secret scan uses the pinned base branch's detection policy and ignore rules. It checks
 new commits, merge resolutions and the final CI merge for changes introduced by the PR.
 
