@@ -109,7 +109,7 @@ export function causeOf(run: Classifiable, others: Classifiable[]): Pick<Classif
   const v = j?.verdict ?? null;
   const checks = v?.checks ?? [];
   const failed = checks.some((c) => c.result === "fail" && !c.pre_existing) || !!v?.goals?.some((g) => g.result === "missed") || !!v?.references?.some((r) => r.target && r.result === "missed");
-  const blocked = checks.filter((c) => c.result === "blocked");
+  const blocked = checks.filter((c) => c.result === "blocked" && !c.inconclusive);
   const sameHead = others.find((r) => r.id !== run.id && r.head === run.head && passed(r));
   const fixedBy = later.find((r) => r.head !== run.head && passed(r));
   if (failed && fixedBy && !sameHead) return { cause: "real_bug", evidence: `a later commit fixed it: ${short(fixedBy.head)} passed in run #${fixedBy.id}`, by: fixedBy.id };

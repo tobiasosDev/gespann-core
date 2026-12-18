@@ -443,7 +443,7 @@ export interface WebhookInfo {
 export interface ProjectDetail extends ProjectRow {
   role: ProjectRole;
   webhook: WebhookInfo | null;
-  /** Merge gate: a FAIL fails the check, and PRs with the label gespann stay drafts until they pass. */
+  /** Merge gate: 0 off, 1 strict with label, 2 confirmed failures only. */
   gate: number;
   /** Target images: images of the intended result in the PR or its issues are compared with the copy. */
   target_images: number;

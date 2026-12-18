@@ -137,7 +137,7 @@ export interface Project {
   /** Checks Codex proposed on request, until the user takes or dismisses them. */
   suggestion: string | null;
   active: number;
-  /** Merge gate on: PRs with the gespann label are held as drafts until they pass. */
+  /** Merge gate: 0 off, 1 strict for labeled PRs, 2 hold tested PRs for confirmed failures only. */
   gate: number;
   /** 1: images of the intended result in the PR text or its issues are compared with the copy (references.ts); 0: images are not read. */
   target_images: number;
@@ -1387,13 +1387,14 @@ export class Db {
   }
 
   /** A gate-off setting and its GitHub reconciliation must survive a restart together. */
-  setProjectGate(id: number, gate: boolean): void {
+  setProjectGate(id: number, gate: boolean | "confirmed"): void {
     this.sql.exec("begin immediate");
     try {
-      this.updateProject(id, { gate: gate ? 1 : 0 });
+      const previous = this.project(id)?.gate;
+      const mode = gate === "confirmed" ? 2 : Number(gate);
+      this.updateProject(id, { gate: mode });
       this.run("update pr_run_generations set generation = generation + 1 where project_id = ?", id);
-      if (gate) this.run("delete from gate_release_requests where project_id = ?", id);
-      else this.requestGateRelease(id);
+      if (!gate || previous !== mode) this.requestGateRelease(id);
       this.sql.exec("commit");
     } catch (err) {
       this.sql.exec("rollback");

@@ -74,6 +74,8 @@ const html = (title, content, status = 200) => new Response(
       --border: light-dark(#d0d7de, #30363d);
     }
     body { font: 16px system-ui; max-width: 660px; margin: 4rem auto; padding: 0 1rem; }
+    code { overflow-wrap: anywhere; }
+    textarea, select, button { box-sizing: border-box; max-width: 100%; }
     .comment h2 { display: flow-root; }
     .comment table { border-collapse: collapse; width: 100%; }
     .comment th, .comment td { border: 1px solid var(--border); padding: 6px; }

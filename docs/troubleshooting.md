@@ -100,7 +100,9 @@ Do not rebase just to catch up. A PR without conflicts is always tested merged i
 
 ## The merge gate holds a PR as draft
 
-With the merge gate on, PRs labeled `gespann` stay in draft until the test passes.
+With **Hold only confirmed failures**, gespann holds eligible PRs while testing and for confirmed failures. Warnings and skips release the draft. Use **Ready for review** or a commit-specific approval to override a hold. Removing a label has no effect in this mode.
+
+With the default merge gate on, PRs labeled `gespann` stay in draft until the test passes.
 
 | You see | Why | What to do |
 |---|---|---|

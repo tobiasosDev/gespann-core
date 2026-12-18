@@ -22,7 +22,7 @@ export function issuesOf(run: Run, judged: Judged | null) {
   for (const p of judged?.problems ?? []) issues.push({ kind: "verdict_rejected", text: p });
   for (const c of judged?.verdict?.checks ?? []) {
     if (c.result === "pass" || c.result === "not_applicable") continue;
-    const kind = preExisting(c) ? "pre_existing" : c.result === "fail" ? "check_failed" : "check_blocked";
+    const kind = preExisting(c) ? "pre_existing" : c.inconclusive ? "comparison_inconclusive" : c.result === "fail" ? "check_failed" : "check_blocked";
     issues.push({ kind, text: c.expect, observed: c.observed, ...(c.pre_existing ? { base: c.pre_existing } : {}), ...(c.fix ? { fix: c.fix } : {}), ...(c.result === "blocked" && c.gap ? { gap: c.gap } : {}), ...(c.proof?.length ? { proof: c.proof } : {}) });
   }
   // A flag never switched on, without a valid exception: what keeps the run BLOCKED (`untestedFlags` in verdict.ts).

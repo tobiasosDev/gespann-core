@@ -547,10 +547,21 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
                     on={!!p.gate}
                     disabled={readOnlySetup || busy}
                     onChange={(on) => void post("/gate", { gate: on }).catch(reportError)}
-                    summary={p.gate ? "On: a FAIL fails the check gespann/verify, and PRs with the label gespann stay drafts until they pass." : "Off: results are reported, the check never fails, merging stays free."}
+                    summary={p.gate === 2 ? "On: tested PRs stay drafts while testing and when a failure is confirmed." : p.gate ? "On: a FAIL fails the check gespann/verify, and PRs with the label gespann stay drafts until they pass." : "Off: results are reported, the check never fails, merging stays free."}
                   >
-                    A PR with the label <Mono>gespann</Mono> stays a draft, which GitHub cannot merge, until its current commit passes. To merge anyway, comment <Mono>/gespann approve &lt;full commit SHA&gt;</Mono>, click Ready for review, or remove the label. Turning the gate off releases every PR it holds.
+                    {p.gate === 2 ? <>To release this commit, click Ready for review or comment <Mono>/gespann approve &lt;full commit SHA&gt;</Mono>.</> : <>A PR with the label <Mono>gespann</Mono> stays a draft, which GitHub cannot merge, until its current commit passes. To merge anyway, comment <Mono>/gespann approve &lt;full commit SHA&gt;</Mono>, click Ready for review, or remove the label. Turning the gate off releases every PR it holds.</>}
                   </Toggle>
+                  {!!p.gate && (
+                    <Toggle
+                      label="Hold only confirmed failures"
+                      on={p.gate === 2}
+                      disabled={readOnlySetup || busy}
+                      onChange={(on) => void post("/gate", { gate: on ? "confirmed" : true }).catch(reportError)}
+                      summary="Hold every eligible PR during testing, even without a label. Release skipped tests and warnings."
+                    >
+                      Failed checks may use an extra test on the base branch. Existing failures, missing evidence, broken environments and exhausted credits do not hold the PR. Turn this off to use the strict label rule.
+                    </Toggle>
+                  )}
 
                   <Toggle
                     label="Target images"

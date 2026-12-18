@@ -898,6 +898,20 @@ pub fn base_claims(j: Option<&Value>) -> Vec<Value> {
     claims.chain(compares).collect()
 }
 
+/// In confirmed mode, investigate every unexplained failure, including failures the PR
+/// tester did not suspect on the base. Reproduced defects in new functionality have no
+/// comparable base action. They already have proof and a validated diff citation.
+fn investigate(c: &Value) -> bool {
+    c["result"] == "fail" && c["change_failure"].is_null()
+}
+
+pub fn review_claims(j: Option<&Value>, confirmed: bool) -> Vec<Value> {
+    let Some(j) = j.filter(|j| confirmed && j["outcome"] == "FAIL" && clean(j)) else { return base_claims(j) };
+    j["verdict"]["checks"].as_array().into_iter().flatten().filter(|c| investigate(c))
+        .map(|c| serde_json::json!({"expect": c["expect"], "observed": c["observed"], "pre_existing": c["pre_existing"]}))
+        .collect()
+}
+
 /// The PR's result once its `pre_existing` checks ran on a copy of the base without the PR (`base`, the
 /// base test's judged result; None when it produced none, `why` says why). A mark stays only when that
 /// check failed there the same way, with the base's observation and proof; every other one counts
@@ -905,11 +919,18 @@ pub fn base_claims(j: Option<&Value>) -> Vec<Value> {
 /// the change could not be shown: the run is BLOCKED, never PASS, and its summary says why. A check marked
 /// `compare` gets the base's observation and screenshots as `before`, and its outcome stays. `on` names the base (`main at 0d742738`). The list names the base
 /// test's proof files to keep, renamed with `BASE`.
-pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str) -> (Value, Vec<String>) {
+#[cfg(test)]
+fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str) -> (Value, Vec<String>) {
+    resolve_on_base(judged, base, on, why, false)
+}
+
+pub fn resolve_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str, confirmed: bool) -> (Value, Vec<String>) {
     let mut judged = judged.clone();
     let base_checks = base.filter(|b| clean(b)).and_then(|b| b["verdict"]["checks"].as_array().cloned()).unwrap_or_default();
     let mut carried: Vec<String> = vec![];
     let mut unconfirmed = 0;
+    let mut uncertain = 0;
+    let mut existing = 0;
     // Each base answer goes to the one claim with its text, never by its place: an answer about another
     // check (another heading, another screen size) must not confirm this one.
     let mut used = vec![false; base_checks.len()];
@@ -920,7 +941,7 @@ pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
         None => why,
     };
     if let Some(checks) = judged["verdict"]["checks"].as_array_mut() {
-        for c in checks.iter_mut().filter(|c| is_claim(c)) {
+        for c in checks.iter_mut().filter(|c| if confirmed { investigate(c) } else { is_claim(c) }) {
             let found = base_checks.iter().enumerate().position(|(j, b)| !used[j] && same_check(&b["expect"], &c["expect"])).map(|j| {
                 used[j] = true;
                 &base_checks[j]
@@ -939,10 +960,10 @@ pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
             }
             let result = found.and_then(|b| b["result"].as_str()).unwrap_or("");
             if result == "fail" && found.is_some_and(|b| b["same"] == true) {
+                existing += 1;
                 c["pre_existing"] = Value::String(format!("Ran on {on} without this PR and failed the same way: {seen}"));
                 continue;
             }
-            unconfirmed += 1;
             if let Some(o) = c.as_object_mut() {
                 o.remove("pre_existing");
             }
@@ -953,7 +974,23 @@ pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
                 _ => format!("it could not be run there: {seen}"),
             };
             let observed = c["observed"].as_str().unwrap_or("").trim().to_string();
-            c["observed"] = Value::String(format!("{observed} Not confirmed on {on} without this PR: {what}"));
+            if confirmed && result != "pass" {
+                uncertain += 1;
+                c["inconclusive"] = true.into();
+                c["result"] = "blocked".into();
+                c["observed"] = format!("{observed} Comparison inconclusive on {on}: {what}").into();
+                c["fix"] = "Investigate this step on both revisions with the same input and document the evidence before attributing it to the PR.".into();
+            } else {
+                if confirmed {
+                    c["base_passed"] = true.into();
+                }
+                unconfirmed += 1;
+                c["observed"] = if confirmed {
+                    format!("Passed on {on} without this PR: {seen}. On the PR: {observed}").into()
+                } else {
+                    format!("{observed} Not confirmed on {on} without this PR: {what}").into()
+                };
+            }
         }
         // Before and after: the base's screenshot goes next to the PR's, never into the check's own proof.
         // An answer that is missing or has no screenshot leaves the check as it was.
@@ -975,7 +1012,16 @@ pub fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
             c["before"] = serde_json::json!({ "observed": seen, "proof": proof.iter().map(|f| format!("{BASE}{f}")).collect::<Vec<_>>() });
         }
     }
-    if unconfirmed > 0 {
+    if confirmed && existing + uncertain + unconfirmed > 0 {
+        // The decision table still considers required commands, goals and other blocked checks.
+        let doc = &judged["verdict"];
+        let direct = doc["checks"].as_array().into_iter().flatten().any(|c| c["result"] == "fail" && !is_claim(c));
+        let missed = ["goals", "references"].iter().any(|k| doc[*k].as_array().into_iter().flatten().any(|g| g["result"] == "missed"));
+        let outcome = if direct || missed { "FAIL" } else { "BLOCKED" };
+        judged["outcome"] = outcome.into();
+        judged["verdict"]["verdict"] = outcome.into();
+        judged["verdict"]["summary"] = format!("Compared with {on} without the PR: {unconfirmed} passed there, {existing} failed the same way, {uncertain} inconclusive.").into();
+    } else if unconfirmed > 0 {
         judged["outcome"] = "FAIL".into();
         judged["verdict"]["verdict"] = "FAIL".into();
         let note = if unconfirmed == 1 {

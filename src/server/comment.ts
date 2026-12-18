@@ -160,7 +160,7 @@ function table(base: string, checks: Check[]): string[] {
 function openItem(base: string, x: Check, c: CommentInput): string {
   const head = `${icon(base, MARK[x.result] ?? UNKNOWN)} **Expected:** ${checkText(x, 160)}<br>`;
   if (x.result === "blocked") {
-    const lacks = x.fix?.trim() ? `<br>**Missing in the test copy:** ${cell(x.fix, 200)}` : "";
+    const lacks = x.fix?.trim() ? `<br>**${x.inconclusive ? "Next step" : "Missing in the test copy"}:** ${cell(x.fix, 200)}` : "";
     return `${head}**Seen:** ${cell(x.observed, 260)}${proofLinks(x, c)}${lacks}`;
   }
   return `${head}**Seen:** ${cell(x.observed, 260)}${proofLinks(x, c)}`;

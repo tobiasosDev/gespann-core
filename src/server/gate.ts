@@ -18,7 +18,7 @@ export const GATE_LABEL = "gespann";
 /** A comment that releases the PR's current head without a passing test. */
 export const APPROVE = /^\s*\/gespann[ \t]+approve[ \t]+([0-9a-f]{40})\s*$/i;
 
-export type GateState = "off" | "testing" | "failed" | "skipped" | "passed" | "approved";
+export type GateState = "off" | "testing" | "warning" | "failed" | "skipped" | "passed" | "approved";
 
 export interface GateDeps {
   db: Db;
@@ -29,8 +29,8 @@ export interface GateDeps {
 /** The PR goes into a branch the target branches leave out (the project's, else the recipe's): gespann does not test it. */
 export const offTarget = (p: Pick<Project, "branches" | "recipe">, pr: Pick<PullRequest, "base">) => !targetsBase(targetBranches(p, recipeTrigger(p.recipe)?.branches ?? []), pr.base.ref);
 
-/** The gate applies: switched on for the project, the PR carries the label and goes into a target branch. */
-export const gated = (p: Pick<Project, "gate" | "branches" | "recipe">, pr: Pick<PullRequest, "labels" | "base">) => p.gate === 1 && pr.labels.some((l) => l.name === GATE_LABEL) && !offTarget(p, pr);
+/** Strict mode needs a label. Confirmed mode applies to tested PRs on target branches. */
+export const gated = (p: Pick<Project, "gate" | "branches" | "recipe">, pr: Pick<PullRequest, "labels" | "base">) => (p.gate === 2 || (p.gate === 1 && pr.labels.some((l) => l.name === GATE_LABEL))) && !offTarget(p, pr);
 
 /** Test results belong to one head and target branch, even when GitHub keeps the SHA on a retarget. */
 export const matchesPull = (run: Pick<Run, "head" | "base_ref">, pr: Pick<PullRequest, "head" | "base">) => run.head === pr.head.sha && run.base_ref === pr.base.ref;
@@ -46,14 +46,23 @@ export async function neutralizeObsoleteCheck(d: Pick<GateDeps, "db" | "github">
   });
 }
 
+/** An invalid report or missing test is never evidence of a regression. */
+export function confirmedFailure(run: Run): boolean {
+  if (run.status !== "done" || run.outcome !== "FAIL" || !run.verdict || run.conflict) return false;
+  const { decision } = JSON.parse(run.verdict) as Judged;
+  return decision?.row === "D-2" || (decision?.row === "D-1" && decision.confirmed === true);
+}
+
 export function gateState(db: Db, p: Project, pr: Pick<PullRequest, "number" | "labels" | "head" | "base">): GateState {
   if (!gated(p, pr)) return "off";
   if (db.hold(p.id, pr.number)?.approved_head === pr.head.sha) return "approved";
   const run = db.runForHead(p.id, pr.number, pr.head.sha);
+  // A push may take a held PR outside the recipe trigger.
+  if (p.gate === 2 && (!run || run.base_ref !== pr.base.ref)) return "off";
   // A result for another target branch (the PR was retargeted since) counts as not tested yet.
   if (!run || run.status === "queued" || run.status === "running" || run.base_ref !== pr.base.ref) return "testing";
   if (run.status === "done" && run.outcome === "PASS") return "passed";
-  // Nothing tested is not a pass: a person decides.
+  if (p.gate === 2) return confirmedFailure(run) ? "failed" : "warning";
   return run.status === "done" && run.outcome === "SKIP" ? "skipped" : "failed";
 }
 
@@ -97,9 +106,10 @@ export async function applyGate(d: GateDeps, p: Project, pr: PullRequest): Promi
     const current = d.db.project(p.id);
     return current ? gateState(d.db, current, pr) : "off";
   };
+  const holds = (s: GateState) => s === "testing" || s === "failed" || s === "skipped";
   const plan = d.db.writeRunChange(() => {
     const state = currentState();
-    const hold = state === "testing" || state === "failed" || state === "skipped";
+    const hold = holds(state);
     const held = d.db.hold(p.id, pr.number)?.held === 1;
     if (hold && !pr.draft) d.db.setHold(p.id, pr.number, { held: 1 });
     return { state, makeDraft: hold && !pr.draft, release: !hold && held };
@@ -115,14 +125,14 @@ export async function applyGate(d: GateDeps, p: Project, pr: PullRequest): Promi
     }
     state = d.db.writeRunChange(() => {
       const next = currentState();
-      if (next === "off") {
+      if (!holds(next)) {
         // Another process may have finished releasing this PR before the draft mutation landed.
         d.db.setHold(p.id, pr.number, { held: 1 });
         d.db.requestGateRelease(p.id);
       }
       return next;
     });
-    release = state === "off";
+    release = !holds(state);
   }
   if (release) {
     // The hold stays recorded until GitHub confirms, so a failed release can be retried.
@@ -167,9 +177,11 @@ export async function approve(d: GateDeps, p: Project, pr: PullRequest, login: s
 }
 
 /** The gate's line in the PR comment. */
-export function gateLine(state: GateState, approvedBy?: string | null, head = "<full commit SHA>"): string {
-  const release = `To merge anyway, comment \`/gespann approve ${head}\`, click *Ready for review*, or remove the \`gespann\` label.`;
+export function gateLine(state: GateState, approvedBy?: string | null, head = "<full commit SHA>", confirmed = false): string {
+  const release = `To merge anyway, comment \`/gespann approve ${head}\`, ${confirmed ? "or click *Ready for review*." : "click *Ready for review*, or remove the `gespann` label."}`;
   switch (state) {
+    case "warning":
+      return "**Warning:** no confirmed regression. This result does not prevent merging. Review the evidence below.";
     case "failed":
       return `**Held as draft** until the test passes. ${release}`;
     case "skipped":
@@ -256,8 +268,10 @@ export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest, {
     ? "The merge gate was switched off: the PR is no longer held."
     : offTarget(p, pr)
       ? `gespann does not test pull requests into \`${pr.base.ref}\`: the PR is no longer held.`
-      : "The `gespann` label was removed: the PR is no longer held.";
-  const line = state === "off" && !retargeted ? off : gateLine(state, d.db.hold(p.id, pr.number)?.approved_by, pr.head.sha);
+      : p.gate === 2
+        ? "No test applies to this head. The PR is no longer held."
+        : "Only PRs with the `gespann` label are held in this mode. This PR has no such label and is no longer held.";
+  const line = state === "off" && !retargeted ? off : gateLine(state, d.db.hold(p.id, pr.number)?.approved_by, pr.head.sha, p.gate === 2);
   const commentId = d.db.prComment(p.id, pr.number);
   const run = commentId ? d.db.runWithComment(p.id, pr.number, commentId) : undefined;
   if (run && !run.obsolete && matchesPull(run, pr)) {
@@ -285,7 +299,8 @@ export async function publishFailedCheck(d: GateDeps, p: Project, run: Run, chec
       return ciPageLimitBlocked(run) && output.summary ? { ...fields, summary: `${fields.summary}\n\n${output.summary}` } : fields;
     }
     const stored = d.db.run_(run.id);
-    const blocks = d.db.project(p.id)?.gate && !stored?.obsolete && stored?.status !== "cancelled";
+    const mode = d.db.project(p.id)?.gate;
+    const blocks = (mode === 1 || (mode === 2 && confirmedFailure(stored ?? run))) && !stored?.obsolete && stored?.status !== "cancelled";
     return { ...output, status: "completed" as const, conclusion: blocks ? "failure" as const : "neutral" as const };
   };
   const write = d.db.writeRunChange(() => {
@@ -320,15 +335,15 @@ export async function publishFailedCheck(d: GateDeps, p: Project, run: Run, chec
 export async function releaseAll(d: GateDeps, p: Project): Promise<boolean> {
   let complete = true;
   const pulls = new Set(d.db.heldPrs(p.id));
-  if (!p.gate) for (const n of d.db.failedCheckPrs(p.id)) pulls.add(n);
+  if (p.gate !== 1) for (const n of d.db.failedCheckPrs(p.id)) pulls.add(n);
   for (const n of pulls) {
     await withPrLock(p, n, () => retryRunSnapshot(async () => {
       const pr = await readRunSnapshot(d, p, n);
       const project = d.db.project(p.id);
-      if (!project || pr.base.repo.id !== project.repo_id || pr.merged || gated(project, pr)) return;
-      if (!project.gate) {
+      if (!project || pr.base.repo.id !== project.repo_id || pr.merged || (project.gate !== 2 && gated(project, pr))) return;
+      if (project.gate !== 1) {
         const run = d.db.runWithCheckForHead(p.id, n, pr.head.sha);
-        if (run?.check_run_id && run.status === "done" && ((run.outcome === "FAIL" && run.verdict && !run.conflict) || ciPageLimitBlocked(run))) {
+        if (run?.check_run_id && run.status === "done" && (project.gate !== 2 || !confirmedFailure(run)) && ((run.outcome === "FAIL" && run.verdict && !run.conflict) || ciPageLimitBlocked(run))) {
           await publishFailedCheck(d, project, run, run.check_run_id, {}, pr, undefined, true)
             .then((written) => { if (!written) complete = false; })
             .catch((err: Error) => {

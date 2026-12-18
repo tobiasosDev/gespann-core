@@ -6,7 +6,7 @@ import { checkTitle, conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
 import { type Db, type Job, MAX_PUBLICATION_ATTEMPTS, type Project, type Run } from "./db.ts";
 import { type AdmitWait, isWait, type ModuleRunEnd, type ServerModule } from "./extension.ts";
-import { acceptanceHistory, applyGate, approvedCheck, approvedHead, automaticTestAllowed, ciPageLimitBlocked, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, publishFailedCheck, runComment, trackerTitles, upsertComment, withPrLock } from "./gate.ts";
+import { acceptanceHistory, applyGate, approvedCheck, approvedHead, automaticTestAllowed, ciPageLimitBlocked, confirmedFailure, gated, gateLine, gateState, type GateState, matchesPull, neutralizeObsoleteCheck, publishFailedCheck, runComment, trackerTitles, upsertComment, withPrLock } from "./gate.ts";
 import { GithubCiPageLimit, GithubError, GithubRateLimited, type CheckIdentity, type Github, isRateLimit, type LinkedIssue, type OtherChecks, rateLimitUntil } from "./github.ts";
 import type { Mailer } from "./mail.ts";
 import { type JiraAccess, jiraIssues, type JiraNet } from "./jira.ts";
@@ -261,7 +261,7 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
   if (pull && current && gated(p, pull)) {
     try {
       state = await applyGate(gate, p, pull);
-      gateText = gateLine(state, d.db.hold(p.id, run.pr)?.approved_by, run.head);
+      gateText = gateLine(state, d.db.hold(p.id, run.pr)?.approved_by, run.head, p.gate === 2);
     } catch (err) {
       followupError = err;
       state = gateState(d.db, p, pull);
@@ -271,9 +271,13 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
   const filterOutput = d.db.evidence(run.id);
   const currentRun = d.db.run_(run.id) ?? run;
   const titles = trackerTitles(p, currentRun, judged);
-  const body = filterOutput(runComment(d.config.baseUrl, currentRun, judged, files, gateText, d.db.jobOfRun(run.id)?.log, titles, d.db));
+  // The PR comment tracks the current draft state. A check is a record of the
+  // test on this commit and can outlive a label, approval or gate mode change.
+  const jobLog = d.db.jobOfRun(run.id)?.log;
+  const render = (line: string) => filterOutput(runComment(d.config.baseUrl, currentRun, judged, files, line, jobLog, titles, d.db));
+  const body = render(gateText);
   const conflict = run.conflict ? conflictNote(run.base_ref, JSON.parse(run.conflict) as string[]) : null;
-  const conclusion = checkConclusion({ outcome, tested: !conflict && !!judged?.verdict, gate: p.gate === 1, approved: approvedHead(d.db, p, run.pr, run.head) });
+  const conclusion = checkConclusion({ outcome, tested: !conflict && !!judged?.verdict, gate: p.gate === 1 || (p.gate === 2 && confirmedFailure(run)), approved: approvedHead(d.db, p, run.pr, run.head) });
   const checkId = stored?.check_run_id ?? run.check_run_id;
   if (conclusion === "success" && !pull) {
     if (checkId) await updateRunCheck(d, p, { ...run, check_run_id: checkId }, {
@@ -300,7 +304,7 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
   const ciSkip = checkId && !obsolete ? await ciSkipCheck(d, p, currentRun, !skipWriter && ciPageLimitBlocked(currentRun)) : undefined;
   // Without its writer (e.g. a publication retry), a CI skip's check still lets an approval or a newer test win; null: a newer test owns the check.
   const skip = ciSkip && !skipWriter && !ciPageLimitBlocked(currentRun) ? await finalSkipCheck(d, p, currentRun, checkId!, true) : ciSkip;
-  const summary = checkId && !obsolete && !ciSkip ? (body + filterOutput(await earlierCiFailures(d, p, run))).slice(0, 60_000) : "";
+  const summary = checkId && !obsolete && !ciSkip ? ((gateText ? render("") : body) + filterOutput(await earlierCiFailures(d, p, run))).slice(0, 60_000) : "";
   if (owns && !owns()) return;
   if (checkId && obsolete) {
     const reason = matchesPull(run, pull) ? "the pull request is outside automatic testing" : "the pull request changed target branch";
@@ -338,7 +342,7 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
   if (owns && !owns()) return;
   if (!current) log(pull ? "this result is no longer current: it does not update the PR comment" : "could not read the PR: its comment stays as it is");
   // A PR with merge conflicts gets the comment too: it tells the PR's agent to update the branch.
-  else if ((outcome !== "SKIP" && (judged?.verdict || currentRun.tracker_notice)) || conflict || state === "failed" || state === "skipped") {
+  else if ((outcome !== "SKIP" && (judged?.verdict || currentRun.tracker_notice)) || conflict || state === "failed" || state === "skipped" || state === "warning") {
     const commentId = await publishPhase(d.db, run.id, "Publish comment", () => upsertComment(gate, p, run.pr, body, retry)).catch((err: Error) => {
       if (owns) throw err;
       log(`could not comment on the PR: ${err.message}`);
