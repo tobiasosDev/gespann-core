@@ -54,7 +54,9 @@ class FakeGithub {
     return 1;
   }
   checks: { id: number; conclusion?: string; title?: string }[] = [];
-  async updateCheck(_i: number, _r: string, id: number, f: { conclusion?: string; title?: string }) {
+  checkSummary = "";
+  async updateCheck(_i: number, _r: string, id: number, f: { conclusion?: string; title?: string; summary?: string }) {
+    if (f.summary !== undefined) this.checkSummary = f.summary;
     this.checks.push({ id, conclusion: f.conclusion, title: f.title });
   }
   async setDraft(_i: number, _id: string, draft: boolean) {
@@ -69,7 +71,9 @@ class FakeGithub {
   async pull() {
     return this.current;
   }
-  async updateComment() {
+  editedComment = "";
+  async updateComment(_i: number, _r: string, _id: number, body: string) {
+    this.editedComment = body;
     this.calls.push("edit");
   }
 }
@@ -701,4 +705,28 @@ test("direct failures require a focus check, proof and a line from this diff", (
   assert.ok(!verdict(false, ["total.png"], "return total - 1")?.change_failure);
   assert.ok(!verdict(true, [], "return total - 1")?.change_failure);
   assert.ok(!verdict(true, ["total.png"], "return total + 1")?.change_failure);
+});
+
+test("switching back to labels releases an unlabeled PR without stale instructions on its failed check", async () => {
+  const { db, gh, github, config, settings, send, project } = setup();
+  await settings("gate", { gate: "confirmed" });
+  const p = project();
+  gh.matchChangedFiles = async () => "match";
+  await send("pull_request", { action: "opened", pull_request: gh.current, sender: person });
+  const run = db.runForHead(p.id, 7, gh.current.head.sha)!;
+  const decision = { v: 2, headline: "Checkout failed", row: "D-1", outcome: "FAIL", confirmed: true, lines: [], proof: [], changed: [], attempts: [], fix: null };
+  const judged = { outcome: "FAIL", decision, problems: [], verdict: { verdict: "FAIL", summary: "Order rejected", checks: [], proof: [] } };
+  db.updateRun(run.id, { status: "done", outcome: "FAIL", verdict: JSON.stringify(judged) });
+  await drainRunPublications({ db, github, config });
+  assert.match(gh.comments[0]!, /Held as draft/);
+  assert.equal(gh.current.draft, true);
+  assert.equal((await settings("gate", { gate: true })).status, 200);
+  await withPrLock(p, 7, async () => {});
+  assert.equal(gh.current.draft, false);
+  assert.doesNotMatch(gh.editedComment, /was removed|Held as draft/);
+  assert.match(gh.editedComment, /no longer held/);
+  assert.match(gh.checkSummary, /Order rejected/);
+  assert.doesNotMatch(gh.checkSummary, /Held as draft|gespann approve/);
+  assert.equal(gh.checks.at(-1)?.conclusion, "failure", "the failure still belongs to this commit");
+  assert.equal(db.hold(p.id, 7)?.approved_head, null);
 });

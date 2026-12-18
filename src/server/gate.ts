@@ -268,7 +268,9 @@ export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest, {
     ? "The merge gate was switched off: the PR is no longer held."
     : offTarget(p, pr)
       ? `gespann does not test pull requests into \`${pr.base.ref}\`: the PR is no longer held.`
-      : "The `gespann` label was removed: the PR is no longer held.";
+      : p.gate === 2
+        ? "No test applies to this head. The PR is no longer held."
+        : "Only PRs with the `gespann` label are held in this mode. This PR has no such label and is no longer held.";
   const line = state === "off" && !retargeted ? off : gateLine(state, d.db.hold(p.id, pr.number)?.approved_by, pr.head.sha, p.gate === 2);
   const commentId = d.db.prComment(p.id, pr.number);
   const run = commentId ? d.db.runWithComment(p.id, pr.number, commentId) : undefined;
