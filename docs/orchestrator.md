@@ -25,6 +25,18 @@ The orchestrator resolves [checkout transport settings](self-host.md#github-chec
 
 The UI grants a fresh, repository-scoped read-only token. Git receives it only for direct GitHub HTTPS checkout. A configured mirror serves the same refs from its own base URL without receiving that token. The orchestrator requests revocation after each command, including a failed fetch.
 
+## When a PR gets its verdict
+
+A passing PR can receive its verdict while its job still holds the sandbox. If the only
+remaining work is to take before pictures, the worker saves and reports the result with
+the PR evidence first. It then checks out the tested base commit and takes the requested
+pictures. The run page and the current PR comment get the new evidence when ready.
+The job still uses sandbox time until cleanup. Failed checks that need confirmation and
+speed comparisons always run before the verdict.
+
+The change clip and its GIF skip long gaps between timed focus checks. Time spent inside
+a check stays visible. Missing timestamps leave the continuous clip intact.
+
 ## Picking a job up again
 
 Each job has a journal (`job_steps`): every step with side effects runs once under a fixed key, and its

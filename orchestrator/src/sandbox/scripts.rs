@@ -129,6 +129,22 @@ pub struct SizeCut {
 /// the GIF or the whole recording: a test whose result stands only through those clips (`work/clips.done`).
 #[allow(clippy::too_many_arguments)]
 pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Option<&Cut>, flags: &[Cut], sizes: &[SizeCut], whole: bool, keep_whole_if_clipped: bool) -> String {
+    videos_script_with_gaps(out, work, intro, outro, change, flags, sizes, whole, keep_whole_if_clipped, &[])
+}
+
+// Drop gaps after viewport tracking, which must still use the recording clock.
+// Retiming by elapsed gap duration preserves variable frame rates and real waits inside checks.
+#[allow(clippy::too_many_arguments)]
+pub fn videos_script_with_gaps(out: &str, work: &str, intro: &str, outro: &str, change: Option<&Cut>, flags: &[Cut], sizes: &[SizeCut], whole: bool, keep_whole_if_clipped: bool, gaps: &[(f64, f64)]) -> String {
+    let mut skip = String::new();
+    let mut removed = 0.0;
+    if !gaps.is_empty() && change.is_some() {
+        let select = gaps.iter().map(|(a,b)| format!("gte(t,{a:.3})*lt(t,{b:.3})")).collect::<Vec<_>>().join("+");
+        let offset = gaps.iter().map(|(a,b)| format!("{:.3}*gte(PTS*TB,{b:.3})", b-a)).collect::<Vec<_>>().join("+");
+        skip = format!("select='not({select})',setpts='PTS-({offset})/TB',");
+        removed = gaps.iter().map(|(a,b)| b-a).sum::<f64>();
+    }
+
     let (i, o) = (q(intro), q(outro));
     let filter = format!("{};{};${{pre}}format=yuv420p,setsar=1[m];[c1][m][c2]concat=n=3:v=1:a=0[v]", card("[1:v]", "$iw", "$ih", "${w}", "${h}", INTRO_FADE, "c1"), card("[2:v]", "$ow", "$oh", "${w}", "${h}", OUTRO_FADE, "c2"));
     let x264 = x264("\"$crf\"");
@@ -161,10 +177,12 @@ fi"#)
         r#"within() { [ -n "$d" ] && awk -v s="$1" -v d="$d" 'BEGIN { exit !(s < d) }'; }"#.to_string(),
         // enc <file> <from> <seconds or -> <w> <h> <@viewport, overview, or -> <crf>: one encode of part of the
         // recording, with the cards when they work. `.part`, not `.mp4`: a half file is never collected.
+        format!("edits={}; removed={removed:.3}", q(&skip)),
         r#"enc() {"#.to_string(),
         r#"  f="$1"; ss="$2"; len=; [ "$3" = - ] || len="-t $3"; w="$4"; h="$5"; crf="$7"; pre="#.to_string(),
         r#"  rm -f "$f.part""#.to_string(),
         format!(r#"  case "$6" in -) pre="[0:v]{CAP},";; @*) id="${{6#@}}"; pre="$(cat "$tracks-$id.filter" 2>/dev/null)" && [ -n "$pre" ] || return 1; pre="[0:v]null[$id-in];$pre;[$id-out]";; overview) pre="[0:v]{CAP},scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2,";; *) return 1;; esac"#),
+        r#"  case "$f" in change.mp4|change.size-*.mp4) pre="$pre$edits";; esac"#.to_string(),
         r#"  if [ "$brand" = 1 ] && [ -n "$w" ] && [ -n "$h" ]; then"#.to_string(),
         r#"    iw=$((w * 6 / 10)); ih=$((h * 3 / 10)); ow=$((w * 9 / 10)); oh=$((h * 6 / 10))"#.to_string(),
         // Variable frame rate: the recording has its own frames a second (at most `MAX_FPS` kept), the cards
@@ -218,7 +236,7 @@ track() {{
             // The clip of the change and every size cut out of it from one decode of that part; when that
             // fails, each on its own as before.
             let outs: Vec<Out> = std::iter::once(Out { file: c.name.clone(), w: "${W}".into(), h: "${H}".into(), viewport: None, crf: 26 }).chain(sizes.iter().map(|z| size_out(&z.change, z))).collect();
-            lines.push(format!("if within {s}; then {}if {}; then sized=1; {found}; else {}; fi; fi", track(&c.start.to_string(), &c.length.to_string()), encs(&c.start.to_string(), &c.length.to_string(), &outs, &i, &o), clip(c, &format!(" && {{ {found}; }}")), s = c.start));
+            lines.push(format!("if within {s}; then {}if {}; then sized=1; {found}; else {}; fi; fi", track(&c.start.to_string(), &c.length.to_string()), encs(&c.start.to_string(), &c.length.to_string(), &outs, &i, &o, &skip), clip(c, &format!(" && {{ {found}; }}")), s = c.start));
             sized = true;
         }
     }
@@ -247,7 +265,7 @@ track() {{
         if whole {
             lines.push("else".to_string());
             let outs: Vec<Out> = sizes.iter().map(|z| size_out(&z.whole, z)).collect();
-            lines.push(format!("  {}{} || {{", track("\"$s\"", "-"), encs("\"$s\"", "-", &outs, &i, &o)));
+            lines.push(format!("  {}{} || {{", track("\"$s\"", "-"), encs("\"$s\"", "-", &outs, &i, &o, "")));
             lines.extend(sizes.iter().map(|z| one_by_one(&z.whole, "\"$s\"", "-", z)));
             lines.push("  }".to_string());
             lines.extend(sizes.iter().map(|z| notice(&z.whole, &z.id)));
@@ -329,7 +347,7 @@ struct Out {
 /// A command that makes every video of `outs` from one decode of the recording from `ss` for `len`
 /// seconds (`-`: to its end), with the cards when they work, else plain. Succeeds only when all came out;
 /// otherwise it leaves none, and the caller makes each on its own (`enc`), which says why one has no cards.
-fn encs(ss: &str, len: &str, outs: &[Out], i: &str, o: &str) -> String {
+fn encs(ss: &str, len: &str, outs: &[Out], i: &str, o: &str, skip: &str) -> String {
     let n = outs.len();
     let labels = |p: &str| (1..=n).map(|k| format!("[{p}{k}]")).collect::<String>();
     let len = if len == "-" { String::new() } else { format!("-t {len} ") };
@@ -343,8 +361,8 @@ fn encs(ss: &str, len: &str, outs: &[Out], i: &str, o: &str) -> String {
         };
         branded.push(card(&format!("[i{k}]"), &format!("$(({w} * 6 / 10))"), &format!("$(({h} * 3 / 10))"), w, h, INTRO_FADE, &format!("a{k}")));
         branded.push(card(&format!("[o{k}]"), &format!("$(({w} * 9 / 10))"), &format!("$(({h} * 6 / 10))"), w, h, OUTRO_FADE, &format!("z{k}")));
-        branded.push(format!("{crop}format=yuv420p,setsar=1[m{k}];[a{k}][m{k}][z{k}]concat=n=3:v=1:a=0[v{k}]"));
-        plain.push(format!("{crop}format=yuv420p[v{k}]"));
+        branded.push(format!("{crop}{skip}format=yuv420p,setsar=1[m{k}];[a{k}][m{k}][z{k}]concat=n=3:v=1:a=0[v{k}]"));
+        plain.push(format!("{crop}{skip}format=yuv420p[v{k}]"));
     }
     let files = |suffix: &str| outs.iter().map(|out| q(&format!("{}{suffix}", out.file))).collect::<Vec<_>>().join(" ");
     let parts = files(".part");
@@ -387,11 +405,12 @@ fn gif_fn() -> Vec<String> {
         "gif() {".to_string(),
         r#"  gn="$1"; gs="$2"; gt=; [ "$3" = - ] || gt="-t $3""#.to_string(),
         r#"  [ -n "$d" ] || { echo "no gif: ffmpeg names no length for $gn"; return 0; }"#.to_string(),
-        r#"  gx="$(awk -v d="$d" -v s="$gs" -v l="$3" 'BEGIN { e = d - s; if (l != "-" && l + 0 < e) e = l + 0; x = e / 16; if (x < 2) x = 2; printf "%.2f", x }')""#.to_string(),
+        r#"  edit=; lost=0; if [ "$gn" = change.mp4 ]; then edit=$edits; lost=$removed; fi"#.to_string(),
+        r#"  gx="$(awk -v lost="$lost" -v d="$d" -v s="$gs" -v l="$3" 'BEGIN { e = d - s; if (l != "-" && l + 0 < e) e = l + 0; x = (e - lost) / 16; if (x < 2) x = 2; printf "%.2f", x }')""#.to_string(),
         // A screen mostly stands still: the palette counts only what changes, and only changed rectangles are stored.
         r#"  for a in "720 8" "560 6" "400 5"; do"#.to_string(),
         r#"    gw="${a% *}"; gr="${a#* }""#.to_string(),
-        format!(r#"    ffmpeg -nostdin -loglevel error -y -ss "$gs" $gt -i "$raw" -an -vf "setpts=PTS/$gx,fps=$gr,scale=w='min($gw,iw)':h=-2:flags=lanczos,split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle" -t 20 -loop 0 -f gif {GIF}.part || {{ rm -f {GIF}.part; echo "no gif: ffmpeg could not make one from $gn"; return 0; }}"#),
+        format!(r#"    ffmpeg -nostdin -loglevel error -y -ss "$gs" $gt -i "$raw" -an -vf "${{edit}}setpts=PTS/$gx,fps=$gr,scale=w='min($gw,iw)':h=-2:flags=lanczos,split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle" -t 20 -loop 0 -f gif {GIF}.part || {{ rm -f {GIF}.part; echo "no gif: ffmpeg could not make one from $gn"; return 0; }}"#),
         format!(r#"    gb="$(wc -c < {GIF}.part | tr -d ' ')""#),
         format!(r#"    if [ -n "$gb" ] && [ "$gb" -gt 0 ] && [ "$gb" -le {GIF_MAX} ]; then mv {GIF}.part {GIF} && echo "gif $gn $gx $gw $gb"; return 0; fi"#),
         "  done".to_string(),

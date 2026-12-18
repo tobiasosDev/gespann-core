@@ -21,7 +21,7 @@ use super::setup::{confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
 use crate::db::{now, opt_text, text, Db, Project, Run};
 use crate::journal::Long;
-use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
+use crate::sandbox::scripts::{q, videos_script_with_gaps, Cut, SizeCut, GIF};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
 use crate::verify::{aliased_verdict, base_asks, review_claims, base_measure, compact_notes, compare_measure, resolve_on_base, split_asks, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
@@ -217,6 +217,8 @@ fn startup_failure(cx: &Cx<'_>, gid: &str) -> Result<Option<String>> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Windows {
     change: Option<Cut>,
+    #[serde(default)]
+    gaps: Vec<(f64, f64)>,
     flags: Vec<Cut>,
 }
 
@@ -225,7 +227,8 @@ fn windows(progress: Option<&Progress>, poll: f64) -> Windows {
     let change = progress.and_then(|p| change_window(p, poll)).map(|(start, length)| Cut { name: CLIP.into(), start, length });
     // With a feature flag, one clip per state, shown side by side: off as on the base, on with the change.
     let flags = progress.map(|p| flag_windows(p, poll)).unwrap_or_default().into_iter().map(|(state, start, length)| Cut { name: flag_clip(state), start, length }).collect();
-    Windows { change, flags }
+    let gaps = progress.zip(change.as_ref()).map(|(p, c)| crate::verify::change_gaps(p, c.start, poll)).unwrap_or_default();
+    Windows { change, flags, gaps }
 }
 
 fn has_verdict(judged: Option<&Value>) -> bool {
@@ -644,7 +647,14 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
             }
         }
     };
+    // Only screenshots may follow a terminal verdict. A failure investigation
+    // or a speed comparison must still finish before the decision.
+    let claims = review_claims(a.judged.as_ref(), p.confirmed_gate);
+    let pictures = a.counts && a.clean && a.outcome == "PASS" && !timed
+        && !claims.is_empty() && claims.iter().all(|c| c["compare"] == true)
+        && !cx.jr.step_done("base.checkout")?;
     let comparison = async {
+        if pictures { return Ok(a); }
         if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
             on_base(cx, p, run, b, &dir, pr, data.as_deref(), a).await
         } else {
@@ -673,7 +683,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     let sizes = viewports_of(&web_viewports(&db.project(p.id)?.unwrap_or_else(|| p.clone()))).len();
     let out = format!("{dir}/out");
     // Before and after too: a changed heading or label can look the same on a thumbnail.
-    let dedupe = sizes < 2 && !tests_a_flag(a.judged.as_ref()) && !has_before(a.judged.as_ref());
+    let dedupe = !pictures && sizes < 2 && !tests_a_flag(a.judged.as_ref()) && !has_before(a.judged.as_ref());
     let first_out = format!("{first_dir}/out");
     let (col, collection_note): (Collected, Option<String>) = cx
         .jr
@@ -711,6 +721,11 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     let input = FinalInput { judged: a.judged.map(|j| with_aliases(&j, &col.alias)), col, outcome, notes: vec![], unread: pr.as_ref().and_then(|c| c.unread.clone()), uncollected: collection_note, recipe_patch };
     // Kept for a takeover after `finished`, which reports and keeps the repaired recipe without running the test again.
     let _: Option<i64> = cx.jr.step("decision.keep", || async { Ok(keep) }).await?;
+    if pictures {
+        let _: PictureRequest = cx.jr.step("pictures.request", || async {
+            Ok(PictureRequest { dir, project: b.project.clone(), recipe: b.recipe.clone(), data })
+        }).await?;
+    }
     save_run(cx, run, input).await?;
     publish_finished(cx, p, run, b, complete && a.clean, keep).await
 }
@@ -718,6 +733,20 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
 /// The decision and its evidence are durable. GitHub can publish while the worker cleans the
 /// sandbox. Both operations finish before the job releases its slot.
 async fn publish_finished(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, drop_files: bool, keep: Option<i64>) -> Result<()> {
+    let mut drop_files = drop_files;
+    let mut keep = keep;
+    if let Some(request) = cx.jr.stored::<PictureRequest>("pictures.request")? {
+        report_saved(cx, run.id).await?;
+        cx.note("pictures.notice", "PR verdict saved. Before pictures follow separately and cannot change it.").await;
+        let result = cx.jr.step("pictures.done", || finish_pictures(cx, p, run, b, request)).await;
+        if let Err(e) = &result {
+            cx.log(&format!("Could not finish the before pictures: {e:#}"));
+        }
+        if !result.unwrap_or(false) {
+            drop_files = false;
+            keep = None;
+        }
+    }
     let cleanup = async {
         if drop_files {
             if let Err(e) = drop_proof(cx, b, run).await {
@@ -738,6 +767,72 @@ async fn publish_finished(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, drop_fil
         stop_sandbox(cx, b).await;
     }
     Ok(())
+}
+
+/// Enough to resume the optional work even after the verdict has been saved.
+#[derive(Serialize, Deserialize)]
+struct PictureRequest {
+    dir: String,
+    project: String,
+    recipe: String,
+    data: Option<String>,
+}
+
+async fn finish_pictures(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, request: PictureRequest) -> Result<bool> {
+    let db = &cx.ctx.db;
+    let Some((Some(raw), manifest)) = db.run_result(run.id)? else { return Ok(false) };
+    let mut saved: Value = serde_json::from_str(&raw)?;
+    if has_before(Some(&saved)) {
+        // A takeover may follow the database commit but precede the file rename.
+        decision_files(cx, run, &saved, serde_json::from_str(&manifest)?, None);
+        return Ok(true);
+    }
+    if saved["outcome"] != "PASS" || cx.stopped() {
+        return Ok(true);
+    }
+    let mut files: Vec<String> = serde_json::from_str(&manifest)?;
+    let b = Sbx { project: request.project, recipe: request.recipe, ..b.clone() };
+    let pr = context_step(cx, run).await?;
+    let a = Attempt { counts: true, outcome: "PASS".into(), judged: Some(saved.clone()), ..Attempt::failed(true) };
+    let compared = on_base(cx, p, run, &b, &request.dir, &pr, request.data.as_deref(), a).await?;
+    let Some(judged) = compared.judged.filter(|j| has_before(Some(j))) else { return Ok(compared.clean) };
+    // Only attach named images, never a second verdict or a replacement for published proof.
+    let out = format!("{}/runs/{}/out", b.gespann, base_id(run));
+    let sb = cx.sb();
+    let listing = sb.exec(&b.id, &list_command(&out), 30).await?;
+    anyhow::ensure!(listing.exit_code == Some(0), "could not list the before pictures");
+    let (available, _) = by_size(&listing.stdout, MAX_FILE);
+    let dest = std::path::Path::new(&cx.ctx.cfg.data_dir).join("runs").join(run.id.to_string());
+    let sizes = cx.jr.stored::<Vec<Viewport>>("a3.screen")?.unwrap_or_default();
+    let mut added = Vec::new();
+    if let Some(checks) = saved["verdict"]["checks"].as_array_mut() {
+        for (i, c) in checks.iter_mut().enumerate() {
+            let mut before = judged["verdict"]["checks"][i]["before"].clone();
+            let Some(proof) = before["proof"].as_array_mut() else { continue };
+            for name in proof.iter().filter_map(Value::as_str) {
+                for file in std::iter::once(name.to_owned()).chain(sizes.iter().map(|v| size_file(name, &v.id))) {
+                    let Some(source) = file.strip_prefix(BASE) else { continue };
+                    if !is_image(source) || !source.bytes().all(|x| x.is_ascii_alphanumeric() || b"._-".contains(&x))
+                        || cx.jr.text(&file) != file || files.contains(&file) || !available.iter().any(|f| f == source)
+                        || added.contains(&file) || files.len() + added.len() >= MAX_FILES { continue; }
+                    let download = sb.download(&b.id, &format!("{out}/{source}")).await;
+                    match download.and_then(|bytes| Ok(std::fs::write(dest.join(&file), bytes)?)) {
+                        Ok(()) => added.push(file),
+                        Err(e) => cx.log(&format!("Could not copy before picture {file}: {e:#}")),
+                    }
+                }
+            }
+            proof.retain(|f| f.as_str().is_some_and(|name| added.iter().any(|f| f == name)));
+            if !proof.is_empty() { c["before"] = before; }
+        }
+    }
+    if has_before(Some(&saved)) {
+        files.extend(added);
+        if db.attach_pictures(cx.job, &raw, &manifest, &saved.to_string(), &serde_json::to_string(&files)?)? {
+            decision_files(cx, run, &saved, files, None);
+        }
+    }
+    Ok(compared.clean)
 }
 
 struct FinalInput {
@@ -946,7 +1041,9 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
                 } else {
                     format!("The agent takes the same steps on {}, without this PR, so the comment shows before and after.", run.base_ref)
                 };
-                check(cx, run, "check.base", "Testing on the base branch", &why).await;
+                if !cx.jr.step_done("finished")? {
+                    check(cx, run, "check.base", "Testing on the base branch", &why).await;
+                }
             }
             // The checkout holds the PR merged onto the base: back to the base alone. Once: after a takeover it holds the base copy's build.
             cx.jr
@@ -1644,7 +1741,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         let when = if repairs(judged.as_ref(), clean) {
             "the videos wait until the copy is fixed and the second test ran"
         } else {
-            "preparing the videos in parallel with any remaining comparison"
+            "preparing the videos"
         };
         cx.note(&k("log.videos"), &format!("verdict judged and copy down after {verdict_secs} s; {when}")).await;
         videos = Some(w);
@@ -1675,7 +1772,7 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
     let deadline = tokio::time::Instant::now() + MEDIA_BUDGET;
     let work = cx.jr.step(key, || async move {
             let poll = sb.min_poll().max(Duration::from_secs(2)).as_secs_f64();
-            let Windows { change, flags } = match kept {
+            let Windows { change, flags, gaps } = match kept {
                 Some(w) => w.clone(),
                 None => windows(db.run(run.id)?.and_then(|r| parse_progress(r.progress.as_deref())).as_ref(), poll),
             };
@@ -1705,7 +1802,7 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
                     return Ok(());
                 }
             }
-            let script = with_env(b, &videos_script(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes, whole, keep_whole_if_clipped));
+            let script = with_env(b, &videos_script_with_gaps(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes, whole, keep_whole_if_clipped, &gaps));
             match long(cx, b, &format!("{key}.run"), &script, deadline.saturating_duration_since(tokio::time::Instant::now()), cancelled).await {
                 Ok(r) => {
                     let branded = r.tail.lines().filter(|l| l.starts_with("branded ")).count();
@@ -1758,11 +1855,11 @@ async fn first_clips(cx: &Cx<'_>, b: &Sbx, run: &Run, first_dir: &str, to: &str,
             }
         }
     };
-    let Some(Windows { change, flags }) = clips_to_make(w, has).await else {
+    let Some(clips) = clips_to_make(w, has).await else {
         return;
     };
     let t = std::time::Instant::now();
-    make_videos(cx, b, run, first_dir, 1, Some(&Windows { change, flags }), false, false, &|| cx.stopped()).await;
+    make_videos(cx, b, run, first_dir, 1, Some(&clips), false, false, &|| cx.stopped()).await;
     cx.note("a1.log.clips", &format!("the first test's clips the second test lacks took {} s", t.elapsed().as_secs())).await;
 }
 
@@ -1778,7 +1875,7 @@ async fn clips_to_make<F: std::future::Future<Output = bool>>(w: &Windows, has: 
     let flags = futures::future::join_all(w.flags.iter().map(|f| async { (!has(f.name.clone()).await).then(|| f.clone()) }));
     let (change, flags) = tokio::join!(change, flags);
     let flags: Vec<_> = flags.into_iter().flatten().collect();
-    (change.is_some() || !flags.is_empty()).then_some(Windows { change, flags })
+    (change.is_some() || !flags.is_empty()).then_some(Windows { change, flags, gaps: w.gaps.clone() })
 }
 
 /// The part of an attempt that may fail: the copy up, the prompt, the tester and its recording.
@@ -2500,7 +2597,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_slow_existence_check_still_makes_the_first_tests_clips() {
         let cut = |name: &str| Cut { name: name.into(), start: 1.0, length: 2.0 };
-        let w = Windows { change: Some(cut(CLIP)), flags: vec![cut("flag-on.mp4")] };
+        let w = Windows { gaps: vec![], change: Some(cut(CLIP)), flags: vec![cut("flag-on.mp4")] };
         let slow = |_: String| async {
             tokio::time::sleep(Duration::from_secs(20)).await;
             false
@@ -2533,7 +2630,7 @@ mod tests {
         }
         assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size=320x240:rate=10:d=12 -pix_fmt yuv420p {}", q(&format!("{first_out}/recording.mp4")))).status.success());
         let change = Cut { name: CLIP.into(), start: 2.0, length: 5.0 };
-        let script = videos_script(&first_out, &first_work, "/no/intro.png", "/no/outro.png", Some(&change), &[], &[], false, false);
+        let script = crate::sandbox::scripts::videos_script(&first_out, &first_work, "/no/intro.png", "/no/outro.png", Some(&change), &[], &[], false, false);
         assert!(sh(&script).status.success());
         assert!(!std::path::Path::new(&format!("{first_work}/recording.raw.mp4")).exists(), "the raw recording is gone from work");
         assert!(sh(&first_videos_command(&first_out, &again_out)).status.success());

@@ -874,6 +874,11 @@ test("a quick check keeps both clocks even when no worker polled it while it ran
   update("pass", 1250);
   const snapshot = JSON.parse(readFileSync(join(c.work, "progress.json"), "utf8"));
   assert.equal(snapshot.plannedMs, 1000);
+  update(null, 9000);
+  update("running", 9100);
+  update("pass", 9200);
+  const retry = JSON.parse(readFileSync(join(c.work, "progress.json"), "utf8"));
+  assert.deepEqual(retry.checks, [{ expect: "visible", result: "pass", startedMs: 9100, endedMs: 9200 }]);
   assert.deepEqual(snapshot.checks, [{ expect: "visible", result: "pass", startedMs: 1050, endedMs: 1150 }]);
 });
 

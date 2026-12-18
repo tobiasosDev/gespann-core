@@ -81,7 +81,8 @@ export function writeProgress(work: string, input: string, at = Date.now()) {
   next.plannedMs = before?.plannedMs ?? at;
   for (const c of next.checks) {
     const old = before?.checks?.find((p) => p.expect === c.expect && p.state === c.state);
-    c.startedMs = old?.startedMs ?? (c.result === "running" ? at : undefined);
+    // A new batch may retry the same check after a long investigation.
+    c.startedMs = c.result === "running" && old?.result !== "running" ? at : c.result ? old?.startedMs : undefined;
     c.endedMs = ["pass", "fail", "blocked"].includes(c.result ?? "") ? (old?.endedMs ?? at) : undefined;
   }
   const tmp = file + "." + randomUUID();

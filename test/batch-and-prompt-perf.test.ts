@@ -7,7 +7,7 @@ import test from "node:test";
 import { defaultBaseUrl, imageLooksBlank, resolveStepUrl, safeShotName } from "../src/verify/batch.ts";
 import { buildContextPacket, DIFF_PATCH_FILE, DIFF_STAT_FILE, hasSpeedClaim } from "../src/verify/context.ts";
 import { compactNotes } from "../src/verify/notes.ts";
-import { promptFor, testerPrompt } from "../src/verify/prompt.ts";
+import { picturePlan, promptFor, testerPrompt } from "../src/verify/prompt.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
 import { requestedScreens } from "../.gespann/viewport-proof.mjs";
 
@@ -140,7 +140,10 @@ test("testerPrompt and basePrompt include mirror --viewport, preserve viewport-p
     prPlanPath,
     JSON.stringify({
       setup: [{ action: "goto", url: "/login" }],
-      checks: [{ id: "projects-header", expect: "Projects header", steps: [{ action: "goto", url: "/projects" }], shot: "projects.png" }],
+      checks: [
+        { id: "projects-header", expect: "Projects header", steps: [{ action: "goto", url: "/projects" }], assert: [{ visible: "New" }], shot: "projects.png" },
+        { id: "other", expect: "Other page", shot: "other.png" },
+      ],
     }),
   );
 
@@ -190,6 +193,23 @@ test("testerPrompt and basePrompt include mirror --viewport, preserve viewport-p
   assert.match(bPrompt, new RegExp(`gespann batch .* --url ${mirror.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} --viewport ${bScreens.canvas.width}x${bScreens.canvas.height}`));
   assert.match(bPrompt, /"projects-header"/);
   assert.ok(existsSync(join(work, "pr-batch-plan.json")));
+  assert.match(bPrompt, /--file .*before-batch.json/);
+  assert.deepEqual(JSON.parse(readFileSync(join(work, "before-batch.json"), "utf8")), {
+    setup: [{ action: "goto", url: "/login" }],
+    checks: [{ id: "projects-header", expect: "Projects header", steps: [{ action: "goto", url: "/projects" }], shot: "projects.png" }],
+  });
+});
+
+test("prepared before pictures require an unambiguous navigation plan and no failure investigation", () => {
+  const check = { id: "a", expect: "Header", shot: "a.png" };
+  const plan = { checks: [check] };
+  const claims = [{ expect: check.expect, observed: "New", compare: true }];
+  assert.equal(picturePlan(plan, [{ ...claims[0]!, compare: false }]), undefined);
+  assert.equal(picturePlan({ checks: [check, check] }, claims), undefined);
+  assert.equal(picturePlan({ checks: [] }, claims), undefined);
+  assert.equal(picturePlan({ ...plan, setup: [{ action: "exec", cmd: "echo test" }] }, claims), undefined);
+  assert.equal(picturePlan({ ...plan, setup: [{ action: "goto", url: "//example.org" }] }, claims), undefined);
+  assert.equal(picturePlan({ checks: [{ ...check, steps: [{ action: "eval", js: "true" }] }] }, claims), undefined);
 });
 
 test("imageLooksBlank distinguishes a solid blank frame from a rendered screenshot", (t) => {
