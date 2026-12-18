@@ -221,6 +221,12 @@ impl Sandboxes for FakeSandboxes {
         Ok(())
     }
     async fn exec(&self, id: &str, command: &str, _timeout: u64) -> Result<CommandResult> {
+        if command.contains("00000000ba5e/out") && command.contains("wc -c") {
+            return Ok(ok("3 a.png\n3 ignored.png\n"));
+        }
+        if command.contains("2>&1 && git clean -fdq 2>&1") {
+            self.seen.lock().unwrap().push("base checkout".into());
+        }
         if command.contains("fetch --quiet origin") {
             self.seen.lock().unwrap().push("fetch".into());
         } else if command.contains("merge --quiet") {
@@ -1440,6 +1446,44 @@ async fn a_target_without_the_commit_the_server_recorded_is_never_what_the_pr_is
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert!(log.contains("main at dddddddddddd does not contain eeeeeeeeeeee, the target gespann recorded for this run: testing on eeeeeeeeeeee"), "{log}");
     assert_eq!(w.ctx.db.run(1).unwrap().unwrap().base, recorded, "the run records the target it was tested on");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn before_pictures_follow_the_pass_and_never_reopen_the_check() {
+    for unavailable in [false, true] {
+        let w = world("run", None).await;
+        w.sb.state(|s| {
+            s.first = Some(serde_json::json!({
+                "verdict": {"verdict":"PASS", "summary":"works", "checks":[
+                    {"expect":"e","result":"pass","observed":"new","focus":true,"compare":true,"proof":["new.png"]}
+                ],"proof":["new.png"]}, "outcome":"PASS","problems":[]
+            }));
+            s.fail_base_checkout = unavailable;
+            s.tester_done = true;
+        });
+        let job = w.ctx.db.job(1).unwrap().unwrap();
+        process(w.ctx.clone(), job).await;
+        let (outcome, judged) = result_of(&w);
+        let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+        assert_eq!(outcome.as_deref(), Some("PASS"), "{log}");
+        let seen = w.seen.lock().unwrap();
+        let report = seen.iter().position(|p| p.ends_with("/report")).unwrap();
+        let base = seen.iter().position(|p| p == "base checkout").unwrap();
+        assert!(report < base, "{seen:?}");
+        assert!(!seen[report..].iter().any(|p| p.ends_with("/check")));
+        let before = &judged["verdict"]["checks"][0]["before"];
+        if unavailable {
+            assert!(before.is_null());
+        } else {
+            assert_eq!(before["proof"][0], "base-a.png", "{log}");
+            let dir = w._data.path().join("runs/1");
+            assert!(dir.join("base-a.png").is_file());
+            assert!(!dir.join("base-ignored.png").exists());
+            let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("verdict.json")).unwrap()).unwrap();
+            assert_eq!(&saved["checks"][0]["before"], before);
+            assert!(w.ctx.db.with(|db| db.query_row("select exists(select 1 from run_publications where run_id=1)", [], |r| r.get::<_,bool>(0))).unwrap());
+        }
+    }
 }
 
 /// A failed check the tester put down to main runs on a copy of main without the PR; `same`: it fails there the same way.

@@ -258,6 +258,19 @@ pub fn merge_tester(p: &Progress, raw: Option<&str>, at: &str) -> Progress {
                 _ => at.to_string(),
             });
             let started = before.and_then(|b| b.started.clone()).or_else(|| active.then(|| at.to_string()));
+            // Fast checks may start and finish between polls. Use the batch clock only
+            // inside the observed recording interval, otherwise retain the poll times.
+            let stamp = |key: &str| {
+                let ms = c.get(key)?.as_i64()?;
+                let rec = chrono::DateTime::parse_from_rfc3339(p.recording_at.as_ref()?).ok()?;
+                let now = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+                (rec.timestamp_millis()..=now.timestamp_millis()).contains(&ms).then_some(ms)
+            };
+            let iso = |ms| chrono::DateTime::from_timestamp_millis(ms).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+            let (started, seen) = match (stamp("startedMs"), stamp("endedMs")) {
+                (Some(a), Some(b)) if result.is_some() && a <= b => (iso(a), iso(b)),
+                _ => (started, seen),
+            };
             let focus = c.get("focus").and_then(Value::as_bool) == Some(true);
             let state = c.get("state").and_then(Value::as_str).filter(|s| FLAG_STATES.contains(s)).map(String::from);
             checks.push(LiveCheck { expect, result, active: active.then_some(true), observed, at: seen, started, focus: focus.then_some(true), state });
@@ -290,6 +303,29 @@ const CLIP_TAIL: f64 = 3.0;
 /// got its result. None without a recording time, focus checks or a finished one.
 pub fn change_window(p: &Progress, poll: f64) -> Option<(f64, f64)> {
     window_of(p, poll, |c| c.focus == Some(true))
+}
+
+/// Intervals to drop relative to the change clip. Preserve the edges around
+/// each action and never guess where an unobserved check began.
+pub fn change_gaps(p: &Progress, start: f64, poll: f64) -> Vec<(f64, f64)> {
+    let secs = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp_millis() as f64 / 1000.0);
+    let Some(rec) = p.recording_at.as_deref().and_then(secs) else { return vec![] };
+    let mut spans = Vec::new();
+    for c in p.checks.iter().filter(|c| c.focus == Some(true) && c.result.is_some()) {
+        let (Some(a), Some(b)) = (c.started.as_deref().and_then(secs), c.at.as_deref().and_then(secs)) else { return vec![] };
+        if a > b || a < rec { return vec![]; }
+        spans.push((a - rec - start, b - rec - start));
+    }
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut gaps = vec![];
+    let mut end: f64 = 0.0;
+    for (a, b) in spans {
+        if end > 0.0 && a - end > poll + 4.0 {
+            gaps.push((end + 1.0, a - poll - 1.0));
+        }
+        end = end.max(b);
+    }
+    gaps
 }
 
 /// The states a feature flag the PR touches is tested in, off first.
@@ -1329,6 +1365,20 @@ mod tests {
         assert_eq!(change_window(&Progress { recording_at: None, ..p.clone() }, 2.0), None, "no recording");
         let unmarked = merge_tester(&p, Some(&plan("pass", "pass", "pass").replace(r#","focus":true"#, "")), &t(3, 50));
         assert_eq!(change_window(&unmarked, 2.0), None, "no focus check");
+    }
+
+    #[test]
+    fn fast_checks_keep_their_own_frames_without_the_wait_between_batches() {
+        let mut p = empty_progress();
+        p.recording_at = Some("2026-01-01T00:00:00Z".into());
+        let plan = json!({"checks":[
+            {"expect":"A","focus":true,"result":"pass","startedMs":1767225610000_i64,"endedMs":1767225612000_i64},
+            {"expect":"B","focus":true,"result":"pass","startedMs":1767225745000_i64,"endedMs":1767225748000_i64}
+        ]});
+        let p = merge_tester(&p, Some(&plan.to_string()), "2026-01-01T00:02:30Z");
+        let (start, length) = change_window(&p, 2.0).unwrap();
+        assert_eq!((start, length), (4.0, 147.0));
+        assert_eq!(change_gaps(&p, start, 2.0), [(9.0, 138.0)]);
     }
 
     #[test]

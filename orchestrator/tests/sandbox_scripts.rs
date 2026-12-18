@@ -144,7 +144,7 @@ fn each_video_is_cut_and_branded_in_one_encode() {
     let sizes = [SizeCut { change: "change.size-phone.mp4".into(), whole: "recording.size-phone.mp4".into(), w: 120, h: 200, id: "phone".into() }];
     std::fs::write(work.join("recording.before"), "1800000000").unwrap();
     std::fs::write(work.join("recording.after"), "1800000060").unwrap();
-    let script = videos_script(&o, &w, &intro, &outro, Some(&change), &flags, &sizes, true, true);
+    let script = videos_script_with_gaps(&o, &w, &intro, &outro, Some(&change), &flags, &sizes, true, true, &[(3.0, 8.0)]);
     // Stand in for the layout planner so this test exercises the worker's real FFmpeg invocation
     // and cards. The Linux viewport test exercises the planner with a recorded browser resize.
     let script = format!(r#"gespann() {{
@@ -165,9 +165,10 @@ fn each_video_is_cut_and_branded_in_one_encode() {
     }
     // 1.6 s intro and 2.8 s outro around each part.
     assert!((secs(&rec) - 56.4).abs() < 0.5, "the black start is trimmed: {}", secs(&rec));
-    assert!((secs(&format!("{o}/change.mp4")) - 16.9).abs() < 0.5, "12.5 s from 0:20: {}", secs(&format!("{o}/change.mp4")));
+    assert!((secs(&format!("{o}/change.mp4")) - 11.9).abs() < 0.5, "12.5 s from 0:20 minus a 5 s gap: {}", secs(&format!("{o}/change.mp4")));
     assert!(probe(&format!("{o}/change.size-phone.mp4")).starts_with("120,200 "), "{}", probe(&format!("{o}/change.size-phone.mp4")));
-    assert!((secs(&format!("{o}/change.size-phone.mp4")) - 16.9).abs() < 0.5, "both tracked segments and the cards are present");
+    assert!((secs(&format!("{o}/change.size-phone.mp4")) - 11.9).abs() < 0.5, "the gap is cut across both tracked segments");
+    assert!((secs(&format!("{o}/change-flag-on.mp4")) - 9.4).abs() < 0.5, "the flag clip keeps all its frames");
     assert!(probe(&rec).starts_with("640,360 "));
     assert!(!blue_at(&rec, 3.0), "the test itself, not a black screen, follows the intro");
     assert!(!std::path::Path::new(&format!("{o}/change-flag-off.mp4")).exists(), "a window past the end gives no video");
@@ -314,6 +315,20 @@ fn the_comment_gets_a_short_gif_of_the_change() {
     assert!((secs - 16.0).abs() < 1.0, "about 16 s: {probe}");
     let size = std::fs::metadata(&gif).unwrap().len();
     assert!(size > 1000 && size <= GIF_MAX, "{size} bytes");
+    fresh();
+    assert!(sh(&screen).status.success());
+    let cut = Cut { name: "change.mp4".into(), start: 10.0, length: 60.0 };
+    let script = gespann_orchestrator::sandbox::scripts::videos_script_with_gaps(
+        &o, &w, "/no/intro.png", "/no/outro.png", Some(&cut), &[], &[], true, false, &[(5.0, 55.0)]
+    );
+    let result = sh(&script);
+    let said = String::from_utf8_lossy(&result.stdout);
+    assert!(said.contains("gif change.mp4 2.00 "), "{result:?}");
+    for (file, expected) in [("change.mp4", 10.0), (GIF, 5.0)] {
+        let probe = sh(&format!("ffprobe -v error -show_entries format=duration -of csv=p=0 {}", q(&format!("{o}/{file}"))));
+        let length: f64 = String::from_utf8_lossy(&probe.stdout).trim().parse().unwrap();
+        assert!((length - expected).abs() < 0.6, "{file}: {length}");
+    }
     // Without the clip, the whole test; a recording ffmpeg cannot read leaves no GIF and no half file.
     fresh();
     assert!(sh(&screen).status.success());

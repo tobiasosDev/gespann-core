@@ -179,7 +179,8 @@ When the PR text or a linked GitHub, Linear or Jira issue shows how the result s
 When the PR changes what a person sees, the PR comment and the run page show up to two checks before and after: the base branch without the PR next to the PR.
 
 - The tester picks the checks (passed focus checks whose change shows on screen). The base copy then takes the same steps and screenshots the same place.
-- It reuses the base-branch stage that confirms failures already on the base: one more prepare and a short tester run, only for a run that did not fail and only when the tester asked for a picture. It never changes the verdict.
+- When only before pictures remain, a passing PR gets its verdict first. The sandbox stays busy while the base copy starts and the tester takes the pictures. They appear on the run page and in the current PR comment when ready.
+- If the base comparison can affect the verdict, for example to confirm a failure or measure a speed change, the verdict waits for it.
 - MCP `get_run` returns it as `before` on the check and in `show_user.screenshots`.
 
 ### Feature flags

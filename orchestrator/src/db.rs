@@ -222,7 +222,10 @@ create table if not exists runs (
   status text not null, outcome text, verdict text, check_run_id integer, comment_id integer,
   token text not null, files text not null default '[]',
   created text not null, started text, finished text, error text, conflict text,
-  progress text, media_cleared text, fork integer not null default 0, branch text);
+  progress text, media_cleared text, fork integer not null default 0, branch text, obsolete integer not null default 0);
+create table if not exists run_publications (
+  run_id integer primary key references runs(id) on delete cascade,
+  tries integer not null default 0, due text not null default '', error text, revision integer not null default 0);
 create index if not exists runs_project on runs(project_id, id);
 create table if not exists jobs (
   id integer primary key, project_id integer not null references projects(id), kind text not null,
@@ -664,6 +667,24 @@ impl Db {
                 }
             }
             Ok(live)
+        })?.unwrap_or(false))
+    }
+
+    /// Append evidence without reopening the run, changing its clock or announcing it again.
+    pub(crate) fn attach_pictures(&self, job: &Job, old: &str, manifest: &str, verdict: &str, files: &str) -> Result<bool> {
+        let Some(id) = job.run_id else { return Ok(false) };
+        Ok(self.with_job_lease(job, |tx| {
+            let updated = tx.execute(
+                "update runs set verdict=?, files=? where id=? and status='done' and outcome='PASS'
+                    and obsolete=0 and media_cleared is null and verdict=? and files=?",
+                rusqlite::params![verdict, files, id, old, manifest],
+            )?;
+            if updated == 1 {
+                tx.execute("insert into run_publications (run_id, revision)
+                    select id, 1 from runs where id=? and branch is null
+                    on conflict(run_id) do update set revision=revision+1", [id])?;
+            }
+            Ok(updated == 1)
         })?.unwrap_or(false))
     }
 
