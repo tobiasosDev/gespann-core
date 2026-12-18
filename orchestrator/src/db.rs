@@ -223,6 +223,9 @@ create table if not exists runs (
   token text not null, files text not null default '[]',
   created text not null, started text, finished text, error text, conflict text,
   progress text, media_cleared text, fork integer not null default 0, branch text, obsolete integer not null default 0);
+create table if not exists run_publications (
+  run_id integer primary key references runs(id) on delete cascade,
+  tries integer not null default 0, due text not null default '', error text, revision integer not null default 0);
 create index if not exists runs_project on runs(project_id, id);
 create table if not exists jobs (
   id integer primary key, project_id integer not null references projects(id), kind text not null,
@@ -686,29 +689,25 @@ impl Db {
         self.with(|c| Ok(!run_can_attach_evidence(c, run)?)).unwrap_or(false)
     }
 
-    /// Attaches optional post-publish evidence (before pictures) to a finished run under the job's lease,
-    /// queueing an evidence-only publication refresh when the run is still current and not a lite branch.
-    pub(crate) fn attach_run_evidence(&self, job: &Job, run: &Run, verdict: &str, files: &str, step_key: &str) -> Result<bool> {
-        if job.run_id != Some(run.id) {
-            return Ok(false);
-        }
+    /// Append evidence without reopening the run, changing its clock or announcing it again.
+    pub(crate) fn attach_pictures(&self, job: &Job, old: &str, manifest: &str, verdict: &str, files: &str) -> Result<bool> {
+        let Some(id) = job.run_id else { return Ok(false) };
         Ok(self.with_job_lease(job, |tx| {
-            if !run_can_attach_evidence(tx, run)? {
-                return Ok(false);
+            let updated = tx.execute(
+                "update runs set verdict=?, files=? where id=? and status='done' and outcome='PASS'
+                    and obsolete=0 and media_cleared is null and verdict=? and files=?
+                    and not exists (select 1 from runs newer where newer.project_id=runs.project_id
+                                    and newer.pr=runs.pr and newer.id > runs.id)",
+                rusqlite::params![verdict, files, id, old, manifest],
+            )?;
+            // Older servers cannot update just the comment. Leave their finished checks alone.
+            // An existing full publication keeps its intent, reading the new evidence on retry.
+            if updated == 1 && has_column(tx, "run_publications", "evidence_only")? {
+                tx.execute("insert into run_publications (run_id, revision, evidence_only)
+                    select id, 1, 1 from runs where id=? and branch is null
+                    on conflict(run_id) do update set revision=revision+1", [id])?;
             }
-            tx.execute("update runs set verdict = ?1, files = ?2 where id = ?3", rusqlite::params![verdict, files, run.id])?;
-            tx.execute("insert or ignore into job_steps(job_id, key, result) values (?, ?, 'null')", rusqlite::params![job.id, step_key])?;
-            // Older servers cannot refresh just the comment. Leave their completed checks alone.
-            // A pending full publication keeps its original intent and reads the new evidence.
-            if has_column(tx, "run_publications", "evidence_only")? {
-                tx.execute(
-                    "insert into run_publications (run_id, revision, evidence_only)
-                     select id, 1, 1 from runs where id = ?1 and branch is null
-                     on conflict(run_id) do update set revision = revision + 1",
-                    [run.id],
-                )?;
-            }
-            Ok(true)
+            Ok(updated == 1)
         })?.unwrap_or(false))
     }
 

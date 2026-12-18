@@ -229,6 +229,13 @@ impl Sandboxes for FakeSandboxes {
         Ok(())
     }
     async fn exec(&self, id: &str, command: &str, _timeout: u64) -> Result<CommandResult> {
+        if command.contains("00000000ba5e/out") && command.contains("wc -c") {
+            let listing = self.state(|s| s.base_files.iter().map(|f| format!("123 {f}\n")).collect::<String>());
+            return Ok(ok(&listing));
+        }
+        if command.contains("2>&1 && git clean -fdq 2>&1") {
+            self.seen.lock().unwrap().push("base checkout".into());
+        }
         if command.contains("fetch --quiet origin") {
             self.seen.lock().unwrap().push("fetch".into());
         } else if command.contains("merge --quiet") {
@@ -299,9 +306,6 @@ impl Sandboxes for FakeSandboxes {
             ok(&format!("{}\n", "d".repeat(40)))
         } else if command.contains("rev-parse HEAD") {
             ok(&format!("{}\n", "c".repeat(40)))
-        } else if command.contains("00000000ba5e/out") && command.contains("wc -c") {
-            let listing = self.state(|s| s.base_files.iter().map(|f| format!("123 {f}\n")).collect::<String>());
-            ok(&listing)
         } else if command.contains("0123456789ab/out") && command.contains("wc -c") {
             let listing = self.state(|s| s.first_files.iter().map(|f| format!("123 {f}\n")).collect::<String>());
             ok(&listing)
@@ -1465,6 +1469,46 @@ async fn a_target_without_the_commit_the_server_recorded_is_never_what_the_pr_is
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert!(log.contains("main at dddddddddddd does not contain eeeeeeeeeeee, the target gespann recorded for this run: testing on eeeeeeeeeeee"), "{log}");
     assert_eq!(w.ctx.db.run(1).unwrap().unwrap().base, recorded, "the run records the target it was tested on");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn before_pictures_follow_the_pass_and_never_reopen_the_check() {
+    for unavailable in [false, true] {
+        let w = world("run", None).await;
+        w.ctx.db.with(|c| c.execute("alter table run_publications add column evidence_only integer not null default 0", [])).unwrap();
+        w.sb.state(|s| {
+            s.first = Some(serde_json::json!({
+                "verdict": {"verdict":"PASS", "summary":"works", "checks":[
+                    {"expect":"e","result":"pass","observed":"new","focus":true,"compare":true,"proof":["new.png"]}
+                ],"proof":["new.png"]}, "outcome":"PASS","problems":[]
+            }));
+            s.base_files = vec!["a.png".into(), "ignored.png".into()];
+            s.fail_base_checkout = unavailable;
+            s.tester_done = true;
+        });
+        let job = w.ctx.db.job(1).unwrap().unwrap();
+        process(w.ctx.clone(), job).await;
+        let (outcome, judged) = result_of(&w);
+        let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+        assert_eq!(outcome.as_deref(), Some("PASS"), "{log}");
+        let seen = w.seen.lock().unwrap();
+        let report = seen.iter().position(|p| p.ends_with("/report")).unwrap();
+        let base = seen.iter().position(|p| p == "base checkout").unwrap();
+        assert!(report < base, "{seen:?}");
+        assert!(!seen[report..].iter().any(|p| p.ends_with("/check")));
+        let before = &judged["verdict"]["checks"][0]["before"];
+        if unavailable {
+            assert!(before.is_null());
+        } else {
+            assert_eq!(before["proof"][0], "base-a.png", "{log}");
+            let dir = w._data.path().join("runs/1");
+            assert!(dir.join("base-a.png").is_file());
+            assert!(!dir.join("base-ignored.png").exists());
+            let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("verdict.json")).unwrap()).unwrap();
+            assert_eq!(&saved["checks"][0]["before"], before);
+            assert!(w.ctx.db.with(|db| db.query_row("select exists(select 1 from run_publications where run_id=1)", [], |r| r.get::<_,bool>(0))).unwrap());
+        }
+    }
 }
 
 /// A failed check the tester put down to main runs on a copy of main without the PR; `same`: it fails there the same way.
@@ -2670,7 +2714,7 @@ async fn optional_before_pictures_publish_verdict_before_delayed_comparison_and_
 
     // Simulate the web server's publication queue after it processed the initial verdict.
     w.ctx.db.with(|c| c.execute(
-        "create table run_publications (run_id integer primary key, revision integer, evidence_only integer default 0)", [],
+        "alter table run_publications add column evidence_only integer not null default 0", [],
     )).unwrap();
     w.sb.state(|s| s.hold_base = false);
     tokio::time::timeout(Duration::from_secs(15), worker).await.expect("job completes").unwrap();
@@ -2690,7 +2734,7 @@ async fn optional_before_pictures_publish_verdict_before_delayed_comparison_and_
         "select revision, evidence_only from run_publications where run_id = 1", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
     )).unwrap();
     assert_eq!(queued, (1, true), "a late picture queues a comment refresh only");
-    assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 2, "second report refreshes comment with before pictures");
+    assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1, "no second verdict report");
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done");
 }
 
@@ -2892,7 +2936,6 @@ async fn takeover_during_deferred_optional_before_pictures_resumes_and_attaches_
     })
     .await;
     // A server from before comment-only updates must not reissue the finished check.
-    w.ctx.db.with(|c| c.execute("create table run_publications (run_id integer primary key, revision integer)", [])).unwrap();
     // Simulate worker crash mid-way through optional before pictures.
     worker.abort();
     let _ = worker.await;
@@ -2909,5 +2952,5 @@ async fn takeover_during_deferred_optional_before_pictures_resumes_and_attaches_
     assert_eq!(judged["verdict"]["checks"][0]["before"]["proof"], serde_json::json!(["base-retry-1-before.png"]));
     assert!(w._data.path().join("runs/1/base-retry-1-before.png").is_file());
     assert_eq!(w.ctx.db.with(|c| c.query_row("select count(*) from run_publications", [], |r| r.get::<_, i64>(0))).unwrap(), 0);
-    assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 2);
+    assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
 }
