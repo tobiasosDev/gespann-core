@@ -1690,7 +1690,9 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     let mut relay_fault = false;
     let optional = n == ON_BASE && cx.jr.step_done("finished")?;
     let cancelled = || cx.stopped() || (optional && cx.ctx.db.optional_before_superseded(run));
-    if let Err(e) = attempt_tester(cx, p, run, b, gid, dir, pr, n, data, claims, settled, &mut recording, &mut retest, &cancelled).await {
+    // Keep the large tester future off the worker stack, especially on a resumed base comparison.
+    let tester = Box::pin(attempt_tester(cx, p, run, b, gid, dir, pr, n, data, claims, settled, &mut recording, &mut retest, &cancelled));
+    if let Err(e) = tester.await {
         cx.log(&format!("✗ {e:#}"));
         relay_fault = crate::model_relay::is_fault(&e);
         let e = cut(&cx.public(&format!("{e:#}")), 4000);
