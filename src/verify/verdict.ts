@@ -33,6 +33,10 @@ export interface Check {
   focus?: boolean;
   /** Written by the tester of the base branch (basePrompt): the check failed there the way the PR's tester saw it. */
   same?: boolean;
+  /** A reproduced failure in the changed feature, tied to a line of this diff. */
+  change_failure?: string;
+  /** Set only by the orchestrator after an inconclusive comparison. */
+  inconclusive?: boolean;
   /**
    * A passed focus check whose change shows on screen: the tester asks for the same steps on the base
    * branch, so a reviewer sees before and after side by side. Kept on at most `COMPARE_MAX` checks.
@@ -208,6 +212,8 @@ export interface DataState {
 export interface Decision {
   v: 2;
   row: string;
+  /** The worker verified a product failure in confirmed mode. */
+  confirmed?: boolean;
   outcome: VerdictKind;
   headline: string;
   fix: string | null;
@@ -478,6 +484,12 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     if (gap !== undefined && !GAPS.has(gap)) problems.push(`check gap ${JSON.stringify(gap)} is not setup or data`);
     const isFocus = c.focus === true || focused.has(sameCheck(string(c.expect)));
     const base = result === "fail" && typeof c.pre_existing === "string" && c.pre_existing.trim() ? c.pre_existing.trim() : undefined;
+    const cause = string(c.change_failure).trim();
+    const direct = isFocus && result === "fail" && !base && proof?.some((file) => IMAGE.test(file) && proofExists(file)) && attempt.diff?.length &&
+      [...cause.matchAll(/`([^`\n]+)`/g)].some((m) => {
+        const quote = squash(m[1] ?? "");
+        return quote.length >= 8 && attempt.diff?.some((line) => squash(line) === quote);
+      });
     // Before and after only for a change that passed: on a failure the PR's own screenshot is what counts.
     const compare = c.compare === true && isFocus && result === "pass" && !!proof?.some((x) => IMAGE.test(x)) && checks.filter((x) => x.compare).length < COMPARE_MAX;
     const flag = typeof c.flag === "string" && c.flag.trim() ? c.flag.trim() : undefined;
@@ -493,6 +505,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
       ...(fix ? { fix } : {}),
       ...(gap && GAPS.has(gap) ? { gap: gap as GapKind } : {}),
       ...(base ? { pre_existing: base } : {}),
+      ...(direct ? { change_failure: cause } : {}),
       ...(isFocus ? { focus: true } : {}),
       ...(typeof c.same === "boolean" ? { same: c.same } : {}),
       ...(compare ? { compare: true } : {}),

@@ -348,3 +348,26 @@ async function unreachableByTab(page) {
   }
   return [...remaining];
 }
+
+test("a project manager can opt into confirmed failures and return to the label rule", async ({ page, context }) => {
+  const demo = await startDemoServer();
+  try {
+    await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
+    await page.goto(`${demo.baseURL}/projects/${demo.projectId}/setup`);
+    const gate = page.getByRole("switch", { name: "Merge gate" });
+    const confirmed = page.getByRole("switch", { name: "Hold only confirmed failures" });
+    await expect(confirmed).toHaveCount(0);
+    await gate.click();
+    await confirmed.click();
+    await expect(confirmed).toBeChecked();
+    await page.reload();
+    await expect(confirmed).toBeChecked();
+    await confirmed.click();
+    await expect(confirmed).not.toBeChecked();
+    await expect(gate).toBeChecked();
+    await gate.click();
+    await expect(confirmed).toHaveCount(0);
+  } finally {
+    await demo.close();
+  }
+});

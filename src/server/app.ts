@@ -1200,9 +1200,10 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.post("/api/projects/:id/gate", async (c) => {
     const p = await project(c, "manage");
     if (p.source) throw new HttpError(409, "a local repository has no pull requests to gate");
-    const { gate } = await c.req.json<{ gate: boolean }>();
-    db.setProjectGate(p.id, !!gate);
-    if (!gate) void reconcileGateReleases({ db, github: d.github, baseUrl: config.baseUrl }, p.id).catch((err: Error) => logError("release gate", err));
+    const { gate } = await c.req.json<{ gate: unknown }>();
+    if (typeof gate !== "boolean" && gate !== "confirmed") throw new HttpError(400, "invalid merge gate mode");
+    db.setProjectGate(p.id, gate);
+    void reconcileGateReleases({ db, github: d.github, baseUrl: config.baseUrl }, p.id).catch((err: Error) => logError("release gate", err));
     return c.json({ ok: true });
   });
 
@@ -1717,6 +1718,9 @@ async function startRun(d: AppDeps, p: Project, pr: PullRequest, automatic = fal
     void recordPush(d.db, d.github(), p.installation_id, pr, run.id).catch(() => {});
     await cancelChecks(d, superseded, locked);
     await publishRun(d, run.id, locked);
+    if (!automatic && p.gate === 2 && !pr.draft) {
+      await applyGate({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, p, pr).catch((err: Error) => logError("gate", err));
+    }
   }
   return { id: run.id, joined };
 }
@@ -1818,15 +1822,21 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, deliv
     // A hold GitHub refuses (e.g. the app lacks a permission) must not stop the test itself.
     const holdPr = () => applyGate(deps, p, pr).catch((err: Error) => logError("gate", err));
     let incompleteFiles = false;
-    if (gated(p, pr)) {
+    if (p.gate === 1 && gated(p, pr)) {
       // Held first, before anything else can take time; the label alone starts a run.
       await holdPr();
     } else {
       const decision = triggerByMetadata(trigger, { base: pr.base.ref, labels: pr.labels.map((l) => l.name) });
-      if (decision?.run === false) return;
+      if (decision?.run === false) {
+        if (p.gate === 2 && hold?.held) await holdPr();
+        return;
+      }
       if (!decision) {
         const match = await d.github().matchChangedFiles(p.installation_id, p.repo, pr, (path) => matchesTriggerPath(trigger, path));
-        if (match === "no-match") return;
+        if (match === "no-match") {
+          if (p.gate === 2 && hold?.held) await holdPr();
+          return;
+        }
         incompleteFiles = match === "incomplete";
       }
     }
@@ -1847,6 +1857,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, deliv
     }
     const known = d.db.runForHead(p.id, pr.number, pr.head.sha);
     // A PR retargeted into another branch keeps its head, but its test against the old branch says nothing about the new one.
+    if (p.gate === 2 && action === "ready_for_review" && sender?.type === "Bot" && known?.status === "failed" && known.base_ref === pr.base.ref) return;
     if (!known || known.status === "failed" || known.base_ref !== pr.base.ref) {
       const runId = await queueRun(d, p, pr, true, true, delivery);
       if (incompleteFiles) {
@@ -2148,7 +2159,7 @@ export async function recoverCiSkippedRuns(d: AppDeps, after: number): Promise<n
       if (!fromRecipe) return;
       const trigger = { ...fromRecipe, branches: targetBranches(project, fromRecipe.branches) };
       if (!targetsBase(trigger.branches, before.base.ref) || before.head.sha !== run.head || before.base.ref !== run.base_ref) return;
-      if (!gated(project, before) && !await matchesAutomaticTrigger(d, project, before, trigger)) return;
+      if ((project.gate === 2 || !gated(project, before)) && !await matchesAutomaticTrigger(d, project, before, trigger)) return;
 
       checkRunSnapshot(d.db, p.id, before);
       const pr = await readRunSnapshot(d, p, run.pr);
@@ -2162,6 +2173,7 @@ export async function recoverCiSkippedRuns(d: AppDeps, after: number): Promise<n
       if (queued) {
         void recordPush(d.db, d.github(), project.installation_id, pr, queued.id).catch(() => {});
         await publishRun(d, queued.id, true);
+        if (project.gate === 2) await applyGate({ db: d.db, github: d.github, baseUrl: d.config.baseUrl }, project, pr);
       }
     })).catch((err: Error) => logError("CI recovery", err));
   }

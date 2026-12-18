@@ -632,3 +632,73 @@ test("manual overrides require the sender's current repository permission and im
   await comment({ id: 1, login: "renamed-creator", type: "User" });
   assert.equal(db.hold(project().id, 7)?.approved_head, gh.current.head.sha);
 });
+
+test("confirmed mode holds eligible PRs without a label and releases warnings without approving a head", async () => {
+  for (const [outcome, row, confirmed, blocks] of [
+    ["BLOCKED", "D-5", false, false], ["BLOCKED", "D-12", false, false],
+    ["FAIL", "D-8", false, false], ["FAIL", "D-1", true, true],
+    ["FAIL", "D-1", false, false], ["FAIL", "D-2", false, true],
+    ["PASS", "D-14", false, false], ["SKIP", "D-13", false, false],
+  ] as const) {
+    const { db, gh, github, config, settings, send, project } = setup();
+    assert.equal((await settings("gate", { gate: "confirmed" })).status, 200);
+    const p = project();
+    assert.equal(p.gate, 2);
+    gh.matchChangedFiles = async () => "match";
+    await send("pull_request", { action: "opened", pull_request: gh.current, sender: person });
+    assert.equal(gh.current.draft, true);
+    const run = db.runForHead(p.id, 7, gh.current.head.sha)!;
+    const decision = { v: 2, headline: "Test result", row, outcome, confirmed, lines: [], proof: [], changed: [], attempts: [], fix: null };
+    const judged = { outcome, decision, problems: [], verdict: row === "D-5" ? null : { verdict: outcome, summary: "Result", checks: [], proof: [] } };
+    db.updateRun(run.id, { status: "done", outcome, verdict: JSON.stringify(judged), error: row === "D-5" ? "out of credits" : null });
+    await drainRunPublications({ db, github, config });
+    assert.equal(gh.current.draft, blocks, row);
+    assert.equal(gh.checks.at(-1)?.conclusion, blocks ? "failure" : outcome === "PASS" ? "success" : "neutral", row);
+    assert.equal(db.hold(p.id, 7)?.approved_head, null);
+    if (row === "D-5") assert.match(gh.comments[0]!, /Warning/);
+    if (blocks) {
+      await send("issue_comment", { action: "created", issue: { number: 7, pull_request: {} }, comment: { body: `/gespann approve ${run.head}`, user: person }, sender: person });
+      assert.equal(gh.current.draft, false);
+      assert.equal(gh.checks.at(-1)?.conclusion, "neutral");
+    }
+  }
+});
+
+test("confirmed mode respects path filters, author drafts and invalid settings", async () => {
+  const { gh, settings, send, project } = setup();
+  assert.equal((await settings("gate", { gate: "typo" })).status, 400);
+  assert.equal(project().gate, 1);
+  await settings("gate", { gate: "confirmed" });
+  await send("pull_request", { action: "opened", pull_request: gh.current, sender: person });
+  gh.current = pr({ draft: true });
+  gh.matchChangedFiles = async () => "match";
+  await send("pull_request", { action: "synchronize", pull_request: gh.current, sender: person });
+  assert.deepEqual(gh.calls, []);
+});
+
+test("a push outside the trigger releases only the draft created by confirmed mode", async () => {
+  const { gh, settings, send } = setup();
+  await settings("gate", { gate: "confirmed" });
+  gh.matchChangedFiles = async () => "match";
+  await send("pull_request", { action: "opened", pull_request: gh.current, sender: person });
+  assert.equal(gh.current.draft, true);
+  gh.current = { ...gh.current, head: { ...gh.current.head, sha: "c".repeat(40) } };
+  gh.matchChangedFiles = async () => "no-match";
+  await send("pull_request", { action: "synchronize", pull_request: gh.current, sender: person });
+  assert.equal(gh.current.draft, false);
+});
+
+test("direct failures require a focus check, proof and a line from this diff", () => {
+  const verdict = (focus: boolean, proof: string[], line: string) => judge(JSON.stringify({
+    verdict: "FAIL", summary: "Wrong total", proof, checks: [{
+      expect: "Total is 10", observed: "Got 9 twice", result: "fail", focus, proof, change_failure: "Reproduced at `return total - 1`",
+      base_passed: true, inconclusive: true,
+    }],
+  }), () => true, [], [], [], [], { diff: [line] }).verdict?.checks[0];
+  const good = verdict(true, ["total.png"], "return total - 1");
+  assert.ok(good?.change_failure);
+  assert.ok(!("base_passed" in good) && !good.inconclusive);
+  assert.ok(!verdict(false, ["total.png"], "return total - 1")?.change_failure);
+  assert.ok(!verdict(true, [], "return total - 1")?.change_failure);
+  assert.ok(!verdict(true, ["total.png"], "return total + 1")?.change_failure);
+});

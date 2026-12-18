@@ -35,6 +35,7 @@ const CI_RULE = (work: string) => [
 ];
 
 export interface TesterInput {
+  confirmedGate?: boolean;
   repo: string;
   pr: number;
   head: string;
@@ -317,6 +318,9 @@ export function testerPrompt(t: TesterInput): string {
     `4. Save one screenshot per check with \`gespann shot ${t.out}/<short-name>.png\`, at the moment that proves its result, with the changed part in view.${mirror ? " It shows the mirror with every size; scroll first so the part that proves the result is in view. When a size needs a step of its own, save that moment too." : sizes.length > 1 ? " Each check gets one screenshot per size, the size in the name (e.g. `checkout-small-phone.png`)." : ""} No screenshots of steps in between. Never save the same screen twice: when two checks end on the same screen (the same dialog with another option selected counts as the same screen), both name the same file in proof; a feature flag's off and on checks never share a file. A reviewer reads every picture, so fewer and clearer is better.`,
     `5. Write ${t.out}/verdict.json, exactly this shape:`,
     `   {"verdict":"PASS"|"FAIL"|"BLOCKED"|"SKIP","summary":"one or two sentences","changes":["what a user can observe that changed, one short line each"],"checks":[{"id":"the same ID as in progress.json","expect":"...","observed":"...","result":"pass"|"fail"|"blocked"|"not_applicable","proof":["file.png"],"fix":"only for blocked checks, see below","gap":"only for blocked checks with a fix: setup or data, see below","pre_existing":"only for failed checks that behave the same on the base, see below","focus":true only for the checks you marked focus in progress.json,"compare":true only for passed focus checks a reviewer should see before and after, see below,"flag":"only for checks of a feature flag: its key","state":"off"|"on"}],${issues.length ? '"goals":[{"issue":"#12","goal":"what the issue asks for, one sentence","observed":"what the PR achieves of it","result":"met"|"missed"|"blocked","proof":["file.png"]}],' : ""}${t.references?.length ? '"references":[{"image":"reference-1.png","target":true,"why":"what the image shows and why it is or is not the intended result","observed":"for a target: how the copy compares with it","result":"met"|"missed"|"blocked","proof":["file.png"]}],' : ""}"flags":[{"flag":"key","tested":true,"how":"how you switched it"},{"flag":"key","tested":false,"exception":"operator_setting"|"removed"|"no_user_impact"|"not_a_flag","why":"why it applies, quoting the diff line in backticks"}],"proof":["file names in ${t.out}"]}`,
+    ...(t.confirmedGate ? [
+      "   Investigate failures before reporting. Repeat the failing action, check the diff and server logs, and document the evidence and any uncertainty in observed. For a focus check only, when you reproduced a defect in the changed feature itself or verified a promised fix is missing, add change_failure with the causal explanation and a complete changed line in backticks (omit the diff sign). Include screenshot proof. Never use it for a setup issue, an earlier failing step or a suspected cause. Other failures will be compared against the base.",
+    ] : []),
     "   Give every planned ID exactly one final result in verdict.json, except for checks removed before they started. Keep the same ID and report the result from the latest attempt of each check. Fill in expect and observed with nonempty text. Use not_applicable only when a check genuinely does not apply. Explain why in observed and leave out proof for that check. Use blocked when the copy cannot provide the state you need. Include a failed check as fail even if you think it is already on the base. SKIP is rejected if any check failed or was blocked, or a required result is missing.",
     `   "summary" is for a reviewer who has not read the diff: one or two plain sentences. Start with the PR's goal and whether the copy showed it reached. When the copy cannot show the goal, say so plainly, e.g. "Not tested: whether the monthly bill falls; the copy runs on fakes.", then what was tested instead. This changes no verdict: a goal the copy cannot show is no blocked check. Do not name checks, run numbers or fixture PRs of the copy in the summary.`,
     `   "flags" has exactly one entry per key: each feature flag the PR touches${t.flags?.length ? ` and each flag gespann listed above (${t.flags.map((f) => f.key).join(", ")}), also when you judged it no feature flag` : ""}; leave it out only when there is none.`,
@@ -414,7 +418,7 @@ export function basePrompt(
   const claims = t.claims.length > 0;
   const parts: string[] = [
     failures.length
-      ? `You check whether failures are already on the base branch of ${t.repo}. The tester of pull request #${t.pr} saw the checks below fail and believes they fail the same way without the PR. That belief came from reading code; you find out by trying.`
+      ? `You check whether failures are already on the base branch of ${t.repo}. The tester of pull request #${t.pr} saw the checks below fail. Find out by trying whether they fail the same way without the PR.`
       : compares.length
         ? `You show how the base branch of ${t.repo} looked before pull request #${t.pr}. The PR's tester ran the checks below on the PR; you take the same steps without it, so a reviewer sees before and after side by side.`
         : `You measure how fast the base branch of ${t.repo} answers one request, so gespann can compare it with pull request #${t.pr}. You test nothing else.`,
@@ -483,7 +487,7 @@ export function basePrompt(
     parts.push(
       `${i + 1}. Expected: ${c.expect}`,
       `   The PR's tester saw: ${c.observed}`,
-      c.compare ? "   Before and after: take the same steps here and screenshot the same place, whatever the base shows there." : `   Why it believes the base fails the same way: ${c.pre_existing ?? ""}`,
+      c.compare ? "   Before and after: take the same steps here and screenshot the same place, whatever the base shows there." : c.pre_existing ? `   Why it believes the base fails the same way: ${c.pre_existing}` : "   Investigate the cause. Document what you can reproduce and anything you could not verify.",
     ),
   );
   parts.push(
@@ -493,7 +497,7 @@ export function basePrompt(
     `2. Save one screenshot per check with \`gespann shot ${t.out}/<short-name>.png\`, at the moment that proves what you saw${compares.length ? "; for before and after, the same view and scroll position as the PR's tester would have had" : ""}.`,
     `3. Write ${t.out}/verdict.json, exactly this shape:`,
     `   {"verdict":"FAIL"|"PASS"|"BLOCKED","summary":"one sentence","checks":[{"expect":"the check's text, exactly as given above","observed":"what you saw on the base","result":"fail"|"pass"|"blocked","same":true|false,"proof":["file.png"]}],"proof":["file names in ${t.out}"]}`,
-    "   One entry per check above, in the same order, its \"expect\" copied character for character, the screen size in brackets included: gespann matches your answer to the check by that text, and a check without its answer counts against the PR. result fail with same true: it fails here the way the PR's tester described (the same symptom at the same place). result fail with same false: it fails here too, but differently. pass: it works on the base. blocked: you could not run it here (the feature does not exist on the base, the copy lacks something); say what in observed.",
+    "   One entry per check above, in the same order, its \"expect\" copied character for character, the screen size in brackets included: gespann matches your answer to the check by that text. result fail with same true: it fails here the way the PR's tester described (the same symptom at the same place). result fail with same false: it fails here too, but differently. pass: it works on the base. blocked: you could not run it here (the feature does not exist on the base, the copy lacks something); say what in observed.",
     ...(compares.length ? ["   For a before and after check, leave out same: result pass when you took the steps and the screenshot, with what the base shows in observed (e.g. \"The page still shows the old heading.\"); blocked when you could not reach that place on the base."] : []),
     "   verdict: FAIL when any check failed, BLOCKED when none failed and one is blocked, else PASS.",
     "",

@@ -34,6 +34,9 @@ Opening a PR or pushing to it starts a gespann run (the check \`gespann/verify\`
 
 Read \`outcome\` and \`issues\` from \`get_run\`. Look at gespann's own problems first: \`verdict_rejected\` (the tester wrote no valid verdict, so the run counts as FAIL) and \`run_error\` (gespann failed) are not bugs anyone saw in the app. Do not change product code for them: call \`rerun\` once when the cause looks transient, otherwise report the text. A \`run_note\` is context only.
 
+When \`merge_gate.mode\` is \`confirmed\`, check \`decision.attempts\` first. Do not retry exhausted credits or an invalid sign-in. If a second attempt already ran, report the remaining environment problem without another automatic rerun. A warning releases the hold but does not authorize a merge.
+
+- **comparison_inconclusive**: investigate the same steps on the base and PR with identical inputs. Document what you tried, what worked on each revision and any missing evidence in your report. Do not assume a product or recipe bug.
 - **PASS**: go to step 3. If \`get_run\` includes \`recipe_patch\`, gespann patched \`.gespann/\` for this run only to unblock a check: read \`recipe-patch.diff\` with \`get_run_file\` and commit the recipe fix to the PR (or tell the user) so future runs do not hit the same gap.
 - **FAIL** (\`check_failed\`, \`goal_missed\`, \`target_missed\`): the tester saw the change not work, or not look like the target image in the PR or its issue (its \`proof\` names the target first, then the copy's screenshot). Read \`observed\`; when the text is not enough, look at the screenshot with \`get_run_file\`. Fix the cause in the product code, run the repo's own checks and push. The push starts a new run: back to step 1. After two fix rounds, stop and tell the user what is still open.
 - When you are sure the tester is wrong (it misread the PR or the app), do not change code to please it. Say so in step 3 and show the screenshot.

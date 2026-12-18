@@ -24,7 +24,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{q, videos_script, Cut, SizeCut, GIF};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, base_asks, base_claims, base_measure, compact_notes, compare_measure, confirm_on_base, split_asks, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, base_asks, review_claims, base_measure, compact_notes, compare_measure, resolve_on_base, split_asks, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -191,6 +191,14 @@ fn repairs(judged: Option<&Value>, clean: bool) -> bool {
     clean && !copy_gaps(judged).is_empty()
 }
 
+/// Retry only a completed test blocked by its copy, never an account error, a
+/// withheld key, a rejected report, or an inconclusive comparison on the base.
+fn retry_copy(judged: Option<&Value>) -> bool {
+    let Some(j) = judged else { return false };
+    j["outcome"] == "BLOCKED" && !j["access"].as_array().into_iter().flatten().any(|a| a["withheld"] == true)
+        && j["verdict"]["checks"].as_array().into_iter().flatten().any(|c| c["result"] == "blocked")
+}
+
 /// Require both the runner's failed prepare for this run and its matching finish receipt.
 /// A timeout, a transport error or a tester that never started for another reason is not enough.
 fn startup_failure(cx: &Cx<'_>, gid: &str) -> Result<Option<String>> {
@@ -314,6 +322,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
     let note = cx.public(&format!("Could not finish the remaining run steps: {e:#}"));
     let step = |key: &str| db.step_get(cx.job.id, key);
     let journaled = Journaled {
+        confirmed: p.confirmed_gate,
         settled: step("a2.settle")?.and_then(|raw| serde_json::from_str::<Option<Settled>>(&raw).ok()).flatten(),
         handed_over: step("a2.settled")?.as_deref() == Some("true"),
         checkout: step("base.checkout")?.as_deref() == Some("null"),
@@ -328,6 +337,7 @@ pub(crate) async fn verify_run(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()
 
 /// What a job that failed after the first reported finish left in its journal.
 struct Journaled {
+    confirmed: bool,
     /// `a2.settle` and `a2.settled`: the first test's settled result, handed to a second test of only what the copy blocked.
     settled: Option<Settled>,
     handed_over: bool,
@@ -359,9 +369,9 @@ fn fallback_input(attempts: &[Facts], j: Journaled, base_ref: &str, note: String
         }
     }
     let measure = counts && outcome != "FAIL" && base_measure(Some(&judged)).is_some();
-    if counts && outcome != "FAIL" && !base_claims(Some(&judged)).is_empty() {
+    if counts && (j.confirmed || outcome != "FAIL") && !review_claims(Some(&judged), j.confirmed).is_empty() {
         let compared = attempts.iter().find(|a| a.n == ON_BASE && a.counts() && j.checkout).map(|a| &a.judged);
-        judged = confirm_on_base(&judged, compared, base_ref, &note).0;
+        judged = resolve_on_base(&judged, compared, base_ref, &note, j.confirmed).0;
     }
     if measure {
         let measured = attempts.iter().find(|a| a.n == ON_BASE && j.checkout).map(|a| &a.judged["measured"]).filter(|m| m.is_object());
@@ -491,15 +501,18 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
         first_videos = a.videos.take();
         let startup = if !a.counts && a.clean && !cancelled() { startup_failure(cx, &first)? } else { None };
         let gaps = if a.counts { copy_gaps(a.judged.as_ref()) } else { vec![] };
+        let retry_only = p.confirmed_gate && a.counts && gaps.is_empty() && retry_copy(a.judged.as_ref());
         // The repository's own recipe changes through PRs only: repair runs on the run's copy and emits a suggested diff.
         if (startup.is_some() || gaps.iter().any(|g| !is_data_gap(g))) && from_repo.is_some() {
             cx.log("the recipe comes from .gespann/ in the repository; trying a run-only fix to suggest recipe-patch.diff");
         }
-        if (startup.is_some() || !gaps.is_empty()) && a.clean && !cancelled() {
+        if (startup.is_some() || !gaps.is_empty() || retry_only) && a.clean && !cancelled() {
             for g in &gaps {
                 cx.log(&format!("blocked by the copy, not the change: {} → {}", g["expect"].as_str().unwrap_or(""), g["fix"].as_str().unwrap_or("")));
             }
-            let message = if startup.is_some() {
+            let message = if retry_only {
+                "A check was blocked without a proposed fix. Retrying the copy once."
+            } else if startup.is_some() {
                 "The copy did not start. The agent checks whether the recipe can be fixed."
             } else {
                 "The copy lacked something the test needs. The agent adds it, then the test runs again."
@@ -508,8 +521,10 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
             // One repair at a time per project, each on the recipe saved before it. Held for the repair only:
             // the fix is kept apart (`repair.snapshot`) and saved after the report, and only when no other
             // run saved a newer recipe meanwhile (`keep_fixed`).
-            let lock_wait = crate::timing::Span::start(2, "Repair lock wait");
-            let fixed = {
+            let fixed = if retry_only {
+                Some(super::repair::Fixed::default())
+            } else {
+                let lock_wait = crate::timing::Span::start(2, "Repair lock wait");
                 let _held = ctx.locks.lock("repairing", p.id).await;
                 lock_wait.end("ok");
                 crate::timing::boundary(2, "Repair", None);
@@ -532,11 +547,13 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
                     }
                 }
             };
-            crate::timing::boundary(2, "Repair", Some(if fixed.is_some() { "ok" } else { "error" }));
+            if !retry_only {
+                crate::timing::boundary(2, "Repair", Some(if fixed.is_some() { "ok" } else { "error" }));
+            }
             // Only the project's saved recipe is ever kept: a recipe from the repository changes through PRs.
             keep = fixed.as_ref().filter(|f| f.keep && from_repo.is_none()).map(|f| f.base);
             if fixed.is_some() {
-                check(cx, run, "check.again", "Testing the change again", "The copy was fixed; the agent tests this PR again.").await;
+                check(cx, run, "check.again", "Testing the change again", "The agent retries the blocked steps once.").await;
             }
             if fixed.is_some() && !cancelled() {
                 let again_dir = format!("{}/runs/{again}", b.gespann);
@@ -762,6 +779,36 @@ pub(super) async fn report_saved(cx: &Cx<'_>, id: i64) -> Result<()> {
         .await
 }
 
+/// Only a completed test can establish a product defect. Partial reports still appear
+/// in the review, but cannot be used to enforce a hold on their own.
+fn classify_for_gate(j: &mut Value, attempts: &[Facts]) {
+    if j["decision"]["row"] == "D-5" && attempts.iter().any(|a| a.tester_cause.contains("out of credits or over its usage limit")) {
+        j["decision"]["headline"] = "Warning: tester credits or usage limit exhausted".into();
+    }
+    if j["decision"]["row"] != "D-1" {
+        return;
+    }
+    let counted: Vec<_> = attempts.iter().filter(|a| a.n <= 2 && a.counts()).collect();
+    if counted.is_empty() { return; }
+    let mut confirmed = false;
+    if let Some(checks) = j["verdict"]["checks"].as_array_mut() {
+        for check in checks.iter_mut().filter(|c| c["result"] == "fail" && c["pre_existing"].is_null()) {
+            if let Some(cause) = check["change_failure"].as_str().filter(|_| counted.iter().any(|a|
+                a.judged["verdict"]["checks"].as_array().into_iter().flatten().any(|c| c["expect"] == check["expect"] && c["change_failure"] == check["change_failure"])
+            )) {
+                check["observed"] = format!("{} Reproduced in the changed feature: {cause}", check["observed"].as_str().unwrap_or("")).into();
+                confirmed = true;
+            }
+            confirmed |= check["base_passed"] == true;
+        }
+    }
+    confirmed |= ["goals", "references"].iter().any(|k| j["verdict"][*k].as_array().into_iter().flatten()
+        .any(|g| g["result"] == "missed" && (*k == "goals" || g["target"] == true) && counted.iter().any(|a|
+            a.judged["verdict"][*k].as_array().into_iter().flatten().any(|item| item["result"] == "missed" && item["observed"] == g["observed"])
+        )));
+    j["decision"]["confirmed"] = confirmed.into();
+}
+
 /// Decides once (`decision`), writes the run's `verdict.json` from it (S-7) and saves the run in one step under the job's
 /// lease (`finished`), together with the old journal keys a rolled-back worker reads (T-6). Without facts (no attempt
 /// reached `finish`, or merge conflicts) the run is saved as before.
@@ -781,7 +828,11 @@ async fn save_run(cx: &Cx<'_>, run: &Run, input: FinalInput) -> Result<()> {
         let saved: Saved = cx
             .jr
             .step("decision", || async {
-                Ok(decide(&attempts, judged.take().unwrap_or_default(), &run.base_ref, &notes, uncollected.as_deref()))
+                let mut saved = decide(&attempts, judged.take().unwrap_or_default(), &run.base_ref, &notes, uncollected.as_deref());
+                if db.project(run.project_id)?.is_some_and(|p| p.confirmed_gate) {
+                    classify_for_gate(&mut saved.judged, &attempts);
+                }
+                Ok(saved)
             })
             .await?;
         outcome = saved.judged["outcome"].as_str().map(String::from);
@@ -863,7 +914,7 @@ fn decision_files(cx: &Cx<'_>, run: &Run, judged: &Value, mut files: Vec<String>
 #[allow(clippy::too_many_arguments)]
 async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &Context, data: Option<&str>, a: Attempt) -> Result<Attempt> {
     // A required alongside check can fail the run while the verdict itself passed: it fails anyway.
-    let claims = if !a.counts || a.outcome == "FAIL" { vec![] } else { base_claims(a.judged.as_ref()) };
+    let claims = if !a.counts || (!p.confirmed_gate && a.outcome == "FAIL") { vec![] } else { review_claims(a.judged.as_ref(), p.confirmed_gate) };
     // A speed claim the PR's tester measured is timed on the base too, in this sandbox (`compare_measure`).
     let measure = if !a.counts || a.outcome == "FAIL" { None } else { base_measure(a.judged.as_ref()) };
     let Some(judged) = a.judged.as_ref().filter(|_| !claims.is_empty() || measure.is_some()) else { return Ok(a) };
@@ -884,14 +935,14 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
                 let failures = claims.len() - compares;
                 let mut said = vec![];
                 if failures > 0 {
-                    said.push(format!("{failures} failed {} put down to {on}", if failures == 1 { "check is" } else { "checks are" }));
+                    said.push(format!("{failures} failed {} to investigate", if failures == 1 { "check" } else { "checks" }));
                 }
                 if compares > 0 {
                     said.push(format!("{compares} {} a before picture", if compares == 1 { "check asks for" } else { "checks ask for" }));
                 }
                 cx.note("base.log", &format!("{}: running {} on {on}, without this PR", said.join(", "), if claims.len() == 1 { "it" } else { "them" })).await;
                 let why = if failures > 0 {
-                    format!("A failed check looks like it is already on {}. The agent runs it there, without this PR, before it believes that.", run.base_ref)
+                    format!("The agent repeats the failed steps on {} without this PR to find out what changed.", run.base_ref)
                 } else {
                     format!("The agent takes the same steps on {}, without this PR, so the comment shows before and after.", run.base_ref)
                 };
@@ -926,7 +977,7 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     let base = tested.as_ref().filter(|t|t.counts).and_then(|t| t.judged.as_ref()).filter(|j| has_verdict(Some(j)));
     crate::timing::boundary(ON_BASE, "Base comparison", Some(if base.is_some() { "ok" } else { "error" }));
     let why = unavailable.or_else(|| tested.as_ref().and_then(|t| t.error.clone())).unwrap_or_else(|| "the test there wrote no verdict".into());
-    let (judged, carried) = if claims.is_empty() { (judged.clone(), vec![]) } else { confirm_on_base(judged, base, on, &why) };
+    let (judged, carried) = if claims.is_empty() { (judged.clone(), vec![]) } else { resolve_on_base(judged, base, on, &why, p.confirmed_gate) };
     // The base's numbers count also when its verdict does not: gespann measure wrote them, not the tester.
     let judged = if measured {
         let numbers = tested.as_ref().and_then(|t| t.judged.as_ref()).map(|j| &j["measured"]).filter(|m| m.is_object());
@@ -941,6 +992,8 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
         format!("{}; the verdict is {outcome}", judged["measure"]["line"].as_str().unwrap_or("the speed claim was compared"))
     } else if !failures {
         format!("before pictures from {on}: {pictures} of {}; the verdict stays {outcome}", claims.len())
+    } else if p.confirmed_gate {
+        format!("comparison with {on}: {}", judged["verdict"]["summary"].as_str().unwrap_or(&outcome))
     } else if !a.clean {
         format!("verdict: FAIL, {why}, so failed checks put down to {on} count against this PR")
     } else if outcome == "FAIL" {
@@ -1966,6 +2019,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
                 "out": format!("{dir}/out"),
                 "work": format!("{dir}/work"),
                 "criteria": current.criteria,
+                "confirmedGate": p.confirmed_gate,
                 "recipeFile": b.recipe,
                 // The PR merged onto its base: the prompt reads the feature flags its diff touches from there.
                 "repoDir": b.repo,
@@ -2623,7 +2677,7 @@ mod fallback_tests {
         json!({"expect": expect, "observed": "seen", "result": result, "proof": ["cart.png"]})
     }
     fn journal(collected: Option<(Collected, Option<String>)>, legacy: Option<Collected>) -> Journaled {
-        Journaled { settled: None, handed_over: false, checkout: true, collected, legacy }
+        Journaled { confirmed: false, settled: None, handed_over: false, checkout: true, collected, legacy }
     }
     fn files(names: &[&str]) -> Collected {
         Collected { files: names.iter().map(|s| (*s).to_owned()).collect(), ..Default::default() }
@@ -2634,6 +2688,55 @@ mod fallback_tests {
     }
     fn pass() -> Facts {
         attempt(1, json!({"verdict": "PASS", "summary": "", "checks": [check("cart", "pass")], "proof": ["cart.png"]}))
+    }
+
+    #[test]
+    fn confirmed_gate_investigates_export_and_preserves_evidence_after_takeover() {
+        let mut export = check("export", "fail");
+        export["focus"] = true.into();
+        let first = attempt(1, json!({"verdict":"FAIL", "checks":[export], "proof":["cart.png"]}));
+        assert_eq!(super::review_claims(Some(&first.judged), true).len(), 1);
+        assert!(super::review_claims(Some(&first.judged), false).is_empty());
+        for (result, same, expected) in [("pass", false, "FAIL"), ("fail", true, "BLOCKED"), ("fail", false, "BLOCKED"), ("blocked", false, "BLOCKED")] {
+            let mut answer = check("export", result);
+            answer["same"] = same.into();
+            let second = attempt(3, json!({"verdict":"FAIL","checks":[answer],"proof":["cart.png"]}));
+            let runs = [first.clone(), second];
+            let mut journal = journal(Some((files(&["cart.png"]), None)), None);
+            journal.confirmed = true;
+            let mut j = decided(&runs, journal);
+            super::classify_for_gate(&mut j, &runs);
+            assert_eq!(j["outcome"], expected, "{j}");
+            assert_eq!(j["decision"]["confirmed"] == true, result == "pass");
+            assert_eq!(j["verdict"]["checks"][0]["pre_existing"].is_string(), same);
+        }
+        let mut journal = journal(Some((files(&["cart.png"]), None)), None);
+        journal.confirmed = true;
+        let j = decided(&[first], journal);
+        assert_eq!(j["outcome"], "BLOCKED");
+        assert!(j["verdict"]["checks"][0]["observed"].as_str().unwrap().contains("inconclusive"));
+    }
+
+    #[test]
+    fn confirmed_gate_keeps_a_reproduced_new_feature_failure_and_does_not_retry_credits() {
+        let mut direct = check("checkout", "fail");
+        direct["change_failure"] = "the changed total is off by one".into();
+        let first = attempt(1, json!({"verdict":"FAIL", "checks":[direct], "proof":["cart.png"]}));
+        assert!(super::review_claims(Some(&first.judged), true).is_empty());
+        let mut j = decided(std::slice::from_ref(&first), journal(Some((files(&["cart.png"]), None)), None));
+        super::classify_for_gate(&mut j, &[first]);
+        assert_eq!(j["decision"]["confirmed"], true);
+        let mut blocked = json!({"outcome":"BLOCKED","verdict":{"checks":[check("load","blocked")]}});
+        assert!(super::retry_copy(Some(&blocked)));
+        blocked["access"] = json!([{"withheld":true}]);
+        assert!(!super::retry_copy(Some(&blocked)));
+        assert!(!super::retry_copy(None));
+        let mut stopped = pass();
+        stopped.tester = "abnormal".into();
+        stopped.tester_cause = "exit 1: the tester's account is out of credits or over its usage limit".into();
+        let mut j = json!({"decision":{"row":"D-5"}});
+        super::classify_for_gate(&mut j, &[stopped]);
+        assert!(j["decision"]["headline"].as_str().unwrap().contains("credits"));
     }
 
     #[test]

@@ -2527,3 +2527,49 @@ async fn an_extra_slot_created_for_parallel_work_is_deleted_when_its_job_ends() 
     assert_eq!(slots.len(), 1, "only the primary slot stays in the project's pool");
     assert_eq!(slots[0].sandbox_id, "/sb/primary");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirmed_gate_compares_unmarked_failures_and_records_the_decision() {
+    for same in [true, false] {
+        let w = world("run", None).await;
+        w.ctx.db.with(|c| c.execute("update projects set gate = 2 where id = 1", [])).unwrap();
+        w.sb.state(|s| {
+            s.tester_done = true;
+            s.claim = Some(same);
+            s.first = Some(serde_json::json!({
+                "verdict": {"verdict": "FAIL", "summary": "wrong total", "checks": [
+                    {"expect": "the total is right", "observed": "off by one", "result": "fail", "focus": true, "proof": ["b.png"]}
+                ], "proof": ["b.png"]}, "outcome": "FAIL", "problems": []
+            }));
+        });
+        let job = w.ctx.db.job(1).unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.unwrap();
+        let (outcome, judged) = result_of(&w);
+        assert_eq!(w.sb.executed("gespann verify prompt base"), 1);
+        assert_eq!(outcome.as_deref(), Some(if same { "BLOCKED" } else { "FAIL" }), "{judged}");
+        assert_eq!(judged["decision"]["confirmed"] == true, !same);
+        assert_eq!(judged["verdict"]["checks"][0]["pre_existing"].is_string(), same);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirmed_gate_retries_an_environment_gap_without_a_fix_only_once() {
+    let w = world("run", None).await;
+    w.ctx.db.with(|c| c.execute("update projects set gate = 2 where id = 1", [])).unwrap();
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.first = Some(serde_json::json!({
+            "verdict": {"verdict":"BLOCKED","summary":"service unavailable","checks":[
+                {"expect":"mail arrives","observed":"mailer unavailable","result":"blocked"}
+            ],"proof":[]}, "outcome":"BLOCKED","problems":[]
+        }));
+        s.second.clone_from(&s.first);
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.unwrap();
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(w.sb.started("codex exec"), 2, "{judged}");
+    assert_eq!(w.sb.started("repair-prompt.txt"), 0);
+    assert_eq!(outcome.as_deref(), Some("BLOCKED"));
+    assert_ne!(judged["decision"]["confirmed"], true);
+}
