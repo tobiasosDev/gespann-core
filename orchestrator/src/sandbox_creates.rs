@@ -137,14 +137,17 @@ impl Ctx {
     async fn sweep_provider_creates(&self, provider: &Provider) -> Result<()> {
         let scope = self.sandbox_scope(provider);
         let sb = provider.sb.as_ref();
+        let retained_limit = provider.retained_project_slots();
         for slot in self.db.idle_slots_on(&scope)? {
             let routed = if let Some(project) = self.db.project(slot.project_id)? {
                 self.provider_for(project.owner_id, Platform::parse(&project.platform))?
             } else {
                 None
             };
-            let overflow = !slot.fork
-                && self.db.primary_slot_id(slot.project_id, &scope)?.is_some_and(|primary| primary != slot.id);
+            let overflow = !slot.fork && {
+                let retained = self.db.retained_slot_ids(slot.project_id, &scope, retained_limit)?;
+                !retained.is_empty() && !retained.contains(&slot.id)
+            };
             if slot.fork || overflow || routed.is_some_and(|p| self.sandbox_scope(p) != scope) {
                 self.retire_idle_slot(&slot, provider, &scope)?;
             }
@@ -273,6 +276,10 @@ mod tests {
     }
 
     async fn cleanup_adapter(handler: impl Fn(&str) -> &'static str + Send + 'static) -> Arc<Remote> {
+        cleanup_adapter_with_info(r#"{"kind":"remote","home":"/home/fixture"}"#, handler).await
+    }
+
+    async fn cleanup_adapter_with_info(info: &'static str, handler: impl Fn(&str) -> &'static str + Send + 'static) -> Arc<Remote> {
         use tokio::io::AsyncBufReadExt;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -289,7 +296,7 @@ mod tests {
                     }
                 }
                 let (status, body) = if request.starts_with("GET /info ") {
-                    ("200 OK", r#"{"kind":"remote","home":"/home/fixture"}"#)
+                    ("200 OK", info)
                 } else {
                     (handler(&request), "{}")
                 };
@@ -442,5 +449,90 @@ mod tests {
         let slots = ctx.db.slots(1).unwrap();
         assert_eq!(slots.len(), 1, "only the primary slot stays");
         assert_eq!(slots[0].sandbox_id, "box-primary");
+    }
+
+    #[tokio::test]
+    async fn sweep_retains_at_most_two_idle_slots_on_hosted_linux_and_keeps_macos_at_one() {
+        let linux_deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // Advertises 5 to prove the orchestrator clamps to at most 2.
+        let linux = cleanup_adapter_with_info(
+            r#"{"kind":"cloud","home":"/home/fixture","retainedProjectSlots":5}"#,
+            {
+                let linux_deleted = linux_deleted.clone();
+                move |request| {
+                    if request.starts_with("DELETE ") {
+                        linux_deleted.lock().unwrap().push(request.to_string());
+                    }
+                    "200 OK"
+                }
+            },
+        ).await;
+        let mac_deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // Even if a macOS adapter advertises 2, macOS stays capped at 1.
+        let mac = cleanup_adapter_with_info(
+            r#"{"kind":"cloud mac","home":"/tmp/gespann","retainedProjectSlots":2}"#,
+            {
+                let mac_deleted = mac_deleted.clone();
+                move |request| {
+                    if request.starts_with("DELETE ") {
+                        mac_deleted.lock().unwrap().push(request.to_string());
+                    }
+                    "200 OK"
+                }
+            },
+        ).await;
+        let db = Db::memory().unwrap();
+        db.with(|c| c.execute_batch("
+            insert into users (id, github_id, login, created) values (1, 1, 'tobi', '2026-01-01');
+            insert into projects (id, owner_id, installation_id, repo, repo_id, default_branch, platform, created)
+                values (1, 1, 1, 'tobi/web', 1, 'main', 'linux', '2026-01-01'),
+                       (2, 1, 1, 'tobi/ios', 2, 'main', 'macos', '2026-01-01');
+        ")).unwrap();
+        let pool = Pool::new(vec![
+            Provider { spec: "remote".into(), platform: Platform::Linux, sb: linux.clone(), parallel: Parallel { jobs: 4, why: "test".into() }, logins: vec![], default: true },
+            Provider { spec: "remote".into(), platform: Platform::Macos, sb: mac.clone(), parallel: Parallel { jobs: 2, why: "test".into() }, logins: vec![], default: true },
+        ]);
+        let ctx = cleanup_ctx(db, pool);
+        let linux_scope = ctx.sandbox_scope_of(linux.as_ref()).unwrap();
+        let mac_scope = ctx.sandbox_scope_of(mac.as_ref()).unwrap();
+        let done_linux = ctx.db.enqueue(1, "run", None).unwrap();
+        let done_mac = ctx.db.enqueue(2, "run", None).unwrap();
+        ctx.db.end_job(done_linux, "done", None).unwrap();
+        ctx.db.end_job(done_mac, "done", None).unwrap();
+
+        for (id, fork) in [("box-primary", false), ("box-fork", true), ("box-secondary", false), ("box-overflow-1", false), ("box-overflow-2", false)] {
+            let s = ctx.db.add_slot_as(1, id, done_linux, fork).unwrap();
+            ctx.db.bind_legacy_slot(s.id, &linux_scope).unwrap();
+        }
+        for id in ["mac-primary", "mac-extra"] {
+            let s = ctx.db.add_slot_as(2, id, done_mac, false).unwrap();
+            ctx.db.bind_legacy_slot(s.id, &mac_scope).unwrap();
+        }
+        ctx.db.release_slots(done_linux).unwrap();
+        ctx.db.release_slots(done_mac).unwrap();
+
+        ctx.sweep_sandbox_creates().await;
+
+        let mut removed_linux = linux_deleted.lock().unwrap().clone();
+        removed_linux.sort();
+        assert_eq!(
+            removed_linux,
+            [
+                "DELETE /sandboxes/box-fork HTTP/1.1\r\n",
+                "DELETE /sandboxes/box-overflow-1 HTTP/1.1\r\n",
+                "DELETE /sandboxes/box-overflow-2 HTTP/1.1\r\n",
+            ],
+            "hosted Linux deletes forks and 3rd+ idle slots while keeping primary and secondary"
+        );
+        let linux_kept: Vec<String> = ctx.db.slots(1).unwrap().into_iter().map(|s| s.sandbox_id).collect();
+        assert_eq!(linux_kept, ["box-primary", "box-secondary"]);
+
+        assert_eq!(
+            *mac_deleted.lock().unwrap(),
+            ["DELETE /sandboxes/mac-extra HTTP/1.1\r\n"],
+            "macOS still deletes any extra idle slot"
+        );
+        let mac_kept: Vec<String> = ctx.db.slots(2).unwrap().into_iter().map(|s| s.sandbox_id).collect();
+        assert_eq!(mac_kept, ["mac-primary"]);
     }
 }

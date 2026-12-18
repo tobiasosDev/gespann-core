@@ -144,6 +144,11 @@ pub trait Sandboxes: Send + Sync {
     async fn ensure_running(&self, id: &str) -> Result<()>;
     async fn keep_alive(&self, id: &str) -> Result<()>;
     async fn stop(&self, id: &str) -> Result<()>;
+    /// Stops the sandbox immediately rather than keeping it warm-idle, when the provider supports
+    /// warm-idle stops. Providers without warm-idle stops just call `stop`.
+    async fn stop_immediately(&self, id: &str) -> Result<()> {
+        self.stop(id).await
+    }
     async fn remove(&self, id: &str) -> Result<()>;
     async fn reconcile_shared_host(&self, _id: &str, _run: Option<&str>, _phase: SharedCleanup) -> Result<()> {
         anyhow::bail!("the provider cannot verify cleanup on a shared host")
@@ -211,6 +216,11 @@ pub trait Sandboxes: Send + Sync {
     /// How many jobs the provider itself allows at once (a sandbox service's quota), when it says.
     fn max_jobs(&self) -> Option<u32> {
         None
+    }
+    /// How many pooled non-fork project sandboxes this provider may retain between jobs.
+    /// Defaults to 1 (the primary slot only).
+    fn retained_project_slots(&self) -> usize {
+        1
     }
     /// Background processes are polled no more often than this; a sandbox service with many jobs
     /// asks for fewer calls.

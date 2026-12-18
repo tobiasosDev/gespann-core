@@ -159,7 +159,14 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
             if n == 0 {
                 db.update_project(p.id, &[("sandbox_id", crate::db::text(id.clone()))])?;
             }
-            let more = if n > 0 { ", an extra sandbox for parallel work: it is deleted when the job ends" } else { "" };
+            let retained = cx.retained_project_slots();
+            let more = if n == 0 {
+                ""
+            } else if retained > 1 && db.retained_slot_ids(p.id, &provider, retained)?.contains(&s.id) {
+                ", a second sandbox for parallel work: it is stopped when the job ends and reused for parallel runs"
+            } else {
+                ", an extra sandbox for parallel work: it is deleted when the job ends"
+            };
             cx.log(&format!("created sandbox {id} ({}){more}", sb.kind()));
             s
         }
@@ -903,6 +910,8 @@ fn cleanup_work(cx: &Cx<'_>, slot: &Slot, remove: bool, teardown: Option<String>
 pub(super) struct Stop {
     /// The interval this request ends; only its own confirmation prices it.
     interval: Option<(i64, i64)>,
+    /// Whether this stop asked the provider to stop immediately rather than keep warm-idle.
+    immediate: bool,
     reply: Shared<BoxFuture<'static, Result<(), String>>>,
     sent: tokio::time::Instant,
 }
@@ -931,6 +940,21 @@ async fn wait_stop(cx: &Cx<'_>, stop: &Stop) -> Option<Result<(), String>> {
     }
 }
 
+/// Only the primary slot on a multi-slot provider stays warm-idle; retained secondary slots,
+/// forks and overflow slots stop immediately so they pay no extra idle VM time and can seed caches.
+fn should_stop_immediately(cx: &Cx<'_>, slot: &Slot) -> bool {
+    if cx.retained_project_slots() <= 1 {
+        return false;
+    }
+    if slot.fork {
+        return true;
+    }
+    let Ok(scope) = cx.ctx.sandbox_scope_of(cx.sb()) else {
+        return true;
+    };
+    !matches!(cx.ctx.db.primary_slot_id(slot.project_id, &scope), Ok(Some(primary)) if primary == slot.id)
+}
+
 /// Once cleanup has failed, the slot remains reserved until the independent retry confirms it.
 /// A cancelled remote job does not wait for a slow stop: its slot stays reserved the same way, but
 /// a confirmation that arrives later returns it to the pool. A stop this job already saw confirmed,
@@ -940,15 +964,23 @@ pub(crate) async fn stop_slot(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
     let pending = cx.stops.lock().expect("stops").get(id).cloned();
     let stop = match pending {
         Some(stop) => stop,
-        None if cx.is_remote() && cx.stopped() && cx.confirmed.lock().expect("confirmed stops").contains(id) => return Ok(()),
+        None if cx.is_remote() && cx.confirmed.lock().expect("confirmed stops").get(id).is_some_and(|immediate| *immediate || cx.stopped()) => return Ok(()),
         None => {
+            let immediate = should_stop_immediately(cx, slot);
             let (sb, sandbox) = (cx.sb.clone(), id.clone());
             let reply = async move {
                 crate::timing::measured(0, "Sandbox stop", async {
-                    tokio::time::timeout(CLEANUP_BUDGET, sb.stop(&sandbox)).await.context("sandbox stop timed out")?
+                    let call = async {
+                        if immediate {
+                            sb.stop_immediately(&sandbox).await
+                        } else {
+                            sb.stop(&sandbox).await
+                        }
+                    };
+                    tokio::time::timeout(CLEANUP_BUDGET, call).await.context("sandbox stop timed out")?
                 }).await.map_err(|e| format!("{e:#}"))
             }.boxed().shared();
-            let stop = Stop { interval: take_interval(cx), reply, sent: tokio::time::Instant::now() };
+            let stop = Stop { interval: take_interval(cx), immediate, reply, sent: tokio::time::Instant::now() };
             cx.confirmed.lock().expect("confirmed stops").remove(id);
             cx.stops.lock().expect("stops").insert(id.clone(), stop.clone());
             stop
@@ -967,7 +999,7 @@ pub(crate) async fn stop_slot(cx: &Cx<'_>, slot: &Slot) -> Result<()> {
     cx.stops.lock().expect("stops").remove(id);
     match result {
         Ok(()) => {
-            cx.confirmed.lock().expect("confirmed stops").insert(id.clone());
+            cx.confirmed.lock().expect("confirmed stops").insert(id.clone(), stop.immediate);
             if let Some((interval, ms)) = stop.interval {
                 record_interval(cx, interval, ms);
             }
@@ -1003,6 +1035,11 @@ pub(super) async fn settle_late_stops(cx: &Cx<'_>) {
 }
 
 pub(crate) async fn stop_sandbox(cx: &Cx<'_>, b: &Sbx) {
+    // On a partial collection, release_slots must first clean the private run data or
+    // retire the disk. Do not make it available for copying or restart it to clean it.
+    if cx.retained_project_slots() > 1 && cx.job.run_id.is_some() && !cx.jr.step_done(&format!("drop.{}", b.id)).unwrap_or(false) {
+        return;
+    }
     if let Err(e) = stop_slot(cx, &b.slot).await {
         cx.log(&format!("✗ could not record cleanup for sandbox {}: {e:#}", b.id));
     }
@@ -1067,6 +1104,14 @@ pub(crate) async fn retry_slot_cleanup(ctx: &crate::Ctx, work: &SlotCleanup, esc
     let id = &work.sandbox_id;
     let ssh = provider.spec == "ssh";
     let remove = work.remove || (escalate && !ssh);
+    let immediate = !remove && !ssh && provider.retained_project_slots() > 1 && {
+        let scope = work.scope.clone().unwrap_or_else(|| ctx.sandbox_scope(provider));
+        match ctx.db.slot(work.slot_id)? {
+            Some(slot) if slot.fork => true,
+            Some(slot) => !matches!(ctx.db.primary_slot_id(slot.project_id, &scope)?, Some(primary) if primary == slot.id),
+            None => true,
+        }
+    };
     tokio::time::timeout(CLEANUP_BUDGET, async {
         if ssh {
             let teardown: Option<(String, Option<String>)> = work.teardown.as_deref().map(serde_json::from_str).transpose()?;
@@ -1088,6 +1133,8 @@ pub(crate) async fn retry_slot_cleanup(ctx: &crate::Ctx, work: &SlotCleanup, esc
         } else if remove {
             // Docker and remote delete are idempotent, including if the sandbox is already gone.
             sb.remove(id).await?;
+        } else if immediate {
+            sb.stop_immediately(id).await?;
         } else {
             sb.stop(id).await?;
         }
@@ -1264,7 +1311,9 @@ pub(crate) async fn sync_recipe(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<boo
     let mine = db.slot(b.slot.id)?.map_or(b.slot.bundle, |s| s.bundle);
     let version = db.project(p.id)?.map_or(0, |p| p.bundle);
     let file = bundle_path(data_dir, p.id, version);
-    if version != 0 && mine != version && Path::new(&file).exists() {
+    // A retained remote disk may have been replaced by a newer sibling behind the
+    // same sandbox id. The slot version alone cannot vouch for its recipe.
+    if version != 0 && (mine != version || cx.retained_project_slots() > 1) && Path::new(&file).exists() {
         let data = std::fs::read(&file)?;
         let tgz = format!("{}/project.tgz", b.gespann);
         sb.exec(&b.id, &format!("mkdir -p {}", b.gespann), 30).await?;

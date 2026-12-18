@@ -25,6 +25,9 @@ pub struct Info {
     /// How many jobs the service allows at once.
     #[serde(default)]
     pub max_jobs: Option<u32>,
+    /// How many pooled non-fork project sandboxes to retain between jobs (clamped to 1..=2; default 1).
+    #[serde(default)]
+    pub retained_project_slots: Option<u32>,
     /// Supports caller-keyed allocation and the matching lookup endpoint.
     #[serde(default)]
     pub recoverable_creates: bool,
@@ -298,6 +301,14 @@ impl Sandboxes for Remote {
         self.call(Method::POST, &format!("{}/stop", Self::sandbox(id)), Some(json!({}))).await.map(|_| ())
     }
 
+    async fn stop_immediately(&self, id: &str) -> Result<()> {
+        if self.retained_project_slots() > 1 {
+            self.call(Method::POST, &format!("{}/stop", Self::sandbox(id)), Some(json!({ "immediate": true }))).await.map(|_| ())
+        } else {
+            self.stop(id).await
+        }
+    }
+
     async fn remove(&self, id: &str) -> Result<()> {
         self.call_opt(Method::DELETE, &Self::sandbox(id), None).await.map(|_| ())
     }
@@ -408,6 +419,10 @@ impl Sandboxes for Remote {
 
     fn max_jobs(&self) -> Option<u32> {
         self.info.max_jobs
+    }
+
+    fn retained_project_slots(&self) -> usize {
+        self.info.retained_project_slots.unwrap_or(1).clamp(1, 2) as usize
     }
 
     fn min_poll(&self) -> Duration {

@@ -85,18 +85,29 @@ struct State {
     claim: Option<bool>,
     /// The second test's tester runs until this is unset.
     hold_second: bool,
+    /// The base comparison tester (`00000000ba5e`) runs until this is unset.
+    hold_base: bool,
     cancel_at_key_file: bool,
+    supersede_base_at: Option<&'static str>,
+    base_state_ready: bool,
+    missing_base_state: bool,
     broken_second_json: bool,
     stall_timing: bool,
     fail_base_checkout: bool,
     cancel_base: bool,
     /// What the first test's result is (`judged`), instead of the one `gap` and `mixed` give.
     first: Option<serde_json::Value>,
+    /// Files listed in the first attempt's out directory (`0123456789ab/out`).
+    first_files: Vec<String>,
     /// Override the tester's exit code and stdout tail (e.g. to verify non-zero exit diagnostics).
     tester_exit: Option<(i32, String)>,
     timing_detail: Option<String>,
     /// What the second test's result is (`judged`), instead of a PASS.
     second: Option<serde_json::Value>,
+    /// What the base test's result is (`judged`), for `00000000ba5e/work/result.json`.
+    base_result: Option<serde_json::Value>,
+    /// Files listed in the base attempt's out directory (`00000000ba5e/out`).
+    base_files: Vec<String>,
     /// The second test's finish writes no result.
     no_second: bool,
     /// The database, to see what the job wrote while a command starts.
@@ -119,6 +130,13 @@ struct FakeSandboxes {
 impl FakeSandboxes {
     fn state<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         f(&mut self.s.lock().unwrap())
+    }
+    fn push_during_base(&self, point: &str) {
+        let Some(db) = self.state(|s| s.db.clone().filter(|_| s.supersede_base_at == Some(point))) else { return };
+        db.with(|c| c.execute(
+            "insert into runs (id, project_id, pr, head, base, base_ref, status, token, created) values (2, 1, 4, ?1, ?2, 'main', 'queued', ?3, ?4)",
+            [&"e".repeat(40), &"b".repeat(40), &"f".repeat(24), &now()],
+        )).unwrap();
     }
     fn started(&self, needle: &str) -> usize {
         self.state(|s| s.starts.iter().filter(|(_, c)| c.contains(needle)).count())
@@ -149,7 +167,7 @@ impl Sandboxes for FakeSandboxes {
         self.ssh_target.clone()
     }
     fn kind(&self) -> &str {
-        "remote"
+        if self.ssh_target.is_some() { "ssh" } else { "remote" }
     }
     async fn create(&self, _opts: CreateOpts) -> Result<String> {
         let hold = self.state::<Result<bool>>(|s| {
@@ -222,7 +240,8 @@ impl Sandboxes for FakeSandboxes {
     }
     async fn exec(&self, id: &str, command: &str, _timeout: u64) -> Result<CommandResult> {
         if command.contains("00000000ba5e/out") && command.contains("wc -c") {
-            return Ok(ok("3 a.png\n3 ignored.png\n"));
+            let listing = self.state(|s| s.base_files.iter().map(|f| format!("123 {f}\n")).collect::<String>());
+            return Ok(ok(&listing));
         }
         if command.contains("2>&1 && git clean -fdq 2>&1") {
             self.seen.lock().unwrap().push("base checkout".into());
@@ -236,6 +255,12 @@ impl Sandboxes for FakeSandboxes {
             s.execs.push(command.into());
             s.exec_ids.push(id.into());
         });
+        if command.contains("00000000ba5e") && command.contains("umask 077") {
+            self.push_during_base("keys");
+        }
+        if command.contains("00000000ba5e/work/state.json") && command.contains("test -s") {
+            self.state(|s| s.base_state_ready = !s.missing_base_state);
+        }
         if command.contains("umask 077") && self.state(|s| s.cancel_at_key_file) {
             self.state(|s| s.db.clone().unwrap()).with(|c| c.execute("update runs set status='cancelled' where id=1", []))?;
         }
@@ -297,6 +322,9 @@ impl Sandboxes for FakeSandboxes {
             ok(&format!("{}\n", "d".repeat(40)))
         } else if command.contains("rev-parse HEAD") {
             ok(&format!("{}\n", "c".repeat(40)))
+        } else if command.contains("0123456789ab/out") && command.contains("wc -c") {
+            let listing = self.state(|s| s.first_files.iter().map(|f| format!("123 {f}\n")).collect::<String>());
+            ok(&listing)
         } else {
             ok("")
         })
@@ -304,6 +332,7 @@ impl Sandboxes for FakeSandboxes {
     async fn start(&self, _id: &str, command: &str) -> Result<u64> {
         if command.contains("verify prepare") {
             self.seen.lock().unwrap().push("prepare".into());
+            if command.contains("00000000ba5e") { self.push_during_base("launch"); }
         }
         let (pid, hold) = self.state(|s| {
             if command.contains("gespann-replay") {
@@ -341,7 +370,10 @@ impl Sandboxes for FakeSandboxes {
                 ProcessStatus { state: ProcState::Running, exit_code: None, stdout: String::new(), stderr: String::new() }
             } else if is_tester(&command) {
                 s.tester_polls += 1;
-                if s.tester_done && !(s.hold_second && command.contains("cdef01234567")) {
+                if s.tester_done
+                    && !(s.hold_second && command.contains("cdef01234567"))
+                    && !(s.hold_base && command.contains("00000000ba5e"))
+                {
                     if let Some((code, ref out)) = s.tester_exit {
                         ProcessStatus { state: ProcState::Exited, exit_code: Some(code), stdout: out.clone(), stderr: String::new() }
                     } else {
@@ -351,6 +383,8 @@ impl Sandboxes for FakeSandboxes {
                 } else {
                     ProcessStatus { state: ProcState::Running, exit_code: None, stdout: String::new(), stderr: String::new() }
                 }
+            } else if command.contains("verify prepare") && command.contains("00000000ba5e") && s.supersede_base_at == Some("launch") {
+                ProcessStatus { state: ProcState::Running, exit_code: None, stdout: String::new(), stderr: String::new() }
             } else if command.contains("verify prepare") {
                 let start = serde_json::json!({"key":"12345678-1234-1234-1234-123456789abc","phase":"Prepare step","detail":s.timing_detail.as_deref().unwrap_or("Build"),"started":chrono::Utc::now().timestamp_millis()});
                 let mut end = start.clone();
@@ -359,6 +393,10 @@ impl Sandboxes for FakeSandboxes {
                 end["cache"] = "hit".into();
                 exited(&format!("gespann-span {start}\ngespann-span {end}\n{{\"ok\":true,\"url\":\"http://127.0.0.1:4000/\",\"run\":\"{run}\"}}\n"))
             } else if command.contains("verify finish") {
+                if run == "00000000ba5e" && s.supersede_base_at.is_some() && !s.base_state_ready {
+                    let summary = r#"{"outcome":"FAIL","run":"00000000ba5e","teardownErrors":["cleanup status unknown: run state is missing or invalid"]}"#;
+                    return Ok(ProcessStatus { exit_code: Some(1), ..exited(summary) });
+                }
                 let missing = s.finish_without_summary && (command.contains("--wait 5") || run == "0123456789ab");
                 let summary = format!("{{\"outcome\":\"FAIL\",\"teardownErrors\":[],\"run\":\"{run}\"}}\n");
                 ProcessStatus { exit_code: Some(1), ..exited(if missing { "" } else { &summary }) }
@@ -378,7 +416,15 @@ impl Sandboxes for FakeSandboxes {
         if path.ends_with("cdef01234567/work/result.json") && self.state(|s| s.no_second) {
             return Ok(None);
         }
-        let given = if path.ends_with("0123456789ab/work/result.json") { self.state(|s| s.first.clone()) } else if path.ends_with("cdef01234567/work/result.json") { self.state(|s| s.second.clone()) } else { None };
+        let given = if path.ends_with("0123456789ab/work/result.json") {
+            self.state(|s| s.first.clone())
+        } else if path.ends_with("cdef01234567/work/result.json") {
+            self.state(|s| s.second.clone())
+        } else if path.ends_with("00000000ba5e/work/result.json") {
+            self.state(|s| s.base_result.clone())
+        } else {
+            None
+        };
         if let Some(judged) = given {
             let outcome = judged["outcome"].clone();
             return Ok(Some(serde_json::json!({ "judged": judged, "outcome": outcome }).to_string()));
@@ -1452,12 +1498,14 @@ async fn a_target_without_the_commit_the_server_recorded_is_never_what_the_pr_is
 async fn before_pictures_follow_the_pass_and_never_reopen_the_check() {
     for unavailable in [false, true] {
         let w = world("run", None).await;
+        w.ctx.db.with(|c| c.execute("alter table run_publications add column evidence_only integer not null default 0", [])).unwrap();
         w.sb.state(|s| {
             s.first = Some(serde_json::json!({
                 "verdict": {"verdict":"PASS", "summary":"works", "checks":[
                     {"expect":"e","result":"pass","observed":"new","focus":true,"compare":true,"proof":["new.png"]}
                 ],"proof":["new.png"]}, "outcome":"PASS","problems":[]
             }));
+            s.base_files = vec!["a.png".into(), "ignored.png".into()];
             s.fail_base_checkout = unavailable;
             s.tester_done = true;
         });
@@ -2616,4 +2664,359 @@ async fn confirmed_gate_retries_an_environment_gap_without_a_fix_only_once() {
     assert_eq!(w.sb.started("repair-prompt.txt"), 0);
     assert_eq!(outcome.as_deref(), Some("BLOCKED"));
     assert_ne!(judged["decision"]["confirmed"], true);
+}
+
+fn compare_only_pr_verdict() -> serde_json::Value {
+    serde_json::json!({
+        "verdict": {
+            "verdict": "PASS",
+            "summary": "New heading looks right",
+            "checks": [{
+                "expect": "The home page shows the new heading",
+                "observed": "It reads New Title",
+                "result": "pass",
+                "focus": true,
+                "compare": true,
+                "proof": ["after.png"]
+            }],
+            "proof": ["after.png"]
+        },
+        "outcome": "PASS",
+        "problems": []
+    })
+}
+
+fn compare_only_base_verdict() -> serde_json::Value {
+    serde_json::json!({
+        "verdict": {
+            "verdict": "PASS",
+            "summary": "Base heading",
+            "checks": [{
+                "expect": "The home page shows the new heading",
+                "observed": "It reads Old Title",
+                "result": "pass",
+                "proof": ["before.png"]
+            }],
+            "proof": ["before.png"]
+        },
+        "outcome": "PASS",
+        "problems": []
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn optional_before_pictures_publish_verdict_before_delayed_comparison_and_attach_evidence_after() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.hold_base = true;
+        s.first = Some(compare_only_pr_verdict());
+        s.first_files = vec!["after.png".into()];
+        s.base_result = Some(compare_only_base_verdict());
+        s.base_files = vec!["before.png".into()];
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let worker = tokio::spawn(process(w.ctx.clone(), job));
+
+    // Wait until the delayed base comparison tester is running while still held.
+    until("optional base tester starts while held", 15, || {
+        w.sb.started("00000000ba5e/work/prompt.txt") == 1 && w.sb.state(|s| s.tester_polls >= 2)
+    })
+    .await;
+
+    // The initial verdict has reached the server while the base tester is still blocked.
+    let run_while_held = w.ctx.db.run(1).unwrap().unwrap();
+    assert_eq!(run_while_held.status, "done", "run is already done before before pictures finish");
+    assert_eq!(run_while_held.outcome.as_deref(), Some("PASS"));
+    assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1, "initial report published before waiting for before pictures");
+    assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/check")).count(), 1, "only initial in-progress check; no check.base after publish");
+    let early_verdict_file = std::fs::read_to_string(w._data.path().join("runs/1/verdict.json")).unwrap();
+    let early_doc: serde_json::Value = serde_json::from_str(&early_verdict_file).unwrap();
+    assert_eq!(early_doc["verdict"], "PASS");
+    assert!(early_doc["checks"][0].get("before").is_none(), "before picture is not yet attached while base is held");
+
+    // Simulate the web server's publication queue after it processed the initial verdict.
+    w.ctx.db.with(|c| c.execute(
+        "alter table run_publications add column evidence_only integer not null default 0", [],
+    )).unwrap();
+    w.sb.state(|s| s.hold_base = false);
+    tokio::time::timeout(Duration::from_secs(15), worker).await.expect("job completes").unwrap();
+
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("PASS"));
+    assert_eq!(judged["verdict"]["checks"][0]["before"]["observed"], "It reads Old Title");
+    assert_eq!(judged["verdict"]["checks"][0]["before"]["proof"], serde_json::json!(["base-before.png"]));
+    let files: Vec<String> = serde_json::from_str(&w.ctx.db.run_result(1).unwrap().unwrap().1).unwrap();
+    assert!(files.contains(&"after.png".into()), "{files:?}");
+    assert!(files.contains(&"base-before.png".into()), "{files:?}");
+    assert!(w._data.path().join("runs/1/base-before.png").is_file(), "before picture copied to run dir");
+    let updated_verdict_file = std::fs::read_to_string(w._data.path().join("runs/1/verdict.json")).unwrap();
+    let updated_doc: serde_json::Value = serde_json::from_str(&updated_verdict_file).unwrap();
+    assert_eq!(updated_doc["checks"][0]["before"]["proof"], serde_json::json!(["base-before.png"]));
+    let queued = w.ctx.db.with(|c| c.query_row(
+        "select revision, evidence_only from run_publications where run_id = 1", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+    )).unwrap();
+    assert_eq!(queued, (1, true), "a late picture queues a comment refresh only");
+    assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1, "no second verdict report");
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mandatory_base_comparisons_wait_before_publishing_verdict() {
+    // 1) Mixed pre_existing claim + compare check: must wait for base confirmation before publishing.
+    {
+        let w = world("run", None).await;
+        w.sb.state(|s| {
+            s.tester_done = true;
+            s.hold_base = true;
+            s.first_files = vec!["after.png".into(), "b.png".into()];
+            s.first = Some(serde_json::json!({
+                "verdict": {
+                    "verdict": "PASS",
+                    "summary": "works",
+                    "checks": [
+                        {"expect": "new heading", "observed": "new", "result": "pass", "focus": true, "compare": true, "proof": ["after.png"]},
+                        {"expect": "the total is right", "observed": "off by one", "result": "fail", "pre_existing": "same on main", "proof": ["b.png"]}
+                    ],
+                    "proof": ["after.png", "b.png"]
+                },
+                "outcome": "PASS",
+                "problems": []
+            }));
+            s.base_result = Some(serde_json::json!({
+                "verdict": {
+                    "verdict": "PASS",
+                    "summary": "passed on main",
+                    "checks": [
+                        {"expect": "the total is right", "observed": "total is right", "result": "pass", "same": false, "proof": ["total.png"]}
+                    ],
+                    "proof": ["total.png"]
+                },
+                "outcome": "PASS",
+                "problems": []
+            }));
+        });
+        let job = w.ctx.db.job(1).unwrap().unwrap();
+        let worker = tokio::spawn(process(w.ctx.clone(), job));
+        until("mandatory pre_existing base tester running", 15, || {
+            w.sb.started("00000000ba5e/work/prompt.txt") == 1 && w.sb.state(|s| s.tester_polls >= 2)
+        })
+        .await;
+        let run_while_held = w.ctx.db.run(1).unwrap().unwrap();
+        assert_eq!(run_while_held.status, "running", "must NOT publish early when a pre_existing claim is pending");
+        assert_eq!(run_while_held.outcome, None);
+        assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 0);
+
+        w.sb.state(|s| s.hold_base = false);
+        tokio::time::timeout(Duration::from_secs(15), worker).await.unwrap().unwrap();
+        assert_eq!(result_of(&w).0.as_deref(), Some("FAIL"), "unconfirmed pre_existing claim fails the run");
+        assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
+    }
+
+    // 2) Speed comparison + compare check: must wait for base timing before publishing.
+    {
+        let w = world("run", None).await;
+        w.sb.state(|s| {
+            s.tester_done = true;
+            s.hold_base = true;
+            s.first_files = vec!["after.png".into()];
+            let mut first = compare_only_pr_verdict();
+            first["measured"] = serde_json::json!({"method": "GET", "path": "/api", "requests": 5, "concurrency": 1, "expect": "faster", "p50": 200.0, "p99": 250.0, "ok": 5, "total": 5});
+            s.first = Some(first);
+            let mut base = compare_only_base_verdict();
+            base["measured"] = serde_json::json!({"method": "GET", "path": "/api", "requests": 5, "concurrency": 1, "expect": "faster", "p50": 100.0, "p99": 120.0, "ok": 5, "total": 5});
+            s.base_result = Some(base);
+        });
+        let job = w.ctx.db.job(1).unwrap().unwrap();
+        let worker = tokio::spawn(process(w.ctx.clone(), job));
+        until("mandatory speed base tester running", 15, || {
+            w.sb.started("00000000ba5e/work/prompt.txt") == 1 && w.sb.state(|s| s.tester_polls >= 2)
+        })
+        .await;
+        assert_eq!(w.ctx.db.run(1).unwrap().unwrap().status, "running", "must NOT publish early when a speed comparison is pending");
+        assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 0);
+
+        w.sb.state(|s| s.hold_base = false);
+        tokio::time::timeout(Duration::from_secs(15), worker).await.unwrap().unwrap();
+        assert_eq!(result_of(&w).0.as_deref(), Some("FAIL"), "slower measured p50 fails the run");
+        assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
+    }
+
+    // 3) Confirmed gate unexplained failure: must wait for base investigation before publishing.
+    {
+        let w = world("run", None).await;
+        w.ctx.db.with(|c| c.execute("update projects set gate = 2 where id = 1", [])).unwrap();
+        w.sb.state(|s| {
+            s.tester_done = true;
+            s.hold_base = true;
+            s.claim = Some(false);
+            s.first = Some(serde_json::json!({
+                "verdict": {"verdict": "FAIL", "summary": "wrong total", "checks": [
+                    {"expect": "the total is right", "observed": "off by one", "result": "fail", "focus": true, "proof": ["b.png"]}
+                ], "proof": ["b.png"]}, "outcome": "FAIL", "problems": []
+            }));
+        });
+        let job = w.ctx.db.job(1).unwrap().unwrap();
+        let worker = tokio::spawn(process(w.ctx.clone(), job));
+        until("mandatory confirmed-gate base tester running", 15, || {
+            w.sb.started("00000000ba5e/work/prompt.txt") == 1 && w.sb.state(|s| s.tester_polls >= 2)
+        })
+        .await;
+        assert_eq!(w.ctx.db.run(1).unwrap().unwrap().status, "running", "must NOT publish early during confirmed-gate investigation");
+        assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 0);
+
+        w.sb.state(|s| s.hold_base = false);
+        tokio::time::timeout(Duration::from_secs(15), worker).await.unwrap().unwrap();
+        let (outcome, judged) = result_of(&w);
+        assert_eq!(outcome.as_deref(), Some("FAIL"));
+        assert_eq!(judged["decision"]["confirmed"], true);
+        assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn superseded_run_stops_delayed_optional_before_pictures_without_clobbering_published_verdict() {
+    supersede_while_collecting(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takeover_after_supersession_terminates_the_orphaned_base_tester() {
+    supersede_while_collecting(true).await;
+}
+
+async fn supersede_while_collecting(crash: bool) {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.hold_base = true;
+        s.first = Some(compare_only_pr_verdict());
+        s.first_files = vec!["after.png".into()];
+        s.base_result = Some(compare_only_base_verdict());
+        s.base_files = vec!["before.png".into()];
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let worker = tokio::spawn(process(w.ctx.clone(), job));
+
+    until("initial verdict published and optional base tester running", 15, || {
+        w.ctx.db.run(1).unwrap().unwrap().status == "done"
+            && w.sb.started("00000000ba5e/work/prompt.txt") == 1
+            && w.sb.state(|s| s.tester_polls >= 2)
+    })
+    .await;
+
+    let tester = w.sb.state(|s| s.starts.iter().find(|(_, c)| is_tester(c) && c.contains("00000000ba5e")).unwrap().0);
+    if crash {
+        worker.abort();
+        w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
+    }
+    // A newer push queues run 2 on the same PR while run 1's optional before pictures are still running.
+    let t = now();
+    w.ctx.db.with(|c| {
+        c.execute(
+            "insert into runs (id, project_id, pr, head, base, base_ref, status, token, created) values (2, 1, 4, ?1, ?2, 'main', 'queued', ?3, ?4)",
+            [&"e".repeat(40), &"b".repeat(40), &"f".repeat(24), &t],
+        )
+    }).unwrap();
+
+    let worker = if crash {
+        let _ = worker.await;
+        tokio::spawn(process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()))
+    } else {
+        worker
+    };
+    // Job 1 must abort the optional base tester, tear down cleanly, and release its slot without waiting for hold_base.
+    tokio::time::timeout(Duration::from_secs(15), worker).await.expect("superseded optional base stops promptly").unwrap();
+    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done");
+    assert!(w.sb.state(|s| s.kills.contains(&tester)), "base tester was killed");
+    assert_eq!(w.sb.started("verify finish"), 2, "both copies are torn down");
+    let run1 = w.ctx.db.run(1).unwrap().unwrap();
+    assert_eq!(run1.status, "done", "published run stays done");
+    assert_eq!(run1.outcome.as_deref(), Some("PASS"), "published PASS verdict is preserved");
+    let (_, judged) = result_of(&w);
+    assert!(judged["verdict"]["checks"][0].get("before").is_none());
+    assert!(!w._data.path().join("runs/1/base-before.png").exists(), "no leaked before picture on disk");
+    assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1, "no second report after supersession");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takeover_during_deferred_optional_before_pictures_resumes_and_attaches_evidence() {
+    let w = world("run", None).await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.hold_base = true;
+        s.first = Some(compare_only_pr_verdict());
+        s.first_files = vec!["after.png".into()];
+        s.base_result = Some(compare_only_base_verdict());
+        s.base_files = vec!["before.png".into()];
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let worker = tokio::spawn(process(w.ctx.clone(), job));
+
+    until("initial verdict published and optional base tester running", 15, || {
+        w.ctx.db.run(1).unwrap().unwrap().status == "done"
+            && w.sb.started("00000000ba5e/work/prompt.txt") == 1
+            && w.sb.state(|s| s.tester_polls >= 2)
+    })
+    .await;
+    // A server from before comment-only updates must not reissue the finished check.
+    // Simulate worker crash mid-way through optional before pictures.
+    worker.abort();
+    let _ = worker.await;
+
+    w.sb.state(|s| s.hold_base = false);
+    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(15), process(w.ctx.clone(), job)).await.expect("takeover finishes");
+
+    assert_eq!(w.sb.started("0123456789ab/work/prompt.txt"), 1, "PR tester is never re-run");
+    assert_eq!(w.sb.started("00000000ba5e/work/prompt.txt"), 1, "base tester attaches instead of restarting");
+    let (outcome, judged) = result_of(&w);
+    assert_eq!(outcome.as_deref(), Some("PASS"));
+    assert_eq!(judged["verdict"]["checks"][0]["before"]["proof"], serde_json::json!(["base-retry-1-before.png"]));
+    assert!(w._data.path().join("runs/1/base-retry-1-before.png").is_file());
+    assert_eq!(w.ctx.db.with(|c| c.query_row("select count(*) from run_publications", [], |r| r.get::<_, i64>(0))).unwrap(), 0);
+    assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
+}
+
+#[tokio::test]
+async fn superseded_before_base_prepare_never_finishes_an_unstarted_copy() {
+    supersede_during_base_start("keys", false).await;
+}
+
+#[tokio::test]
+async fn superseded_during_base_prepare_waits_for_the_cleanup_state() {
+    supersede_during_base_start("launch", false).await;
+}
+
+#[tokio::test]
+async fn superseded_during_base_prepare_still_quarantines_a_missing_state() {
+    supersede_during_base_start("launch", true).await;
+}
+
+async fn supersede_during_base_start(point: &'static str, missing: bool) {
+    let w = world_on("run", None, "ssh").await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.first = Some(compare_only_pr_verdict());
+        s.first_files = vec!["after.png".into()];
+        s.db = Some(w.ctx.db.clone());
+        s.supersede_base_at = Some(point);
+        s.missing_base_state = missing;
+    });
+    tokio::time::timeout(Duration::from_secs(15), process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap())).await.unwrap();
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert!(w.ctx.db.run(2).unwrap().is_some(), "{log}");
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
+    assert_eq!(w.sb.started("00000000ba5e/work/prompt.txt"), 0);
+    assert_eq!(w.sb.started("verify prepare"), if point == "keys" { 1 } else { 2 });
+    assert_eq!(w.sb.started("verify finish"), w.sb.started("verify prepare"), "{log}");
+    let next = w.ctx.db.enqueue(1, "run", Some(2)).unwrap();
+    if missing {
+        assert!(log.contains("cleanup status unknown"), "{log}");
+        assert!(w.ctx.db.next_job().unwrap().is_none(), "an uncertain copy stays quarantined");
+        return;
+    }
+    assert!(!log.contains("cleanup status unknown"), "{log}");
+    assert_kept(&w);
+    assert_eq!(w.ctx.db.next_job().unwrap().unwrap().id, next, "the new head can start immediately");
 }

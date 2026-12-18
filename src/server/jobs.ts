@@ -156,7 +156,9 @@ export async function publishRun(d: ReportDeps, id: number, locked = false, log:
     const attempt = d.db.takeRunPublication(id);
     if (!attempt) return;
     try {
-      await publishOnce(d, p, d.db.run_(id) ?? run, attempt.tries, log);
+      const latest = d.db.run_(id) ?? run;
+      if (attempt.evidence_only) await publishEvidence(d, p, latest, attempt.tries);
+      else await publishOnce(d, p, latest, attempt.tries, log);
       d.db.finishRunPublication(id, attempt);
     } catch (err) {
       const permanent = permanentPublicationError(err);
@@ -180,6 +182,24 @@ function permanentPublicationError(err: unknown): string | null {
     return `GitHub rejected the check or PR update (${err.status}). Check the GitHub App's access and permissions, then rerun the test.`;
   }
   return null;
+}
+
+/** Optional pictures can update the existing PR comment, never the gate or a completed check. */
+async function publishEvidence(d: ReportDeps, p: Project, run: Run, tries: number): Promise<void> {
+  if (p.source || !run.comment_id) return;
+  const pull = await retryRunSnapshot(() => readRunSnapshot(d, p, run.pr));
+  const current = d.db.runsOfPr(p.id, run.pr, 1)[0];
+  if (pull.state !== "open" || pull.number !== run.pr || pull.base.repo.id !== p.repo_id || !matchesPull(run, pull)
+      || current?.id !== run.id || current.obsolete || current.media_cleared || current.status !== "done"
+      || !current.verdict || current.comment_id !== run.comment_id || d.db.prComment(p.id, run.pr) !== run.comment_id
+      || !d.db.ownsRunPublication(run.id, tries) || (current.automatic && !automaticTestAllowed(d.db, p, pull))) return;
+
+  const judged = JSON.parse(current.verdict) as Judged;
+  const line = gated(p, pull) ? gateLine(gateState(d.db, p, pull), d.db.hold(p.id, run.pr)?.approved_by, run.head, p.gate === 2) : "";
+  const body = runComment(d.config.baseUrl, current, judged, JSON.parse(current.files), line, d.db.jobOfRun(run.id)?.log, trackerTitles(p, current, judged), d.db);
+  const comment = run.comment_id;
+  await publishPhase(d.db, run.id, "Publish comment", () =>
+    d.github().updateComment(p.installation_id, p.repo, comment, d.db.evidence(run.id)(body).slice(0, 60_000)));
 }
 
 async function publishOnce(d: ReportDeps, p: Project, run: Run, tries: number, log: (s: string) => void): Promise<void> {

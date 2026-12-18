@@ -152,6 +152,8 @@ Every step of a run has an upper bound, so no recipe holds a sandbox for long:
 
 A run tests the PR at most twice (once more after a repair) and the base branch once (for failures the tester put down to the base, and for the before screenshots of up to two checks it marked `compare`), so without the job limit it could take three prepares, three testers and a repair. The job limit ends that sooner: once it is reached, a running step is stopped, no further one starts, and the run log says the job reached its time limit. Taking the copy down, collecting the results and making the videos still run after that, each with a limit of its own (up to 30 minutes to finish a test, 20 to stop a sandbox, 20 for the videos). The instance operator sets both values on the orchestrator ([self-host.md](self-host.md#run)).
 
+When the base run only collects optional before screenshots, Gespann publishes the verdict and GitHub check first. Pictures appear later on the run page and in the existing PR comment while the PR is current. The sandbox stays occupied until the comparison finishes or a newer run supersedes it. Investigating failures and measuring speed on the base still happen before the verdict.
+
 ## When the copy lacks something
 
 If a setup command fails or the app never becomes ready, the tester has no result yet. After `finish` confirms the failure and clean teardown, the selected agent can read the first attempt's filtered log in the sandbox. It should decline if the app itself is broken, credentials are missing or the cause is unclear. A recipe fix must preserve the planned checks and access policy. Gespann restores the merged revision and runs the full PR test once. Only that test can establish a pass. A second startup failure leaves the run blocked.

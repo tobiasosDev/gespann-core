@@ -738,7 +738,13 @@ async fn publish_finished(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, drop_fil
     if let Some(request) = cx.jr.stored::<PictureRequest>("pictures.request")? {
         report_saved(cx, run.id).await?;
         cx.note("pictures.notice", "PR verdict saved. Before pictures follow separately and cannot change it.").await;
+        let b = &Sbx { project: request.project.clone(), recipe: request.recipe.clone(), ..b.clone() };
+        // A takeover can find an already published run with a live base tester.
+        // Supersession leaves its status at done and still requires teardown.
+        let stale = || cx.stopped() || cx.ctx.db.optional_before_superseded(run);
+        if stale() { return stop(cx, b, run).await; }
         let result = cx.jr.step("pictures.done", || finish_pictures(cx, p, run, b, request)).await;
+        if stale() { return stop(cx, b, run).await; }
         if let Err(e) = &result {
             cx.log(&format!("Could not finish the before pictures: {e:#}"));
         }
@@ -791,10 +797,10 @@ async fn finish_pictures(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, request: 
         return Ok(true);
     }
     let mut files: Vec<String> = serde_json::from_str(&manifest)?;
-    let b = Sbx { project: request.project, recipe: request.recipe, ..b.clone() };
     let pr = context_step(cx, run).await?;
     let a = Attempt { counts: true, outcome: "PASS".into(), judged: Some(saved.clone()), ..Attempt::failed(true) };
-    let compared = on_base(cx, p, run, &b, &request.dir, &pr, request.data.as_deref(), a).await?;
+    let compared = on_base(cx, p, run, b, &request.dir, &pr, request.data.as_deref(), a).await?;
+    if cx.stopped() || db.optional_before_superseded(run) { return Ok(false); }
     let Some(judged) = compared.judged.filter(|j| has_before(Some(j))) else { return Ok(compared.clean) };
     // Only attach named images, never a second verdict or a replacement for published proof.
     let out = format!("{}/runs/{}/out", b.gespann, base_id(run));
@@ -809,10 +815,16 @@ async fn finish_pictures(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, request: 
         for (i, c) in checks.iter_mut().enumerate() {
             let mut before = judged["verdict"]["checks"][i]["before"].clone();
             let Some(proof) = before["proof"].as_array_mut() else { continue };
-            for name in proof.iter().filter_map(Value::as_str) {
+            for item in proof.iter_mut() {
+                let Some(name) = item.as_str() else { continue };
+                // A worker losing its lease must never overwrite or remove its successor's files.
+                let prefix = if cx.job.restarts == 0 { BASE.to_owned() } else { format!("{BASE}retry-{}-", cx.job.restarts) };
+                let Some(source_name) = name.strip_prefix(BASE) else { continue };
+                let target = format!("{prefix}{source_name}");
                 for file in std::iter::once(name.to_owned()).chain(sizes.iter().map(|v| size_file(name, &v.id))) {
                     let Some(source) = file.strip_prefix(BASE) else { continue };
-                    if !is_image(source) || !source.bytes().all(|x| x.is_ascii_alphanumeric() || b"._-".contains(&x))
+                    let file = format!("{prefix}{source}");
+                    if is_given(source) || !is_image(source) || !source.bytes().all(|x| x.is_ascii_alphanumeric() || b"._-".contains(&x))
                         || cx.jr.text(&file) != file || files.contains(&file) || !available.iter().any(|f| f == source)
                         || added.contains(&file) || files.len() + added.len() >= MAX_FILES { continue; }
                     let download = sb.download(&b.id, &format!("{out}/{source}")).await;
@@ -821,16 +833,23 @@ async fn finish_pictures(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, request: 
                         Err(e) => cx.log(&format!("Could not copy before picture {file}: {e:#}")),
                     }
                 }
+                *item = Value::String(target);
             }
             proof.retain(|f| f.as_str().is_some_and(|name| added.iter().any(|f| f == name)));
             if !proof.is_empty() { c["before"] = before; }
         }
     }
-    if has_before(Some(&saved)) {
-        files.extend(added);
-        if db.attach_pictures(cx.job, &raw, &manifest, &saved.to_string(), &serde_json::to_string(&files)?)? {
-            decision_files(cx, run, &saved, files, None);
-        }
+    files.extend(added.iter().cloned());
+    let attached = if has_before(Some(&saved)) {
+        db.attach_pictures(cx.job, &raw, &manifest, &saved.to_string(), &serde_json::to_string(&files)?)
+    } else {
+        Ok(false)
+    };
+    if matches!(attached, Ok(true)) {
+        decision_files(cx, run, &saved, files, None);
+    } else {
+        for file in added { let _ = std::fs::remove_file(dest.join(file)); }
+        attached?;
     }
     Ok(compared.clean)
 }
@@ -1104,6 +1123,26 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     Ok(Attempt { judged: Some(judged), outcome, clean: a.clean && tested.as_ref().is_none_or(|t| t.clean), ..a })
 }
 
+/// The journal also saves a timed-out result when cancellation prevented launch.
+/// In that case there is no process handle and no copy for finish to tear down.
+fn prepare_started(cx: &Cx<'_>, n: u32) -> Result<bool> {
+    let key = format!("a{n}.prepare");
+    if cx.ctx.db.proc_get(cx.job.id, &key)?.is_some() {
+        return Ok(true);
+    }
+    // Keep cleanup for older workers that saved a completed prepare without a handle.
+    Ok(cx.jr.stored::<LongResult>(&key)?.is_some_and(|r| !r.timed_out || r.exit_code.is_some() || !r.tail.is_empty()))
+}
+
+/// Prepare atomically saves its initial teardown state before launching recipe commands.
+/// If a push arrives during CLI startup, give that write a bounded chance to finish.
+/// A missing or corrupt state still goes through the normal teardown and quarantine checks.
+async fn wait_for_base_state(cx: &Cx<'_>, b: &Sbx, dir: &str) {
+    let state = q(&format!("{dir}/work/state.json"));
+    let probe = format!("i=0; until test -s {state} || [ $i -ge 40 ]; do sleep 0.1; i=$((i+1)); done");
+    let _ = tokio::time::timeout(crate::sandbox::CLEANUP_TIMEOUT, cx.sb().exec(&b.id, &probe, 5)).await;
+}
+
 /// The newer push's run reports; this one only frees its sandbox. A run superseded while no
 /// orchestrator watched it (it was taken over cancelled) may still have its tester running and its copy
 /// up: they stop here, as the cancelled steps would have stopped them.
@@ -1118,6 +1157,9 @@ async fn stop(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
         // A status that does not answer in time counts as running: a cancelled run must not hold its lane.
         let status = tokio::time::timeout(crate::sandbox::CLEANUP_TIMEOUT, sb.status(&p.sandbox_id, p.pid, 0)).await;
         if !matches!(status, Ok(Ok(ref s)) if s.state != crate::sandbox::ProcState::Running) && !matches!(status, Ok(Err(_))) {
+            if key == format!("a{ON_BASE}.prepare") {
+                wait_for_base_state(cx, b, &format!("{}/runs/{}", b.gespann, base_id(run))).await;
+            }
             let _ = tokio::time::timeout(crate::sandbox::CLEANUP_TIMEOUT, sb.kill(&p.sandbox_id, p.pid)).await;
         }
     }
@@ -1128,8 +1170,7 @@ async fn stop(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
     for (n, id) in [(1, first), (2, again), (ON_BASE, base_id(run))] {
         // The base test's copy runs the base alone.
         let head = if n == ON_BASE { &run.base } else { &run.head };
-        let up = cx.ctx.db.step_get(cx.job.id, &format!("a{n}.prepare"))?.is_some() || cx.ctx.db.proc_get(cx.job.id, &format!("a{n}.prepare"))?.is_some();
-        if !up || cx.ctx.db.step_get(cx.job.id, &format!("a{n}.finish"))?.is_some() {
+        if !prepare_started(cx, n)? || cx.jr.step_done(&format!("a{n}.finish"))? || cx.jr.step_done(&format!("a{n}.finish.without-plan"))? {
             continue;
         }
         let dir = format!("{}/runs/{id}", b.gespann);
@@ -1647,7 +1688,11 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     let (mut recording, mut retest) = (false, false);
     let mut error = None;
     let mut relay_fault = false;
-    if let Err(e) = attempt_tester(cx, p, run, b, gid, dir, pr, n, data, claims, settled, &mut recording, &mut retest).await {
+    let optional = n == ON_BASE && cx.jr.step_done("finished")?;
+    let cancelled = || cx.stopped() || (optional && cx.ctx.db.optional_before_superseded(run));
+    // Keep the large tester future off the worker stack, especially on a resumed base comparison.
+    let tester = Box::pin(attempt_tester(cx, p, run, b, gid, dir, pr, n, data, claims, settled, &mut recording, &mut retest, &cancelled));
+    if let Err(e) = tester.await {
         cx.log(&format!("✗ {e:#}"));
         relay_fault = crate::model_relay::is_fault(&e);
         let e = cut(&cx.public(&format!("{e:#}")), 4000);
@@ -1656,6 +1701,9 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         error = Some(e);
     }
 
+    if optional && cancelled() && !prepare_started(cx, n)? {
+        return Ok(Attempt::failed(true));
+    }
     if claims.is_none() {
         stage(cx, run.id, n, Stage::Verdict).await;
     }
@@ -1683,7 +1731,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     // a process started before takeover. Record the selection before launching our own finish.
     let protocol = finish_protocol(cx, n).await?;
     let switch = if protocol == 2 { " --facts" } else { "" };
-    let wait = if cx.stopped() { 0 } else { 600 };
+    let wait = if cancelled() { 0 } else { 600 };
     let command = with_env(
         b,
         &format!(
@@ -1691,7 +1739,6 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
             b.repo, b.recipe, run.pr, run.head, run.base
         ),
     );
-    let cancelled = || cx.stopped();
     let first = n == 1 && claims.is_none();
     let finish = async {
         let t = std::time::Instant::now();
@@ -1713,7 +1760,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         quarantine_teardown(cx, b, retry.as_deref().unwrap_or(&command), Some(gid))?;
         cx.log(note);
     }
-    if cx.stopped() {
+    if cancelled() {
         return Ok(Attempt::failed(clean));
     }
     let counts = facts.counts();
@@ -1880,7 +1927,7 @@ async fn clips_to_make<F: std::future::Future<Output = bool>>(w: &Windows, has: 
 
 /// The part of an attempt that may fail: the copy up, the prompt, the tester and its recording.
 #[allow(clippy::too_many_arguments)]
-async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<(&[Value], &str)>, settled: Option<(&Settled, &str)>, recording_out: &mut bool, retest_out: &mut bool) -> Result<()> {
+async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<(&[Value], &str)>, settled: Option<(&Settled, &str)>, recording_out: &mut bool, retest_out: &mut bool, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<()> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
     let k = |s: &str| format!("a{n}.{s}");
     // Fresh each time: a run that starts again must not show a lost attempt's proof. Once per attempt:
@@ -1954,7 +2001,6 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     if claims.is_none() {
         stage(cx, run.id, n, Stage::Copy).await;
     }
-    let cancelled = || cx.stopped();
     // Two sizes or more: prepare also starts the mirror, which shows the copy at every size at once.
     let sizes = if viewports.len() > 1 { format!(" --sizes {}", viewports.iter().map(|v| v.id.as_str()).collect::<Vec<_>>().join(",")) } else { String::new() };
     // The project's keys for its outside services (docs/access.md), for prepare alone: it reads and
@@ -1991,7 +2037,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
                 cx.log(&format!("✗ the key for {name} cannot be opened; that service runs as a fake. Store it again on the Setup page."));
             }
             // A run cancelled or superseded meanwhile gets no key.
-            if cx.stopped() {
+            if cancelled() {
                 bail!("the run was cancelled before its keys were handed over");
             }
             let path = q(keys_file);
@@ -1999,7 +2045,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             if created.exit_code != Some(0) {
                 bail!("could not create the private project access file; check sandbox storage and rerun");
             }
-            if cx.stopped() {
+            if cancelled() {
                 bail!("the run was cancelled before its keys were handed over");
             }
             sb.write_file(&b.id, keys_file, payload.to_string().as_bytes()).await?;
@@ -2019,6 +2065,33 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     let notes_path = format!("{}/NOTES.md", b.project);
     let prompt_key = k("prompt");
     let prepare_key = k("prepare");
+    let prepare_copy = async {
+        if n != ON_BASE || !cx.jr.step_done("finished")? {
+            return long_prepare(cx, b, &prepare_key, &prepare, gid, cancelled).await;
+        }
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = AtomicBool::new(false);
+        let can_stop = || stop.load(Ordering::Relaxed)
+            || (cancelled() && matches!(db.proc_get(cx.job.id, &prepare_key), Ok(None)));
+        let mut copy = std::pin::pin!(long_prepare(cx, b, &prepare_key, &prepare, gid, &can_stop));
+        // Continue polling the launch while waiting for the state, including when the
+        // provider has received the command but has yet to acknowledge it.
+        let safe_to_cancel = async {
+            crate::sandbox::until_cancelled(cancelled).await;
+            if db.proc_get(cx.job.id, &prepare_key)?.is_some() {
+                wait_for_base_state(cx, b, dir).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            result = &mut copy => result,
+            ready = safe_to_cancel => {
+                ready?;
+                stop.store(true, Ordering::Relaxed);
+                copy.await
+            }
+        }
+    };
     let need_prompt = !cx.jr.step_done(&prompt_key).unwrap_or(false);
     let (prep, pre_recipe, pre_notes, pre_addendum) = if need_prompt {
         let pre_read = async {
@@ -2036,7 +2109,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             };
             (recipe, notes.ok().flatten(), prompt_addendum)
         };
-        let mut prep_fut = std::pin::pin!(long_prepare(cx, b, &prepare_key, &prepare, gid, &cancelled));
+        let mut prep_fut = std::pin::pin!(prepare_copy);
         let mut read_fut = std::pin::pin!(pre_read);
         let mut pre = (None, None, None);
         let prep = tokio::select! {
@@ -2048,11 +2121,14 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         };
         (prep, pre.0, pre.1, pre.2)
     } else {
-        (long_prepare(cx, b, &prepare_key, &prepare, gid, &cancelled).await, None, None, None)
+        (prepare_copy.await, None, None, None)
     };
     // prepare deleted it when it started; this covers a prepare that never ran.
     let _ = sb.exec(&b.id, &format!("rm -f {}", q(keys_file)), 30).await;
     let prep = prep?;
+    if n == ON_BASE && cancelled() {
+        bail!("the base comparison was superseded");
+    }
     let prepared = last_json::<Prepared>(&prep.tail);
     if let Some(notice) = prepared.as_ref().and_then(|p| p.access_notice.as_ref()) {
         cx.log(notice);
@@ -2237,7 +2313,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         &k("tester"),
         [&format!("{dir}/work/prompt.txt"), last_file, &transcript],
         effort,
-        Long { timeout: tester_time, cancelled: &cancelled, on_tick: Some(&tick), done: None },
+        Long { timeout: tester_time, cancelled, on_tick: Some(&tick), done: None },
     )
     .await;
     tick(String::new()).await;
@@ -2254,7 +2330,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             .await?;
     }
     let tester = tester?;
-    cx.note(&k("log.done"), &if cx.stopped() {
+    cx.note(&k("log.done"), &if cancelled() {
         "the tester was stopped".to_string()
     } else if tester.timed_out {
         format!("the tester ran out of time ({} min)", js_num((tester_time.as_secs_f64() / 60.0).round()))

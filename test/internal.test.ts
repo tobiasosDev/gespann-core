@@ -1107,3 +1107,91 @@ test("provisioning scoped keys leaves a running legacy worker connected until re
   assert.equal((await t.call("GET", `/internal/runs/${t.run}/pull`)).status, 200);
   assert.throws(() => loadConfig({ SESSION_SECRET: SECRET, GESPANN_ALLOW_LEGACY_INTERNAL_TOKEN: "0" }), /Keep both scoped/);
 });
+
+test("evidence-only refresh edits the PR comment without mutating the gate or regressing on transient errors", async () => {
+  const { db, p, run, gh, call } = setup();
+  db.updateProject(p, { gate: 1 });
+  db.setHold(p, 4, { held: 1 });
+  gh.current = pull({ draft: true, labels: [{ name: "gespann" }] });
+  let draftCalls = 0;
+  gh.setDraft = async () => { draftCalls++; };
+  const updatedComments: { id: number; body: string }[] = [];
+  gh.updateComment = async (_i?: number, _r?: string, id?: number, body?: string) => {
+    updatedComments.push({ id: id ?? 0, body: body ?? "" });
+  };
+  const initialVerdict = judge(JSON.stringify({
+    verdict: "PASS",
+    summary: "Heading updated",
+    checks: [{ expect: "Heading reads New", observed: "Reads New", result: "pass", focus: true, compare: true, proof: ["after.png"] }],
+    proof: ["after.png"],
+  }), () => true);
+  db.updateRun(run, { check_run_id: 31, status: "done", outcome: "PASS", verdict: JSON.stringify(initialVerdict), files: JSON.stringify(["after.png", "verdict.json"]) });
+  assert.equal((await call("POST", `/internal/runs/${run}/report`, {})).status, 200);
+  assert.equal(gh.checks.at(-1)?.status, "completed");
+  assert.equal(gh.checks.at(-1)?.conclusion, "success");
+  assert.equal(draftCalls, 1, "initial PASS releases the draft gate");
+  assert.equal(gh.comments.length, 1);
+  assert.doesNotMatch(gh.comments[0]!, /base-before\.png/);
+  gh.current = pull({ draft: false, labels: [{ name: "gespann" }] });
+
+  // Attach optional before picture and queue an evidence-only publication refresh (as the orchestrator does).
+  const withBefore = structuredClone(initialVerdict);
+  withBefore.verdict!.checks[0]!.before = { observed: "Reads Old", proof: ["base-before.png"] };
+  db.updateRun(run, { verdict: JSON.stringify(withBefore), files: JSON.stringify(["after.png", "verdict.json", "base-before.png"]) });
+  db.sql.prepare("insert into run_publications (run_id, revision, evidence_only) values (?, 1, 1)").run(run);
+
+  // Transient PR read error during evidence-only refresh must NOT reopen the green check to in_progress.
+  const origPull = gh.pull.bind(gh);
+  gh.pull = async () => { throw new GithubError(502, "Bad Gateway"); };
+  const checksBeforeTransient = gh.checks.length;
+  assert.equal((await call("POST", `/internal/runs/${run}/report`, {})).status, 200);
+  assert.equal(gh.checks.length, checksBeforeTransient, "must not regress completed green check to in_progress");
+  gh.pull = origPull;
+
+  // Retry succeeds: edits the existing comment in place without re-mutating draft.
+  db.sql.prepare("update run_publications set due = '' where run_id = ?").run(run);
+  assert.equal((await call("POST", `/internal/runs/${run}/report`, {})).status, 200);
+  assert.equal(gh.checks.at(-1)?.status, "completed");
+  assert.equal(gh.checks.at(-1)?.conclusion, "success");
+  assert.equal(gh.checks.length, checksBeforeTransient);
+  assert.equal(gh.comments.length, 1, "does not post a second PR comment");
+  assert.equal(updatedComments.length, 1, "edits the existing PR comment in place");
+  assert.equal(updatedComments[0]!.id, 77);
+  assert.match(updatedComments[0]!.body, /base-before\.png/);
+  assert.equal(draftCalls, 1, "evidence-only refresh does not mutate draft state");
+
+  // If the PR head moved before a late evidence-only refresh, it must NOT neutralize the already-green check.
+  gh.current = pull({ draft: false, labels: [{ name: "gespann" }], head: { sha: "b".repeat(40), ref: "feat", repo: { full_name: "acme/shop" } } });
+  db.sql.prepare("insert into run_publications (run_id, revision, evidence_only) values (?, 1, 1)").run(run);
+  const checksBeforeMove = gh.checks.length;
+  assert.equal((await call("POST", `/internal/runs/${run}/report`, {})).status, 200);
+  assert.equal(gh.checks.length, checksBeforeMove, "must not neutralize already-published check when head moved");
+  assert.equal(updatedComments.length, 1, "must not overwrite comment after head moved");
+});
+
+test("delayed screenshots only update the existing comment while its PR is current", async (t) => {
+  const { db, run, gh, call } = setup();
+  const judged = judge(JSON.stringify({
+    verdict: "PASS", summary: "Checkout works.",
+    checks: [{ expect: "Pay", observed: "Paid", result: "pass", proof: ["a.png"] }], proof: ["a.png"],
+  }), () => true);
+  db.updateRun(run, { check_run_id: 31, status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify(["a.png"]) });
+  const report = () => call("POST", `/internal/runs/${run}/report`, {});
+  await report();
+  const edits = t.mock.method(gh, "updateComment");
+  judged.verdict!.checks[0]!.before = { observed: "No pay button", proof: ["base-a.png"] };
+  db.updateRun(run, { verdict: JSON.stringify(judged), files: JSON.stringify(["a.png", "base-a.png"]) });
+  const refresh = async () => {
+    db.sql.prepare("insert into run_publications (run_id, revision, evidence_only) values (?, 1, 1)").run(run);
+    await report();
+    assert.equal(db.hasPendingRunPublication(run), false);
+    assert.equal(gh.comments.length, 1);
+    assert.equal(gh.checks.length, 1, "a picture must never reissue the completed check");
+  };
+  await refresh();
+  assert.equal(edits.mock.callCount(), 1);
+  assert.match(JSON.stringify(edits.mock.calls[0]?.arguments), /base-a.png/);
+  gh.current = pull({ state: "closed" });
+  await refresh();
+  assert.equal(edits.mock.callCount(), 1);
+});

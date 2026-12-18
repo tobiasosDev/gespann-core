@@ -761,6 +761,7 @@ export class Db {
     if (!rcols.has("goal")) this.sql.exec("alter table runs add column goal text");
     const pubCols = this.all<{ name: string }>("pragma table_info(run_publications)");
     if (!pubCols.some((c) => c.name === "revision")) this.sql.exec("alter table run_publications add column revision integer not null default 0");
+    if (!pubCols.some((c) => c.name === "evidence_only")) this.sql.exec("alter table run_publications add column evidence_only integer not null default 0");
     // Both the Rust worker and the web process write terminal states. The publication intent
     // commits in the same SQLite transaction as the verdict, even if the worker dies before HTTP.
     // Replace the existing trigger atomically so older databases get the new retry behavior.
@@ -770,9 +771,10 @@ export class Db {
       when old.status != new.status and new.status in ('done', 'failed', 'cancelled')
         and new.branch is null
       begin
-        insert into run_publications (run_id, revision) values (new.id, 1)
+        insert into run_publications (run_id, revision, evidence_only) values (new.id, 1, 0)
           on conflict(run_id) do update set
             revision = revision + 1,
+            evidence_only = 0,
             tries = case when due = '9999' then 0 else tries end,
             error = case when due = '9999' then null else error end,
             due = case when due = '9999' then '' else due end;
@@ -1870,11 +1872,11 @@ export class Db {
     this.run("update run_publications set due = '' where run_id = ? and tries = ?", id, tries);
   }
 
-  takeRunPublication(id: number): { tries: number; revision: number } | undefined {
+  takeRunPublication(id: number): { tries: number; revision: number; evidence_only: number } | undefined {
     const at = now();
     this.run("update run_publications set due = '9999', error = ? where run_id = ? and tries >= ? and due <= ?",
       `GitHub publication stopped after ${MAX_PUBLICATION_ATTEMPTS} attempts. Rerun the test to try again.`, id, MAX_PUBLICATION_ATTEMPTS, at);
-    return this.one("update run_publications set tries = tries + 1, due = ? where run_id = ? and due <= ? and not exists (select 1 from gate_check_writes where run_id = run_publications.run_id) returning tries, revision", new Date(Date.now() + 120_000).toISOString(), id, at);
+    return this.one("update run_publications set tries = tries + 1, due = ? where run_id = ? and due <= ? and not exists (select 1 from gate_check_writes where run_id = run_publications.run_id) returning tries, revision, evidence_only", new Date(Date.now() + 120_000).toISOString(), id, at);
   }
 
   ownsRunPublication(id: number, tries: number): boolean {
@@ -1903,8 +1905,8 @@ export class Db {
 
   /** Publishes a finished run's check again; a holder of the older publication no longer owns it. */
   republishRun(id: number): void {
-    this.run(`insert into run_publications (run_id, revision) values (?, 1) on conflict(run_id) do update set
-      revision = revision + 1, tries = tries + 1, due = case when due = '9999' then due else '' end`, id);
+    this.run(`insert into run_publications (run_id, revision, evidence_only) values (?, 1, 0) on conflict(run_id) do update set
+      revision = revision + 1, evidence_only = 0, tries = tries + 1, due = case when due = '9999' then due else '' end`, id);
   }
 
   /** Writes a finished CI skip's check again soon, e.g. after a late progress write reopened it. */
