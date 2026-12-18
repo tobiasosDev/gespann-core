@@ -1123,6 +1123,26 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     Ok(Attempt { judged: Some(judged), outcome, clean: a.clean && tested.as_ref().is_none_or(|t| t.clean), ..a })
 }
 
+/// The journal also saves a timed-out result when cancellation prevented launch.
+/// In that case there is no process handle and no copy for finish to tear down.
+fn prepare_started(cx: &Cx<'_>, n: u32) -> Result<bool> {
+    let key = format!("a{n}.prepare");
+    if cx.ctx.db.proc_get(cx.job.id, &key)?.is_some() {
+        return Ok(true);
+    }
+    // Keep cleanup for older workers that saved a completed prepare without a handle.
+    Ok(cx.jr.stored::<LongResult>(&key)?.is_some_and(|r| !r.timed_out || r.exit_code.is_some() || !r.tail.is_empty()))
+}
+
+/// Prepare atomically saves its initial teardown state before launching recipe commands.
+/// If a push arrives during CLI startup, give that write a bounded chance to finish.
+/// A missing or corrupt state still goes through the normal teardown and quarantine checks.
+async fn wait_for_base_state(cx: &Cx<'_>, b: &Sbx, dir: &str) {
+    let state = q(&format!("{dir}/work/state.json"));
+    let probe = format!("i=0; until test -s {state} || [ $i -ge 40 ]; do sleep 0.1; i=$((i+1)); done");
+    let _ = tokio::time::timeout(crate::sandbox::CLEANUP_TIMEOUT, cx.sb().exec(&b.id, &probe, 5)).await;
+}
+
 /// The newer push's run reports; this one only frees its sandbox. A run superseded while no
 /// orchestrator watched it (it was taken over cancelled) may still have its tester running and its copy
 /// up: they stop here, as the cancelled steps would have stopped them.
@@ -1137,6 +1157,9 @@ async fn stop(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
         // A status that does not answer in time counts as running: a cancelled run must not hold its lane.
         let status = tokio::time::timeout(crate::sandbox::CLEANUP_TIMEOUT, sb.status(&p.sandbox_id, p.pid, 0)).await;
         if !matches!(status, Ok(Ok(ref s)) if s.state != crate::sandbox::ProcState::Running) && !matches!(status, Ok(Err(_))) {
+            if key == format!("a{ON_BASE}.prepare") {
+                wait_for_base_state(cx, b, &format!("{}/runs/{}", b.gespann, base_id(run))).await;
+            }
             let _ = tokio::time::timeout(crate::sandbox::CLEANUP_TIMEOUT, sb.kill(&p.sandbox_id, p.pid)).await;
         }
     }
@@ -1147,8 +1170,7 @@ async fn stop(cx: &Cx<'_>, b: &Sbx, run: &Run) -> Result<()> {
     for (n, id) in [(1, first), (2, again), (ON_BASE, base_id(run))] {
         // The base test's copy runs the base alone.
         let head = if n == ON_BASE { &run.base } else { &run.head };
-        let up = cx.ctx.db.step_get(cx.job.id, &format!("a{n}.prepare"))?.is_some() || cx.ctx.db.proc_get(cx.job.id, &format!("a{n}.prepare"))?.is_some();
-        if !up || cx.ctx.db.step_get(cx.job.id, &format!("a{n}.finish"))?.is_some() {
+        if !prepare_started(cx, n)? || cx.jr.step_done(&format!("a{n}.finish"))? || cx.jr.step_done(&format!("a{n}.finish.without-plan"))? {
             continue;
         }
         let dir = format!("{}/runs/{id}", b.gespann);
@@ -1677,6 +1699,9 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         error = Some(e);
     }
 
+    if optional && cancelled() && !prepare_started(cx, n)? {
+        return Ok(Attempt::failed(true));
+    }
     if claims.is_none() {
         stage(cx, run.id, n, Stage::Verdict).await;
     }
@@ -2038,6 +2063,33 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     let notes_path = format!("{}/NOTES.md", b.project);
     let prompt_key = k("prompt");
     let prepare_key = k("prepare");
+    let prepare_copy = async {
+        if n != ON_BASE || !cx.jr.step_done("finished")? {
+            return long_prepare(cx, b, &prepare_key, &prepare, gid, cancelled).await;
+        }
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = AtomicBool::new(false);
+        let can_stop = || stop.load(Ordering::Relaxed)
+            || (cancelled() && matches!(db.proc_get(cx.job.id, &prepare_key), Ok(None)));
+        let mut copy = std::pin::pin!(long_prepare(cx, b, &prepare_key, &prepare, gid, &can_stop));
+        // Continue polling the launch while waiting for the state, including when the
+        // provider has received the command but has yet to acknowledge it.
+        let safe_to_cancel = async {
+            crate::sandbox::until_cancelled(cancelled).await;
+            if db.proc_get(cx.job.id, &prepare_key)?.is_some() {
+                wait_for_base_state(cx, b, dir).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            result = &mut copy => result,
+            ready = safe_to_cancel => {
+                ready?;
+                stop.store(true, Ordering::Relaxed);
+                copy.await
+            }
+        }
+    };
     let need_prompt = !cx.jr.step_done(&prompt_key).unwrap_or(false);
     let (prep, pre_recipe, pre_notes, pre_addendum) = if need_prompt {
         let pre_read = async {
@@ -2055,7 +2107,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             };
             (recipe, notes.ok().flatten(), prompt_addendum)
         };
-        let mut prep_fut = std::pin::pin!(long_prepare(cx, b, &prepare_key, &prepare, gid, cancelled));
+        let mut prep_fut = std::pin::pin!(prepare_copy);
         let mut read_fut = std::pin::pin!(pre_read);
         let mut pre = (None, None, None);
         let prep = tokio::select! {
@@ -2067,11 +2119,14 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         };
         (prep, pre.0, pre.1, pre.2)
     } else {
-        (long_prepare(cx, b, &prepare_key, &prepare, gid, cancelled).await, None, None, None)
+        (prepare_copy.await, None, None, None)
     };
     // prepare deleted it when it started; this covers a prepare that never ran.
     let _ = sb.exec(&b.id, &format!("rm -f {}", q(keys_file)), 30).await;
     let prep = prep?;
+    if n == ON_BASE && cancelled() {
+        bail!("the base comparison was superseded");
+    }
     let prepared = last_json::<Prepared>(&prep.tail);
     if let Some(notice) = prepared.as_ref().and_then(|p| p.access_notice.as_ref()) {
         cx.log(notice);

@@ -88,6 +88,9 @@ struct State {
     /// The base comparison tester (`00000000ba5e`) runs until this is unset.
     hold_base: bool,
     cancel_at_key_file: bool,
+    supersede_base_at: Option<&'static str>,
+    base_state_ready: bool,
+    missing_base_state: bool,
     broken_second_json: bool,
     stall_timing: bool,
     fail_base_checkout: bool,
@@ -128,6 +131,13 @@ impl FakeSandboxes {
     fn state<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
         f(&mut self.s.lock().unwrap())
     }
+    fn push_during_base(&self, point: &str) {
+        let Some(db) = self.state(|s| s.db.clone().filter(|_| s.supersede_base_at == Some(point))) else { return };
+        db.with(|c| c.execute(
+            "insert into runs (id, project_id, pr, head, base, base_ref, status, token, created) values (2, 1, 4, ?1, ?2, 'main', 'queued', ?3, ?4)",
+            [&"e".repeat(40), &"b".repeat(40), &"f".repeat(24), &now()],
+        )).unwrap();
+    }
     fn started(&self, needle: &str) -> usize {
         self.state(|s| s.starts.iter().filter(|(_, c)| c.contains(needle)).count())
     }
@@ -157,7 +167,7 @@ impl Sandboxes for FakeSandboxes {
         self.ssh_target.clone()
     }
     fn kind(&self) -> &str {
-        "remote"
+        if self.ssh_target.is_some() { "ssh" } else { "remote" }
     }
     async fn create(&self, _opts: CreateOpts) -> Result<String> {
         let hold = self.state::<Result<bool>>(|s| {
@@ -245,6 +255,12 @@ impl Sandboxes for FakeSandboxes {
             s.execs.push(command.into());
             s.exec_ids.push(id.into());
         });
+        if command.contains("00000000ba5e") && command.contains("umask 077") {
+            self.push_during_base("keys");
+        }
+        if command.contains("00000000ba5e/work/state.json") && command.contains("test -s") {
+            self.state(|s| s.base_state_ready = !s.missing_base_state);
+        }
         if command.contains("umask 077") && self.state(|s| s.cancel_at_key_file) {
             self.state(|s| s.db.clone().unwrap()).with(|c| c.execute("update runs set status='cancelled' where id=1", []))?;
         }
@@ -316,6 +332,7 @@ impl Sandboxes for FakeSandboxes {
     async fn start(&self, _id: &str, command: &str) -> Result<u64> {
         if command.contains("verify prepare") {
             self.seen.lock().unwrap().push("prepare".into());
+            if command.contains("00000000ba5e") { self.push_during_base("launch"); }
         }
         let (pid, hold) = self.state(|s| {
             if command.contains("gespann-replay") {
@@ -366,6 +383,8 @@ impl Sandboxes for FakeSandboxes {
                 } else {
                     ProcessStatus { state: ProcState::Running, exit_code: None, stdout: String::new(), stderr: String::new() }
                 }
+            } else if command.contains("verify prepare") && command.contains("00000000ba5e") && s.supersede_base_at == Some("launch") {
+                ProcessStatus { state: ProcState::Running, exit_code: None, stdout: String::new(), stderr: String::new() }
             } else if command.contains("verify prepare") {
                 let start = serde_json::json!({"key":"12345678-1234-1234-1234-123456789abc","phase":"Prepare step","detail":s.timing_detail.as_deref().unwrap_or("Build"),"started":chrono::Utc::now().timestamp_millis()});
                 let mut end = start.clone();
@@ -374,6 +393,10 @@ impl Sandboxes for FakeSandboxes {
                 end["cache"] = "hit".into();
                 exited(&format!("gespann-span {start}\ngespann-span {end}\n{{\"ok\":true,\"url\":\"http://127.0.0.1:4000/\",\"run\":\"{run}\"}}\n"))
             } else if command.contains("verify finish") {
+                if run == "00000000ba5e" && s.supersede_base_at.is_some() && !s.base_state_ready {
+                    let summary = r#"{"outcome":"FAIL","run":"00000000ba5e","teardownErrors":["cleanup status unknown: run state is missing or invalid"]}"#;
+                    return Ok(ProcessStatus { exit_code: Some(1), ..exited(summary) });
+                }
                 let missing = s.finish_without_summary && (command.contains("--wait 5") || run == "0123456789ab");
                 let summary = format!("{{\"outcome\":\"FAIL\",\"teardownErrors\":[],\"run\":\"{run}\"}}\n");
                 ProcessStatus { exit_code: Some(1), ..exited(if missing { "" } else { &summary }) }
@@ -2953,4 +2976,47 @@ async fn takeover_during_deferred_optional_before_pictures_resumes_and_attaches_
     assert!(w._data.path().join("runs/1/base-retry-1-before.png").is_file());
     assert_eq!(w.ctx.db.with(|c| c.query_row("select count(*) from run_publications", [], |r| r.get::<_, i64>(0))).unwrap(), 0);
     assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
+}
+
+#[tokio::test]
+async fn superseded_before_base_prepare_never_finishes_an_unstarted_copy() {
+    supersede_during_base_start("keys", false).await;
+}
+
+#[tokio::test]
+async fn superseded_during_base_prepare_waits_for_the_cleanup_state() {
+    supersede_during_base_start("launch", false).await;
+}
+
+#[tokio::test]
+async fn superseded_during_base_prepare_still_quarantines_a_missing_state() {
+    supersede_during_base_start("launch", true).await;
+}
+
+async fn supersede_during_base_start(point: &'static str, missing: bool) {
+    let w = world_on("run", None, "ssh").await;
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.first = Some(compare_only_pr_verdict());
+        s.first_files = vec!["after.png".into()];
+        s.db = Some(w.ctx.db.clone());
+        s.supersede_base_at = Some(point);
+        s.missing_base_state = missing;
+    });
+    tokio::time::timeout(Duration::from_secs(15), process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap())).await.unwrap();
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert!(w.ctx.db.run(2).unwrap().is_some(), "{log}");
+    assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
+    assert_eq!(w.sb.started("00000000ba5e/work/prompt.txt"), 0);
+    assert_eq!(w.sb.started("verify prepare"), if point == "keys" { 1 } else { 2 });
+    assert_eq!(w.sb.started("verify finish"), w.sb.started("verify prepare"), "{log}");
+    let next = w.ctx.db.enqueue(1, "run", Some(2)).unwrap();
+    if missing {
+        assert!(log.contains("cleanup status unknown"), "{log}");
+        assert!(w.ctx.db.next_job().unwrap().is_none(), "an uncertain copy stays quarantined");
+        return;
+    }
+    assert!(!log.contains("cleanup status unknown"), "{log}");
+    assert_kept(&w);
+    assert_eq!(w.ctx.db.next_job().unwrap().unwrap().id, next, "the new head can start immediately");
 }
