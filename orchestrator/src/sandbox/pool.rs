@@ -48,6 +48,17 @@ impl Provider {
         self.key() == key || self.cleanup_key() == key
     }
 
+    /// How many pooled non-fork project sandboxes this provider may retain between jobs.
+    /// Only hosted Linux remote providers may retain a bounded second slot (1..=2); Macs and
+    /// local/SSH providers stay at 1.
+    pub(crate) fn retained_project_slots(&self) -> usize {
+        if self.platform == Platform::Linux && (self.spec == "remote" || self.sb.relay_kind() == "remote") {
+            self.sb.retained_project_slots().clamp(1, 2)
+        } else {
+            1
+        }
+    }
+
     /// For the log: whom it serves, e.g. "tobi, ops" or "everyone else".
     pub fn serves(&self, named: bool) -> String {
         if self.platform == Platform::Macos && self.default {

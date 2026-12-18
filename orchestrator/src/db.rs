@@ -222,7 +222,7 @@ create table if not exists runs (
   status text not null, outcome text, verdict text, check_run_id integer, comment_id integer,
   token text not null, files text not null default '[]',
   created text not null, started text, finished text, error text, conflict text,
-  progress text, media_cleared text, fork integer not null default 0, branch text);
+  progress text, media_cleared text, fork integer not null default 0, branch text, obsolete integer not null default 0);
 create index if not exists runs_project on runs(project_id, id);
 create table if not exists jobs (
   id integer primary key, project_id integer not null references projects(id), kind text not null,
@@ -412,6 +412,19 @@ fn update(conn: &rusqlite::Connection, table: &str, id: i64, fields: Fields) -> 
     params.push(&id);
     conn.execute(&format!("update {table} set {set} where id = ?"), params.as_slice())?;
     Ok(())
+}
+
+fn has_column(conn: &rusqlite::Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
+    conn.query_row("select exists(select 1 from pragma_table_info(?1) where name = ?2)", rusqlite::params![table, col], |r| r.get(0))
+}
+
+fn run_can_attach_evidence(conn: &rusqlite::Connection, run: &Run) -> rusqlite::Result<bool> {
+    let obsolete_clause = if has_column(conn, "runs", "obsolete")? { " and obsolete = 0" } else { "" };
+    let sql = format!(
+        "select exists(select 1 from runs where id = ?1 and status = 'done' and media_cleared is null{obsolete_clause} \
+         and not exists(select 1 from runs newer where newer.project_id = ?2 and newer.pr = ?3 and newer.id > ?1))"
+    );
+    conn.query_row(&sql, rusqlite::params![run.id, run.project_id, run.pr], |r| r.get::<_, bool>(0))
 }
 
 fn owns_job(conn: &rusqlite::Connection, job: &Job) -> rusqlite::Result<bool> {
@@ -664,6 +677,38 @@ impl Db {
                 }
             }
             Ok(live)
+        })?.unwrap_or(false))
+    }
+
+    /// True once an already-published run should stop collecting optional before pictures (e.g. a newer
+    /// run exists for the same PR, the run became obsolete, its media was cleared, or it is no longer done).
+    pub(crate) fn optional_before_superseded(&self, run: &Run) -> bool {
+        self.with(|c| Ok(!run_can_attach_evidence(c, run)?)).unwrap_or(false)
+    }
+
+    /// Attaches optional post-publish evidence (before pictures) to a finished run under the job's lease,
+    /// queueing an evidence-only publication refresh when the run is still current and not a lite branch.
+    pub(crate) fn attach_run_evidence(&self, job: &Job, run: &Run, verdict: &str, files: &str, step_key: &str) -> Result<bool> {
+        if job.run_id != Some(run.id) {
+            return Ok(false);
+        }
+        Ok(self.with_job_lease(job, |tx| {
+            if !run_can_attach_evidence(tx, run)? {
+                return Ok(false);
+            }
+            tx.execute("update runs set verdict = ?1, files = ?2 where id = ?3", rusqlite::params![verdict, files, run.id])?;
+            tx.execute("insert or ignore into job_steps(job_id, key, result) values (?, ?, 'null')", rusqlite::params![job.id, step_key])?;
+            // Older servers cannot refresh just the comment. Leave their completed checks alone.
+            // A pending full publication keeps its original intent and reads the new evidence.
+            if has_column(tx, "run_publications", "evidence_only")? {
+                tx.execute(
+                    "insert into run_publications (run_id, revision, evidence_only)
+                     select id, 1, 1 from runs where id = ?1 and branch is null
+                     on conflict(run_id) do update set revision = revision + 1",
+                    [run.id],
+                )?;
+            }
+            Ok(true)
         })?.unwrap_or(false))
     }
 
@@ -1466,20 +1511,28 @@ impl Db {
         })
     }
 
-    /// The project's primary pooled slot on `provider` (the lowest-id non-fork slot not queued for
-    /// removal). Extra slots created for parallel runs are retired when their job ends or while idle.
-    pub(crate) fn primary_slot_id(&self, project_id: i64, provider: &str) -> Result<Option<i64>> {
+    /// The project's retained pooled slots on `provider` (up to `limit` lowest-id non-fork slots
+    /// not queued for removal). The first is the primary slot; any slot outside this set is
+    /// overflow and is retired when its job ends or while idle.
+    pub(crate) fn retained_slot_ids(&self, project_id: i64, provider: &str, limit: usize) -> Result<Vec<i64>> {
+        let limit = limit.max(1) as i64;
         self.with(|c| {
-            c.query_row(
+            let mut st = c.prepare(
                 "select s.id from slots s
                  where s.project_id = ?1 and s.fork = 0
                    and (s.provider is null or s.provider = ?2)
                    and not exists (select 1 from slot_cleanup q where q.slot_id = s.id and q.sandbox_id = s.sandbox_id and q.remove = 1)
-                 order by s.id limit 1",
-                rusqlite::params![project_id, provider],
-                |r| r.get(0),
-            ).optional()
+                 order by s.id limit ?3",
+            )?;
+            let rows = st.query_map(rusqlite::params![project_id, provider, limit], |r| r.get(0))?;
+            rows.collect()
         })
+    }
+
+    /// The project's primary pooled slot on `provider` (the lowest-id non-fork slot not queued for
+    /// removal).
+    pub(crate) fn primary_slot_id(&self, project_id: i64, provider: &str) -> Result<Option<i64>> {
+        Ok(self.retained_slot_ids(project_id, provider, 1)?.into_iter().next())
     }
 
     /// Moves an idle slot into the durable deletion queue without a window in which another job
@@ -2529,6 +2582,40 @@ mod tests {
             slot_id: s1.id, sandbox_id: s1.sandbox_id, provider: "linux:remote".into(), remove: true, teardown: None,
         }).unwrap();
         assert_eq!(db.primary_slot_id(p, "linux:remote").unwrap(), Some(s2.id));
+    }
+
+    #[test]
+    fn retained_slot_ids_caps_at_limit_and_skips_forks_removed_and_other_providers() {
+        let db = Db::memory().unwrap();
+        let (_, p, _) = owner(&db, 1, "t");
+        let j1 = db.enqueue(p, "run", None).unwrap();
+        let j2 = db.enqueue(p, "run", None).unwrap();
+        let j3 = db.enqueue(p, "run", None).unwrap();
+        let _fork = db.add_slot_as(p, "fork-sb", j1, true).unwrap();
+        let s1 = db.add_slot_as(p, "primary-sb", j1, false).unwrap();
+        let other = db.add_slot_as(p, "mac-sb", j1, false).unwrap();
+        let s2 = db.add_slot_as(p, "secondary-sb", j2, false).unwrap();
+        let s3 = db.add_slot_as(p, "overflow-sb", j3, false).unwrap();
+        for s in [&s1, &s2, &s3] {
+            db.bind_legacy_slot(s.id, "linux:remote:a").unwrap();
+        }
+        db.bind_legacy_slot(other.id, "macos:remote:b").unwrap();
+
+        assert_eq!(db.retained_slot_ids(p, "linux:remote:a", 1).unwrap(), vec![s1.id]);
+        assert_eq!(db.retained_slot_ids(p, "linux:remote:a", 2).unwrap(), vec![s1.id, s2.id]);
+        assert_eq!(db.retained_slot_ids(p, "macos:remote:b", 2).unwrap(), vec![other.id]);
+
+        // Stop-only quarantine keeps s2 in the retained set; removal quarantine promotes s3.
+        db.quarantine_slot(&SlotCleanup {
+            scope: Some("linux:remote:a".into()),
+            slot_id: s2.id, sandbox_id: s2.sandbox_id.clone(), provider: "linux:remote".into(), remove: false, teardown: None,
+        }).unwrap();
+        assert_eq!(db.retained_slot_ids(p, "linux:remote:a", 2).unwrap(), vec![s1.id, s2.id]);
+        db.quarantine_slot(&SlotCleanup {
+            scope: Some("linux:remote:a".into()),
+            slot_id: s2.id, sandbox_id: s2.sandbox_id.clone(), provider: "linux:remote".into(), remove: true, teardown: None,
+        }).unwrap();
+        assert_eq!(db.retained_slot_ids(p, "linux:remote:a", 2).unwrap(), vec![s1.id, s3.id]);
     }
 
     #[test]

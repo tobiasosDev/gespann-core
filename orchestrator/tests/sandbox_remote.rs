@@ -26,6 +26,8 @@ struct Seen {
     recoverable_creates: bool,
     advertises_rooted_downloads: bool,
     recoverable_starts: bool,
+    retained_project_slots: Option<u32>,
+    stop_ok: bool,
     started_handle: Option<u64>,
 }
 
@@ -76,12 +78,17 @@ async fn service(busy: usize) -> (String, Arc<Mutex<Seen>>) {
                         (502, b"{}".to_vec(), false)
                     } else if st.advertises_rooted_downloads && line == "GET /info" {
                         (200, json!({"kind": "cloud", "home": "/home/user", "downloads": ["rooted"]}).to_string().into_bytes(), false)
-                    } else if (st.recoverable_creates || st.recoverable_starts) && line == "GET /info" {
-                        let info = json!({
+                    } else if (st.recoverable_creates || st.recoverable_starts || st.retained_project_slots.is_some()) && line == "GET /info" {
+                        let mut info = json!({
                             "kind": "cloud", "home": "/home/user", "recoverableCreates": st.recoverable_creates,
                             "recoverableStarts": st.recoverable_starts,
                         });
+                        if let Some(n) = st.retained_project_slots {
+                            info["retainedProjectSlots"] = json!(n);
+                        }
                         (200, info.to_string().into_bytes(), false)
+                    } else if st.stop_ok && line == "POST /sandboxes/sbx-1/stop" {
+                        (200, b"{}".to_vec(), false)
                     } else if st.recoverable_starts && line == "POST /sandboxes/sbx-1/processes" {
                         let handle = st.bodies.last().unwrap()["handle"].as_u64().unwrap();
                         assert!(st.started_handle.is_none(), "only one process launch");
@@ -277,4 +284,30 @@ async fn takeover_finds_the_remote_start_receipt_instead_of_relaunching_the_proc
     assert_eq!(seen.lines.iter().filter(|line| line.starts_with("POST ")).count(), 1);
     assert_eq!(seen.started_handle, Some(receipt.pid));
     assert_eq!(seen.lines[2], format!("GET /sandboxes/sbx-1/process-starts/{}", receipt.pid));
+}
+
+#[tokio::test]
+async fn retained_project_slots_defaults_to_one_clamps_to_two_and_gates_immediate_stop() {
+    for (advertised, expected_slots, expected_immediate_body) in [
+        (None, 1, json!({})),
+        (Some(0), 1, json!({})),
+        (Some(1), 1, json!({})),
+        (Some(2), 2, json!({ "immediate": true })),
+        (Some(9), 2, json!({ "immediate": true })),
+    ] {
+        let (base, seen) = service(0).await;
+        {
+            let mut st = seen.lock().unwrap();
+            st.retained_project_slots = advertised;
+            st.stop_ok = true;
+        }
+        let remote = Remote::connect(&base, TOKEN).await.unwrap();
+        assert_eq!(remote.retained_project_slots(), expected_slots, "advertised={advertised:?}");
+        remote.stop("sbx-1").await.unwrap();
+        remote.stop_immediately("sbx-1").await.unwrap();
+        let st = seen.lock().unwrap();
+        assert_eq!(st.lines, ["GET /info", "POST /sandboxes/sbx-1/stop", "POST /sandboxes/sbx-1/stop"]);
+        assert_eq!(st.bodies[1], json!({}), "primary stop body stays empty");
+        assert_eq!(st.bodies[2], expected_immediate_body, "advertised={advertised:?}");
+    }
 }

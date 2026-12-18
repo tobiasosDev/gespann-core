@@ -37,8 +37,9 @@ pub(crate) struct Cx<'a> {
     interval: Mutex<Option<(i64, Instant)>>,
     /// Sandbox stops sent and not yet answered.
     stops: Mutex<std::collections::HashMap<String, boxes::Stop>>,
-    /// Sandboxes whose last stop by this job was confirmed and which nothing started since.
-    confirmed: Mutex<std::collections::HashSet<String>>,
+    /// Sandboxes whose last stop by this job was confirmed (and whether it was an immediate stop)
+    /// and which nothing started since.
+    confirmed: Mutex<std::collections::HashMap<String, bool>>,
     /// Stops still unanswered when the cancelled job freed its lane.
     late: Mutex<Vec<boxes::LateStop>>,
 }
@@ -77,6 +78,10 @@ impl Cx<'_> {
 
     fn is_remote(&self) -> bool {
         self.ctx.pool.provider_of(self.sb()).is_some_and(|provider| provider.spec == "remote")
+    }
+
+    pub(crate) fn retained_project_slots(&self) -> usize {
+        self.ctx.pool.provider_of(self.sb()).map_or(1, crate::sandbox::pool::Provider::retained_project_slots)
     }
 
     /// The time `timeout` leaves the long step `key` within the job's clock (`JOB_MAX_MINUTES`). The clock starts
@@ -536,6 +541,7 @@ async fn release_slots(cx: &Cx<'_>) -> bool {
         }
         // A start the provider never confirmed may still launch: that sandbox is retired, not reused.
         let unconfirmed_start = cx.is_remote() && db.open_procs(cx.job.id)?.iter().any(|(_, proc)| !proc.acked);
+        let retained_limit = cx.retained_project_slots();
         for s in mine {
             if unconfirmed_start {
                 boxes::retire_unconfirmed(cx, &s).await?;
@@ -544,12 +550,15 @@ async fn release_slots(cx: &Cx<'_>) -> bool {
                 if !db.slot_needs_teardown(s.id, &s.sandbox_id)? {
                     boxes::retire_fork(cx, &s).await?;
                 }
-            } else if db.primary_slot_id(cx.job.project_id, &scope)?.is_some_and(|primary| primary != s.id) {
-                if !db.slot_needs_teardown(s.id, &s.sandbox_id)? {
-                    boxes::retire_overflow(cx, &s).await?;
-                }
             } else {
-                boxes::stop_slot(cx, &s).await?;
+                let retained = db.retained_slot_ids(cx.job.project_id, &scope, retained_limit)?;
+                if !retained.is_empty() && !retained.contains(&s.id) {
+                    if !db.slot_needs_teardown(s.id, &s.sandbox_id)? {
+                        boxes::retire_overflow(cx, &s).await?;
+                    }
+                } else {
+                    boxes::stop_slot(cx, &s).await?;
+                }
             }
         }
         Ok(true)

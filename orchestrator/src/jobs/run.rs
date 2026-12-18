@@ -4,7 +4,7 @@
 //! tester put down to the base branch (`pre_existing`) then runs on a copy of the base without the PR:
 //! the mark stays only when it fails there the same way.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -408,7 +408,26 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     let run = &pinned;
     let mut b = ensure_sandbox(cx, p, "install").await?;
     if cx.jr.step_done("finished")? {
-        let keep = db.step_get(cx.job.id, "decision.keep")?.and_then(|s| serde_json::from_str::<Option<i64>>(&s).ok()).flatten();
+        let mut keep = db.step_get(cx.job.id, "decision.keep")?.and_then(|s| serde_json::from_str::<Option<i64>>(&s).ok()).flatten();
+        let deferred = db.step_get(cx.job.id, "base.deferred")?.and_then(|s| serde_json::from_str::<Option<DeferredBefore>>(&s).ok()).flatten();
+        if let Some(deferred) = deferred {
+            if let Some(clean) = db.step_get(cx.job.id, "base.deferred.done")?.and_then(|s| serde_json::from_str::<bool>(&s).ok()) {
+                if !clean {
+                    keep = None;
+                }
+            } else {
+                let current = Run { base: deferred.base.clone(), ..run.clone() };
+                let own;
+                let b = match &deferred.recipe_dir {
+                    Some(dir) => {
+                        own = Sbx { project: dir.clone(), recipe: format!("{dir}/verify.yml"), ..b };
+                        &own
+                    }
+                    None => &b,
+                };
+                return finish_deferred_before(cx, p, &current, b, &deferred, keep).await;
+            }
+        }
         return publish_finished(cx, p, run, &b, false, keep).await;
     }
     // A recovery already under way on the old job order still owns the checkout.
@@ -497,7 +516,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     // is reported, when the project's recipe is still the version it started from.
     let mut keep: Option<i64> = None;
     if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
-        a = attempt(cx, p, run, b, &first, &dir, pr, 1, None, None, None).await?;
+        a = attempt(cx, p, run, b, &first, &dir, pr, 1, None, None, None, None).await?;
         first_videos = a.videos.take();
         let startup = if !a.counts && a.clean && !cancelled() { startup_failure(cx, &first)? } else { None };
         let gaps = if a.counts { copy_gaps(a.judged.as_ref()) } else { vec![] };
@@ -575,7 +594,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
                     cx.note("a2.log.retest", &format!("the second test runs the {n} blocked {} again; the first test's other {} stand", if n == 1 { "check" } else { "checks" }, s.retest["settled"].as_array().map_or(0, Vec::len))).await;
                 }
                 crate::timing::boundary(2, "Retest", None);
-                let second = attempt(cx, p, run, b, &again, &again_dir, pr, 2, fixed.as_ref().and_then(|f| f.data.as_deref()), None, settled.as_ref().map(|s| (s, first_dir.as_str()))).await;
+                let second = attempt(cx, p, run, b, &again, &again_dir, pr, 2, fixed.as_ref().and_then(|f| f.data.as_deref()), None, settled.as_ref().map(|s| (s, first_dir.as_str())), None).await;
                 crate::timing::boundary(2, "Retest", Some(second.as_ref().map_or("error", |a| if a.counts { a.outcome.as_str() } else { "error" })));
                 let second = second?;
                 if startup.is_some() {
@@ -631,6 +650,11 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     }
     let first_outcome = a.outcome.clone();
     let timed = base_measure(a.judged.as_ref()).is_some();
+    let base_work = if pr.is_some() && !cancelled() { classify_base_work(p.confirmed_gate, &a) } else { BaseWork::None };
+    let optional_before = match base_work {
+        BaseWork::OptionalBefore(claims) => Some(claims),
+        BaseWork::None | BaseWork::Mandatory => None,
+    };
     let first_media = async {
         if let Some(w) = first_videos.as_ref().filter(|_| dir == first_dir && !cancelled()) {
             if first_outcome == "SKIP" {
@@ -644,20 +668,28 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
             }
         }
     };
-    let comparison = async {
-        if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
-            on_base(cx, p, run, b, &dir, pr, data.as_deref(), a).await
-        } else {
-            Ok(a)
-        }
-    };
-    // A speed claim is timed on the base in this sandbox: the videos must not take its CPU meanwhile.
-    let a = if timed {
+    // When `on_base` would only collect optional before pictures (never changing the outcome,
+    // headline or merge gate), publish the usable verdict and GitHub check first and collect the
+    // before pictures right after. Mandatory investigations and speed claims still run before publish.
+    let a = if optional_before.is_some() {
         first_media.await;
-        comparison.await?
+        a
     } else {
-        let (compared, ()) = tokio::join!(comparison, first_media);
-        compared?
+        let comparison = async {
+            if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
+                on_base(cx, p, run, b, &dir, pr, data.as_deref(), a).await
+            } else {
+                Ok(a)
+            }
+        };
+        // A speed claim is timed on the base in this sandbox: the videos must not take its CPU meanwhile.
+        if timed {
+            first_media.await;
+            comparison.await?
+        } else {
+            let (compared, ()) = tokio::join!(comparison, first_media);
+            compared?
+        }
     };
     if cancelled() {
         return stop(cx, b, run).await;
@@ -673,7 +705,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     let sizes = viewports_of(&web_viewports(&db.project(p.id)?.unwrap_or_else(|| p.clone()))).len();
     let out = format!("{dir}/out");
     // Before and after too: a changed heading or label can look the same on a thumbnail.
-    let dedupe = sizes < 2 && !tests_a_flag(a.judged.as_ref()) && !has_before(a.judged.as_ref());
+    let dedupe = sizes < 2 && !tests_a_flag(a.judged.as_ref()) && !has_before(a.judged.as_ref()) && optional_before.is_none();
     let first_out = format!("{first_dir}/out");
     let (col, collection_note): (Collected, Option<String>) = cx
         .jr
@@ -708,11 +740,387 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
             .await?;
     }
     let complete = col.complete;
+    let deferred = match (&optional_before, pr.as_ref()) {
+        (Some(claims), Some(pr)) if collection_note.is_none() => Some(DeferredBefore {
+            dir: dir.clone(),
+            base: run.base.clone(),
+            recipe_dir: from_repo.clone(),
+            data: data.clone(),
+            pr: pr.clone(),
+            claims: claims.clone(),
+            drop_files: complete && a.clean,
+        }),
+        _ => None,
+    };
     let input = FinalInput { judged: a.judged.map(|j| with_aliases(&j, &col.alias)), col, outcome, notes: vec![], unread: pr.as_ref().and_then(|c| c.unread.clone()), uncollected: collection_note, recipe_patch };
-    // Kept for a takeover after `finished`, which reports and keeps the repaired recipe without running the test again.
+    // Kept for a takeover after `finished`, which reports, collects deferred before pictures, and keeps the repaired recipe.
     let _: Option<i64> = cx.jr.step("decision.keep", || async { Ok(keep) }).await?;
+    let deferred: Option<DeferredBefore> = cx.jr.step("base.deferred", || async { Ok(deferred) }).await?;
     save_run(cx, run, input).await?;
-    publish_finished(cx, p, run, b, complete && a.clean, keep).await
+    if let Some(deferred) = deferred {
+        finish_deferred_before(cx, p, run, b, &deferred, keep).await
+    } else {
+        publish_finished(cx, p, run, b, complete && a.clean, keep).await
+    }
+}
+
+/// What `on_base` would run for an attempt: nothing, optional before pictures only (cannot change
+/// the verdict's outcome, headline or merge gate), or a mandatory comparison that must finish first.
+#[derive(Debug, PartialEq)]
+enum BaseWork {
+    None,
+    OptionalBefore(Vec<Value>),
+    Mandatory,
+}
+
+fn classify_base_work(confirmed_gate: bool, a: &Attempt) -> BaseWork {
+    let claims = if !a.counts || (!confirmed_gate && a.outcome == "FAIL") {
+        vec![]
+    } else {
+        review_claims(a.judged.as_ref(), confirmed_gate)
+    };
+    let measure = if !a.counts || a.outcome == "FAIL" { None } else { base_measure(a.judged.as_ref()) };
+    let Some(judged) = a.judged.as_ref().filter(|_| !claims.is_empty() || measure.is_some()) else {
+        return BaseWork::None;
+    };
+    let checks = judged["verdict"]["checks"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let has_failed_check = checks.iter().any(|c| c["result"] == "fail");
+    let has_missed = ["goals", "references"]
+        .iter()
+        .any(|k| judged["verdict"][*k].as_array().into_iter().flatten().any(|e| e["result"] == "missed"));
+    // Defer `on_base` only when every check and invariant guarantees `resolve_on_base` can only
+    // attach optional `before` screenshots and can never change the outcome, decision or gate.
+    if a.clean
+        && a.outcome != "FAIL"
+        && judged["outcome"] != "FAIL"
+        && measure.is_none()
+        && !claims.is_empty()
+        && claims.iter().all(|c| c["compare"] == true)
+        && !has_failed_check
+        && !has_missed
+        && !crate::verify::unshown(checks)
+    {
+        BaseWork::OptionalBefore(claims)
+    } else {
+        BaseWork::Mandatory
+    }
+}
+
+/// Journaled state for optional before pictures collected after the usable verdict is published.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DeferredBefore {
+    dir: String,
+    base: String,
+    recipe_dir: Option<String>,
+    data: Option<String>,
+    pr: Context,
+    claims: Vec<Value>,
+    drop_files: bool,
+}
+
+/// Publishes the already-saved verdict and GitHub check first, then collects optional before
+/// pictures on the base branch and updates evidence if available, before cleaning up the sandbox.
+async fn finish_deferred_before(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, deferred: &DeferredBefore, mut keep: Option<i64>) -> Result<()> {
+    report_saved(cx, run.id).await?;
+    if cx.stopped() {
+        return stop(cx, b, run).await;
+    }
+    let base_clean = collect_optional_before(cx, p, run, b, deferred).await;
+    // A takeover can find a superseded, already published run with a live base
+    // tester. Its run status stays done, so stopped() alone would miss teardown.
+    if cx.stopped() || cx.ctx.db.optional_before_superseded(run) {
+        return stop(cx, b, run).await;
+    }
+    let base_clean: bool = cx.jr.step("base.deferred.done", || async move { Ok(base_clean) }).await?;
+    if !base_clean {
+        keep = None;
+    }
+    if deferred.drop_files && base_clean {
+        if let Err(e) = drop_proof(cx, b, run).await {
+            cx.log(&format!("could not reclaim sandbox run data; the next run will retry: {e:#}"));
+        }
+    }
+    if let Some(base) = keep {
+        if !cx.stopped() {
+            keep_fixed(cx, p, run, b, base).await?;
+        }
+    }
+    stop_sandbox(cx, b).await;
+    Ok(())
+}
+
+/// Runs `on_base` strictly to capture optional before pictures for an already-published run.
+/// Never alters the published outcome or fails the job; stops early if superseded or cancelled.
+async fn collect_optional_before(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, deferred: &DeferredBefore) -> bool {
+    let db = &cx.ctx.db;
+    if cx.stopped() || db.optional_before_superseded(run) {
+        return true;
+    }
+    if cx.jr.step_done("base.evidence.saved").unwrap_or(false) {
+        if let Ok(Some((Some(verdict), _))) = db.run_result(run.id) {
+            if let Ok(judged) = serde_json::from_str::<Value>(&verdict) {
+                if let Err(e) = write_verdict_json(cx, run, &judged) {
+                    cx.log(&format!("could not update verdict.json with before pictures: {e}"));
+                }
+            }
+        }
+        if !cx.stopped() && !db.optional_before_superseded(run) {
+            let _ = report_step(cx, run.id, "report.before").await;
+        }
+        return true;
+    }
+    let stop_early = || cx.stopped() || db.optional_before_superseded(run);
+    if stop_early() {
+        return true;
+    }
+    let Ok(Some((Some(saved_verdict_raw), saved_files_raw))) = db.run_result(run.id) else {
+        return true;
+    };
+    let Ok(saved_judged) = serde_json::from_str::<Value>(&saved_verdict_raw) else {
+        return true;
+    };
+    // If `decide()` produced a FAIL (e.g. from a required alongside check across attempts), skip before pictures.
+    if saved_judged["outcome"] == "FAIL" {
+        return true;
+    }
+    let saved_files: Vec<String> = serde_json::from_str(&saved_files_raw).unwrap_or_default();
+    let claims = &deferred.claims;
+    let asks = base_asks(claims.clone(), None);
+    let sb = cx.sb();
+    crate::timing::boundary(ON_BASE, "Base comparison", None);
+    let on = format!("{} at {}", run.base_ref, cut(&run.base, 12));
+    let (gid, bdir) = (base_id(run), format!("{}/runs/{}", b.gespann, base_id(run)));
+    let compared = async {
+        let compares = claims.len();
+        cx.note(
+            "base.log",
+            &format!(
+                "{compares} {} a before picture: running {} on {on}, without this PR (verdict already published)",
+                if compares == 1 { "check asks for" } else { "checks ask for" },
+                if compares == 1 { "it" } else { "them" }
+            ),
+        )
+        .await;
+        let unavailable = cx
+            .jr
+            .step("base.checkout", || async {
+                let span = crate::timing::Span::start(ON_BASE, "Base checkout");
+                let r = sb.exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach {} 2>&1 && git clean -fdq 2>&1", b.repo, q(&run.base)), 120).await;
+                span.end(if r.as_ref().is_ok_and(|r| r.exit_code == Some(0)) { "ok" } else { "error" });
+                let r = r?;
+                Ok(if r.exit_code == Some(0) { None } else { Some(format!("the checkout of {on} failed: {}", tail(&r.stdout, 300))) })
+            })
+            .await?;
+        if stop_early() {
+            return Ok::<_, anyhow::Error>((unavailable, None));
+        }
+        let base_run = Run { head: run.base.clone(), ..run.clone() };
+        let tested = match &unavailable {
+            None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, &deferred.pr, ON_BASE, deferred.data.as_deref(), Some((&asks, deferred.dir.as_str())), None, Some(&stop_early)).await?),
+            Some(_) => None,
+        };
+        Ok((unavailable, tested))
+    }
+    .await;
+    let (unavailable, tested) = match compared {
+        Ok(pair) => pair,
+        Err(e) => (Some(cx.public(&format!("the base comparison did not finish: {e:#}"))), None),
+    };
+    let base_clean = tested.as_ref().is_none_or(|t| t.clean);
+    if stop_early() {
+        crate::timing::boundary(ON_BASE, "Base comparison", Some(if cx.stopped() { "cancelled" } else { "superseded" }));
+        if !cx.stopped() {
+            cx.note("base.verdict", "skipped optional before pictures: a newer run supersedes this one").await;
+        }
+        return base_clean;
+    }
+    let base = tested.as_ref().filter(|t| t.counts).and_then(|t| t.judged.as_ref()).filter(|j| has_verdict(Some(j)));
+    crate::timing::boundary(ON_BASE, "Base comparison", Some(if base.is_some() { "ok" } else { "error" }));
+    let why = unavailable.or_else(|| tested.as_ref().and_then(|t| t.error.clone())).unwrap_or_else(|| "the test there wrote no verdict".into());
+    let (resolved, carried) = resolve_on_base(&saved_judged, base, &on, &why, p.confirmed_gate);
+    let outcome = saved_judged["outcome"].as_str().unwrap_or("PASS");
+    let attached = if !carried.is_empty() {
+        attach_before_evidence(cx, run, b, &format!("{bdir}/out"), &carried, &saved_files, &saved_judged, &resolved, &stop_early).await
+    } else {
+        0
+    };
+    cx.note("base.verdict", &format!("before pictures from {on}: {attached} of {}; the verdict stays {outcome}", claims.len())).await;
+    base_clean
+}
+
+/// Downloads carried before pictures (and their viewport size cut-outs) from `base_out`, attaches
+/// only the downloaded `before` entries onto `saved_judged` (leaving every other field untouched),
+/// persists them under the job lease, updates `verdict.json`, and triggers an evidence refresh.
+#[allow(clippy::too_many_arguments)]
+async fn attach_before_evidence(
+    cx: &Cx<'_>,
+    run: &Run,
+    b: &Sbx,
+    base_out: &str,
+    carried: &[String],
+    existing_files: &[String],
+    saved_judged: &Value,
+    resolved: &Value,
+    stop_early: &(dyn Fn() -> bool + Send + Sync),
+) -> usize {
+    let sb = cx.sb();
+    let ls = match sb.exec(&b.id, &list_command(base_out), 30).await {
+        Ok(r) if r.exit_code == Some(0) => r,
+        Ok(r) => {
+            cx.log(&format!("could not list before pictures in {base_out} (exit {})", js_code(r.exit_code)));
+            return 0;
+        }
+        Err(e) => {
+            cx.log(&format!("could not list before pictures: {e:#}"));
+            return 0;
+        }
+    };
+    let (small, big) = by_size(&ls.stdout, MAX_FILE);
+    for (name, size) in big {
+        let mb = size as f64 / 1024f64.powi(2);
+        cx.log(&format!("✗ {name} is too large to keep ({} MB, limit 100 MB)", js_num(mb.round())));
+    }
+    let valid = |f: &str| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    let carried_set: HashSet<&str> = carried.iter().map(String::as_str).filter(|f| valid(f) && !is_given(f) && is_image(f) && *f != GIF).collect();
+    if carried_set.is_empty() {
+        return 0;
+    }
+    let is_cutout = |name: &str| {
+        carried_set.iter().any(|c| {
+            c.rsplit_once('.').is_some_and(|(stem, ext)| {
+                name.strip_prefix(stem)
+                    .and_then(|rest| rest.strip_prefix(".size-"))
+                    .and_then(|rest| rest.strip_suffix(&format!(".{ext}")))
+                    .is_some_and(|id| !id.is_empty())
+            })
+        })
+    };
+    let mut matched: Vec<String> = small
+        .into_iter()
+        .filter(|f| valid(f) && !is_given(f) && is_image(f) && f != GIF && (carried_set.contains(f.as_str()) || is_cutout(f)))
+        .collect();
+    // Primary carried screenshots first so they are never crowded out by size cut-outs near MAX_FILES.
+    matched.sort_by_key(|f| (!carried_set.contains(f.as_str()), f.clone()));
+    let room = MAX_FILES.saturating_sub(existing_files.len());
+    matched.truncate(room);
+    if matched.is_empty() || stop_early() {
+        return 0;
+    }
+    // Avoid ever overwriting an already-published run file if the PR tester happened to use a `base-` name.
+    let existing_set: HashSet<&str> = existing_files.iter().map(String::as_str).collect();
+    // Takeover may race an old download. Each lease owns only its own files, including on rollback.
+    let lease = if cx.job.restarts == 0 { BASE.to_string() } else { format!("{BASE}retry-{}-", cx.job.restarts) };
+    let mut prefix = lease.clone();
+    let mut suffix_n = 1usize;
+    while matched.iter().any(|src| {
+        let dest = public_file_name(cx, run.id, &format!("{prefix}{src}"));
+        existing_set.contains(dest.as_str())
+    }) {
+        prefix = format!("{lease}before-{suffix_n}-");
+        suffix_n += 1;
+    }
+    let mut alias = BTreeMap::new();
+    let plan: Vec<(String, String)> = matched
+        .into_iter()
+        .map(|src| {
+            let dest = public_file_name(cx, run.id, &format!("{prefix}{src}"));
+            let expected = cx.jr.text(&format!("{BASE}{src}"));
+            if expected != dest {
+                alias.insert(expected, dest.clone());
+            }
+            (src, dest)
+        })
+        .collect();
+
+    let dir = format!("{}/runs/{}", cx.ctx.cfg.data_dir, run.id);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        cx.log(&format!("could not prepare run directory for before pictures: {e}"));
+        return 0;
+    }
+    let mut downloads = stream::iter(plan)
+        .map(|(src, dest)| async move {
+            let data = sb.download(&b.id, &format!("{base_out}/{src}")).await;
+            (src, dest, data)
+        })
+        .buffered(4);
+    let mut written: Vec<String> = vec![];
+    while let Some((src, dest, res)) = downloads.next().await {
+        if stop_early() {
+            break;
+        }
+        match res.and_then(|bytes| Ok(std::fs::write(format!("{dir}/{dest}"), bytes)?)) {
+            Ok(()) => written.push(dest),
+            Err(e) => cx.log(&format!("could not copy before picture {src}: {e:#}")),
+        }
+    }
+    let remove_written = |written: &[String]| {
+        for f in written {
+            let _ = std::fs::remove_file(format!("{dir}/{f}"));
+        }
+    };
+    if written.is_empty() || stop_early() {
+        remove_written(&written);
+        return 0;
+    }
+    let written_set: HashSet<&str> = written.iter().map(String::as_str).collect();
+    let aliased_resolved = with_aliases(resolved, &alias);
+    // Copy ONLY `before` entries onto `saved_judged`, pruned to files actually written to disk,
+    // so the published outcome, decision and check results can never be altered here.
+    let mut updated = saved_judged.clone();
+    let mut attached = 0usize;
+    if let (Some(dst_checks), Some(src_checks)) = (updated["verdict"]["checks"].as_array_mut(), aliased_resolved["verdict"]["checks"].as_array()) {
+        for (dst, src) in dst_checks.iter_mut().zip(src_checks.iter()) {
+            let Some(before) = src.get("before").filter(|b| b.is_object()) else { continue };
+            let proof: Vec<Value> = before["proof"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.as_str().filter(|name| written_set.contains(*name)).map(|s| Value::String(s.to_owned())))
+                .collect();
+            if !proof.is_empty() {
+                dst["before"] = json!({ "observed": before["observed"].as_str().unwrap_or(""), "proof": proof });
+                attached += 1;
+            }
+        }
+    }
+    if attached == 0 {
+        remove_written(&written);
+        return 0;
+    }
+    let mut merged_files = existing_files.to_vec();
+    for f in &written {
+        if !merged_files.contains(f) {
+            merged_files.push(f.clone());
+        }
+    }
+    let files_json = match serde_json::to_string(&merged_files) {
+        Ok(s) => s,
+        Err(e) => {
+            cx.log(&format!("could not serialize updated run files: {e}"));
+            remove_written(&written);
+            return 0;
+        }
+    };
+    match cx.ctx.db.attach_run_evidence(cx.job, run, &updated.to_string(), &files_json, "base.evidence.saved") {
+        Ok(true) => {
+            if let Err(e) = write_verdict_json(cx, run, &updated) {
+                cx.log(&format!("could not update verdict.json with before pictures: {e}"));
+            }
+            if let Err(e) = report_step(cx, run.id, "report.before").await {
+                cx.log(&format!("could not refresh the result with before pictures: {e:#}"));
+            }
+            attached
+        }
+        Ok(false) => {
+            remove_written(&written);
+            0
+        }
+        Err(e) => {
+            cx.log(&format!("could not save before pictures: {e:#}"));
+            remove_written(&written);
+            0
+        }
+    }
 }
 
 /// The decision and its evidence are durable. GitHub can publish while the worker cleans the
@@ -766,8 +1174,12 @@ fn attempt_facts(cx: &Cx<'_>) -> Result<Vec<Facts>> {
 
 /// Reports the run as `finished` saved it. An older server publishes the verdict and files it is sent, not the stored ones.
 pub(super) async fn report_saved(cx: &Cx<'_>, id: i64) -> Result<()> {
+    report_step(cx, id, "report").await
+}
+
+async fn report_step(cx: &Cx<'_>, id: i64, key: &str) -> Result<()> {
     cx.jr
-        .step("report", || async {
+        .step(key, || async {
             let (verdict, files) = cx.ctx.db.run_result(id)?.unwrap_or_default();
             let judged = verdict.and_then(|v| serde_json::from_str::<Value>(&v).ok());
             let files: Vec<String> = serde_json::from_str(&files).unwrap_or_default();
@@ -891,6 +1303,18 @@ fn decision_files(cx: &Cx<'_>, run: &Run, judged: &Value, mut files: Vec<String>
     } else if dest.join(RECIPE_PATCH).is_file() && !files.iter().any(|f| f == RECIPE_PATCH) {
         files.push(RECIPE_PATCH.into());
     }
+    let write = write_verdict_json(cx, run, judged);
+    files.retain(|f| f != "verdict.json");
+    match write {
+        Ok(()) => files.push("verdict.json".into()),
+        Err(e) => cx.log(&format!("could not store verdict.json: {e}")),
+    }
+    files
+}
+
+fn write_verdict_json(cx: &Cx<'_>, run: &Run, judged: &Value) -> std::io::Result<()> {
+    let dest = std::path::Path::new(&cx.ctx.cfg.data_dir).join("runs").join(run.id.to_string());
+    std::fs::create_dir_all(&dest)?;
     let mut document = judged["verdict"].clone();
     if document.is_null() {
         document = json!({"checks":[],"proof":[]});
@@ -898,13 +1322,7 @@ fn decision_files(cx: &Cx<'_>, run: &Run, judged: &Value, mut files: Vec<String>
     document["verdict"] = judged["outcome"].clone();
     document["decision"] = judged["decision"].clone();
     let pending = dest.join(".decision.tmp");
-    let write = std::fs::write(&pending, format!("{document:#}\n")).and_then(|_| std::fs::rename(pending, dest.join("verdict.json")));
-    files.retain(|f| f != "verdict.json");
-    match write {
-        Ok(()) => files.push("verdict.json".into()),
-        Err(e) => cx.log(&format!("could not store verdict.json: {e}")),
-    }
-    files
+    std::fs::write(&pending, format!("{document:#}\n")).and_then(|_| std::fs::rename(pending, dest.join("verdict.json")))
 }
 
 /// A failed check the tester put down to the base branch (`pre_existing`) is believed only after it ran
@@ -964,7 +1382,7 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
         // prepare and finish see the base as head too: nothing in the copy is the PR's.
         let base_run = Run { head: run.base.clone(), ..run.clone() };
         let tested = match &unavailable {
-            None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some((&asks, dir)), None).await?),
+            None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some((&asks, dir)), None, None).await?),
             Some(_) => None,
         };
         Ok::<_, anyhow::Error>((unavailable, tested))
@@ -1544,13 +1962,15 @@ async fn read_facts(
 /// `data`: the data script the repair wrote for this run, set up on the copy before the tester starts.
 /// `claims`: the test on the base branch, of these checks only (`on_base`), with the PR attempt dir for batch-plan reuse; leaves the run's progress alone.
 /// `settled`: what the first test settled and its dir, for a second test that runs only what the copy blocked (`settle`).
-async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<(&[Value], &str)>, settled: Option<(&Settled, &str)>) -> Result<Attempt> {
+async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<(&[Value], &str)>, settled: Option<(&Settled, &str)>, stop_early: Option<&(dyn Fn() -> bool + Send + Sync)>) -> Result<Attempt> {
+    let default_stop = || cx.stopped();
+    let stop: &(dyn Fn() -> bool + Send + Sync) = stop_early.unwrap_or(&default_stop);
     let sb = cx.sb();
     let k = |s: &str| format!("a{n}.{s}");
     let (mut recording, mut retest) = (false, false);
     let mut error = None;
     let mut relay_fault = false;
-    if let Err(e) = attempt_tester(cx, p, run, b, gid, dir, pr, n, data, claims, settled, &mut recording, &mut retest).await {
+    if let Err(e) = attempt_tester(cx, p, run, b, gid, dir, pr, n, data, claims, settled, &mut recording, &mut retest, stop).await {
         cx.log(&format!("✗ {e:#}"));
         relay_fault = crate::model_relay::is_fault(&e);
         let e = cut(&cx.public(&format!("{e:#}")), 4000);
@@ -1586,7 +2006,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     // a process started before takeover. Record the selection before launching our own finish.
     let protocol = finish_protocol(cx, n).await?;
     let switch = if protocol == 2 { " --facts" } else { "" };
-    let wait = if cx.stopped() { 0 } else { 600 };
+    let wait = if stop() { 0 } else { 600 };
     let command = with_env(
         b,
         &format!(
@@ -1594,7 +2014,6 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
             b.repo, b.recipe, run.pr, run.head, run.base
         ),
     );
-    let cancelled = || cx.stopped();
     let first = n == 1 && claims.is_none();
     let finish = async {
         let t = std::time::Instant::now();
@@ -1605,8 +2024,8 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         Ok::<_, anyhow::Error>((facts, t.elapsed().as_secs()))
     };
     let (finished, ()) = tokio::join!(finish, async {
-        if !first && recording && !cancelled() {
-            make_videos(cx, b, run, dir, n, None, true, true, &cancelled).await;
+        if !first && recording && !stop() {
+            make_videos(cx, b, run, dir, n, None, true, true, stop).await;
         }
     });
     let (facts, verdict_secs) = finished?;
@@ -1616,7 +2035,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         quarantine_teardown(cx, b, retry.as_deref().unwrap_or(&command), Some(gid))?;
         cx.log(note);
     }
-    if cx.stopped() {
+    if stop() {
         return Ok(Attempt::failed(clean));
     }
     let counts = facts.counts();
@@ -1783,7 +2202,7 @@ async fn clips_to_make<F: std::future::Future<Output = bool>>(w: &Windows, has: 
 
 /// The part of an attempt that may fail: the copy up, the prompt, the tester and its recording.
 #[allow(clippy::too_many_arguments)]
-async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<(&[Value], &str)>, settled: Option<(&Settled, &str)>, recording_out: &mut bool, retest_out: &mut bool) -> Result<()> {
+async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<(&[Value], &str)>, settled: Option<(&Settled, &str)>, recording_out: &mut bool, retest_out: &mut bool, stop: &(dyn Fn() -> bool + Send + Sync)) -> Result<()> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
     let k = |s: &str| format!("a{n}.{s}");
     // Fresh each time: a run that starts again must not show a lost attempt's proof. Once per attempt:
@@ -1857,7 +2276,6 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     if claims.is_none() {
         stage(cx, run.id, n, Stage::Copy).await;
     }
-    let cancelled = || cx.stopped();
     // Two sizes or more: prepare also starts the mirror, which shows the copy at every size at once.
     let sizes = if viewports.len() > 1 { format!(" --sizes {}", viewports.iter().map(|v| v.id.as_str()).collect::<Vec<_>>().join(",")) } else { String::new() };
     // The project's keys for its outside services (docs/access.md), for prepare alone: it reads and
@@ -1894,7 +2312,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
                 cx.log(&format!("✗ the key for {name} cannot be opened; that service runs as a fake. Store it again on the Setup page."));
             }
             // A run cancelled or superseded meanwhile gets no key.
-            if cx.stopped() {
+            if stop() {
                 bail!("the run was cancelled before its keys were handed over");
             }
             let path = q(keys_file);
@@ -1902,7 +2320,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             if created.exit_code != Some(0) {
                 bail!("could not create the private project access file; check sandbox storage and rerun");
             }
-            if cx.stopped() {
+            if stop() {
                 bail!("the run was cancelled before its keys were handed over");
             }
             sb.write_file(&b.id, keys_file, payload.to_string().as_bytes()).await?;
@@ -1939,7 +2357,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             };
             (recipe, notes.ok().flatten(), prompt_addendum)
         };
-        let mut prep_fut = std::pin::pin!(long_prepare(cx, b, &prepare_key, &prepare, gid, &cancelled));
+        let mut prep_fut = std::pin::pin!(long_prepare(cx, b, &prepare_key, &prepare, gid, stop));
         let mut read_fut = std::pin::pin!(pre_read);
         let mut pre = (None, None, None);
         let prep = tokio::select! {
@@ -1951,7 +2369,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         };
         (prep, pre.0, pre.1, pre.2)
     } else {
-        (long_prepare(cx, b, &prepare_key, &prepare, gid, &cancelled).await, None, None, None)
+        (long_prepare(cx, b, &prepare_key, &prepare, gid, stop).await, None, None, None)
     };
     // prepare deleted it when it started; this covers a prepare that never ran.
     let _ = sb.exec(&b.id, &format!("rm -f {}", q(keys_file)), 30).await;
@@ -2140,7 +2558,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         &k("tester"),
         [&format!("{dir}/work/prompt.txt"), last_file, &transcript],
         effort,
-        Long { timeout: tester_time, cancelled: &cancelled, on_tick: Some(&tick), done: None },
+        Long { timeout: tester_time, cancelled: stop, on_tick: Some(&tick), done: None },
     )
     .await;
     tick(String::new()).await;
@@ -2157,7 +2575,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             .await?;
     }
     let tester = tester?;
-    cx.note(&k("log.done"), &if cx.stopped() {
+    cx.note(&k("log.done"), &if stop() {
         "the tester was stopped".to_string()
     } else if tester.timed_out {
         format!("the tester ran out of time ({} min)", js_num((tester_time.as_secs_f64() / 60.0).round()))
@@ -2323,14 +2741,7 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     let dir = format!("{}/runs/{}", cx.ctx.cfg.data_dir, run.id);
     std::fs::create_dir_all(&dir)?;
     // Derive a collision-resistant public name before persisting an alias or a manifest.
-    let public_name = |name: &str| {
-        let filtered = cx.jr.text(name);
-        if filtered == name { return name.to_owned(); }
-        use sha2::{Digest, Sha256};
-        let suffix = name.rsplit('.').next().unwrap_or("bin");
-        let digest = Sha256::digest(format!("{}:{}:{name}", cx.ctx.cfg.session_secret, run.id).as_bytes());
-        format!("proof-{}.{}", hex::encode(&digest[..12]), suffix)
-    };
+    let public_name = |name: &str| public_file_name(cx, run.id, name);
     let mut alias = BTreeMap::new();
     for name in &all {
         let kept = public_name(duplicate.get(name).unwrap_or(name));
@@ -2385,6 +2796,18 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
     refs.sort_by_key(|f| f.trim_start_matches("reference-").split('.').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(u32::MAX));
     saved.extend(refs);
     Ok(Collected { complete, files: saved, alias })
+}
+
+/// Derives a collision-resistant public filename when credential redaction changes `name`.
+fn public_file_name(cx: &Cx<'_>, run_id: i64, name: &str) -> String {
+    let filtered = cx.jr.text(name);
+    if filtered == name {
+        return name.to_owned();
+    }
+    use sha2::{Digest, Sha256};
+    let suffix = name.rsplit('.').next().unwrap_or("bin");
+    let digest = Sha256::digest(format!("{}:{}:{name}", cx.ctx.cfg.session_secret, run_id).as_bytes());
+    format!("proof-{}.{}", hex::encode(&digest[..12]), suffix)
 }
 
 /// Before using the slot for a new run, reclaim old, torn-down run directories. The
@@ -2820,5 +3243,66 @@ mod fallback_tests {
         assert_eq!(tester_effort(false, true, false, Some(600), false), "medium");
         assert_eq!(tester_effort(false, false, true, Some(600), false), "medium");
         assert_eq!(tester_effort(false, false, false, Some(600), true), "medium");
+    }
+
+    #[test]
+    fn classify_base_work_defers_only_strictly_optional_before_pictures() {
+        use super::{classify_base_work, Attempt, BaseWork};
+        let make = |outcome: &str, checks: Value, counts: bool, clean: bool| Attempt {
+            counts,
+            clean,
+            outcome: outcome.into(),
+            judged: Some(json!({
+                "outcome": outcome,
+                "problems": [],
+                "verdict": { "verdict": outcome, "summary": "s", "checks": checks, "proof": ["after.png"] }
+            })),
+            videos: None,
+            error: None,
+            retest: false,
+        };
+        let compare_check = json!({ "expect": "new heading", "observed": "shown", "result": "pass", "focus": true, "compare": true, "proof": ["after.png"] });
+        let pre_existing = json!({ "expect": "footer", "observed": "broken", "result": "fail", "pre_existing": "broken on main", "proof": ["f.png"] });
+
+        // 1. Optional before pictures only -> OptionalBefore (both normal and confirmed gate).
+        let pass_compare = make("PASS", json!([compare_check]), true, true);
+        assert!(matches!(classify_base_work(false, &pass_compare), BaseWork::OptionalBefore(c) if c.len() == 1));
+        assert!(matches!(classify_base_work(true, &pass_compare), BaseWork::OptionalBefore(c) if c.len() == 1));
+
+        // 2. BLOCKED + compare only (no failed checks) -> OptionalBefore.
+        let blocked_compare = make("BLOCKED", json!([compare_check, { "expect": "mail", "observed": "blocked", "result": "blocked" }]), true, true);
+        assert!(matches!(classify_base_work(false, &blocked_compare), BaseWork::OptionalBefore(c) if c.len() == 1));
+
+        // 3. Mixed pre_existing + compare -> Mandatory.
+        let mixed = make("PASS", json!([compare_check, pre_existing]), true, true);
+        assert_eq!(classify_base_work(false, &mixed), BaseWork::Mandatory);
+        assert_eq!(classify_base_work(true, &mixed), BaseWork::Mandatory);
+
+        // 4. Speed comparison (even with compare) -> Mandatory.
+        let mut timed = make("PASS", json!([compare_check]), true, true);
+        timed.judged.as_mut().unwrap()["measured"] = json!({ "method": "GET", "path": "/api", "requests": 5, "concurrency": 1, "expect": "faster", "p50": 120.0, "p99": 200.0, "ok": 5, "total": 5 });
+        assert_eq!(classify_base_work(false, &timed), BaseWork::Mandatory);
+
+        // 5. Confirmed gate unexplained failure -> Mandatory.
+        let fail_confirmed = make("FAIL", json!([{ "expect": "export", "observed": "500", "result": "fail", "focus": true, "proof": ["e.png"] }]), true, true);
+        assert_eq!(classify_base_work(true, &fail_confirmed), BaseWork::Mandatory);
+        assert_eq!(classify_base_work(false, &fail_confirmed), BaseWork::None);
+
+        // 6. Partial failure added onto BLOCKED + compare -> Mandatory (never early-publish over a failed check).
+        let partial_fail = make("BLOCKED", json!([compare_check, { "expect": "total", "observed": "wrong", "result": "fail", "proof": ["second-t.png"] }]), true, true);
+        assert_eq!(classify_base_work(true, &partial_fail), BaseWork::Mandatory);
+        assert_eq!(classify_base_work(false, &partial_fail), BaseWork::Mandatory);
+
+        // 7. Missed goal with compare -> Mandatory.
+        let mut missed_goal = make("PASS", json!([compare_check]), true, true);
+        missed_goal.judged.as_mut().unwrap()["verdict"]["goals"] = json!([{ "issue": "#1", "goal": "g", "observed": "missed", "result": "missed" }]);
+        assert_eq!(classify_base_work(false, &missed_goal), BaseWork::Mandatory);
+
+        // 8. Unclean teardown -> Mandatory (skips base copy immediately anyway).
+        assert_eq!(classify_base_work(false, &make("PASS", json!([compare_check]), true, false)), BaseWork::Mandatory);
+
+        // 9. No compare/pre_existing/measure or uncounted -> None.
+        assert_eq!(classify_base_work(false, &make("PASS", json!([{ "expect": "ok", "observed": "ok", "result": "pass", "proof": ["a.png"] }]), true, true)), BaseWork::None);
+        assert_eq!(classify_base_work(false, &make("PASS", json!([compare_check]), false, true)), BaseWork::None);
     }
 }
