@@ -62,15 +62,15 @@ test("pr comment: the PDD Kit report block lists its checks, leaves counts alone
   const on = renderComment(input(judged(checks, source("used"))));
   const off = renderComment(input(judged(checks.map(({ pdd: _pdd, ...c }) => c))));
   assert.match(on, /\*\*PDD Kit report:\*\* gespann read `plans\/checkout\.md`, and the tester added 1 browser check/);
-  assert.match(on, /^- <img [^>]*alt="Passed"> History stays after the bar expires$/m);
+  assert.match(on, /^- <img [^>]*alt="Passed"> \[Check 2\]\(https:\/\/x\/runs\/9#check-2\) History stays after the bar expires$/m);
   assert.equal(on.split("\n")[0], off.split("\n")[0]);
   assert.match(on, /2 passed checks/);
   assert.doesNotMatch(off, /PDD/);
 
   const many = Array.from({ length: 7 }, (_, i): Check => ({ expect: `Extra ${i + 1}`, observed: "ok", result: "pass", proof: [], pdd: true }));
   const list = renderComment(input(judged(many, source("used"))));
-  assert.match(list, /- <img [^>]*> Extra 5$/m);
-  assert.doesNotMatch(list, /- <img [^>]*> Extra 6$/m);
+  assert.match(list, /- <img [^>]*> \[Check 5\]\(https:\/\/x\/runs\/9#check-5\) Extra 5$/m);
+  assert.doesNotMatch(list, /#check-6/);
   assert.match(list, /2 more checks on the \[run page\]/);
 
   const missing = renderComment(input(judged([checks[0] as Check], source("missing"))));

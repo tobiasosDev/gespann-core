@@ -359,12 +359,16 @@ const PDD_MAX = 5;
  * tester added from it. Advisory: those checks also stand in the usual lists, and the title count is unchanged.
  */
 export function pddLines(base: string, pdd: PddSource, checks: Check[], runUrl: string): string[] {
-  const related = checks.filter((x) => x.pdd);
+  // The run page numbers checks in verdict order, before grouping them by result.
+  const related = checks.flatMap((check, i) => check.pdd ? [{ check, n: i + 1 }] : []);
   const more = related.length - PDD_MAX;
   return [
     "",
     `**PDD Kit report:** ${pddNote(pdd, related.length)}`,
-    ...(related.length ? ["", ...related.slice(0, PDD_MAX).map((x) => `- ${icon(base, MARK[x.result] ?? UNKNOWN)} ${checkText(x, 80)}`)] : []),
+    ...(related.length ? [""] : []),
+    ...related.slice(0, PDD_MAX).map(({ check, n }) =>
+      `- ${icon(base, MARK[check.result] ?? UNKNOWN)} [Check ${n}](${runUrl}#check-${n}) ${checkText(check, 80)}`,
+    ),
     ...(more > 0 ? ["", `${count(more, "more check")} on the [run page](${runUrl}).`] : []),
   ];
 }
