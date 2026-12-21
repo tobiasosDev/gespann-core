@@ -115,6 +115,7 @@ test("the tester switches a flag with the recipe's command, in the run's environ
 test("a failing setup step tears down and reports, without env.down for a copy never started", async () => {
   const c = ctx();
   const r = parseRecipe(RECIPE.replace(`echo "PORT=4321" >> "$GESPANN_ENV"; `, "echo private-diagnostic >&2; exit 3; "));
+  r.pdd = { ci: "report.md" };
   const p = await prepare(c, r);
   assert.equal(p.ok, false);
   assert.match(p.error ?? "", /setup step "port" failed/);
@@ -122,6 +123,7 @@ test("a failing setup step tears down and reports, without env.down for a copy n
   const f = await finish(c, r, 0, true);
   assert.equal(f.outcome, "BLOCKED");
   assert.deepEqual(f.prepareFailure, p.prepareFailure);
+  assert.equal(f.judged.pdd, undefined);
   const receipt = JSON.parse(readFileSync(join(c.work, "facts.json"), "utf8"));
   assert.equal(receipt.prepareFailure, p.error);
   assert.equal(receipt.doc, "none");
@@ -190,10 +192,12 @@ test("finish after a failed prepare does not tear down twice", async () => {
 test("a failed required alongside check turns PASS into FAIL; a missing verdict is FAIL", async () => {
   const c = ctx();
   const r = parseRecipe(RECIPE.replace(`echo "golden ok" > "$GESPANN_WORK/golden.md"`, "exit 4"));
+  r.pdd = { ci: "report.md" };
   assert.ok((await prepare(c, r)).ok);
   const f = await finish(c, r, 10_000);
   assert.equal(f.outcome, "FAIL");
   assert.ok(f.judged.problems.includes("the tester wrote no verdict.json"));
+  assert.equal(f.judged.pdd, undefined);
   assert.ok(f.judged.problems.some((x) => /golden" exited 4/.test(x)));
 });
 

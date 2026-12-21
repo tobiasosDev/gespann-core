@@ -47,6 +47,21 @@ export interface Check {
   /** For a check of a feature flag the PR touches: the flag's key, and the state the copy ran it in. */
   flag?: string;
   state?: FlagState;
+  /** An extra browser check the tester added from an opted-in PDD Kit report. */
+  pdd?: boolean;
+}
+
+export type PddState = "used" | "missing" | "unreadable" | "stale" | "changed";
+export interface PddSource {
+  state: PddState;
+  /** Repo-relative path from the recipe (or CI filename), never report text. */
+  file: string;
+  /** Committed Git blob, or the CI file bound to the tested Git tree. */
+  origin: "commit" | "ci";
+  /** Open assumptions the tester could use. */
+  usable: number;
+  /** Hints skipped because the PR changed rules, gate or trusted scope. */
+  ignored: number;
 }
 
 export type FlagState = "off" | "on";
@@ -241,6 +256,8 @@ export interface Judged {
   access?: AccessUse[];
   /** Data the repair set up for this run; absent when it set up none. */
   data?: DataState[];
+  /** Advisory PDD Kit report status, added by `finish` when opted in; kept on retries. */
+  pdd?: PddSource;
   /** One side of a speed claim, as `gespann measure` wrote it on this copy (`finish` in run.ts). */
   measured?: Measured;
   /**
@@ -319,7 +336,7 @@ function validateEntries(v: Entry, problems: string[]): void {
         for (const field of ["flag", "state"]) {
           if (e[field] != null) requiredText(e, name, [field]);
         }
-        for (const field of ["focus", "same", "compare"]) {
+        for (const field of ["focus", "same", "compare", "pdd"]) {
           if (e[field] !== undefined && typeof e[field] !== "boolean") problems.push(`${name} ${field} must be true or false`);
         }
       } else if (key === "goals") {
@@ -366,7 +383,7 @@ function validatePlan(attempt: { progress?: string; observedProgress?: string },
     ? "progress.json is missing or unreadable. Using the last observed plan."
     : "progress.json is missing or unreadable. No plan is available to check.");
 
-  const planned = new Map<string, { expect: string; status: string; focus: boolean; lastSeen: number }>();
+  const planned = new Map<string, { expect: string; status: string; focus: boolean; pdd: boolean; lastSeen: number }>();
   const planProblems: string[] = [];
   for (const [index, snapshot] of snapshots.entries()) {
     const ids = new Set<string>();
@@ -383,7 +400,7 @@ function validatePlan(attempt: { progress?: string; observedProgress?: string },
       const result = string(check.result);
       // A retry clears the previous result. A plan edit alone cannot erase work already started.
       const status = result === "running" || RESULTS.has(result) ? result : previous?.status ?? "";
-      planned.set(id, { expect: check.expect, status, focus: check.focus === true || previous?.focus === true, lastSeen: index });
+      planned.set(id, { expect: check.expect, status, focus: check.focus === true || previous?.focus === true, pdd: check.pdd === true || previous?.pdd === true, lastSeen: index });
     }
   }
   problems.push(...new Set(planProblems));
@@ -398,7 +415,7 @@ function validatePlan(attempt: { progress?: string; observedProgress?: string },
   }
   const legacy = !answers.size && anonymous.length > 0;
   const open: string[] = [];
-  for (const [id, { expect, status, focus, lastSeen }] of planned) {
+  for (const [id, { expect, status, focus, pdd, lastSeen }] of planned) {
     const completed = RESULTS.has(status);
     if ((!status && lastSeen !== snapshots.length - 1) || (legacy && !completed)) continue;
     const answer = answers.get(id);
@@ -413,6 +430,7 @@ function validatePlan(attempt: { progress?: string; observedProgress?: string },
       continue;
     }
     if (focus) answer.focus = true;
+    if (pdd) answer.pdd = true;
     if (completed && answer.result !== status) {
       problems.push(`planned check ${id} (${expect}) ended with ${status} in progress.json. Report that result in verdict.json.`);
     }
@@ -454,7 +472,7 @@ export function adjustedKind(written: string, checks: Check[], missed: boolean, 
  * match fails the PR like a missed goal. Progress checks are reconciled with this attempt's verdict
  * by ID before a repair merges results from the previous attempt.
  */
-export function judge(raw: string | null, proofExists: (file: string) => boolean, issues: string[] = [], flags: string[] = [], references: string[] = [], focus: string[] = [], attempt: { progress?: string; observedProgress?: string; settled?: Entry; diff?: string[] } = {}): Judged {
+export function judge(raw: string | null, proofExists: (file: string) => boolean, issues: string[] = [], flags: string[] = [], references: string[] = [], focus: string[] = [], attempt: { progress?: string; observedProgress?: string; settled?: Entry; diff?: string[]; pddUsable?: boolean } = {}): Judged {
   const focused = new Set(focus.map(sameCheck));
   if (raw === null) return { verdict: null, outcome: "FAIL", problems: ["the tester wrote no verdict.json"] };
   let v: unknown;
@@ -496,6 +514,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     const state = c.state === undefined || c.state === null ? undefined : string(c.state);
     if (state !== undefined && !STATES.has(state)) problems.push(`check state ${JSON.stringify(state)} is not off or on`);
     if (!!flag !== (state !== undefined)) problems.push("a flag check needs both flag and state");
+    const pdd = c.pdd === true && attempt.pddUsable !== false;
     checks.push({
       ...(id ? { id } : {}),
       expect: string(c.expect),
@@ -510,6 +529,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
       ...(typeof c.same === "boolean" ? { same: c.same } : {}),
       ...(compare ? { compare: true } : {}),
       ...(flag && state && STATES.has(state) ? { flag, state: state as FlagState } : {}),
+      ...(pdd ? { pdd: true } : {}),
     });
   }
   const flagged: FlagVerdict[] = [];
@@ -666,7 +686,12 @@ export function mergeSettled(settled: Entry, second: Entry): Entry {
     if (!found.length) found = next.flatMap((n, i) => (copy[i] && checkKey(n) === key ? [i] : [])).slice(0, 1);
     for (const i of found) used[i] = true;
     for (const i of found) copy[i] = false;
-    return found.length ? found.map((i) => next[i] as Entry) : [noted(f, NOT_AGAIN)];
+    return found.length
+      ? found.map((i) => {
+          const n = next[i] as Entry;
+          return f.pdd === true && n.pdd !== true ? { ...n, pdd: true } : n;
+        })
+      : [noted(f, NOT_AGAIN)];
   });
   for (const f of first.filter((f) => !blocked(f))) {
     const key = checkKey(f);

@@ -7,6 +7,7 @@ import { GrantCheckError, permits, roleNeeded } from "./roles.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { sizeOfFile } from "../verify/sizes.ts";
+import { pddNote } from "../verify/pdd.ts";
 import { parseRecipe } from "../verify/recipe.ts";
 import { preExisting, type Before, type Judged } from "../verify/verdict.ts";
 import { conflictOf, issuesOf } from "./issues.ts";
@@ -420,6 +421,7 @@ const TOOLS: Tool[] = [
         ...(judged?.data?.length ? { data_set_up: judged.data } : {}),
         // A speed claim timed on the base and on the PR in the same sandbox: p50, p99 and successes of both sides.
         ...(judged?.measure ? { measure: judged.measure } : {}),
+        ...(judged?.pdd ? { pdd: { ...judged.pdd, note: pddNote(judged.pdd, (judged.verdict?.checks ?? []).filter((c) => c.pdd).length) } } : {}),
         ...(files.includes(RECIPE_PATCH)
           ? {
               recipe_patch: {

@@ -523,6 +523,17 @@ export interface Check {
   state?: "off" | "on";
   /** The same steps on the base branch without the PR (newer runs): what its tester saw and its screenshot. */
   before?: { observed: string; proof?: string[] };
+  /** An extra browser check the tester added from an opted-in PDD Kit report. */
+  pdd?: boolean;
+}
+
+export type PddState = "used" | "missing" | "unreadable" | "stale" | "changed";
+export interface PddSource {
+  state: PddState;
+  file: string;
+  origin: "commit" | "ci";
+  usable: number;
+  ignored: number;
 }
 
 /** A feature flag the PR touches: tested off and on, or why not. */
@@ -623,6 +634,7 @@ export interface Judged {
   partialChecks?: PartialCheck[];
   access?: AccessUse[];
   data?: DataState[];
+  pdd?: PddSource;
   /** Notes on feature flags that do not change the result (src/verify/verdict.ts). */
   flagNotes?: string[];
 }

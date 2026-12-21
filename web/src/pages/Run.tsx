@@ -1,4 +1,4 @@
-import { Check as CheckIcon, Database, ExternalLink, Link2, Plug, RotateCw } from "lucide-react";
+import { Check as CheckIcon, Database, ExternalLink, FileSearch, Link2, Plug, RotateCw } from "lucide-react";
 import { type MouseEvent, type ReactNode, useCallback, useRef, useState } from "react";
 import { ago, api, attempt, changeLabel, duration, type Check, type Decision, type Goal, type Progress, type Reference, type RunDetail } from "../api.ts";
 import { LiveChecks, RESULT_ICON, StageStrip, waitingText } from "../components/Live.tsx";
@@ -9,6 +9,7 @@ import { Button, Card, CardHeader, Empty, Fold, LinkButton, Log, MediaVideo, Mon
 import { cn } from "../cn.ts";
 import { holdInView, navigate, setHash, useHash, useResource, useTick } from "../live.ts";
 import { Link } from "../nav.tsx";
+import { pddCopy } from "../pdd.ts";
 import { type Action, bandOf, conflictHelp, errorSteps, named as nameCount, type Note } from "../run-state.ts";
 import { cutsOf, proofCut, sizeOfFile, sizesNamed } from "../sizes.ts";
 
@@ -33,6 +34,7 @@ const minutes = (s: number) => {
   return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
 };
 const GOAL_RESULT = { met: "pass", missed: "fail", blocked: "blocked" } as const;
+const FROM_PDD = "From the PDD Kit report";
 
 /**
  * The goal's issue page. Runs from before goals carried it: `#12` is an issue of the run's repository,
@@ -364,6 +366,11 @@ export function Run({ id }: { id: number }) {
     </Button>
   );
 
+  // An opted-in PDD Kit report (verdict.pdd): it only adds checks, so it shows as a note and a line on those checks.
+  const pdd = r.verdict?.pdd;
+  const fromPdd = (it: Item) => !!pdd && it.check?.pdd === true;
+  const pddItems = pdd ? items.filter(fromPdd) : [];
+
   /** What the item is, under its title: what the tester saw and why it counts the way it does. */
   const details = (it: Item) => (
     <>
@@ -390,6 +397,7 @@ export function Run({ id }: { id: number }) {
           <span className="font-semibold">Target:</span> {it.ref.why}
         </p>
       )}
+      {fromPdd(it) && <p className="mt-1 text-small text-muted-foreground">{FROM_PDD}</p>}
     </>
   );
 
@@ -634,6 +642,7 @@ export function Run({ id }: { id: number }) {
                 </p>
               )}
               {it.result !== "pass" && it.observed && <p className="mt-0.5 text-small break-words text-muted-foreground">{it.observed}</p>}
+              {fromPdd(it) && <p className="text-small text-muted-foreground">{FROM_PDD}</p>}
             </div>
             {beforeOf(it) ? (
               <div className="col-start-2 col-end-4 row-start-2 sm:col-end-5">{proofOf(it)}</div>
@@ -745,6 +754,37 @@ export function Run({ id }: { id: number }) {
               ))}
             </div>
           </div>
+        )}
+      </Card>
+    </Section>
+  );
+
+  const pddText = pdd && pddCopy(pdd, pddItems.length);
+  const pddSection = pdd && pddText && (
+    <Section title={`PDD Kit report: ${pddText.count}`} description="Advisory: the report itself never changes the result.">
+      <Card className="divide-y divide-border">
+        <div className="grid grid-cols-[1rem_minmax(0,1fr)] gap-x-2.5 px-4 py-3">
+          <FileSearch className="mt-1 size-4 text-muted-foreground" aria-hidden />
+          <p className="min-w-0 text-body break-words text-muted-foreground">
+            {pddText.lead}
+            <Mono className="break-all">{pdd.file}</Mono>
+            {pddText.tail}
+          </p>
+        </div>
+        {pddItems.length > 0 && (
+          <ul aria-label="Checks from the PDD Kit report" className="divide-y divide-border">
+            {pddItems.map((it) => (
+              <li key={it.key}>
+                <a href={`#${it.key}`} className="grid min-h-11 grid-cols-[1rem_minmax(0,1fr)] items-start gap-x-2.5 px-4 py-3 text-body underline-offset-2 hover:underline">
+                  <span className="flex h-6 items-center">{RESULT_ICON[it.result]}</span>
+                  <span className="min-w-0 break-words">
+                    <span className="block text-small text-muted-foreground">{it.label}</span>
+                    {it.title}
+                  </span>
+                </a>
+              </li>
+            ))}
+          </ul>
         )}
       </Card>
     </Section>
@@ -947,6 +987,7 @@ export function Run({ id }: { id: number }) {
         {passedFold}
         {look.length > 0 && recordingSection}
         {flagsSection}
+        {pddSection}
         {othersFold}
         {copySetup}
         {logFold}

@@ -13,7 +13,8 @@ import { accessUses, proxyMode, type AccessPolicy } from "./access.ts";
 export { accessUses, proxyMode, FORK_WHY } from "./access.ts";
 import { DIFF_LINES, FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
-import { adjustedKind, judge, SETTLED, type AccessUse, type DataState, type Judged } from "./verdict.ts";
+import { adjustedKind, judge, SETTLED, type AccessUse, type DataState, type Judged, type PddSource } from "./verdict.ts";
+import { loadPdd, PDD_FILE, pddConfigFile, readPddState } from "./pdd.ts";
 import { KITS_FILE, type KitUse } from "./kits.ts";
 import { readMeasured } from "./measure.ts";
 import { httpUrl, probe, probeUrl, tcpUrl, READINESS_MS, type PrepareFailure, type ProbeMode } from "./readiness.ts";
@@ -952,7 +953,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   } else {
     // An older or interrupted run can leave these without a state file.
     for (const file of readdirSync(ctx.work)) {
-      if (file === "env" || file === DATA_FILE || file.endsWith(".exit") || file.endsWith(".exit.tmp")) rmSync(join(ctx.work, file), { force: true });
+      if (file === "env" || file === DATA_FILE || file === PDD_FILE || file.endsWith(".exit") || file.endsWith(".exit.tmp")) rmSync(join(ctx.work, file), { force: true });
     }
   }
   const state: State = { services: [], alongside: [] };
@@ -1248,6 +1249,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
     saveResult(result, "none", []);
     return result;
   }
+  const pdd = resolvePdd(ctx, r);
   const checks = state?.alongside ?? [];
   const until = performance.now() + waitMs;
   while (left(until) && checks.some((a) => a.required && !a.stopped && !existsSync(a.statusFile) && alive(a.pid))) {
@@ -1277,7 +1279,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
       flagKeys(ctx),
       images.map((i) => i.file),
       focusChecks(progress),
-      { progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")), settled: settledVerdict(ctx.work), diff: diffLines(ctx) },
+      { progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")), settled: settledVerdict(ctx.work), diff: diffLines(ctx), pddUsable: Boolean(pdd && pdd.usable > 0) },
     );
     // Each goal links to its issue, on GitHub or in Linear.
     for (const g of judged.verdict?.goals ?? []) {
@@ -1319,6 +1321,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
   }
   const data = readDataStates(join(ctx.work, DATA_FILE));
   if (data.length) judged.data = data;
+  if (judged.verdict && pdd) judged.pdd = pdd;
   const measured = readMeasured(ctx.out);
   if (measured) {
     const origin = (u: string | undefined) => { try { return u ? new URL(u).origin : undefined; } catch { return undefined; } };
@@ -1328,6 +1331,14 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
   const result: Finished = { judged, alongside, outcome, teardownErrors };
   saveResult(result, raw === null ? "none" : !judged.verdict ? "unreadable" : rule.length ? "rejected" : "valid", rule);
   return result;
+}
+
+function resolvePdd(ctx: RunContext, r: Recipe): PddSource | undefined {
+  if (!r.pdd) return undefined;
+  const saved = readPddState(ctx.work);
+  const expectedOrigin = r.pdd.ci ? "ci" : "commit";
+  if (saved && saved.file === pddConfigFile(r.pdd) && saved.origin === expectedOrigin) return saved;
+  return loadPdd(r.pdd, { repoDir: ctx.root, base: ctx.base, work: ctx.work }).source;
 }
 
 function readIfPresent(file: string): string | undefined {

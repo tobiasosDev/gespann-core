@@ -206,6 +206,10 @@ Feature flags the PR touches are tested off and on.
 - The run page and PR comment report those sections and any missing size videos.
 - Lite sizes its display for the screen sizes configured on the project.
 
+### PDD Kit report
+
+A project that writes PDD Kit plans or research reports can name one in the recipe (`pdd:`). The tester may then add a browser check of an assumption the report leaves open. The run page, the PR comment and MCP show the report's state and those checks. It is advisory, gives no formal guarantee and never changes a result by itself: [docs/recipe.md](docs/recipe.md#pdd-kit-report).
+
 ## What you get
 
 - **Evidence:** when available, screenshots and a recording on the run page. The PR comment can also link to the recording or show a short GIF.

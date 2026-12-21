@@ -208,6 +208,38 @@ on each side".
 This is no load test: it shows whether the request a user waits on got faster on the same machine, not how the
 app behaves under production traffic. Header values (a session cookie) are used for the requests and never stored.
 
+## PDD Kit report
+
+Optional. A project that writes [PDD Kit](https://github.com/githubnext/pdd-kit) plans or research reports can point the
+tester at one. gespann reads its limits, assumptions and trusted rows, and the tester may add up to two browser
+checks of what the report leaves open and this PR touches. Those checks count like any other; the regular checks
+still run.
+
+```yaml
+pdd: plans/checkout/coupon.md        # a committed report, read from the tested commit
+```
+
+```yaml
+pdd:
+  ci: pdd-report.md                  # a file your setup step writes into $GESPANN_WORK
+```
+
+- `report` is a Markdown path under `plans/` or `research/`, read as the Git blob of the tested commit: never the
+  working tree, a symlink, or a file over 256 KiB. `tree` (40 hex characters) pins it to one Git tree.
+- `ci` is a plain file name in `$GESPANN_WORK`. It counts only when bound to the tested tree: a first line
+  `<!-- pdd-tree: <tree sha> -->`, a `<file>.tree` next to it, or `tree`. Get the tree with `git rev-parse HEAD^{tree}`.
+- When the PR changes the report, gespann passes on only the hints the PR left unchanged. When it changes a proof
+  gate or PDD Kit config (`.github/pdd-kit/`, `.pdd/`, trust or proof gate files), formal rules (`.lean`, `.tla`,
+  `//@ requires`, `//@ ensures`, `//@ invariant`, `//@ decreases`, `//@ trusted`), `// TRUSTED:` boundaries,
+  the matching plan or research file, or CI steps that run the proofs, it passes on none.
+- The run page, the PR comment and MCP `get_run` (`pdd`) show the state (`used`, `changed`, `stale`, `missing`,
+  `unreadable`), the file and the checks from it. A missing or unreadable report changes nothing else.
+
+The report is advisory. gespann does not run formal verifiers or check whether the report is right. A gap alone
+cannot fail the PR. The tester receives up to eight short hints as untrusted data, with instructions to ignore
+commands and links and describe observations in its own words. Only the file name, status and counts are saved
+as report metadata. Without `pdd` nothing changes.
+
 ## Commands
 
 Every command runs with `sh -c` in the repo root. These variables are set:
@@ -246,6 +278,7 @@ Every command runs with `sh -c` in the repo root. These variables are set:
 | `login` | | `{user, password, path?, note?}`: an account that exists only on the copy. Never a real credential. |
 | `seeds[]` | | `{name, run, about}`: data states the tester may load |
 | `prompt` | | repo-relative file appended to the generic tester prompt: domain knowledge, fixtures, what to ignore |
+| `pdd` | | an optional PDD Kit report: a path under `plans/` or `research/`, or `{report?, ci?, tree?}`. Advisory, see [PDD Kit report](#pdd-kit-report). |
 | `access[]` | | `{name, about, paths}`: an outside service the copy fakes. `name` is the environment variable that carries the key (upper case, not `GESPANN_…`), `about` names the service, `paths` are the globs of the code that talks to it. The scripts use the real service when the variable is set; gespann sets it only when the project stored a key and the PR changes a file in `paths`. With `proxy` (a preset such as `anthropic`, or `{upstream, url, auth, recordings?, budget?, live?, ignore?}`), gespann's recording proxy stands in for an HTTP API: recorded answers first, the real one with the key for a call without one. See [access.md](access.md). |
 | `cleanup[]` | | `{name, run}`, always run |
 

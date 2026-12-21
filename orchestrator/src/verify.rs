@@ -589,6 +589,9 @@ pub fn combine(first: &Value, second: &Value) -> Option<(Value, Vec<String>)> {
     if let Some(data) = second.get("data").filter(|d| d.is_array()) {
         judged["data"] = data.clone();
     }
+    if let Some(pdd) = second.get("pdd").filter(|p| p.is_object()).or_else(|| first.get("pdd").filter(|p| p.is_object())) {
+        judged["pdd"] = pdd.clone();
+    }
     Some((judged, carried))
 }
 
@@ -778,7 +781,11 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
         for &i in &found {
             used[i] = true;
             copy[i] = false;
-            checks.push(next_checks[i].clone());
+            let mut answered = next_checks[i].clone();
+            if f["pdd"] == true && answered["pdd"] != true {
+                answered["pdd"] = Value::Bool(true);
+            }
+            checks.push(answered);
         }
         if found.is_empty() {
             checks.push(noted(f, NOT_AGAIN));
@@ -2276,5 +2283,34 @@ mod measure_tests {
         let asks = base_asks(vec![json!({"expect": "e"})], Some(json!({"p50": 1})));
         let (claims, m) = split_asks(&asks);
         assert_eq!((claims, m), (vec![json!({"expect": "e"})], Some(json!({"p50": 1}))));
+    }
+
+    #[test]
+    fn combined_failure_keeps_its_pdd_source() {
+        let pdd = json!({"state": "used", "file": "plans/completion-delay.md", "origin": "commit", "usable": 2, "ignored": 0});
+        let first_fail = json!({
+            "outcome": "FAIL",
+            "problems": [],
+            "pdd": pdd,
+            "verdict": {
+                "verdict": "FAIL",
+                "summary": "failed",
+                "checks": [{"expect": "Expired bar hides history", "observed": "history cleared", "result": "fail", "pdd": true, "proof": ["fail.png"]}],
+                "proof": ["fail.png"]
+            }
+        });
+        let second_pass = json!({
+            "outcome": "PASS",
+            "problems": [],
+            "verdict": {
+                "verdict": "PASS",
+                "summary": "passed",
+                "checks": [{"expect": "Regular", "observed": "ok", "result": "pass", "proof": ["ok.png"]}],
+                "proof": ["ok.png"]
+            }
+        });
+        let (combined, _) = combine(&first_fail, &second_pass).unwrap();
+        assert_eq!(combined["pdd"], pdd);
+        assert_eq!(combined["verdict"]["checks"][1]["pdd"], json!(true));
     }
 }
