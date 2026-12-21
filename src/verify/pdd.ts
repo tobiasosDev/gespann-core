@@ -51,33 +51,43 @@ export function pddNote(p: PddSource, related: number): string {
   return `${p.state} (${p.file}, ${related})`;
 }
 
-const hintKey = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+const HTML_TAG_RE =
+  /<!--[\s\S]*?-->|<\/[a-zA-Z][a-zA-Z0-9-]*\s*>|<[a-zA-Z][a-zA-Z0-9-]*(?:\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>/g;
+const MAX_LOCAL_PATH_BYTES = 4096;
 
-function sanitizeHint(raw: string): string {
-  let s = raw
+/**
+ * Normalizes and sanitizes one hint while preserving operators, case, and Unicode.
+ * Used as the exact comparison key so semantic edits (e.g. `>= 50` -> `> 50`) never collapse.
+ */
+function sanitizeHintText(raw: string): string {
+  return raw
+    .normalize("NFC")
     // Drop trailing source citation arrows like `→ [name](url)` or `-> [name](url)`.
     .replace(/\s*(?:→|->)\s*\[[^\]]*\]\([^)]*\)\s*/g, " ")
     // Unwrap Markdown links `[label](url)` to label only (never keep URLs or relative paths).
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
     // Remove bare URLs and file links.
     .replace(/\b(?:https?|file|ftp|mailto):\/\/\S+|\bmailto:\S+/gi, " ")
-    // Strip HTML tags.
-    .replace(/<[^>]+>/g, " ")
+    // Strip HTML comments/tags without eating comparison operators like `< 50 && x > 0`.
+    .replace(HTML_TAG_RE, " ")
     // Prevent untrusted text from forging the prompt's untrusted-data delimiter.
     .replace(/(?:BEGIN|END)\s+UNTRUSTED\s+ASSUMPTION\s+DATA/gi, " ")
-    // Strip *(assumed)* noise and Markdown emphasis/code delimiters.
+    // Strip *(assumed)* noise and Markdown code/emphasis wrappers while keeping operators and underscores.
     .replace(/\*\(\s*assumed\s*\)\*/gi, "")
-    .replace(/[`*_~]+/g, "")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*\s](?:[^*]*?[^*\s])?)\*\*/g, "$1")
+    .replace(/~~([^~\s](?:[^~]*?[^~\s])?)~~/g, "$1")
     // Strip control characters.
     .replace(/[\u0000-\u001f\u007f]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  if (s.length > PDD_MAX_HINT_CHARS) {
-    const cut = s.slice(0, PDD_MAX_HINT_CHARS - 1);
-    const space = cut.lastIndexOf(" ");
-    s = `${cut.slice(0, space > PDD_MAX_HINT_CHARS * 0.6 ? space : cut.length).trimEnd()}…`;
-  }
-  return s;
+}
+
+function truncateHint(s: string): string {
+  if (s.length <= PDD_MAX_HINT_CHARS) return s;
+  const cut = s.slice(0, PDD_MAX_HINT_CHARS - 1);
+  const space = cut.lastIndexOf(" ");
+  return `${cut.slice(0, space > PDD_MAX_HINT_CHARS * 0.6 ? space : cut.length).trimEnd()}…`;
 }
 
 function splitTableRow(line: string): string[] | null {
@@ -118,11 +128,7 @@ function parseTableHints(lines: string[], start: number): { next: number; hints:
   return { next: i - 1, hints };
 }
 
-/**
- * Parses one bounded Markdown PDD Kit report/plan and returns sanitized, deduplicated open-assumption hints.
- * Returns `{ ok: false }` when the input is empty, binary/invalid, or does not look like a PDD Kit Markdown report.
- */
-export function parsePddReport(raw: string): { ok: true; hints: string[] } | { ok: false } {
+function parsePddEntries(raw: string): { ok: true; entries: Array<{ exact: string; hint: string }> } | { ok: false } {
   if (!raw || raw.length > PDD_MAX_BYTES * 2) return { ok: false };
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(raw)) return { ok: false };
   const stripped = raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
@@ -255,19 +261,26 @@ export function parsePddReport(raw: string): { ok: true; hints: string[] } | { o
   flushParagraph();
 
   const seen = new Set<string>();
-  const hints: string[] = [];
+  const entries: Array<{ exact: string; hint: string }> = [];
   for (const h of rawHints) {
-    const clean = sanitizeHint(h);
-    if (clean.length < 6) continue;
-    const key = hintKey(clean);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    hints.push(clean);
-    if (hints.length >= PDD_MAX_HINTS) break;
+    const exact = sanitizeHintText(h);
+    if (exact.length < 6 || seen.has(exact)) continue;
+    seen.add(exact);
+    entries.push({ exact, hint: truncateHint(exact) });
+    if (entries.length >= PDD_MAX_HINTS) break;
   }
 
-  if (!hasSignal && hints.length === 0) return { ok: false };
-  return { ok: true, hints };
+  if (!hasSignal && entries.length === 0) return { ok: false };
+  return { ok: true, entries };
+}
+
+/**
+ * Parses one bounded Markdown PDD Kit report/plan and returns sanitized, deduplicated open-assumption hints.
+ * Returns `{ ok: false }` when the input is empty, binary/invalid, or does not look like a PDD Kit Markdown report.
+ */
+export function parsePddReport(raw: string): { ok: true; hints: string[] } | { ok: false } {
+  const parsed = parsePddEntries(raw);
+  return parsed.ok ? { ok: true, hints: parsed.entries.map((e) => e.hint) } : parsed;
 }
 
 function gitRun(repoDir: string, args: string[], maxBuffer = 4 * 1024 * 1024): { ok: boolean; stdout: Buffer } {
@@ -320,11 +333,12 @@ function readGitBlob(repoDir: string, rev: string, repoPath: string): BlobResult
   return text === null ? { kind: "unreadable" } : { kind: "ok", text };
 }
 
-/** Opens and reads a regular file with O_NOFOLLOW (never follows symlinks, never reads FIFOs/devices/oversized files). */
+/** Opens and reads a regular file with O_NOFOLLOW | O_NONBLOCK (never follows symlinks, never blocks on FIFOs, never reads devices/oversized files). */
 function readLocalFileNoFollow(filePath: string, maxBytes: number): BlobResult {
+  if (!filePath || Buffer.byteLength(filePath, "utf8") > MAX_LOCAL_PATH_BYTES) return { kind: "unreadable" };
   let fd: number;
   try {
-    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     return code === "ENOENT" ? { kind: "missing" } : { kind: "unreadable" };
@@ -422,7 +436,7 @@ export function loadPdd(config: PddConfig, opts: LoadPddOptions): PddLoaded {
     const blob = readGitBlob(opts.repoDir, "HEAD", config.report);
     if (blob.kind === "missing") return empty("missing");
     if (blob.kind === "unreadable") return empty("unreadable");
-    const parsed = parsePddReport(blob.text);
+    const parsed = parsePddEntries(blob.text);
     if (!parsed.ok) return empty("unreadable");
     if (config.tree) {
       const headTree = gitRev(opts.repoDir, "HEAD^{tree}");
@@ -430,23 +444,23 @@ export function loadPdd(config: PddConfig, opts: LoadPddOptions): PddLoaded {
     }
     if (opts.base) {
       const cmp = diffAgainstBase(opts.repoDir, opts.base, config);
-      if (cmp.kind === "gate_changed") return empty("changed", parsed.hints.length);
+      if (cmp.kind === "gate_changed") return empty("changed", parsed.entries.length);
       if (cmp.kind === "report_changed") {
         const baseBlob = readGitBlob(opts.repoDir, cmp.baseRev, config.report);
-        if (baseBlob.kind !== "ok") return empty("changed", parsed.hints.length);
-        const baseParsed = parsePddReport(baseBlob.text);
-        if (!baseParsed.ok) return empty("changed", parsed.hints.length);
-        const baseKeys = new Set(baseParsed.hints.map(hintKey));
-        const unchanged = parsed.hints.filter((h) => baseKeys.has(hintKey(h)));
+        if (baseBlob.kind !== "ok") return empty("changed", parsed.entries.length);
+        const baseParsed = parsePddEntries(baseBlob.text);
+        if (!baseParsed.ok) return empty("changed", parsed.entries.length);
+        const baseExact = new Set(baseParsed.entries.map((e) => e.exact));
+        const unchanged = parsed.entries.filter((e) => baseExact.has(e.exact));
         return {
-          source: { state: "changed", file, origin, usable: unchanged.length, ignored: parsed.hints.length - unchanged.length },
-          hints: unchanged,
+          source: { state: "changed", file, origin, usable: unchanged.length, ignored: parsed.entries.length - unchanged.length },
+          hints: unchanged.map((e) => e.hint),
         };
       }
     }
     return {
-      source: { state: "used", file, origin, usable: parsed.hints.length, ignored: 0 },
-      hints: parsed.hints,
+      source: { state: "used", file, origin, usable: parsed.entries.length, ignored: 0 },
+      hints: parsed.entries.map((e) => e.hint),
     };
   }
 
@@ -507,9 +521,9 @@ export function readPddState(work: string): PddSource | undefined {
       v === null ||
       typeof v.state !== "string" ||
       !PDD_STATES.has(v.state as PddState) ||
-      typeof v.file !== "string" ||
-      !v.file ||
       (v.origin !== "commit" && v.origin !== "ci") ||
+      typeof v.file !== "string" ||
+      !(v.origin === "commit" ? isValidPddReportPath(v.file) : isValidPddCiFile(v.file)) ||
       typeof v.usable !== "number" ||
       !Number.isInteger(v.usable) ||
       v.usable < 0 ||

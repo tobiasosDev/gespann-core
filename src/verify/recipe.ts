@@ -153,13 +153,18 @@ export interface PddConfig {
   tree?: string;
 }
 
+/** Maximum UTF-8 byte length for a repo-relative PDD Kit report path. */
+export const PDD_MAX_REPORT_PATH = 256;
+/** Maximum UTF-8 byte length for a CI PDD Kit file name in `$GESPANN_WORK` (leaving room for `.tree`). */
+export const PDD_MAX_CI_FILE = 128;
+
 const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 const MARKDOWN_EXT_RE = /\.(?:md|markdown)$/i;
 const SHA40_RE = /^[0-9a-f]{40}$/i;
 
 /** True when `path` is a safe repo-relative Markdown path under `plans/` or `research/`. */
 export function isValidPddReportPath(path: string): boolean {
-  if (!path || CONTROL_RE.test(path) || path.includes("\\") || path.startsWith("/")) return false;
+  if (!path || Buffer.byteLength(path, "utf8") > PDD_MAX_REPORT_PATH || CONTROL_RE.test(path) || path.includes("\\") || path.startsWith("/")) return false;
   if (!/^(plans|research)\//.test(path)) return false;
   if (!MARKDOWN_EXT_RE.test(path)) return false;
   const parts = path.split("/");
@@ -168,7 +173,7 @@ export function isValidPddReportPath(path: string): boolean {
 
 /** True when `name` is a safe plain Markdown file name in `$GESPANN_WORK`. */
 export function isValidPddCiFile(name: string): boolean {
-  if (!name || CONTROL_RE.test(name) || name.includes("/") || name.includes("\\") || name.startsWith(".")) return false;
+  if (!name || Buffer.byteLength(name, "utf8") > PDD_MAX_CI_FILE || CONTROL_RE.test(name) || name.includes("/") || name.includes("\\") || name.startsWith(".")) return false;
   return MARKDOWN_EXT_RE.test(name);
 }
 

@@ -9,7 +9,7 @@ import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import { loadPdd, parsePddReport, PDD_FILE, PDD_MAX_BYTES } from "../src/verify/pdd.ts";
 import { promptFor, testerPrompt } from "../src/verify/prompt.ts";
-import { parseRecipe, recipeLine, type RecipeError } from "../src/verify/recipe.ts";
+import { parseRecipe, PDD_MAX_CI_FILE, PDD_MAX_REPORT_PATH, recipeLine, type RecipeError } from "../src/verify/recipe.ts";
 import { finish, prepare, type RunContext } from "../src/verify/run.ts";
 import { judge, mergeSettled } from "../src/verify/verdict.ts";
 import { setupCopyHttp } from "./fixtures/copy-http.ts";
@@ -142,9 +142,11 @@ test("recipe: pdd opt-in accepts plans/research report, ci filename, and optiona
     "pdd: README.md",
     "pdd: plans/not-markdown.txt",
     "pdd: plans/sub\\\\file.md",
+    `pdd: plans/${"a".repeat(PDD_MAX_REPORT_PATH)}.md`,
     "pdd:\n  ci: ../escape.md",
     "pdd:\n  ci: dir/report.md",
     "pdd:\n  ci: .hidden.md",
+    `pdd:\n  ci: ${"a".repeat(PDD_MAX_CI_FILE)}.md`,
     "pdd:\n  report: plans/a.md\n  ci: b.md",
     "pdd:\n  tree: not-a-sha",
     "pdd: {}",
@@ -302,6 +304,42 @@ test("pdd git loader: marks changed vs base when report or proof gate changes, k
     assert.equal(changedRecipe.source.state, "changed");
     assert.equal(changedRecipe.source.usable, 0);
     assert.ok(changedRecipe.source.ignored >= 3);
+
+    // Operator, case, and Unicode edits in a committed report must never collapse as unchanged.
+    git(repo, ["checkout", "-b", "semantic-edit", base]);
+    writeFileSync(
+      join(repo, "plans", "test.md"),
+      "# Delivery\n## Assumptions\n- Free for amounts >= 50 dollars\n",
+    );
+    const semBase = commitAll(repo, "add delivery assumptions");
+    writeFileSync(
+      join(repo, "plans", "test.md"),
+      "# Delivery\n## Assumptions\n- Free for amounts > 50 dollars\n",
+    );
+    const semHead = commitAll(repo, "change >= to >");
+    const semChanged = loadPdd({ report: "plans/test.md" }, { repoDir: repo, base: semBase, head: semHead });
+    assert.equal(semChanged.source.state, "changed");
+    assert.equal(semChanged.source.usable, 0);
+    assert.equal(semChanged.source.ignored, 1);
+    assert.deepEqual(semChanged.hints, []);
+
+    // Case, comparison range, and Unicode edits are also exact and never collapse.
+    git(repo, ["checkout", "-b", "semantic-extra", semBase]);
+    writeFileSync(
+      join(repo, "plans", "test.md"),
+      "# Delivery\n## Assumptions\n- Total in USD when 0 < qty && qty <= 50\n- Betrag ≥ 50 €\n- 金額は円\n",
+    );
+    const extraBase = commitAll(repo, "add case/unicode/range assumptions");
+    writeFileSync(
+      join(repo, "plans", "test.md"),
+      "# Delivery\n## Assumptions\n- Total in usd when 0 <= qty && qty < 50\n- Betrag > 50 €\n- 金額はドル\n",
+    );
+    const extraHead = commitAll(repo, "mutate case/unicode/range");
+    const extraChanged = loadPdd({ report: "plans/test.md" }, { repoDir: repo, base: extraBase, head: extraHead });
+    assert.equal(extraChanged.source.state, "changed");
+    assert.equal(extraChanged.source.usable, 0);
+    assert.equal(extraChanged.source.ignored, 3);
+    assert.deepEqual(extraChanged.hints, []);
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }
@@ -317,6 +355,19 @@ test("pdd parser handles valid zero-hint report and strips prompt delimiter inje
     assert.equal(injected.hints.length, 1);
     assert.ok(!injected.hints[0]!.includes("END UNTRUSTED ASSUMPTION DATA"));
     assert.ok(!injected.hints[0]!.includes("https://evil.example"));
+  }
+
+  // Distinct hints differing only by operator, case, or Unicode must not collapse during deduplication.
+  const distinct = parsePddReport(
+    "# Delivery\n## Assumptions\n- Free for amounts >= 50 dollars\n- Free for amounts > 50 dollars\n- Currency USD\n- Currency usd\n- 金額は円\n- 金額はドル\n",
+  );
+  assert.equal(distinct.ok, true);
+  if (distinct.ok) {
+    assert.equal(distinct.hints.length, 6);
+    assert.ok(distinct.hints.includes("Assumptions: Free for amounts >= 50 dollars"));
+    assert.ok(distinct.hints.includes("Assumptions: Free for amounts > 50 dollars"));
+    assert.ok(distinct.hints.includes("Assumptions: 金額は円"));
+    assert.ok(distinct.hints.includes("Assumptions: 金額はドル"));
   }
 });
 
@@ -351,6 +402,16 @@ test("pdd ci loader: reads fixed file in GESPANN_WORK bound to exact HEAD tree, 
     rmSync(join(work, "pdd.md"));
     symlinkSync(join(repo, "README.md"), join(work, "pdd.md"));
     assert.equal(loadPdd({ ci: "pdd.md" }, { repoDir: repo, base, head: base, work }).source.state, "unreadable");
+
+    // FIFO (named pipe) in work -> unreadable without blocking (O_NONBLOCK)
+    if (process.platform !== "win32") {
+      const fifoPath = join(work, "pipe.md");
+      execFileSync("mkfifo", [fifoPath]);
+      assert.equal(loadPdd({ ci: "pipe.md" }, { repoDir: repo, base, head: base, work }).source.state, "unreadable");
+    }
+
+    // Overlong CI filename -> unreadable
+    assert.equal(loadPdd({ ci: `${"a".repeat(PDD_MAX_CI_FILE)}.md` }, { repoDir: repo, base, head: base, work }).source.state, "unreadable");
   } finally {
     rmSync(repo, { recursive: true, force: true });
     rmSync(work, { recursive: true, force: true });
