@@ -364,13 +364,15 @@ function readLocalFileNoFollow(filePath: string, maxBytes: number): BlobResult {
 
 function isRelatedScopeDoc(changedPath: string, reportPath: string): boolean {
   if (changedPath === reportPath) return false;
-  const root = reportPath.startsWith("plans/") ? "plans" : "research";
-  if (!changedPath.startsWith(`${root}/`)) return false;
+  // PDD Kit pairs an operation's plan and research under the same relative path.
+  if (!/^(plans|research)\//.test(changedPath)) return false;
+  const relative = (path: string) => path.slice(path.indexOf("/") + 1);
+  if (relative(changedPath) === relative(reportPath)) return true;
   const file = changedPath.slice(changedPath.lastIndexOf("/") + 1).toLowerCase();
   if (file !== "__plan__.md" && file !== "__research__.md" && !file.includes("glossary")) return false;
-  const dir = dirname(changedPath);
-  const reportDir = dirname(reportPath);
-  return reportDir === dir || reportDir.startsWith(`${dir}/`);
+  const dir = dirname(relative(changedPath));
+  const reportDir = dirname(relative(reportPath));
+  return dir === "." || reportDir === dir || reportDir.startsWith(`${dir}/`);
 }
 
 function ciWorkflowTouchesProof(repoDir: string, baseRev: string, headRev: string, file: string): boolean {
@@ -411,7 +413,7 @@ function diffAgainstBase(
   }
   const formalRuleDiff = gitRun(
     repoDir,
-    ["diff", "--name-only", "-G", "//@[[:space:]]*(requires|ensures|invariant|decreases|trusted)([^A-Za-z0-9_]|$)", baseRev, headRev],
+    ["diff", "--name-only", "-G", "//(@[[:space:]]*(requires|ensures|invariant|decreases|trusted)([^A-Za-z0-9_]|$)|[[:space:]]*TRUSTED:)", baseRev, headRev],
     64 * 1024,
   );
   if (!formalRuleDiff.ok || formalRuleDiff.stdout.toString("utf8").trim()) return { kind: "gate_changed" };

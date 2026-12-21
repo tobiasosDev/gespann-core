@@ -295,6 +295,20 @@ test("pdd git loader: marks changed vs base when report or proof gate changes, k
     assert.equal(changedRule.source.usable, 0);
     assert.ok(changedRule.source.ignored >= 3);
 
+    // The matching operation in research/ and source TRUSTED boundaries are part of the same scope.
+    for (const [name, path, text] of [
+      ["scope", "research/report.md", "# Evidence and limits\n## Limits\n- Clock is assumed monotonic."],
+      ["trust", "timer.ts", "// TRUSTED: The latest timer cancels the previous one."],
+    ] as const) {
+      git(repo, ["checkout", "-b", name, base]);
+      mkdirSync(join(repo, "research"), { recursive: true });
+      writeFileSync(join(repo, path), text);
+      const head = commitAll(repo, "change " + name);
+      const result = loadPdd({ report: "plans/report.md" }, { repoDir: repo, base, head });
+      assert.equal(result.source.state, "changed", path);
+      assert.deepEqual(result.hints, []);
+    }
+
     // PR changes .gespann/verify.yml to alter pdd config: fail closed as changed.
     git(repo, ["checkout", "-b", "recipe-pdd-change", base]);
     mkdirSync(join(repo, ".gespann"), { recursive: true });
