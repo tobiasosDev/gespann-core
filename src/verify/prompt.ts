@@ -5,7 +5,7 @@ import { buildContextPacket, formatContextPacket, type ContextPacket } from "./c
 import { changedLines, DIFF_LINES, FLAG_CHANGES, flagChanges, prDiff, type FlagChange } from "./flags.ts";
 import { catalog, KITS, KITS_FILE } from "./kits.ts";
 import { compactNotes } from "./notes.ts";
-import { loadRecipe, type Recipe } from "./recipe.ts";
+import { hasPddReport, loadRecipe, type Recipe } from "./recipe.ts";
 import { loadPdd, writePddState, type PddLoaded } from "./pdd.ts";
 import { mirrorCanvas } from "./mirror.ts";
 import { CONCURRENCY, MEASURE_FILE, REQUESTS, type Measured } from "./measure.ts";
@@ -812,7 +812,7 @@ export function promptFor(kind: PromptKind, input: Record<string, unknown>): str
       }
       const recipe = loadRecipe(recipeFile);
       let pdd: PddLoaded | undefined;
-      if (recipe.pdd) {
+      if (hasPddReport(recipe.pdd)) {
         pdd = loadPdd(recipe.pdd, { repoDir, base: rest.base, work: rest.work });
         mkdirSync(rest.work, { recursive: true });
         writePddState(rest.work, pdd.source);

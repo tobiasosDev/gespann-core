@@ -16,7 +16,8 @@ import { legacyJiraProjects, readTrackerPolicy, type TrackerIssueTitle } from ".
 import { type ImageLink, imagesInHtml, imagesInMarkdown } from "./references.ts";
 import { sweepSupersededMedia } from "./retention.ts";
 import { isRuntimeFile } from "../verify/plan.ts";
-import { parseRecipe } from "../verify/recipe.ts";
+import { codeSpan, PROOF_STOP_WHYS, proofCopy, proofNote, proofStop, proofWaitCopy, type ProofStopWhy, type ProofWait } from "../verify/pdd.ts";
+import { parseRecipe, recipePddCheck, type PddCheckConfig } from "../verify/recipe.ts";
 import type { Judged } from "../verify/verdict.ts";
 import { runSummary, runWebhook, type WebhookDeps } from "./webhooks.ts";
 
@@ -420,6 +421,17 @@ async function ciSkipCheck(d: ReportDeps, p: Project, run: Run, history = true):
   const filter = d.db.evidence(run.id);
   const reason = run.error;
   if (!reason) return;
+  const stop = proofStop(run);
+  if (stop) {
+    // The check's name comes from the saved recipe: plain in the title, a code span in the Markdown summary.
+    const note = proofNote(stop);
+    return {
+      status: "completed",
+      conclusion: "skipped",
+      title: filter(`${stop.state === "failed" ? "Skipped" : "Not tested"}: ${proofCopy(stop).title}`).slice(0, 200),
+      summary: filter(`${note.text} ${note.fix}${acceptanceHistory(d.db, d.config.baseUrl, run)}${history ? await earlierCiFailures(d, p, run) : ""}`).slice(0, 60_000),
+    };
+  }
   const blocked = ciPageLimitBlocked(run);
   const unread = run.outcome === "SKIP" && reason.startsWith("could not read the PR's other checks");
   const failed = run.outcome === "SKIP" && reason.startsWith("the PR's other checks failed first");
@@ -565,10 +577,80 @@ export type CiDecision = Exclude<CiStep, { kind: "skip" }> | {
   kind: "skip"; reason: string; blocked?: true; failed?: (string | CheckIdentity)[];
 };
 
+type ProofCheckEval =
+  | { kind: "pass" }
+  | { kind: "failed"; identity: CheckIdentity }
+  | { kind: "inconclusive"; why: ProofStopWhy; identity: CheckIdentity };
+
+const CONCLUSION_WHY = new Map<string | null | undefined, ProofStopWhy>([["cancelled", "cancelled"], ["timed_out", "timed out"], ["skipped", "skipped"], ["neutral", "neutral"], ["stale", "stale"]]);
+
+function proofWaitLabel(why: ProofStopWhy): string {
+  if (why === "missing") return "not reported yet";
+  if (why === "other app") return "reported by another app";
+  return why;
+}
+
+/**
+ * The proof check a queued run waits for: only when the saved recipe names one and `line` (a CI wait line,
+ * or the job log's last line) is exactly the wait line `ciDecision` writes for it. Never reads other prose.
+ */
+export function proofWaitOf(recipe: string | null | undefined, line: string | undefined): ProofWait | null {
+  const check = recipePddCheck(recipe);
+  if (!check || !line) return null;
+  for (const why of PROOF_STOP_WHYS) {
+    if (line.endsWith(`waiting for the proof check ${check.name}: ${proofWaitLabel(why)}`)) return { check: check.name, app: check.app, why };
+  }
+  return null;
+}
+
+/** Matches the configured proof check: a check run with its exact name from its trusted app. */
+const isProof = (pdd: PddCheckConfig) => (o: { check: CheckIdentity; app?: string | null }) =>
+  o.check.source === "check" && o.check.name === pdd.name && o.app === pdd.app;
+
+/**
+ * Evaluates a configured `pdd.check` against unmasked GitHub observations on the PR head. Only a completed
+ * `failure` is a proof failure; only a completed `success` passes; everything else is inconclusive.
+ */
+function evaluateProofCheck(checks: OtherChecks | null, pdd: PddCheckConfig): ProofCheckEval {
+  const { name, app } = pdd;
+  const inconclusive = (why: ProofStopWhy, producer: string | null = null): ProofCheckEval =>
+    ({ kind: "inconclusive", why, identity: { source: "check", name, producer, app, proof: "inconclusive", why } });
+  if (!checks || checks.checkRuns === false) return inconclusive("unreadable");
+  const obs = checks.observations ?? [];
+  const matches = obs.filter(isProof(pdd));
+  if (matches.length > 1) return inconclusive("ambiguous");
+  const [m] = matches;
+  if (!m) return inconclusive(obs.some((o) => o.check.name === name) ? "other app" : "missing");
+  const { producer } = m.check;
+  if (m.status !== "completed") return inconclusive("pending", producer);
+  if (m.conclusion === "success") return { kind: "pass" };
+  if (m.conclusion === "failure") return { kind: "failed", identity: { source: "check", name, producer, app, proof: "failed" } };
+  return inconclusive(CONCLUSION_WHY.get(m.conclusion) ?? "inconclusive", producer);
+}
+
+/** True when CI other than the proof check itself is already failing. */
+function hasUnrelatedFailedCi(checks: OtherChecks | null, pdd: PddCheckConfig): boolean {
+  if (!checks?.failed.length) return false;
+  if (!checks.observations) return true;
+  const failed = new Set(checks.failed);
+  return checks.observations.some((o) => o.result === "failed" && failed.has(o.check.name) && !isProof(pdd)(o));
+}
+
+/** The step a configured proof check forces, or undefined when CI decides: the proof passed, or other red CI fails fast. */
+function proofGate(checks: OtherChecks | null, pdd: PddCheckConfig, age: number, ms: number): { step: CiStep; failed?: CheckIdentity[] } | undefined {
+  const proof = evaluateProofCheck(checks, pdd);
+  const gate = `proof check ${pdd.name} (${pdd.app})`;
+  if (proof.kind === "failed") return { step: { kind: "skip", reason: `the PR's other checks failed first: ${gate} failed; no browser test ran` }, failed: [proof.identity] };
+  if (proof.kind === "pass" || hasUnrelatedFailedCi(checks, pdd)) return undefined;
+  if (age < CI_MAX_WAIT_MS) return { step: { kind: "wait", ms, line: `waiting for the proof check ${pdd.name}: ${proofWaitLabel(proof.why)}` } };
+  return { step: { kind: "skip", reason: `could not read the PR's other checks: ${gate} ${proof.why} after 60 min; no browser test ran` }, failed: [proof.identity] };
+}
+
 /** The worker applies this decision under its job lease. */
 export async function ciDecision(d: ReportDeps, job: Job, p: Project, run: Run): Promise<{ decision: CiDecision; rateLimited: boolean }> {
   const created = Date.parse(run.created);
   const parallelCi = d.config.parallelCi === true;
+  const pddCheck = recipePddCheck(p.recipe);
   let checks: OtherChecks | null = null;
   let unread = "";
   let retryAt = 0;
@@ -584,7 +666,8 @@ export async function ciDecision(d: ReportDeps, job: Job, p: Project, run: Run):
   const age = now - created;
   // Spread retries across jobs that were deferred to the same installation reset time.
   const retryIn = retryAt ? retryAt - now + (job.id % 30) * 1000 : 0;
-  const step: CiStep = checks
+  const proof = pddCheck && !pageLimit ? proofGate(checks, pddCheck, age, Math.max(age >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, retryIn)) : undefined;
+  const step: CiStep = proof ? proof.step : checks
     ? ciStep(checks, age, parallelCi)
     : pageLimit
       ? { kind: "skip", blocked: true, reason: unread }
@@ -626,7 +709,7 @@ export async function ciDecision(d: ReportDeps, job: Job, p: Project, run: Run):
     return { decision: { kind: "go", ...(note ? { note } : {}) }, rateLimited: false };
   }
   if (step.kind === "skip") {
-    const failed = checks?.failed.length ? checks.observations?.filter((o) => o.result === "failed").map((o) => o.check) ?? checks.failed : undefined;
+    const failed = proof?.failed ?? (checks?.failed.length ? checks.observations?.filter((o) => o.result === "failed").map((o) => o.check) ?? checks.failed : undefined);
     return { decision: { kind: "skip", reason: step.reason, ...(step.blocked ? { blocked: true } : {}), ...(failed ? { failed } : {}) }, rateLimited: false };
   }
   // Keep a short cooldown from aligning the entire queue on the polling floor.
@@ -657,7 +740,14 @@ export async function publishCiWait(d: ReportDeps, job: Job, p: Project, run: Ru
   if (rateLimited) return;
   const last = d.db.job(job.id)?.log.trimEnd().split("\n").at(-1);
   if (last?.endsWith(decision.line)) return;
-  await pendingCheck(d, p, run, {
+  // The proof check's name comes from the saved recipe: a code span, never loose Markdown.
+  const wait = proofWaitOf(p.recipe, decision.line);
+  const copy = wait && proofWaitCopy(wait);
+  await pendingCheck(d, p, run, wait && copy ? {
+    status: "queued",
+    title: "Waiting for the proof check",
+    summary: `${copy.lead[0]}${codeSpan(wait.check)}${copy.lead[1]} ${copy.now}`,
+  } : {
     status: "queued",
     title: "Waiting for the other checks",
     summary: `gespann tests this PR once its other checks pass. ${decision.line[0]?.toUpperCase()}${decision.line.slice(1)}.`,

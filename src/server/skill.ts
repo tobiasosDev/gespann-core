@@ -45,6 +45,7 @@ When \`merge_gate.mode\` is \`confirmed\`, check \`decision.attempts\` first. Do
   - Otherwise, if the cause looks transient (a timeout, a sandbox that did not start), call \`rerun\` once; if not, report it in step 3.
 - **pre_existing**: gespann ran it on the base branch without the PR and it failed there the same way. Mention it; fix it only when the PR is meant to. A BLOCKED run whose only issues are \`pre_existing\` could not show the change at all: a step before it fails on the base branch too. Tell the user which step (\`observed\` quotes the server's error), and \`rerun\` once the base is fixed.
 - **merge_conflict**: the PR was not tested. Resolve the conflict, push, back to step 1.
+- **proof_failed**, **proof_missing**: a proof check the recipe names (\`proof_stop\`) failed or did not report, so no browser test ran. Fix that upstream check or its job as \`fix\` says and push; do not change the app for it.
 - **SKIP**: the PR changes nothing gespann tests. Say so in one sentence.
 
 gespann's tools never approve or merge. Whether you merge follows the user's own instructions, not this skill.

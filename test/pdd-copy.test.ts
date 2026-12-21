@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type CommentInput, renderComment } from "../src/server/comment.ts";
-import { pddCopy, pddNote } from "../src/verify/pdd.ts";
+import { type ProofStop, PROOF_STOP_WHYS, pddCopy, pddNote, proofCopy, proofNote, proofWaitCopy } from "../src/verify/pdd.ts";
+import { proofWaitOf } from "../src/server/jobs.ts";
 import type { Check, Judged, PddSource, PddState } from "../src/verify/verdict.ts";
 
 const STATES: PddState[] = ["used", "changed", "stale", "missing", "unreadable"];
@@ -49,6 +50,43 @@ test("pdd copy: the run page uses the same words as the PR comment and MCP", asy
       for (const n of [0, 1, 3]) assert.deepEqual(web.pddCopy(source(state, { usable, ignored }), n), pddCopy(source(state, { usable, ignored }), n));
     }
   }
+});
+
+test("proof copy: the run page uses the same words as the GitHub check and MCP; a name cannot break out of its code span", async () => {
+  const web = (await import(new URL("../web/src/pdd.ts", import.meta.url).href)) as { proofCopy: typeof proofCopy; proofWaitCopy: typeof proofWaitCopy };
+  const stops: ProofStop[] = [{ check: "proofs (LemmaScript)", app: "github-actions", state: "failed" }, ...[...PROOF_STOP_WHYS].flatMap((why) => ["github-actions", "my-ci"].map((app): ProofStop => ({ check: "proofs (LemmaScript)", app, state: "inconclusive", why })))];
+  for (const s of stops) {
+    assert.deepEqual(web.proofCopy(s), proofCopy(s));
+    const { text, fix } = proofNote(s);
+    // One mention of the name, and never advice to rename another app's check.
+    assert.equal(`${text} ${fix}`.split("`proofs (LemmaScript)`").length, 2, text);
+    assert.doesNotMatch(`${text} ${fix}`, /rename/i, text);
+    // Upstream advice names the producer; GitHub Actions only when it is the producer.
+    if (s.app === "my-ci") assert.doesNotMatch(`${text} ${fix}`, /GitHub Actions/, fix);
+    if (s.why) assert.deepEqual(web.proofWaitCopy({ ...s, why: s.why }), proofWaitCopy({ ...s, why: s.why }));
+  }
+  assert.deepEqual(proofNote(stops[0]!), { text: "`proofs (LemmaScript)` failed on this commit, so no browser test ran.", fix: "Fix what it reports and push. gespann tests once the check passes." });
+  const cancelled = proofNote({ check: "a`b <img src=x> [x](y)", app: "github-actions", state: "inconclusive", why: "cancelled" });
+  assert.equal(cancelled.text, "``a`b <img src=x> [x](y)`` was cancelled. No browser test ran, and this is not a failed proof.");
+  assert.equal(cancelled.fix, "Rerun the job in GitHub Actions or push again. gespann tests once it passes.");
+  assert.equal(proofNote({ check: "p", app: "my-ci", state: "inconclusive", why: "timed out" }).fix, "Rerun the check in my-ci or push again. gespann tests once it passes.");
+  assert.equal(proofNote({ check: "p", app: "github-actions", state: "inconclusive", why: "pending" }).fix, "gespann tests once it passes. If the job is stuck, rerun it in GitHub Actions.");
+  assert.equal(proofNote({ check: "p", app: "my-ci", state: "inconclusive", why: "pending" }).fix, "gespann tests once it passes. If the check is stuck, rerun it in my-ci.");
+  assert.equal(proofNote({ check: "p", app: "github-actions", state: "inconclusive", why: "unreadable" }).fix, "Rerun this gespann run. If this repeats, check that the gespann GitHub App can read checks.");
+  assert.equal(proofWaitCopy({ check: "p", app: "github-actions", why: "cancelled" }).now, "It was cancelled. Rerun the job in GitHub Actions or push again.");
+  assert.equal(proofWaitCopy({ check: "p", app: "my-ci", why: "stale" }).now, "GitHub marked it as stale. Rerun the check in my-ci or push again.");
+  assert.equal(proofNote({ check: "p", app: "github-actions", state: "inconclusive", why: "other app" }).text, "`p` came only from a commit status or another app, not from GitHub Actions. No browser test ran, and this is not a failed proof.");
+  assert.match(proofNote({ check: "p", app: "my-ci", state: "inconclusive", why: "missing" }).text, /^No check from the GitHub App my-ci named `p` ran/);
+});
+
+test("proof wait: named only when the saved recipe and the wait line agree", () => {
+  const recipe = 'version: 1\ntrigger:\n  paths: ["src/**"]\nenv:\n  up: "true"\n  down: "true"\n  url: $TEST_COPY_URL\npdd:\n  check: "proofs (LemmaScript)"\n';
+  assert.deepEqual(proofWaitOf(recipe, "waiting for the proof check proofs (LemmaScript): pending"), { check: "proofs (LemmaScript)", app: "github-actions", why: "pending" });
+  assert.deepEqual(proofWaitOf(recipe, "12:00 waiting for the proof check proofs (LemmaScript): reported by another app")?.why, "other app");
+  assert.equal(proofWaitOf(recipe, "waiting for the proof check other: pending"), null);
+  assert.equal(proofWaitOf(recipe, "waiting for 2 checks: lint"), null);
+  assert.equal(proofWaitOf(null, "waiting for the proof check proofs (LemmaScript): pending"), null);
+  assert.deepEqual(proofWaitCopy({ check: "x", app: "github-actions", why: "missing" }), { lead: ["This run starts once the proof check ", " passes. It holds no sandbox meanwhile."], now: "No matching check from GitHub Actions yet." });
 });
 
 const input = (judged: Judged | null): CommentInput => ({ outcome: "PASS", judged, files: [], fileUrl: (f) => `https://x/p/${f}`, runUrl: "https://x/runs/9", baseUrl: "https://x", head: "abcdef1234", baseRef: "main" });

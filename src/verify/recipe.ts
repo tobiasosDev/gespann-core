@@ -143,7 +143,15 @@ export interface Seed {
   about: string;
 }
 
-/** Opt-in advisory PDD Kit report: one bounded Markdown report/plan read from Git HEAD or $GESPANN_WORK. */
+/** Opt-in GitHub check-run proof gate that must succeed before starting a hosted acceptance run. */
+export interface PddCheckConfig {
+  /** Exact GitHub check-run job name (1–100 chars, no control characters or newlines). */
+  name: string;
+  /** Trusted GitHub App slug (default `github-actions`). */
+  app: string;
+}
+
+/** Opt-in PDD Kit config: optional advisory Markdown report/plan and/or pre-sandbox GitHub proof check. */
 export interface PddConfig {
   /** Repo-relative path under `plans/` or `research/` (`.md`/`.markdown`), read from the Git HEAD blob. */
   report?: string;
@@ -151,7 +159,16 @@ export interface PddConfig {
   ci?: string;
   /** Optional 40-char hex Git tree SHA pin to detect stale reports. */
   tree?: string;
+  /** Optional GitHub check-run proof gate read only from the project's saved recipe. */
+  check?: PddCheckConfig;
 }
+
+/** Default trusted GitHub App slug for `pdd.check`. */
+export const PDD_DEFAULT_CHECK_APP = "github-actions";
+/** Maximum character length for a `pdd.check` job name. */
+export const PDD_MAX_CHECK_NAME = 100;
+/** Valid GitHub App slug for `pdd.check.app`. */
+export const PDD_CHECK_APP_RE = /^[a-z0-9-]{1,39}$/;
 
 /** Maximum UTF-8 byte length for a repo-relative PDD Kit report path. */
 export const PDD_MAX_REPORT_PATH = 256;
@@ -161,6 +178,31 @@ export const PDD_MAX_CI_FILE = 128;
 const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 const MARKDOWN_EXT_RE = /\.(?:md|markdown)$/i;
 const SHA40_RE = /^[0-9a-f]{40}$/i;
+
+/** True when `name` is a safe GitHub check-run job name (1–100 chars, no control characters or newlines). */
+export function isValidPddCheckName(name: string): boolean {
+  return name.length <= PDD_MAX_CHECK_NAME && name.trim().length > 0 && !CONTROL_RE.test(name);
+}
+
+/** True when `app` is a valid GitHub App slug (`^[a-z0-9-]{1,39}$`). */
+export function isValidPddCheckApp(app: string): boolean {
+  return PDD_CHECK_APP_RE.test(app);
+}
+
+/** True when `pdd` configures an advisory report (`report` or `ci`), not just a `check` gate. */
+export function hasPddReport(config: PddConfig | undefined): config is PddConfig {
+  return !!(config?.report || config?.ci);
+}
+
+/** Reads `pdd.check` from a saved project recipe; returns null if unset or unreadable. */
+export function recipePddCheck(recipe: string | null | undefined): PddCheckConfig | null {
+  if (!recipe) return null;
+  try {
+    return parseRecipe(recipe).pdd?.check ?? null;
+  } catch {
+    return null;
+  }
+}
 
 /** True when `path` is a safe repo-relative Markdown path under `plans/` or `research/`. */
 export function isValidPddReportPath(path: string): boolean {
@@ -450,6 +492,32 @@ export function recipeMaxMinutes(env: NodeJS.ProcessEnv = process.env): number {
   return Number.isFinite(n) && n > 0 ? n : RECIPE_MAX_MINUTES;
 }
 
+function pddCheckSpec(r: Reader, problems: string[]): PddCheckConfig | undefined {
+  const v = r.value("check");
+  if (v === undefined) return undefined;
+  if (v === null || v === "") {
+    problems.push("pdd.check: empty; a GitHub check-run name or a mapping { name, app? }");
+    return undefined;
+  }
+  if (typeof v === "string") {
+    const trimmed = v.trim();
+    if (CONTROL_RE.test(v) || !isValidPddCheckName(trimmed)) {
+      problems.push(`pdd.check: must be 1–${PDD_MAX_CHECK_NAME} characters with no newlines or control characters`);
+      return undefined;
+    }
+    return { name: trimmed, app: PDD_DEFAULT_CHECK_APP };
+  }
+  const c = r.obj("check");
+  if (!c) return undefined;
+  c.fields(["name", "app"]);
+  const raw = c.str("name", true);
+  const name = raw.trim();
+  if (raw && (CONTROL_RE.test(raw) || !isValidPddCheckName(name))) problems.push(`pdd.check.name: must be 1–${PDD_MAX_CHECK_NAME} characters with no newlines or control characters`);
+  const app = c.str("app");
+  if (app !== undefined && !isValidPddCheckApp(app)) problems.push("pdd.check.app: must be a GitHub App slug (1–39 lowercase letters, digits or hyphens)");
+  return name ? { name, app: app ?? PDD_DEFAULT_CHECK_APP } : undefined;
+}
+
 function pddSpec(top: Reader, problems: string[]): PddConfig | undefined {
   const v = top.value("pdd");
   if (v === undefined) return undefined;
@@ -464,20 +532,22 @@ function pddSpec(top: Reader, problems: string[]): PddConfig | undefined {
   }
   const r = top.obj("pdd");
   if (!r) return undefined;
-  r.fields(["report", "ci", "tree"]);
+  r.fields(["report", "ci", "tree", "check"]);
   const report = r.str("report")?.trim();
   const ci = r.str("ci")?.trim();
   const treeRaw = r.str("tree")?.trim();
+  const check = pddCheckSpec(r, problems);
   if (report && !isValidPddReportPath(report)) problems.push("pdd.report: must be a repo-relative Markdown path under plans/ or research/");
   if (ci && !isValidPddCiFile(ci)) problems.push("pdd.ci: a Markdown file name in $GESPANN_WORK, no path");
-  if (!report && !ci) problems.push("pdd: set report or ci");
+  if (!report && !ci && r.value("check") === undefined) problems.push("pdd: set report, ci or check");
   if (report && ci) problems.push("pdd: set either report or ci, not both");
   let tree: string | undefined;
   if (treeRaw) {
-    if (!SHA40_RE.test(treeRaw)) problems.push("pdd.tree: must be a 40-character hexadecimal Git tree SHA");
+    if (!report && !ci) problems.push("pdd.tree: requires report or ci");
+    else if (!SHA40_RE.test(treeRaw)) problems.push("pdd.tree: must be a 40-character hexadecimal Git tree SHA");
     else tree = treeRaw.toLowerCase();
   }
-  return { ...(report ? { report } : {}), ...(ci ? { ci } : {}), ...(tree ? { tree } : {}) };
+  return { ...(report ? { report } : {}), ...(ci ? { ci } : {}), ...(tree ? { tree } : {}), ...(check ? { check } : {}) };
 }
 
 export function parseRecipe(text: string, maxMinutes = recipeMaxMinutes()): Recipe {
