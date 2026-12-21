@@ -230,14 +230,15 @@ pdd:
   `<!-- pdd-tree: <tree sha> -->`, a `<file>.tree` next to it, or `tree`. Get the tree with `git rev-parse HEAD^{tree}`.
 - When the PR changes the report, gespann passes on only the hints the PR left unchanged. When it changes a proof
   gate or PDD Kit config (`.github/pdd-kit/`, `.pdd/`, trust or proof gate files), formal rules (`.lean`, `.tla`,
-  `//@` annotations) or CI steps that run them, it passes on none.
+  `//@ requires`, `//@ ensures`, `//@ invariant`, `//@ decreases`, `//@ trusted`), `// TRUSTED:` boundaries,
+  the matching plan or research file, or CI steps that run the proofs, it passes on none.
 - The run page, the PR comment and MCP `get_run` (`pdd`) show the state (`used`, `changed`, `stale`, `missing`,
   `unreadable`), the file and the checks from it. A missing or unreadable report changes nothing else.
 
-Limits: this is advisory and gives no formal guarantee. gespann does not run the report's proofs or verifiers,
-does not check that the report is right, and never treats a gap in it as a failure. The report is untrusted data:
-gespann drops its links, commands and markup, never follows instructions in it, and never shows its text; checks
-use the tester's own words. Without `pdd` nothing changes.
+The report is advisory. gespann does not run formal verifiers or check whether the report is right. A gap alone
+cannot fail the PR. The tester receives up to eight short hints as untrusted data, with instructions to ignore
+commands and links and describe observations in its own words. Only the file name, status and counts are saved
+as report metadata. Without `pdd` nothing changes.
 
 ## Commands
 
