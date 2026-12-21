@@ -639,8 +639,18 @@ export interface Judged {
   flagNotes?: string[];
 }
 
+/** A configured proof check stopped this run before any browser test (src/verify/pdd.ts `proofStop`). */
+export interface ProofStop {
+  check: string;
+  app: string;
+  state: "failed" | "inconclusive";
+  why?: "pending" | "missing" | "other app" | "ambiguous" | "unreadable" | "cancelled" | "timed out" | "skipped" | "neutral" | "stale" | "inconclusive";
+}
+
 export interface RunDetail extends RunRow {
   history?: RunHistory;
+  /** Set when a proof check the recipe names stopped this run: no browser test ran. */
+  proof_stop?: ProofStop;
   /** JSON list of the PR's other checks that failed before gespann could start. */
   ci_failed?: string | null;
   /** 1 when the PR changed its target branch after this run: the result no longer counts. */

@@ -1,4 +1,4 @@
-import { proofStop } from "../verify/pdd.ts";
+import { proofNote, proofStop } from "../verify/pdd.ts";
 import { preExisting, untestedFlagFix, type Judged } from "../verify/verdict.ts";
 import { conflictNote } from "./comment.ts";
 import type { Run } from "./db.ts";
@@ -21,10 +21,7 @@ export function issuesOf(run: Run, judged: Judged | null) {
   }
   const stop = proofStop(run);
   if (stop) {
-    issues.push({
-      kind: stop.state === "failed" ? "proof_failed" : "proof_missing",
-      text: run.error ?? (stop.state === "failed" ? `proof check ${stop.check} (${stop.app}) failed` : `proof check ${stop.check} (${stop.app}) ${stop.why ?? "inconclusive"}`),
-    });
+    issues.push({ kind: stop.state === "failed" ? "proof_failed" : "proof_missing", ...proofNote(stop) });
   } else if (run.error) {
     issues.push({ kind: judged?.verdict ? "run_note" : "run_error", text: run.error });
   }

@@ -16,7 +16,7 @@ import { legacyJiraProjects, readTrackerPolicy, type TrackerIssueTitle } from ".
 import { type ImageLink, imagesInHtml, imagesInMarkdown } from "./references.ts";
 import { sweepSupersededMedia } from "./retention.ts";
 import { isRuntimeFile } from "../verify/plan.ts";
-import { proofStop, type ProofStopWhy } from "../verify/pdd.ts";
+import { codeSpan, proofCopy, proofNote, proofStop, type ProofStopWhy } from "../verify/pdd.ts";
 import { parseRecipe, recipePddCheck, type PddCheckConfig } from "../verify/recipe.ts";
 import type { Judged } from "../verify/verdict.ts";
 import { runSummary, runWebhook, type WebhookDeps } from "./webhooks.ts";
@@ -423,14 +423,13 @@ async function ciSkipCheck(d: ReportDeps, p: Project, run: Run, history = true):
   if (!reason) return;
   const stop = proofStop(run);
   if (stop) {
-    const title = stop.state === "failed"
-      ? `Skipped: proof check ${stop.check} failed`
-      : `Skipped: proof check ${stop.check} did not report`;
+    // The check's name comes from the saved recipe: plain in the title, a code span in the Markdown summary.
+    const note = proofNote(stop);
     return {
       status: "completed",
       conclusion: "skipped",
-      title: filter(title).slice(0, 200),
-      summary: filter(`${reason[0]?.toUpperCase()}${reason.slice(1)}.${acceptanceHistory(d.db, d.config.baseUrl, run)}${history ? await earlierCiFailures(d, p, run) : ""}`).slice(0, 60_000),
+      title: filter(`${stop.state === "failed" ? "Skipped" : "Not tested"}: ${proofCopy(stop).title}`).slice(0, 200),
+      summary: filter(`${note.text} ${note.fix}${acceptanceHistory(d.db, d.config.baseUrl, run)}${history ? await earlierCiFailures(d, p, run) : ""}`).slice(0, 60_000),
     };
   }
   const blocked = ciPageLimitBlocked(run);
@@ -773,7 +772,14 @@ export async function publishCiWait(d: ReportDeps, job: Job, p: Project, run: Ru
   if (rateLimited) return;
   const last = d.db.job(job.id)?.log.trimEnd().split("\n").at(-1);
   if (last?.endsWith(decision.line)) return;
-  await pendingCheck(d, p, run, {
+  // The proof check's name comes from the saved recipe: a code span, never loose Markdown.
+  const check = recipePddCheck(p.recipe);
+  const proof = check && `waiting for the proof check ${check.name}: `;
+  await pendingCheck(d, p, run, proof && decision.line.startsWith(proof) ? {
+    status: "queued",
+    title: "Waiting for the proof check",
+    summary: `gespann starts the browser test once the proof check ${codeSpan(check.name)} passes on this commit, and holds no sandbox meanwhile. Now: ${decision.line.slice(proof.length)}.`,
+  } : {
     status: "queued",
     title: "Waiting for the other checks",
     summary: `gespann tests this PR once its other checks pass. ${decision.line[0]?.toUpperCase()}${decision.line.slice(1)}.`,

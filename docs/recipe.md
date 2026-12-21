@@ -240,6 +240,43 @@ cannot fail the PR. The tester receives up to eight short hints as untrusted dat
 commands and links and describe observations in its own words. Only the file name, status and counts are saved
 as report metadata. Without `pdd` nothing changes.
 
+### Proof check before testing
+
+A project whose CI already runs proofs can make gespann wait for them. `check` names one GitHub check run: the
+job's name as GitHub shows it on the pull request, exactly. gespann reads it on the PR's head before it starts a
+sandbox, so a red proof costs no sandbox and no tester. Hosted runs only; Lite has no such gate.
+
+```yaml
+pdd:
+  check: "proofs (LemmaScript)"      # the job name, reported by GitHub Actions
+```
+
+```yaml
+# .github/workflows/proofs.yml
+on: pull_request
+jobs:
+  lemmascript:
+    name: proofs (LemmaScript)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci
+      - run: npm run proofs            # runs the LemmaScript proofs and exits non-zero when one fails
+```
+
+- `check` stands alone or beside `report` or `ci`. The long form `check: {name, app}` trusts another GitHub App by
+  its slug; the default is `github-actions`. A check of the same name from another app, or a commit status, never counts.
+- The check failed: the run stops as skipped, says which check and that no browser test ran, and gespann tests the
+  same commit by itself once the check passes. A new push starts a new run.
+- The check passed: the regular CI wait and the browser test run as usual. A passing proof is never a verdict.
+- The check is pending, missing, cancelled, skipped, timed out, ambiguous or unreadable: gespann waits up to 60
+  minutes, then stops with "did not report a result". That is not a failed proof.
+- The run page, the `gespann/verify` check and MCP `get_run` (`proof_stop`, and an issue `proof_failed` or
+  `proof_missing` with a `fix`) say which check stopped the run. They never quote its output.
+- gespann reads `check` only from the project's saved recipe, never from the pull request, so a PR cannot remove or
+  rename its own gate. After you add or change `check` in `.gespann/verify.yml` on the default branch, run project
+  setup again (Setup, prepare the environment) so the saved recipe picks it up; until then runs use the old gate.
+
 ## Commands
 
 Every command runs with `sh -c` in the repo root. These variables are set:
@@ -278,7 +315,7 @@ Every command runs with `sh -c` in the repo root. These variables are set:
 | `login` | | `{user, password, path?, note?}`: an account that exists only on the copy. Never a real credential. |
 | `seeds[]` | | `{name, run, about}`: data states the tester may load |
 | `prompt` | | repo-relative file appended to the generic tester prompt: domain knowledge, fixtures, what to ignore |
-| `pdd` | | an optional PDD Kit report: a path under `plans/` or `research/`, or `{report?, ci?, tree?}`. Advisory, see [PDD Kit report](#pdd-kit-report). |
+| `pdd` | | an optional PDD Kit report: a path under `plans/` or `research/`, or `{report?, ci?, tree?, check?}`. The report is advisory, see [PDD Kit report](#pdd-kit-report); `check` holds the test until a proof check passes, see [Proof check before testing](#proof-check-before-testing). |
 | `access[]` | | `{name, about, paths}`: an outside service the copy fakes. `name` is the environment variable that carries the key (upper case, not `GESPANN_…`), `about` names the service, `paths` are the globs of the code that talks to it. The scripts use the real service when the variable is set; gespann sets it only when the project stored a key and the PR changes a file in `paths`. With `proxy` (a preset such as `anthropic`, or `{upstream, url, auth, recordings?, budget?, live?, ignore?}`), gespann's recording proxy stands in for an HTTP API: recorded answers first, the real one with the key for a call without one. See [access.md](access.md). |
 | `cleanup[]` | | `{name, run}`, always run |
 

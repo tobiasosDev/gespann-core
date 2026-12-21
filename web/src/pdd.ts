@@ -1,4 +1,4 @@
-import type { PddSource } from "./api.ts";
+import type { PddSource, ProofStop } from "./api.ts";
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const AS_USUAL = " The regular checks ran as usual.";
@@ -28,5 +28,50 @@ export function pddCopy(p: PddSource, related: number): { count: string; lead: s
       return { count: "not found", lead: "No report at ", tail: ` for the tested commit.${AS_USUAL}` };
     case "unreadable":
       return { count: "unreadable", lead: "", tail: ` could not be read as a PDD Kit report.${AS_USUAL}` };
+  }
+}
+
+const PROOF_WHY: Record<NonNullable<ProofStop["why"]>, string> = {
+  pending: "it was still running after 60 minutes",
+  missing: "no check has this name",
+  "other app": "only another app reported a check with this name",
+  ambiguous: "more than one check has this name",
+  unreadable: "gespann could not read the checks",
+  cancelled: "it was cancelled",
+  "timed out": "it timed out",
+  skipped: "it was skipped",
+  neutral: "it ended as neutral",
+  stale: "GitHub marked it stale",
+  inconclusive: "it gave no clear result",
+};
+
+/**
+ * What every surface says about a proof-check stop: a plain `title`, then the fact and the next step, each
+ * as the words before and after the check's name (`[lead, tail]`). The same words as `proofCopy` in src/verify/pdd.ts; test/pdd-copy.test.ts compares them.
+ * It never quotes the check's output; the name comes from the saved recipe.
+ */
+export function proofCopy(s: ProofStop): { title: string; fact: [string, string]; fix: [string, string] } {
+  const from = s.app === "github-actions" ? "GitHub Actions" : `the GitHub App ${s.app}`;
+  if (s.state === "failed") return { title: `proof check ${s.check} failed`, fact: ["The proof check ", " failed, so no browser test ran."], fix: ["Fix what ", " reports and push; gespann tests once it passes."] };
+  const why = s.why ?? "inconclusive";
+  const fact: [string, string] = ["The proof check ", ` did not report a result for this commit (${PROOF_WHY[why]}), so no browser test ran. This is not a failed proof.`];
+  const title = `proof check ${s.check} did not report a result`;
+  switch (why) {
+    case "other app":
+      return { title, fact, fix: ["gespann trusts ", ` only from ${from}. Rename the other app's check, or set pdd.check.app to the app that runs it and run setup again.`] };
+    case "ambiguous":
+      return { title, fact, fix: ["Give ", " a name no other check on this pull request uses, then push or rerun."] };
+    case "unreadable":
+      return { title, fact, fix: ["Rerun. If ", " still cannot be read, check that the gespann GitHub App can read check runs."] };
+    case "cancelled":
+    case "timed out":
+    case "skipped":
+    case "neutral":
+    case "stale":
+      return { title, fact, fix: ["Rerun ", ` in ${from} on this commit, or push again; gespann tests once it passes.`] };
+    default:
+      return s.app === "github-actions"
+        ? { title, fact, fix: ["Check that a GitHub Actions job named ", " runs on this pull request, then push or rerun."] }
+        : { title, fact, fix: ["Check that ", ` from ${from} runs on this pull request, then push or rerun.`] };
   }
 }

@@ -10,7 +10,7 @@ import { cn } from "../cn.ts";
 import { holdInView, navigate, setHash, useHash, useResource, useTick } from "../live.ts";
 import { Link } from "../nav.tsx";
 import { pddCopy } from "../pdd.ts";
-import { type Action, bandOf, conflictHelp, errorSteps, named as nameCount, type Note } from "../run-state.ts";
+import { type Action, bandOf, conflictHelp, errorSteps, named as nameCount, type Note, type Span } from "../run-state.ts";
 import { cutsOf, proofCut, sizeOfFile, sizesNamed } from "../sizes.ts";
 
 // The part of the recording that shows the change, and that part per state of the PR's feature flags (orchestrator/src/jobs/run.rs).
@@ -1014,7 +1014,7 @@ export function Run({ id }: { id: number }) {
         outcome={band.outcome}
         form={band.form}
         word={band.word}
-        kicker={band.kicker}
+        kicker={band.spans ? <Spans spans={band.spans.kicker} /> : band.kicker}
         counts={band.counts}
         detail={
           (band.lacked || band.problems.length > 0) && (
@@ -1040,7 +1040,7 @@ export function Run({ id }: { id: number }) {
             </>
           )
         }
-        reason={band.reason}
+        reason={band.spans?.reason ? <Spans spans={band.spans.reason} /> : band.reason}
         notes={band.notes.length > 0 && band.notes.map((n) => <BandNote key={`${n.kind}|${n.text}`} note={n} primary={band.primary} />)}
         actions={actions.length > 0 && actions}
       />
@@ -1122,6 +1122,11 @@ export function Run({ id }: { id: number }) {
 }
 
 /** One line under the band's reason. A note of a kind this page does not know shows as plain text. */
+/** Band text with names from the recipe in code type; a long name breaks where it must instead of widening the band. */
+function Spans({ spans }: { spans: Span[] }) {
+  return spans.map((x, i) => (typeof x === "string" ? x : <Mono key={i} className="wrap-anywhere">{x.code}</Mono>));
+}
+
 function BandNote({ note: n, primary }: { note: Note; primary: Action | null }) {
   return (
     <p className="break-words" data-note={n.kind}>

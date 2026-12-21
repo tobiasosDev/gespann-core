@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type CommentInput, renderComment } from "../src/server/comment.ts";
-import { pddCopy, pddNote } from "../src/verify/pdd.ts";
+import { type ProofStop, PROOF_STOP_WHYS, pddCopy, pddNote, proofCopy, proofNote } from "../src/verify/pdd.ts";
 import type { Check, Judged, PddSource, PddState } from "../src/verify/verdict.ts";
 
 const STATES: PddState[] = ["used", "changed", "stale", "missing", "unreadable"];
@@ -49,6 +49,18 @@ test("pdd copy: the run page uses the same words as the PR comment and MCP", asy
       for (const n of [0, 1, 3]) assert.deepEqual(web.pddCopy(source(state, { usable, ignored }), n), pddCopy(source(state, { usable, ignored }), n));
     }
   }
+});
+
+test("proof copy: the run page uses the same words as the GitHub check and MCP; a name cannot break out of its code span", async () => {
+  const web = (await import(new URL("../web/src/pdd.ts", import.meta.url).href)) as { proofCopy: typeof proofCopy };
+  const stops: ProofStop[] = [{ check: "proofs (LemmaScript)", app: "github-actions", state: "failed" }, ...[...PROOF_STOP_WHYS].flatMap((why) => ["github-actions", "my-ci"].map((app): ProofStop => ({ check: "proofs (LemmaScript)", app, state: "inconclusive", why })))];
+  for (const s of stops) assert.deepEqual(web.proofCopy(s), proofCopy(s));
+  assert.deepEqual(proofNote(stops[0]!), { text: "The proof check `proofs (LemmaScript)` failed, so no browser test ran.", fix: "Fix what `proofs (LemmaScript)` reports and push; gespann tests once it passes." });
+  const cancelled = proofNote({ check: "a`b <img src=x> [x](y)", app: "github-actions", state: "inconclusive", why: "cancelled" });
+  assert.equal(cancelled.text, "The proof check ``a`b <img src=x> [x](y)`` did not report a result for this commit (it was cancelled), so no browser test ran. This is not a failed proof.");
+  assert.equal(cancelled.fix, "Rerun ``a`b <img src=x> [x](y)`` in GitHub Actions on this commit, or push again; gespann tests once it passes.");
+  assert.match(proofNote({ check: "p", app: "github-actions", state: "inconclusive", why: "other app" }).fix, /^gespann trusts `p` only from GitHub Actions\./);
+  assert.match(proofNote({ check: "p", app: "github-actions", state: "inconclusive", why: "skipped" }).text, /\(it was skipped\)/);
 });
 
 const input = (judged: Judged | null): CommentInput => ({ outcome: "PASS", judged, files: [], fileUrl: (f) => `https://x/p/${f}`, runUrl: "https://x/runs/9", baseUrl: "https://x", head: "abcdef1234", baseRef: "main" });
