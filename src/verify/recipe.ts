@@ -40,6 +40,8 @@ export interface Recipe {
   seeds: Seed[];
   /** Repo-relative file appended to the generic tester prompt. */
   prompt?: string;
+  /** Optional advisory PDD Kit report/plan to mine for open browser-testable assumptions. */
+  pdd?: PddConfig;
   /** Outside services the copy fakes; a key stored for one makes PRs that change its files use the real one. */
   access: Access[];
   /** Always runs at the end, after env.down, even when an earlier step failed. */
@@ -139,6 +141,35 @@ export interface Seed {
   name: string;
   run: string;
   about: string;
+}
+
+/** Opt-in advisory PDD Kit report: one bounded Markdown report/plan read from Git HEAD or $GESPANN_WORK. */
+export interface PddConfig {
+  /** Repo-relative path under `plans/` or `research/` (`.md`/`.markdown`), read from the Git HEAD blob. */
+  report?: string;
+  /** Fixed Markdown file name in `$GESPANN_WORK` (no path), bound to the exact tested Git tree. */
+  ci?: string;
+  /** Optional 40-char hex Git tree SHA pin to detect stale reports. */
+  tree?: string;
+}
+
+const CONTROL_RE = /[\u0000-\u001f\u007f]/;
+const MARKDOWN_EXT_RE = /\.(?:md|markdown)$/i;
+const SHA40_RE = /^[0-9a-f]{40}$/i;
+
+/** True when `path` is a safe repo-relative Markdown path under `plans/` or `research/`. */
+export function isValidPddReportPath(path: string): boolean {
+  if (!path || CONTROL_RE.test(path) || path.includes("\\") || path.startsWith("/")) return false;
+  if (!/^(plans|research)\//.test(path)) return false;
+  if (!MARKDOWN_EXT_RE.test(path)) return false;
+  const parts = path.split("/");
+  return parts.length >= 2 && parts.every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
+}
+
+/** True when `name` is a safe plain Markdown file name in `$GESPANN_WORK`. */
+export function isValidPddCiFile(name: string): boolean {
+  if (!name || CONTROL_RE.test(name) || name.includes("/") || name.includes("\\") || name.startsWith(".")) return false;
+  return MARKDOWN_EXT_RE.test(name);
 }
 
 export class RecipeError extends Error {
@@ -414,6 +445,36 @@ export function recipeMaxMinutes(env: NodeJS.ProcessEnv = process.env): number {
   return Number.isFinite(n) && n > 0 ? n : RECIPE_MAX_MINUTES;
 }
 
+function pddSpec(top: Reader, problems: string[]): PddConfig | undefined {
+  const v = top.value("pdd");
+  if (v === undefined) return undefined;
+  if (v === null || v === "") {
+    problems.push("pdd: empty; a plans/ or research/ Markdown path, or a mapping");
+    return undefined;
+  }
+  if (typeof v === "string") {
+    const report = v.trim();
+    if (!isValidPddReportPath(report)) problems.push("pdd: must be a repo-relative Markdown path under plans/ or research/");
+    return { report };
+  }
+  const r = top.obj("pdd");
+  if (!r) return undefined;
+  r.fields(["report", "ci", "tree"]);
+  const report = r.str("report")?.trim();
+  const ci = r.str("ci")?.trim();
+  const treeRaw = r.str("tree")?.trim();
+  if (report && !isValidPddReportPath(report)) problems.push("pdd.report: must be a repo-relative Markdown path under plans/ or research/");
+  if (ci && !isValidPddCiFile(ci)) problems.push("pdd.ci: a Markdown file name in $GESPANN_WORK, no path");
+  if (!report && !ci) problems.push("pdd: set report or ci");
+  if (report && ci) problems.push("pdd: set either report or ci, not both");
+  let tree: string | undefined;
+  if (treeRaw) {
+    if (!SHA40_RE.test(treeRaw)) problems.push("pdd.tree: must be a 40-character hexadecimal Git tree SHA");
+    else tree = treeRaw.toLowerCase();
+  }
+  return { ...(report ? { report } : {}), ...(ci ? { ci } : {}), ...(tree ? { tree } : {}) };
+}
+
 export function parseRecipe(text: string, maxMinutes = recipeMaxMinutes()): Recipe {
   const problems: string[] = [];
   const notes: string[] = [];
@@ -424,7 +485,7 @@ export function parseRecipe(text: string, maxMinutes = recipeMaxMinutes()): Reci
     throw new RecipeError([`not valid YAML: ${(err as Error).message}`]);
   }
   if (!isObj(raw)) throw new RecipeError(["the recipe must be a mapping"]);
-  const top = new Reader(raw, "", problems).fields(["version", "trigger", "timeout", "mode", "uses", "setup", "services", "flags", "env", "replay", "alongside", "login", "seeds", "prompt", "access", "cleanup"]);
+  const top = new Reader(raw, "", problems).fields(["version", "trigger", "timeout", "mode", "uses", "setup", "services", "flags", "env", "replay", "alongside", "login", "seeds", "prompt", "pdd", "access", "cleanup"]);
 
   if (raw.version !== 1) problems.push("version: must be 1");
   // `mode` is read no more: whether a FAIL blocks the merge is the project's merge gate, switched on
@@ -523,6 +584,8 @@ export function parseRecipe(text: string, maxMinutes = recipeMaxMinutes()): Reci
     if (prompt.startsWith("/") || prompt.split("/").includes("..")) problems.push("prompt: a repo-relative path");
     recipe.prompt = prompt;
   }
+  const pdd = pddSpec(top, problems);
+  if (pdd) recipe.pdd = pdd;
 
   if (problems.length) throw new RecipeError(problems);
   return recipe;
@@ -550,7 +613,7 @@ export function recipeLine(file: string, startupOriginal?: string): string {
 
 /** A startup fix can change how the copy starts. It cannot redefine the test to pass it. */
 function checkStartupRepair(before: Recipe, after: Recipe): void {
-  for (const field of ["trigger", "access", "alongside", "prompt"] as const) {
+  for (const field of ["trigger", "access", "alongside", "prompt", "pdd"] as const) {
     if (!isDeepStrictEqual(before[field], after[field])) throw new Error(`startup repair changed ${field}`);
   }
   if (!isDeepStrictEqual(before.env.validate, after.env.validate)) throw new Error("startup repair changed env.validate");

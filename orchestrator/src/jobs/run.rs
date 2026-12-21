@@ -282,13 +282,18 @@ enum RetestCopy {
 /// Today's merge of a second test that counts (M-1 to M-14 keep it unchanged in this slice): the settled merge for a
 /// second test of only what the copy blocked, else a failure of the first test carried over, else the second result.
 fn merge_retest(first: &Value, second: &Value, settled: Option<&Settled>) -> (Value, RetestCopy) {
-    let (merged, copy) = if let Some(s) = settled {
+    let (mut merged, copy) = if let Some(s) = settled {
         (merge_settled(&s.verdict, second), RetestCopy::Settled)
     } else if let Some((merged, files)) = combine(first, second) {
         (merged, RetestCopy::First(files))
     } else {
         (second.clone(), RetestCopy::None)
     };
+    if merged.get("pdd").is_none() {
+        if let Some(pdd) = first.get("pdd").filter(|p| p.is_object()) {
+            merged["pdd"] = pdd.clone();
+        }
+    }
     (with_flag_notes(Some(first), Some(second), merged), copy)
 }
 
