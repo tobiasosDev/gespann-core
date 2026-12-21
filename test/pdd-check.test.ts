@@ -376,9 +376,7 @@ test("admission: namesake status, wrong app, missing slug, ambiguous, pending, a
   const recipe = `${BASE_RECIPE}pdd:\n  check: proof-gate\n`;
   const cases: { label: string; checks: OtherChecks | Error; why: string }[] = [
     { label: "namesake commit status success", checks: otherChecks([], [{ context: "proof-gate", state: "success", creator: { id: 15368 } }]), why: "other app" },
-    { label: "namesake commit status failure", checks: otherChecks([], [{ context: "proof-gate", state: "failure", creator: { id: 15368 } }]), why: "other app" },
     { label: "wrong app slug success", checks: otherChecks([ghCheck("proof-gate", "completed", "success", { id: 99, slug: "other-app" })], []), why: "other app" },
-    { label: "wrong app slug failure", checks: otherChecks([ghCheck("proof-gate", "completed", "failure", { id: 99, slug: "other-app" })], []), why: "other app" },
     { label: "numeric app id without slug", checks: otherChecks([ghCheck("proof-gate", "completed", "success", { id: 15368 })], []), why: "other app" },
     { label: "absent check", checks: otherChecks([ghCheck("build", "completed", "success")], []), why: "missing" },
     { label: "pending check", checks: otherChecks([ghCheck("proof-gate", "in_progress", null)], []), why: "pending" },
@@ -397,9 +395,6 @@ test("admission: namesake status, wrong app, missing slug, ambiguous, pending, a
   ];
 
   for (const tc of cases) {
-    // Only test the cases without unrelated red CI in this loop (wrong app failure / status failure have unrelated red CI!).
-    if (tc.label === "namesake commit status failure" || tc.label === "wrong app slug failure") continue;
-
     // 1. Before timeout (even with parallelCi = true): must wait, never go and never false fail.
     const hWait = setupHosted(recipe, tc.checks, { parallelCi: true });
     t.after(() => hWait.cleanup());
