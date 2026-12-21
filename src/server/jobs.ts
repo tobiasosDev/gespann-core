@@ -16,7 +16,7 @@ import { legacyJiraProjects, readTrackerPolicy, type TrackerIssueTitle } from ".
 import { type ImageLink, imagesInHtml, imagesInMarkdown } from "./references.ts";
 import { sweepSupersededMedia } from "./retention.ts";
 import { isRuntimeFile } from "../verify/plan.ts";
-import { codeSpan, proofCopy, proofNote, proofStop, type ProofStopWhy } from "../verify/pdd.ts";
+import { codeSpan, PROOF_STOP_WHYS, proofCopy, proofNote, proofStop, proofWaitCopy, type ProofStopWhy, type ProofWait } from "../verify/pdd.ts";
 import { parseRecipe, recipePddCheck, type PddCheckConfig } from "../verify/recipe.ts";
 import type { Judged } from "../verify/verdict.ts";
 import { runSummary, runWebhook, type WebhookDeps } from "./webhooks.ts";
@@ -606,6 +606,19 @@ function proofWaitLabel(why: ProofStopWhy): string {
 }
 
 /**
+ * The proof check a queued run waits for: only when the saved recipe names one and `line` (a CI wait line,
+ * or the job log's last line) is exactly the wait line `ciDecision` writes for it. Never reads other prose.
+ */
+export function proofWaitOf(recipe: string | null | undefined, line: string | undefined): ProofWait | null {
+  const check = recipePddCheck(recipe);
+  if (!check || !line) return null;
+  for (const why of PROOF_STOP_WHYS) {
+    if (line.endsWith(`waiting for the proof check ${check.name}: ${proofWaitLabel(why)}`)) return { check: check.name, app: check.app, why };
+  }
+  return null;
+}
+
+/**
  * Evaluates a configured `pdd.check` against unmasked GitHub observations on the PR head.
  * Matches only `source === "check"` with exact `name` and actual GitHub App slug (`obs.app === pddCheck.app`).
  * Only a completed `failure` is a proof failure; only a completed `success` passes; everything else is inconclusive.
@@ -773,12 +786,12 @@ export async function publishCiWait(d: ReportDeps, job: Job, p: Project, run: Ru
   const last = d.db.job(job.id)?.log.trimEnd().split("\n").at(-1);
   if (last?.endsWith(decision.line)) return;
   // The proof check's name comes from the saved recipe: a code span, never loose Markdown.
-  const check = recipePddCheck(p.recipe);
-  const proof = check && `waiting for the proof check ${check.name}: `;
-  await pendingCheck(d, p, run, proof && decision.line.startsWith(proof) ? {
+  const wait = proofWaitOf(p.recipe, decision.line);
+  const copy = wait && proofWaitCopy(wait);
+  await pendingCheck(d, p, run, wait && copy ? {
     status: "queued",
     title: "Waiting for the proof check",
-    summary: `gespann starts the browser test once the proof check ${codeSpan(check.name)} passes on this commit, and holds no sandbox meanwhile. Now: ${decision.line.slice(proof.length)}.`,
+    summary: `${copy.lead[0]}${codeSpan(wait.check)}${copy.lead[1]} ${copy.now}`,
   } : {
     status: "queued",
     title: "Waiting for the other checks",

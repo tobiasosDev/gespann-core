@@ -8,7 +8,7 @@
 
 import { canRun, type Check, type Goal, type Judged, type ProjectRole, type Reference, type RunBrief, type RunDetail, type RunHistory } from "./api.ts";
 import { OUTCOMES, outcomeOf, type OutcomeKey } from "./outcome.ts";
-import { proofCopy } from "./pdd.ts";
+import { proofCopy, proofWaitCopy } from "./pdd.ts";
 
 /**
  * What the band reports, drawn as a form as well as a colour:
@@ -95,12 +95,14 @@ export interface Band {
   /** Short lines under the reason: another run of the same commit, a newer run, a push that waits, notices. */
   notes: Note[];
   errorKind?: ErrorKind;
-  /** The kicker and reason as text and code spans, when they name something from the recipe (a proof check). */
-  spans?: { kicker: Span[]; reason: Span[] | null };
+  /** The kicker as text and code spans, when it names something from the recipe (a proof check). */
+  spans?: { kicker: Span[] };
 }
 
 /** Text, or a name to show in code type. */
 export type Span = string | { code: string };
+
+const flatSpans = (x: Span[]) => x.map((y) => (typeof y === "string" ? y : y.code)).join("");
 
 /**
  * A line under the band's reason. `kind` says what it is; kinds the page does not know (a newer server's
@@ -409,9 +411,18 @@ export function bandOf(r: RunDetail): Band {
       band.secondary = open;
       break;
     }
-    case "waiting":
+    case "waiting": {
+      const w = r.proof_wait;
+      if (w) {
+        // The saved recipe's proof check is what the run waits for: name it, and where it stands now.
+        const { lead, now } = proofWaitCopy(w);
+        const kicker: Span[] = [lead[0], { code: w.check }, lead[1]];
+        Object.assign(band, { kicker: flatSpans(kicker), reason: now, secondary: open, spans: { kicker } });
+        break;
+      }
       Object.assign(band, { kicker: "This run starts once the PR's other checks have passed. It holds no sandbox meanwhile.", reason: null, secondary: open });
       break;
+    }
     case "queued":
       Object.assign(band, { kicker: "This run waits for a free sandbox and starts by itself.", reason: null, secondary: open });
       break;
@@ -454,11 +465,8 @@ export function bandOf(r: RunDetail): Band {
       if (stop) {
         // A proof check the recipe names stopped the run: say which, and what to do, instead of "other checks".
         const { fact, fix } = proofCopy(stop);
-        const at = (p: [string, string]): Span[] => [p[0], { code: stop.check }, p[1]];
-        const kicker = stop.state === "failed" ? [...at(fact), " ", ...at(fix)] : at(fact);
-        const reason = stop.state === "failed" ? null : at(fix);
-        const flat = (x: Span[]) => x.map((y) => (typeof y === "string" ? y : y.code)).join("");
-        Object.assign(band, { kicker: flat(kicker), reason: reason && flat(reason), counts: null, secondary: [...open, rerun], spans: { kicker, reason } });
+        const kicker: Span[] = [fact[0], { code: stop.check }, fact[1]];
+        Object.assign(band, { word: stop.state === "failed" ? "Proof check failed" : "No proof result", kicker: flatSpans(kicker), reason: fix, counts: null, secondary: [...open, rerun], spans: { kicker } });
         break;
       }
       const names = r.ci_failed ? parseList(r.ci_failed) : [];

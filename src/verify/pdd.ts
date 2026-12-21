@@ -45,6 +45,13 @@ export interface ProofStop {
   why?: ProofStopWhy;
 }
 
+/** A queued run waits for the configured proof check; `why` is its state at the last poll. */
+export interface ProofWait {
+  check: string;
+  app: string;
+  why: ProofStopWhy;
+}
+
 /**
  * Derives a proof-check stop from a run's persisted `outcome`, `verdict`, and typed `ci_failed` marker.
  * Never parses untrusted check names from prose; returns null when no browser-free proof stop applies.
@@ -150,56 +157,75 @@ export function codeSpan(file: string): string {
   return `${fence}${pad}${flat}${pad}${fence}`;
 }
 
-const PROOF_WHY: Record<ProofStopWhy, string> = {
-  pending: "it was still running after 60 minutes",
-  missing: "no check has this name",
-  "other app": "only another app reported a check with this name",
-  ambiguous: "more than one check has this name",
-  unreadable: "gespann could not read the checks",
-  cancelled: "it was cancelled",
-  "timed out": "it timed out",
-  skipped: "it was skipped",
-  neutral: "it ended as neutral",
-  stale: "GitHub marked it stale",
-  inconclusive: "it gave no clear result",
-};
+const NO_TEST = " No browser test ran, and this is not a failed proof.";
+const RERUN = "Rerun the check, or push again. gespann tests once it passes.";
+
+/** Who may report the proof check, in words: the default app by its product name, any other by its slug. */
+const fromOf = (app: string) => (app === "github-actions" ? "GitHub Actions" : `the GitHub App ${app}`);
 
 /**
- * What every surface says about a proof-check stop: a plain `title`, then the fact and the next step, each
- * as the words before and after the check's name (`[lead, tail]`). Mirrored word for word in web/src/pdd.ts.
- * It never quotes the check's output; the name comes from the saved recipe.
+ * What every surface says about a proof-check stop: a plain `title`, the fact as the words before and after the
+ * check's name (`[lead, tail]`), and the next step, which does not repeat the name. Mirrored word for word in
+ * web/src/pdd.ts. It never quotes the check's output; the name comes from the saved recipe.
  */
-export function proofCopy(s: ProofStop): { title: string; fact: [string, string]; fix: [string, string] } {
-  const from = s.app === "github-actions" ? "GitHub Actions" : `the GitHub App ${s.app}`;
-  if (s.state === "failed") return { title: `proof check ${s.check} failed`, fact: ["The proof check ", " failed, so no browser test ran."], fix: ["Fix what ", " reports and push; gespann tests once it passes."] };
+export function proofCopy(s: ProofStop): { title: string; fact: [string, string]; fix: string } {
+  const from = fromOf(s.app);
+  if (s.state === "failed") return { title: `proof check ${s.check} failed`, fact: ["", " failed on this commit, so no browser test ran."], fix: "Fix what it reports and push. gespann tests once the check passes." };
+  const title = `proof check ${s.check} gave no result`;
   const why = s.why ?? "inconclusive";
-  const fact: [string, string] = ["The proof check ", ` did not report a result for this commit (${PROOF_WHY[why]}), so no browser test ran. This is not a failed proof.`];
-  const title = `proof check ${s.check} did not report a result`;
+  const at = (lead: string, tail: string, fix: string) => ({ title, fact: [lead, `${tail}${NO_TEST}`] as [string, string], fix });
   switch (why) {
+    case "pending":
+      return at("", " was still running after 60 minutes.", "gespann tests once it passes. Rerun the check if it is stuck.");
+    case "missing":
+      return at(`No check from ${from} named `, " ran on this commit.", s.app === "github-actions"
+        ? "Make sure a GitHub Actions job with exactly this name runs on pull requests, then push or rerun."
+        : `Make sure ${s.app} reports a check with exactly this name on pull requests, then push or rerun.`);
     case "other app":
-      return { title, fact, fix: ["gespann trusts ", ` only from ${from}. Rename the other app's check, or set pdd.check.app to the app that runs it and run setup again.`] };
+      return at(`No matching check from ${from}. `, " came only from a commit status or another app.", "A commit status never counts. If another GitHub App runs the proof, set pdd.check.app to its slug and run setup again.");
     case "ambiguous":
-      return { title, fact, fix: ["Give ", " a name no other check on this pull request uses, then push or rerun."] };
+      return at(`More than one check from ${from} is named `, " on this commit.", "Keep one job with this name, then push or rerun.");
     case "unreadable":
-      return { title, fact, fix: ["Rerun. If ", " still cannot be read, check that the gespann GitHub App can read check runs."] };
+      return at("gespann could not read the checks of this commit, so ", " has no result.", "Rerun. If this repeats, check that the gespann GitHub App can read checks.");
     case "cancelled":
+      return at("", " was cancelled.", RERUN);
     case "timed out":
+      return at("", " timed out.", RERUN);
     case "skipped":
+      return at("", " was skipped.", RERUN);
     case "neutral":
+      return at("", " ended as neutral.", RERUN);
     case "stale":
-      return { title, fact, fix: ["Rerun ", ` in ${from} on this commit, or push again; gespann tests once it passes.`] };
+      return at("GitHub marked ", " as stale.", RERUN);
     default:
-      return s.app === "github-actions"
-        ? { title, fact, fix: ["Check that a GitHub Actions job named ", " runs on this pull request, then push or rerun."] }
-        : { title, fact, fix: ["Check that ", ` from ${from} runs on this pull request, then push or rerun.`] };
+      return at("", " gave no clear result.", RERUN);
   }
+}
+
+/** Where a run that waits for the proof check stands: the wait in words around the check's name, then the check's state now. */
+export function proofWaitCopy(w: ProofWait): { lead: [string, string]; now: string } {
+  const from = fromOf(w.app);
+  const now: Record<ProofStopWhy, string> = {
+    pending: "The check is still running.",
+    missing: `No matching check from ${from} yet.`,
+    "other app": `No matching check from ${from} yet. Only a commit status or another app used this name.`,
+    ambiguous: `More than one check from ${from} has this name.`,
+    unreadable: "gespann cannot read the checks yet.",
+    cancelled: "It was cancelled. Rerun it to go on.",
+    "timed out": "It timed out. Rerun it to go on.",
+    skipped: "It was skipped. Rerun it to go on.",
+    neutral: "It ended as neutral. Rerun it to go on.",
+    stale: "GitHub marked it as stale. Rerun it to go on.",
+    inconclusive: "It has no clear result yet.",
+  };
+  return { lead: ["This run starts once the proof check ", " passes. It holds no sandbox meanwhile."], now: now[w.why] };
 }
 
 /** The fact and the next step as Markdown, the check's name in code: the GitHub check and MCP `get_run`. */
 export function proofNote(s: ProofStop): { text: string; fix: string } {
   const { fact, fix } = proofCopy(s);
   const name = codeSpan(s.check);
-  return { text: `${fact[0]}${name}${fact[1]}`, fix: `${fix[0]}${name}${fix[1]}` };
+  return { text: `${fact[0]}${name}${fact[1]}`, fix };
 }
 
 /** The note as Markdown, the same sentence for the PR comment and MCP `get_run`. */

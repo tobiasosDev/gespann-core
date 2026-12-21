@@ -242,40 +242,34 @@ as report metadata. Without `pdd` nothing changes.
 
 ### Proof check before testing
 
-A project whose CI already runs proofs can make gespann wait for them. `check` names one GitHub check run: the
-job's name as GitHub shows it on the pull request, exactly. gespann reads it on the PR's head before it starts a
-sandbox, so a red proof costs no sandbox and no tester. Hosted runs only; Lite has no such gate.
+A project whose CI already runs proofs can make gespann wait for them. `check` names one GitHub check run exactly
+as the pull request lists it. gespann reads it on the PR's head before it starts a sandbox, so a failed proof costs
+no sandbox and no tester. Hosted runs only. Lite has no such gate.
 
 ```yaml
 pdd:
-  check: "proofs (LemmaScript)"      # the job name, reported by GitHub Actions
+  check: "proofs (LemmaScript)"
 ```
 
-```yaml
-# .github/workflows/proofs.yml
-on: pull_request
-jobs:
-  lemmascript:
-    name: proofs (LemmaScript)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: npm ci
-      - run: npm run proofs            # runs the LemmaScript proofs and exits non-zero when one fails
-```
+PDD Kit's `test` workflow reports a check with this name ([example job](https://github.com/githubnext/pdd-kit/actions/runs/50723969441/job/156529959647)).
 
-- `check` stands alone or beside `report` or `ci`. The long form `check: {name, app}` trusts another GitHub App by
-  its slug; the default is `github-actions`. A check of the same name from another app, or a commit status, never counts.
-- The check failed: the run stops as skipped, says which check and that no browser test ran, and gespann tests the
-  same commit by itself once the check passes. A new push starts a new run.
-- The check passed: the regular CI wait and the browser test run as usual. A passing proof is never a verdict.
-- The check is pending, missing, cancelled, skipped, timed out, ambiguous or unreadable: gespann waits up to 60
-  minutes, then stops with "did not report a result". That is not a failed proof.
-- The run page, the `gespann/verify` check and MCP `get_run` (`proof_stop`, and an issue `proof_failed` or
-  `proof_missing` with a `fix`) say which check stopped the run. They never quote its output.
-- gespann reads `check` only from the project's saved recipe, never from the pull request, so a PR cannot remove or
-  rename its own gate. After you add or change `check` in `.gespann/verify.yml` on the default branch, run project
-  setup again (Setup, prepare the environment) so the saved recipe picks it up; until then runs use the old gate.
+- `check` stands alone or beside `report` or `ci`. Only a check run from GitHub Actions counts. The long form
+  `check: {name, app}` trusts another GitHub App by its slug instead. A commit status never counts.
+- Name and app say who reported the check, not which workflow ran. Anyone who can change a workflow on the PR's
+  branch can report a check of that name from GitHub Actions. Protect the workflow, for example with CODEOWNERS
+  and required reviews on `.github/workflows/`.
+- Failed: the run stops as skipped and says that no browser test ran. gespann tests the same commit by itself
+  once the check passes. A new push starts a new run.
+- Passed: the regular CI wait and the browser test run as usual. A passing proof is never a verdict.
+- Pending, missing, cancelled, skipped, timed out, ambiguous or unreadable: gespann waits up to 60 minutes, then
+  stops with "No proof result". That is not a failed proof.
+- The gate only holds gespann's own test. It adds no merge block of its own. To block merges on the proof, make
+  the check required in branch protection.
+- The run page, the `gespann/verify` check and MCP `get_run` (`proof_stop`, an issue `proof_failed` or
+  `proof_missing` with a `fix`) name the check. They never quote its output.
+- gespann reads `check` only from the project's saved recipe, never from the pull request, so a PR cannot remove
+  or rename its own gate. After you change `check` in `.gespann/verify.yml` on the default branch, run project setup
+  again (Setup, prepare the environment). Until then runs use the old gate.
 
 ## Commands
 

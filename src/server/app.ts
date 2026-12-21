@@ -40,7 +40,7 @@ import { appManifest, CHECK_NAME, convertManifest, Github, githubUnavailable, ty
 import { capFor, firstRunFor, type ServerModule, supportEmail } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
 import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, readBeats, sandboxPlacement, serverReadiness, servesMacos, unservedBy } from "./internal.ts";
-import { completeRead, publishRun, unreadCiSkip } from "./jobs.ts";
+import { completeRead, proofWaitOf, publishRun, unreadCiSkip } from "./jobs.ts";
 import { linearWorkspace } from "./linear.ts";
 import { LiteError, queueLite, rereadTarget } from "./local.ts";
 import { MAX_RUNS_PER_HEAD, mcpRespond, type McpDeps, type Viewer } from "./mcp.ts";
@@ -1228,7 +1228,9 @@ export function createApp(d: AppDeps): Hono<Env> {
     const log = job?.log ?? "";
     const notices = (run.status === "done" || run.status === "failed") && !run.media_cleared ? sizeVideoNotices(log, files) : [];
     const stop = proofStop(run);
-    return c.json(filterEvidence({ ...run, ...(stop ? { proof_stop: stop } : {}), role: db.projectRole(me(c).id, p), publicationError: db.publicationError(run.id), history: runHistory(db, p, run), timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting }, db.evidence(run.id)));
+    const waitingForChecks = run.status === "queued" && !!job?.not_before && !job.waiting;
+    const wait = waitingForChecks ? proofWaitOf(p.recipe, log.trimEnd().split("\n").at(-1)) : null;
+    return c.json(filterEvidence({ ...run, ...(stop ? { proof_stop: stop } : {}), ...(wait ? { proof_wait: wait } : {}), role: db.projectRole(me(c).id, p), publicationError: db.publicationError(run.id), history: runHistory(db, p, run), timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks }, db.evidence(run.id)));
   });
 
   app.post("/api/runs/:id/rerun", async (c) => {

@@ -1040,7 +1040,7 @@ export function Run({ id }: { id: number }) {
             </>
           )
         }
-        reason={band.spans?.reason ? <Spans spans={band.spans.reason} /> : band.reason}
+        reason={band.reason}
         notes={band.notes.length > 0 && band.notes.map((n) => <BandNote key={`${n.kind}|${n.text}`} note={n} primary={band.primary} />)}
         actions={actions.length > 0 && actions}
       />
@@ -1121,11 +1121,12 @@ export function Run({ id }: { id: number }) {
   );
 }
 
-/** One line under the band's reason. A note of a kind this page does not know shows as plain text. */
 /** Band text with names from the recipe in code type; a long name breaks where it must instead of widening the band. */
 function Spans({ spans }: { spans: Span[] }) {
   return spans.map((x, i) => (typeof x === "string" ? x : <Mono key={i} className="wrap-anywhere">{x.code}</Mono>));
 }
+
+/** One line under the band's reason. A note of a kind this page does not know shows as plain text. */
 
 function BandNote({ note: n, primary }: { note: Note; primary: Action | null }) {
   return (
