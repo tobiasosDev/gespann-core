@@ -30,7 +30,6 @@ export interface LoadPddOptions {
 const SHA40_RE = /^[0-9a-f]{40}$/i;
 const PDD_STATES = new Set<PddState>(["used", "missing", "unreadable", "stale", "changed"]);
 const INLINE_LABEL_RE = /^\s*(?:[-*]\s+)?\*\*(Conditions and security|Trust boundary|Assumptions?|Limits?)\s*:?\*\*\s*:?\s*(.+)$/i;
-const SECTION_RE = /^(#{2,3})\s+(.+?)\s*#*\s*$/;
 const HINT_SECTION_RE = /^(limits?|evidence and limits|assumptions?|open assumptions?|trusted computing base|trust boundar(?:y|ies)|conditions and security|flagged ambiguities|open)$/i;
 const PDD_SIGNAL_RE =
   /(?:^Status:\s+\S|\*\*(?:Conditions and security|Trust boundary|Assumptions?|Limits?)\s*:?\*\*|^#{1,3}\s+(?:Summary|Entrypoints|Formal Spec|Invariants|Glossary|Evidence|Proof strategy|Intent review|Limits|Assumptions|Trusted Computing Base|Flagged ambiguities)\b|^#[^\n]*\b(?:Specification|evidence and limits|scope and limits)\b|\|\s*Trusted\s*\|)/im;
@@ -142,176 +141,144 @@ function isTableSeparator(line: string): boolean {
   return Boolean(cells && cells.every((c) => /^:?-{3,}:?$/.test(c)));
 }
 
-function parseTableHints(lines: string[], start: number): { next: number; hints: string[] } {
+/** Adds the hints of the table whose header is at `start` (separator already checked); returns its last line. */
+function readTable(lines: string[], start: number, hints: string[]): number {
   const header = splitTableRow(lines[start] ?? "");
-  if (!header || !isTableSeparator(lines[start + 1] ?? "")) return { next: start, hints: [] };
-  const trustedCol = header.findIndex((h) => /^(trusted|assumed|untested|limits?|assumptions?)$/i.test(h.trim()));
-  const statusCol = trustedCol < 0 ? header.findIndex((h) => /^(status|scope|evidence|kind|level)$/i.test(h.trim())) : -1;
-  const hints: string[] = [];
-  let i = start + 2;
-  for (; i < lines.length; i++) {
-    const row = splitTableRow(lines[i] ?? "");
-    if (!row) break;
+  if (!header) return start;
+  const trustedCol = header.findIndex((h) => /^(trusted|assumed|untested|limits?|assumptions?)$/i.test(h));
+  const statusCol = trustedCol < 0 ? header.findIndex((h) => /^(status|scope|evidence|kind|level)$/i.test(h)) : -1;
+  let i = start + 1;
+  let row;
+  while ((row = splitTableRow(lines[++i] ?? ""))) {
     if (trustedCol >= 0) {
-      const value = (row[trustedCol] ?? "").trim();
+      const value = row[trustedCol] ?? "";
       if (!value || NONE_CELL_RE.test(value)) continue;
-      const subject = trustedCol > 0 ? (row[0] ?? "").trim() : "";
-      const colLabel = (header[trustedCol] ?? "Trusted").trim();
-      hints.push(subject ? `${colLabel} (${subject}): ${value}` : `${colLabel}: ${value}`);
+      const label = trustedCol > 0 && row[0] ? `${header[trustedCol]} (${row[0]})` : header[trustedCol];
+      hints.push(`${label}: ${value}`);
     } else if (statusCol >= 0) {
-      const status = (row[statusCol] ?? "").trim();
+      const status = row[statusCol] ?? "";
       if (!/^(trusted|assumed)$/i.test(status)) continue;
-      const other = row.filter((_, idx) => idx !== statusCol).map((c) => c.trim()).filter((c) => c && !NONE_CELL_RE.test(c));
+      const other = row.filter((c, idx) => idx !== statusCol && c && !NONE_CELL_RE.test(c));
       if (other.length) hints.push(`${status}: ${other.join(" — ")}`);
     }
   }
-  return { next: i - 1, hints };
+  return i - 1;
 }
 
-function parsePddEntries(raw: string): { ok: true; entries: Array<{ exact: string; hint: string }> } | { ok: false } {
-  if (!raw || raw.length > PDD_MAX_BYTES * 2) return { ok: false };
-  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(raw)) return { ok: false };
-  const stripped = raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
-  const lines = stripped.split("\n");
-  if (lines.length && CI_TREE_HEADER_RE.test(lines[0] ?? "")) lines.shift();
-  const body = lines.join("\n").trim();
-  if (!body) return { ok: false };
+interface Entry {
+  /** Sanitized full hint, the exact key compared against base. */
+  exact: string;
+  /** The same hint, truncated for the prompt. */
+  hint: string;
+}
 
-  const hasHeading = /^#{1,6}\s+\S/m.test(body);
-  const hasSignal = PDD_SIGNAL_RE.test(body);
-  if (!hasHeading && !hasSignal) return { ok: false };
-
-  const rawHints: string[] = [];
-  let inFence = false;
-  let fenceChar = "";
-  let sectionName: string | null = null;
+/** Hint lines from report sections, tables and labels, before sanitizing. */
+function collectHints(lines: string[]): string[] {
+  const hints: string[] = [];
+  let fence = "";
+  let section: string | null = null;
   let sectionLevel = 0;
-  let pendingTitle: string | null = null;
+  let title: string | null = null;
   let paragraph: string[] = [];
 
-  const flushParagraph = () => {
-    if (!paragraph.length || !sectionName) {
-      paragraph = [];
-      return;
+  const flush = (clearTitle = false) => {
+    if (paragraph.length && section) {
+      hints.push(`${section}${title ? ` (${title})` : ""}: ${paragraph.join(" ")}`);
+      title = null;
     }
-    const text = paragraph.join(" ").trim();
     paragraph = [];
-    if (!text) return;
-    if (pendingTitle) {
-      rawHints.push(`${sectionName} (${pendingTitle}): ${text}`);
-      pendingTitle = null;
-    } else {
-      rawHints.push(`${sectionName}: ${text}`);
-    }
+    if (clearTitle) title = null;
   };
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i] ?? "";
-    const trimmed = line.trim();
-
-    const fence = /^(`{3,}|~{3,})/.exec(trimmed);
-    if (fence) {
-      const ch = (fence[1] as string)[0] as string;
-      if (!inFence) {
-        flushParagraph();
-        inFence = true;
-        fenceChar = ch;
-      } else if (ch === fenceChar) {
-        inFence = false;
-        fenceChar = "";
-      }
+    const line = (lines[i] ?? "").trim();
+    if (/^(?:```|~~~)/.test(line)) {
+      if (!fence) {
+        flush();
+        fence = line.charAt(0);
+      } else if (line.charAt(0) === fence) fence = "";
       continue;
     }
-    if (inFence) continue;
+    if (fence) continue;
 
-    // Preserve markdown inside <details> while stripping wrapper tags.
-    if (/^<\/?details\b[^>]*>$/i.test(trimmed) || /^<summary\b[^>]*>.*<\/summary>$/i.test(trimmed)) {
-      flushParagraph();
-      pendingTitle = null;
+    // Keep the Markdown inside <details> but drop its wrapper tags.
+    if (/^<\/?details\b[^>]*>$/i.test(line) || /^<summary\b[^>]*>.*<\/summary>$/i.test(line)) {
+      flush(true);
       continue;
     }
 
-    const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(trimmed);
+    const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
     if (heading) {
-      flushParagraph();
-      pendingTitle = null;
-      const level = (heading[1] as string).length;
-      const title = (heading[2] as string).trim();
-      const secMatch = SECTION_RE.exec(trimmed);
-      if (secMatch && HINT_SECTION_RE.test(title)) {
-        sectionName = title;
-        sectionLevel = level;
-      } else if (sectionName && level <= sectionLevel) {
-        sectionName = null;
-        sectionLevel = 0;
-      }
+      flush(true);
+      const [, hashes = "", name = ""] = heading;
+      if (hashes.length >= 2 && hashes.length <= 3 && HINT_SECTION_RE.test(name)) {
+        section = name;
+        sectionLevel = hashes.length;
+      } else if (section && hashes.length <= sectionLevel) section = null;
       continue;
     }
 
-    // Markdown table with Trusted / Assumed / Limits column or status rows.
-    if (trimmed.startsWith("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1] ?? "")) {
-      flushParagraph();
-      pendingTitle = null;
-      const table = parseTableHints(lines, i);
-      rawHints.push(...table.hints);
-      i = table.next;
+    if (line.startsWith("|") && isTableSeparator(lines[i + 1] ?? "")) {
+      flush(true);
+      i = readTable(lines, i, hints);
       continue;
     }
 
-    // Inline labeled lines (e.g. **Conditions and security:** ..., **Trust boundary:** ...).
-    const inline = INLINE_LABEL_RE.exec(trimmed);
+    // Labeled lines such as **Conditions and security:** or **Trust boundary:**.
+    const inline = INLINE_LABEL_RE.exec(line);
     if (inline) {
-      flushParagraph();
-      pendingTitle = null;
-      rawHints.push(`${(inline[1] as string).trim()}: ${(inline[2] as string).trim()}`);
+      flush(true);
+      hints.push(`${inline[1]}: ${inline[2]}`);
       continue;
     }
 
-    if (!sectionName) continue;
-
-    if (!trimmed) {
-      flushParagraph();
+    if (!section) continue;
+    if (!line) {
+      flush();
       continue;
     }
 
-    // Bold-titled TCB entry like `**Clock and inputs** *(assumed)*:` with body on next line(s) or same line.
-    const boldEntry = /^\*\*([^*]+)\*\*\s*(?:\*\([^)]*\)\*\s*)?:\s*(.*)$/.exec(trimmed);
-    if (boldEntry) {
-      flushParagraph();
-      pendingTitle = (boldEntry[1] as string).trim();
-      const rest = (boldEntry[2] as string).trim();
+    // A bold title such as `**Clock and inputs** *(assumed)*:` with its text on this or the next lines.
+    const bold = /^\*\*([^*]+)\*\*\s*(?:\*\([^)]*\)\*\s*)?:\s*(.*)$/.exec(line);
+    if (bold) {
+      flush();
+      const [, name = "", rest] = bold;
+      title = name.trim();
       if (rest) paragraph.push(rest);
       continue;
     }
 
-    // Bullet item inside a hint section.
-    const bullet = /^[-*]\s+(.+)$/.exec(trimmed);
-    if (bullet) {
-      flushParagraph();
-      pendingTitle = null;
-      paragraph.push((bullet[1] as string).trim());
+    const item = /^[-*]\s+(.+)$/.exec(line)?.[1];
+    if (item) {
+      flush(true);
+      paragraph.push(item);
       continue;
     }
 
-    // Skip lines that are only navigation links (e.g. `[Module](__plan__.md) · [Source](...)`).
-    if (/^(?:\[[^\]]+\]\([^)]*\)\s*·?\s*)+$/.test(trimmed)) continue;
-
-    paragraph.push(trimmed);
+    // Skip navigation lines made only of links, e.g. `[Module](__plan__.md) · [Source](...)`.
+    if (!/^(?:\[[^\]]+\]\([^)]*\)\s*·?\s*)+$/.test(line)) paragraph.push(line);
   }
-  flushParagraph();
+  flush();
+  return hints;
+}
 
-  const seen = new Set<string>();
-  const entries: Array<{ exact: string; hint: string }> = [];
-  for (const h of rawHints) {
-    const exact = sanitizeHintText(h);
-    if (exact.length < 6 || seen.has(exact)) continue;
-    seen.add(exact);
+function parseEntries(raw: string): Entry[] | null {
+  if (!raw || raw.length > PDD_MAX_BYTES * 2 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(raw)) return null;
+  const lines = raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
+  if (CI_TREE_HEADER_RE.test(lines[0] ?? "")) lines.shift();
+  const body = lines.join("\n").trim();
+  if (!body) return null;
+  const hasSignal = PDD_SIGNAL_RE.test(body);
+  if (!hasSignal && !/^#{1,6}\s+\S/m.test(body)) return null;
+
+  const entries: Entry[] = [];
+  for (const hint of collectHints(lines)) {
+    const exact = sanitizeHintText(hint);
+    if (exact.length < 6 || entries.some((e) => e.exact === exact)) continue;
     entries.push({ exact, hint: truncateHint(exact) });
     if (entries.length >= PDD_MAX_HINTS) break;
   }
-
-  if (!hasSignal && entries.length === 0) return { ok: false };
-  return { ok: true, entries };
+  return hasSignal || entries.length ? entries : null;
 }
 
 /**
@@ -319,73 +286,62 @@ function parsePddEntries(raw: string): { ok: true; entries: Array<{ exact: strin
  * Returns `{ ok: false }` when the input is empty, binary/invalid, or does not look like a PDD Kit Markdown report.
  */
 export function parsePddReport(raw: string): { ok: true; hints: string[] } | { ok: false } {
-  const parsed = parsePddEntries(raw);
-  return parsed.ok ? { ok: true, hints: parsed.entries.map((e) => e.hint) } : parsed;
+  const entries = parseEntries(raw);
+  return entries ? { ok: true, hints: entries.map((e) => e.hint) } : { ok: false };
 }
 
-function gitRun(repoDir: string, args: string[], maxBuffer = 4 * 1024 * 1024): { ok: boolean; stdout: Buffer } {
+/** Git output, or undefined when the command fails, times out or exceeds `maxBuffer`. */
+function git(repoDir: string, args: string[], maxBuffer = 4 * 1024 * 1024): Buffer | undefined {
   const r = spawnSync("git", ["-C", repoDir, ...args], { maxBuffer, timeout: 15_000 });
-  return { ok: !r.error && r.status === 0, stdout: r.stdout ?? Buffer.alloc(0) };
+  return !r.error && r.status === 0 ? r.stdout : undefined;
 }
 
 function gitRev(repoDir: string, rev: string): string | null {
-  const r = gitRun(repoDir, ["rev-parse", "--verify", "--quiet", rev], 4096);
-  if (!r.ok) return null;
-  const sha = r.stdout.toString("utf8").trim().toLowerCase();
-  return SHA40_RE.test(sha) ? sha : null;
+  const sha = git(repoDir, ["rev-parse", "--verify", "--quiet", rev], 4096)?.toString("utf8").trim().toLowerCase();
+  return sha && SHA40_RE.test(sha) ? sha : null;
 }
 
-type BlobResult = { kind: "ok"; text: string } | { kind: "missing" } | { kind: "unreadable" };
+const MISSING = { state: "missing" } as const;
+const UNREADABLE = { state: "unreadable" } as const;
+/** The file's text, or why it has none. */
+type FileRead = string | typeof MISSING | typeof UNREADABLE;
 
-function decodeUtf8Bounded(buf: Buffer): string | null {
-  if (buf.length === 0 || buf.length > PDD_MAX_BYTES || buf.includes(0)) return null;
+function decodeUtf8Bounded(buf: Buffer): FileRead {
+  if (buf.length === 0 || buf.length > PDD_MAX_BYTES || buf.includes(0)) return UNREADABLE;
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(buf);
   } catch {
-    return null;
+    return UNREADABLE;
   }
 }
 
 /** Reads a single committed regular-file blob from `rev` without touching the working tree or following symlinks. */
-function readGitBlob(repoDir: string, rev: string, repoPath: string): BlobResult {
-  const ls = gitRun(repoDir, ["ls-tree", "-z", "--full-tree", rev, "--", repoPath], 64 * 1024);
-  if (!ls.ok) return { kind: "unreadable" };
-  const raw = ls.stdout.toString("utf8");
-  if (!raw) return { kind: "missing" };
-  const entries = raw.split("\0").filter(Boolean);
-  if (entries.length !== 1) return { kind: "unreadable" };
-  const entry = entries[0] as string;
-  const tab = entry.indexOf("\t");
-  if (tab < 0) return { kind: "unreadable" };
-  const meta = entry.slice(0, tab).split(" ");
-  const file = entry.slice(tab + 1);
-  if (meta.length !== 3 || file !== repoPath) return { kind: "unreadable" };
-  const [mode, type, oid] = meta as [string, string, string];
-  // Refuse symlinks (120000), submodules (160000) and trees (040000).
-  if (type !== "blob" || (mode !== "100644" && mode !== "100755") || !SHA40_RE.test(oid)) return { kind: "unreadable" };
-  const sizeRes = gitRun(repoDir, ["cat-file", "-s", oid], 4096);
-  if (!sizeRes.ok) return { kind: "unreadable" };
-  const size = Number(sizeRes.stdout.toString("utf8").trim());
-  if (!Number.isSafeInteger(size) || size <= 0 || size > PDD_MAX_BYTES) return { kind: "unreadable" };
-  const blob = gitRun(repoDir, ["cat-file", "blob", oid], PDD_MAX_BYTES + 1024);
-  if (!blob.ok) return { kind: "unreadable" };
-  const text = decodeUtf8Bounded(blob.stdout);
-  return text === null ? { kind: "unreadable" } : { kind: "ok", text };
+function readGitBlob(repoDir: string, rev: string, repoPath: string): FileRead {
+  const listing = git(repoDir, ["ls-tree", "-z", "--full-tree", rev, "--", repoPath], 64 * 1024)?.toString("utf8");
+  if (listing === undefined) return UNREADABLE;
+  if (!listing) return MISSING;
+  const [entry = "", ...more] = listing.split("\0").filter(Boolean);
+  // Only regular files: no symlinks (120000), submodules (160000) or trees (040000).
+  const [, oid, path] = /^(?:100644|100755) blob ([0-9a-fA-F]{40})\t(.*)$/s.exec(entry) ?? [];
+  if (more.length || !oid || path !== repoPath) return UNREADABLE;
+  const size = Number(git(repoDir, ["cat-file", "-s", oid], 4096)?.toString("utf8").trim());
+  if (!Number.isSafeInteger(size) || size <= 0 || size > PDD_MAX_BYTES) return UNREADABLE;
+  const blob = git(repoDir, ["cat-file", "blob", oid], PDD_MAX_BYTES + 1024);
+  return blob ? decodeUtf8Bounded(blob) : UNREADABLE;
 }
 
 /** Opens and reads a regular file with O_NOFOLLOW | O_NONBLOCK (never follows symlinks, never blocks on FIFOs, never reads devices/oversized files). */
-function readLocalFileNoFollow(filePath: string, maxBytes: number): BlobResult {
-  if (!filePath || Buffer.byteLength(filePath, "utf8") > MAX_LOCAL_PATH_BYTES) return { kind: "unreadable" };
+function readLocalFileNoFollow(filePath: string, maxBytes: number): FileRead {
+  if (!filePath || Buffer.byteLength(filePath, "utf8") > MAX_LOCAL_PATH_BYTES) return UNREADABLE;
   let fd: number;
   try {
     fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    return code === "ENOENT" ? { kind: "missing" } : { kind: "unreadable" };
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? MISSING : UNREADABLE;
   }
   try {
     const st = fstatSync(fd);
-    if (!st.isFile() || st.size <= 0 || st.size > maxBytes) return { kind: "unreadable" };
+    if (!st.isFile() || st.size <= 0 || st.size > maxBytes) return UNREADABLE;
     const buf = Buffer.alloc(st.size);
     let offset = 0;
     while (offset < st.size) {
@@ -393,10 +349,9 @@ function readLocalFileNoFollow(filePath: string, maxBytes: number): BlobResult {
       if (n <= 0) break;
       offset += n;
     }
-    const text = decodeUtf8Bounded(buf.subarray(0, offset));
-    return text === null ? { kind: "unreadable" } : { kind: "ok", text };
+    return decodeUtf8Bounded(buf.subarray(0, offset));
   } catch {
-    return { kind: "unreadable" };
+    return UNREADABLE;
   } finally {
     closeSync(fd);
   }
@@ -417,48 +372,45 @@ function isRelatedScopeDoc(changedPath: string, reportPath: string): boolean {
 
 function ciWorkflowTouchesProof(repoDir: string, baseRev: string, headRev: string, file: string): boolean {
   if (CI_PROOF_DIFF_RE.test(file)) return true;
-  const diff = gitRun(repoDir, ["diff", "--no-color", baseRev, headRev, "--", file], 256 * 1024);
-  if (!diff.ok) return true; // Fail closed when diff cannot be inspected.
-  return CI_PROOF_DIFF_RE.test(diff.stdout.toString("utf8"));
+  const diff = git(repoDir, ["diff", "--no-color", baseRev, headRev, "--", file], 256 * 1024);
+  // Fail closed when the diff cannot be inspected.
+  return !diff || CI_PROOF_DIFF_RE.test(diff.toString("utf8"));
 }
 
 function recipePddDiffersFromBase(repoDir: string, baseRev: string, current: PddConfig): boolean {
   const baseRecipe = readGitBlob(repoDir, baseRev, RECIPE_PATH);
-  if (baseRecipe.kind !== "ok") return true;
+  if (typeof baseRecipe !== "string") return true;
   try {
-    const parsed = parseRecipe(baseRecipe.text);
-    return !isDeepStrictEqual(parsed.pdd, current);
+    return !isDeepStrictEqual(parseRecipe(baseRecipe).pdd, current);
   } catch {
     return true;
   }
 }
 
-function diffAgainstBase(
-  repoDir: string,
-  base: string,
-  config: PddConfig,
-): { kind: "unchanged" } | { kind: "gate_changed" } | { kind: "report_changed"; baseRev: string } {
+/** `gate`: the PR changes rules, proof gate or trusted scope; `reportBase`: only the report itself changed. */
+type BaseDiff = "unchanged" | "gate" | { reportBase: string };
+
+function diffAgainstBase(repoDir: string, base: string, config: PddConfig): BaseDiff {
   const baseRev = gitRev(repoDir, `${base}^{commit}`);
   const headRev = gitRev(repoDir, "HEAD^{commit}");
-  if (!baseRev || !headRev) return { kind: "gate_changed" };
-  if (baseRev === headRev) return { kind: "unchanged" };
-  const diff = gitRun(repoDir, ["diff", "--name-only", "--no-renames", "-z", baseRev, headRev], 16 * 1024 * 1024);
-  if (!diff.ok) return { kind: "gate_changed" };
-  const changed = diff.stdout.toString("utf8").split("\0").filter(Boolean);
-  for (const file of changed) {
-    if (file === RECIPE_PATH && recipePddDiffersFromBase(repoDir, baseRev, config)) return { kind: "gate_changed" };
-    if (GATE_OR_RULE_RE.test(file)) return { kind: "gate_changed" };
-    if (CI_WORKFLOW_RE.test(file) && ciWorkflowTouchesProof(repoDir, baseRev, headRev, file)) return { kind: "gate_changed" };
-    if (config.report && isRelatedScopeDoc(file, config.report)) return { kind: "gate_changed" };
-  }
-  const formalRuleDiff = gitRun(
+  if (!baseRev || !headRev) return "gate";
+  if (baseRev === headRev) return "unchanged";
+  const names = git(repoDir, ["diff", "--name-only", "--no-renames", "-z", baseRev, headRev], 16 * 1024 * 1024);
+  if (!names) return "gate";
+  const changed = names.toString("utf8").split("\0").filter(Boolean);
+  const touchesGate = (file: string) =>
+    (file === RECIPE_PATH && recipePddDiffersFromBase(repoDir, baseRev, config)) ||
+    GATE_OR_RULE_RE.test(file) ||
+    (CI_WORKFLOW_RE.test(file) && ciWorkflowTouchesProof(repoDir, baseRev, headRev, file)) ||
+    (!!config.report && isRelatedScopeDoc(file, config.report));
+  if (changed.some(touchesGate)) return "gate";
+  const formalRuleDiff = git(
     repoDir,
     ["diff", "--name-only", "-G", "//(@[[:space:]]*(requires|ensures|invariant|decreases|trusted)([^A-Za-z0-9_]|$)|[[:space:]]*TRUSTED:)", baseRev, headRev],
     64 * 1024,
   );
-  if (!formalRuleDiff.ok || formalRuleDiff.stdout.toString("utf8").trim()) return { kind: "gate_changed" };
-  if (config.report && changed.includes(config.report)) return { kind: "report_changed", baseRev };
-  return { kind: "unchanged" };
+  if (!formalRuleDiff || formalRuleDiff.toString("utf8").trim()) return "gate";
+  return config.report && changed.includes(config.report) ? { reportBase: baseRev } : "unchanged";
 }
 
 /**
@@ -466,116 +418,80 @@ function diffAgainstBase(
  * validates revision/tree pins and checks against `base` for rule/report/proof-gate changes.
  */
 export function loadPdd(config: PddConfig, opts: LoadPddOptions): PddLoaded {
-  const origin: "commit" | "ci" = config.ci ? "ci" : "commit";
+  const origin = config.ci ? "ci" : "commit";
   const file = pddConfigFile(config);
-  const empty = (state: PddState, ignored = 0): PddLoaded => ({
-    source: { state, file, origin, usable: 0, ignored },
-    hints: [],
+  const loaded = (state: PddState, hints: string[] = [], ignored = 0): PddLoaded => ({
+    source: { state, file, origin, usable: hints.length, ignored },
+    hints,
   });
+  const { repoDir, base, work } = opts;
 
-  if (origin === "commit") {
-    if (!config.report || !isValidPddReportPath(config.report) || !opts.repoDir) return empty("unreadable");
-    const blob = readGitBlob(opts.repoDir, "HEAD", config.report);
-    if (blob.kind === "missing") return empty("missing");
-    if (blob.kind === "unreadable") return empty("unreadable");
-    const parsed = parsePddEntries(blob.text);
-    if (!parsed.ok) return empty("unreadable");
-    if (config.tree) {
-      const headTree = gitRev(opts.repoDir, "HEAD^{tree}");
-      if (!headTree || headTree !== config.tree.toLowerCase()) return empty("stale");
-    }
-    if (opts.base) {
-      const cmp = diffAgainstBase(opts.repoDir, opts.base, config);
-      if (cmp.kind === "gate_changed") return empty("changed", parsed.entries.length);
-      if (cmp.kind === "report_changed") {
-        const baseBlob = readGitBlob(opts.repoDir, cmp.baseRev, config.report);
-        if (baseBlob.kind !== "ok") return empty("changed", parsed.entries.length);
-        const baseParsed = parsePddEntries(baseBlob.text);
-        if (!baseParsed.ok) return empty("changed", parsed.entries.length);
-        const baseExact = new Set(baseParsed.entries.map((e) => e.exact));
-        const unchanged = parsed.entries.filter((e) => baseExact.has(e.exact));
-        return {
-          source: { state: "changed", file, origin, usable: unchanged.length, ignored: parsed.entries.length - unchanged.length },
-          hints: unchanged.map((e) => e.hint),
-        };
-      }
-    }
-    return {
-      source: { state: "used", file, origin, usable: parsed.entries.length, ignored: 0 },
-      hints: parsed.entries.map((e) => e.hint),
-    };
+  if (!config.ci) {
+    if (!config.report || !isValidPddReportPath(config.report) || !repoDir) return loaded("unreadable");
+    const text = readGitBlob(repoDir, "HEAD", config.report);
+    if (typeof text !== "string") return loaded(text.state);
+    const entries = parseEntries(text);
+    if (!entries) return loaded("unreadable");
+    if (config.tree && gitRev(repoDir, "HEAD^{tree}") !== config.tree.toLowerCase()) return loaded("stale");
+    const diff = base ? diffAgainstBase(repoDir, base, config) : "unchanged";
+    if (diff === "unchanged") return loaded("used", entries.map((e) => e.hint));
+    const baseText = diff === "gate" ? null : readGitBlob(repoDir, diff.reportBase, config.report);
+    const baseEntries = typeof baseText === "string" ? parseEntries(baseText) : null;
+    if (!baseEntries) return loaded("changed", [], entries.length);
+    const baseExact = new Set(baseEntries.map((e) => e.exact));
+    const kept = entries.filter((e) => baseExact.has(e.exact)).map((e) => e.hint);
+    return loaded("changed", kept, entries.length - kept.length);
   }
 
   // CI file in $GESPANN_WORK bound to the exact tested Git tree.
-  if (!config.ci || !isValidPddCiFile(config.ci) || !opts.work) return empty("unreadable");
-  const ciPath = join(opts.work, config.ci);
-  const local = readLocalFileNoFollow(ciPath, PDD_MAX_BYTES);
-  if (local.kind === "missing") return empty("missing");
-  if (local.kind === "unreadable") return empty("unreadable");
-  const parsed = parsePddReport(local.text);
-  if (!parsed.ok) return empty("unreadable");
+  if (!isValidPddCiFile(config.ci) || !work) return loaded("unreadable");
+  const text = readLocalFileNoFollow(join(work, config.ci), PDD_MAX_BYTES);
+  if (typeof text !== "string") return loaded(text.state);
+  const hints = parseEntries(text)?.map((e) => e.hint);
+  if (!hints) return loaded("unreadable");
 
   const pins: string[] = [];
   if (config.tree) pins.push(config.tree.toLowerCase());
-  const firstLine = local.text.replace(/^\uFEFF/, "").split(/\r?\n/, 1)[0] ?? "";
-  const headerPin = CI_TREE_HEADER_RE.exec(firstLine);
-  if (headerPin?.[1]) pins.push(headerPin[1].toLowerCase());
-  const sidecar = readLocalFileNoFollow(join(opts.work, `${config.ci}.tree`), 128);
-  if (sidecar.kind === "unreadable") return empty("unreadable");
-  if (sidecar.kind === "ok") {
-    const sha = sidecar.text.trim().toLowerCase();
-    if (!SHA40_RE.test(sha)) return empty("stale");
+  const headerPin = CI_TREE_HEADER_RE.exec(text.replace(/^\uFEFF/, "").split(/\r?\n/, 1)[0] ?? "")?.[1];
+  if (headerPin) pins.push(headerPin.toLowerCase());
+  const sidecar = readLocalFileNoFollow(join(work, `${config.ci}.tree`), 128);
+  if (sidecar === UNREADABLE) return loaded("unreadable");
+  if (typeof sidecar === "string") {
+    const sha = sidecar.trim().toLowerCase();
+    if (!SHA40_RE.test(sha)) return loaded("stale");
     pins.push(sha);
   }
-  const headTree = opts.repoDir ? gitRev(opts.repoDir, "HEAD^{tree}") : null;
-  if (!headTree || !pins.length || pins.some((p) => p !== headTree)) return empty("stale");
-
-  if (opts.repoDir && opts.base) {
-    const cmp = diffAgainstBase(opts.repoDir, opts.base, config);
-    if (cmp.kind === "gate_changed") return empty("changed", parsed.hints.length);
-  }
-  return {
-    source: { state: "used", file, origin, usable: parsed.hints.length, ignored: 0 },
-    hints: parsed.hints,
-  };
+  const headTree = repoDir ? gitRev(repoDir, "HEAD^{tree}") : null;
+  if (!headTree || !pins.length || pins.some((p) => p !== headTree)) return loaded("stale");
+  if (repoDir && base && diffAgainstBase(repoDir, base, config) === "gate") return loaded("changed", [], hints.length);
+  return loaded("used", hints);
 }
 
 /** Saves metadata-only PDD status to `$GESPANN_WORK/pdd.json` (never raw report text or hints). */
-export function writePddState(work: string, source: PddSource): void {
-  const safe: PddSource = {
-    state: source.state,
-    file: source.file,
-    origin: source.origin,
-    usable: source.usable,
-    ignored: source.ignored,
-  };
-  writeFileSync(join(work, PDD_FILE), `${JSON.stringify(safe, null, 2)}\n`);
+export function writePddState(work: string, { state, file, origin, usable, ignored }: PddSource): void {
+  writeFileSync(join(work, PDD_FILE), `${JSON.stringify({ state, file, origin, usable, ignored }, null, 2)}\n`);
 }
+
+const isCount = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0;
 
 /** Reads and validates metadata-only PDD status from `$GESPANN_WORK/pdd.json`. */
 export function readPddState(work: string): PddSource | undefined {
-  const res = readLocalFileNoFollow(join(work, PDD_FILE), 4096);
-  if (res.kind !== "ok") return undefined;
+  const text = readLocalFileNoFollow(join(work, PDD_FILE), 4096);
+  if (typeof text !== "string") return undefined;
   try {
-    const v = JSON.parse(res.text) as Partial<PddSource>;
+    const { state, file, origin, usable, ignored } = (JSON.parse(text) as Partial<PddSource> | null) ?? {};
     if (
-      typeof v !== "object" ||
-      v === null ||
-      typeof v.state !== "string" ||
-      !PDD_STATES.has(v.state as PddState) ||
-      (v.origin !== "commit" && v.origin !== "ci") ||
-      typeof v.file !== "string" ||
-      !(v.origin === "commit" ? isValidPddReportPath(v.file) : isValidPddCiFile(v.file)) ||
-      typeof v.usable !== "number" ||
-      !Number.isInteger(v.usable) ||
-      v.usable < 0 ||
-      typeof v.ignored !== "number" ||
-      !Number.isInteger(v.ignored) ||
-      v.ignored < 0
+      !state ||
+      !PDD_STATES.has(state) ||
+      typeof file !== "string" ||
+      (origin !== "commit" && origin !== "ci") ||
+      !(origin === "commit" ? isValidPddReportPath(file) : isValidPddCiFile(file)) ||
+      !isCount(usable) ||
+      !isCount(ignored)
     ) {
       return undefined;
     }
-    return { state: v.state as PddState, file: v.file, origin: v.origin, usable: v.usable, ignored: v.ignored };
+    return { state, file, origin, usable, ignored };
   } catch {
     return undefined;
   }
