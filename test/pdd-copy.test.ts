@@ -58,16 +58,24 @@ test("proof copy: the run page uses the same words as the GitHub check and MCP; 
   for (const s of stops) {
     assert.deepEqual(web.proofCopy(s), proofCopy(s));
     const { text, fix } = proofNote(s);
-    // One mention of the name, no semicolons, and never advice to rename another app's check.
+    // One mention of the name, and never advice to rename another app's check.
     assert.equal(`${text} ${fix}`.split("`proofs (LemmaScript)`").length, 2, text);
-    assert.doesNotMatch(`${text} ${fix}`, /;|rename/i, text);
+    assert.doesNotMatch(`${text} ${fix}`, /rename/i, text);
+    // Upstream advice names the producer; GitHub Actions only when it is the producer.
+    if (s.app === "my-ci") assert.doesNotMatch(`${text} ${fix}`, /GitHub Actions/, fix);
     if (s.why) assert.deepEqual(web.proofWaitCopy({ ...s, why: s.why }), proofWaitCopy({ ...s, why: s.why }));
   }
   assert.deepEqual(proofNote(stops[0]!), { text: "`proofs (LemmaScript)` failed on this commit, so no browser test ran.", fix: "Fix what it reports and push. gespann tests once the check passes." });
   const cancelled = proofNote({ check: "a`b <img src=x> [x](y)", app: "github-actions", state: "inconclusive", why: "cancelled" });
   assert.equal(cancelled.text, "``a`b <img src=x> [x](y)`` was cancelled. No browser test ran, and this is not a failed proof.");
-  assert.equal(cancelled.fix, "Rerun the check, or push again. gespann tests once it passes.");
-  assert.equal(proofNote({ check: "p", app: "github-actions", state: "inconclusive", why: "other app" }).text, "No matching check from GitHub Actions. `p` came only from a commit status or another app. No browser test ran, and this is not a failed proof.");
+  assert.equal(cancelled.fix, "Rerun the job in GitHub Actions or push again. gespann tests once it passes.");
+  assert.equal(proofNote({ check: "p", app: "my-ci", state: "inconclusive", why: "timed out" }).fix, "Rerun the check in my-ci or push again. gespann tests once it passes.");
+  assert.equal(proofNote({ check: "p", app: "github-actions", state: "inconclusive", why: "pending" }).fix, "gespann tests once it passes. If the job is stuck, rerun it in GitHub Actions.");
+  assert.equal(proofNote({ check: "p", app: "my-ci", state: "inconclusive", why: "pending" }).fix, "gespann tests once it passes. If the check is stuck, rerun it in my-ci.");
+  assert.equal(proofNote({ check: "p", app: "github-actions", state: "inconclusive", why: "unreadable" }).fix, "Rerun this gespann run. If this repeats, check that the gespann GitHub App can read checks.");
+  assert.equal(proofWaitCopy({ check: "p", app: "github-actions", why: "cancelled" }).now, "It was cancelled. Rerun the job in GitHub Actions or push again.");
+  assert.equal(proofWaitCopy({ check: "p", app: "my-ci", why: "stale" }).now, "GitHub marked it as stale. Rerun the check in my-ci or push again.");
+  assert.equal(proofNote({ check: "p", app: "github-actions", state: "inconclusive", why: "other app" }).text, "`p` came only from a commit status or another app, not from GitHub Actions. No browser test ran, and this is not a failed proof.");
   assert.match(proofNote({ check: "p", app: "my-ci", state: "inconclusive", why: "missing" }).text, /^No check from the GitHub App my-ci named `p` ran/);
 });
 

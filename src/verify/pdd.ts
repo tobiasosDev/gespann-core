@@ -129,10 +129,12 @@ export function codeSpan(file: string): string {
 }
 
 const NO_TEST = " No browser test ran, and this is not a failed proof.";
-const RERUN = "Rerun the check, or push again. gespann tests once it passes.";
 
 /** Who may report the proof check, in words: the default app by its product name, any other by its slug. */
 const fromOf = (app: string) => (app === "github-actions" ? "GitHub Actions" : `the GitHub App ${app}`);
+
+/** Where the proof check itself is rerun: upstream, never gespann's own Rerun. */
+const rerunAt = (app: string) => (app === "github-actions" ? "Rerun the job in GitHub Actions or push again." : `Rerun the check in ${app} or push again.`);
 
 /**
  * What every surface says about a proof-check stop: a plain `title`, the fact as the words before and after the
@@ -144,49 +146,51 @@ export function proofCopy(s: ProofStop): { title: string; fact: [string, string]
   if (s.state === "failed") return { title: `proof check ${s.check} failed`, fact: ["", " failed on this commit, so no browser test ran."], fix: "Fix what it reports and push. gespann tests once the check passes." };
   const title = `proof check ${s.check} gave no result`;
   const why = s.why ?? "inconclusive";
+  const rerun = `${rerunAt(s.app)} gespann tests once it passes.`;
   const at = (lead: string, tail: string, fix: string) => ({ title, fact: [lead, `${tail}${NO_TEST}`] as [string, string], fix });
   switch (why) {
     case "pending":
-      return at("", " was still running after 60 minutes.", "gespann tests once it passes. Rerun the check if it is stuck.");
+      return at("", " was still running after 60 minutes.", s.app === "github-actions" ? "gespann tests once it passes. If the job is stuck, rerun it in GitHub Actions." : `gespann tests once it passes. If the check is stuck, rerun it in ${s.app}.`);
     case "missing":
       return at(`No check from ${from} named `, " ran on this commit.", s.app === "github-actions"
-        ? "Make sure a GitHub Actions job with exactly this name runs on pull requests, then push or rerun."
-        : `Make sure ${s.app} reports a check with exactly this name on pull requests, then push or rerun.`);
+        ? "Make sure a GitHub Actions job with exactly this name runs on pull requests, then push again."
+        : `Make sure ${s.app} reports a check with exactly this name on pull requests, then push again.`);
     case "other app":
-      return at(`No matching check from ${from}. `, " came only from a commit status or another app.", "A commit status never counts. If another GitHub App runs the proof, set pdd.check.app to its slug and run setup again.");
+      return at("", ` came only from a commit status or another app, not from ${from}.`, "A commit status never counts. If another GitHub App runs the proof, set pdd.check.app to its slug and run setup again.");
     case "ambiguous":
-      return at(`More than one check from ${from} is named `, " on this commit.", "Keep one job with this name, then push or rerun.");
+      return at(`More than one check from ${from} is named `, " on this commit.", "Keep one check with this name, then push again.");
     case "unreadable":
-      return at("gespann could not read the checks of this commit, so ", " has no result.", "Rerun. If this repeats, check that the gespann GitHub App can read checks.");
+      return at("gespann could not read the checks of this commit, so ", " has no result.", "Rerun this gespann run. If this repeats, check that the gespann GitHub App can read checks.");
     case "cancelled":
-      return at("", " was cancelled.", RERUN);
+      return at("", " was cancelled.", rerun);
     case "timed out":
-      return at("", " timed out.", RERUN);
+      return at("", " timed out.", rerun);
     case "skipped":
-      return at("", " was skipped.", RERUN);
+      return at("", " was skipped.", rerun);
     case "neutral":
-      return at("", " ended as neutral.", RERUN);
+      return at("", " ended as neutral.", rerun);
     case "stale":
-      return at("GitHub marked ", " as stale.", RERUN);
+      return at("GitHub marked ", " as stale.", rerun);
     default:
-      return at("", " gave no clear result.", RERUN);
+      return at("", " gave no clear result.", rerun);
   }
 }
 
 /** Where a run that waits for the proof check stands: the wait in words around the check's name, then the check's state now. */
 export function proofWaitCopy(w: ProofWait): { lead: [string, string]; now: string } {
   const from = fromOf(w.app);
+  const again = rerunAt(w.app);
   const now: Record<ProofStopWhy, string> = {
     pending: "The check is still running.",
     missing: `No matching check from ${from} yet.`,
-    "other app": `No matching check from ${from} yet. Only a commit status or another app used this name.`,
+    "other app": `Only a commit status or another app used this name, not ${from}.`,
     ambiguous: `More than one check from ${from} has this name.`,
-    unreadable: "gespann cannot read the checks yet.",
-    cancelled: "It was cancelled. Rerun it to go on.",
-    "timed out": "It timed out. Rerun it to go on.",
-    skipped: "It was skipped. Rerun it to go on.",
-    neutral: "It ended as neutral. Rerun it to go on.",
-    stale: "GitHub marked it as stale. Rerun it to go on.",
+    unreadable: "gespann cannot read the checks yet. It keeps trying.",
+    cancelled: `It was cancelled. ${again}`,
+    "timed out": `It timed out. ${again}`,
+    skipped: `It was skipped. ${again}`,
+    neutral: `It ended as neutral. ${again}`,
+    stale: `GitHub marked it as stale. ${again}`,
     inconclusive: "It has no clear result yet.",
   };
   return { lead: ["This run starts once the proof check ", " passes. It holds no sandbox meanwhile."], now: now[w.why] };
