@@ -813,7 +813,7 @@ export function promptFor(kind: PromptKind, input: Record<string, unknown>): str
       const recipe = loadRecipe(recipeFile);
       let pdd: PddLoaded | undefined;
       if (recipe.pdd) {
-        pdd = loadPdd(recipe.pdd, { repoDir, base: rest.base, head: rest.head, work: rest.work });
+        pdd = loadPdd(recipe.pdd, { repoDir, base: rest.base, work: rest.work });
         mkdirSync(rest.work, { recursive: true });
         writePddState(rest.work, pdd.source);
       }

@@ -23,7 +23,6 @@ export interface PddLoaded {
 export interface LoadPddOptions {
   repoDir?: string;
   base?: string;
-  head?: string;
   work?: string;
 }
 
@@ -38,7 +37,7 @@ const NONE_CELL_RE = /^(none|n\/a|-+|—|–|false|no|\*none\*)$/i;
 const GATE_OR_RULE_RE =
   /(?:^\.github\/pdd-kit\/|^\.pdd\/|(?:^|\/)[^/]*trust[-_]gate[^/]*$|(?:^|\/)[^/]*proof[-_]gate[^/]*$|(?:^|\/)pdd(?:-kit)?[^/]*\.(?:json|toml|ya?ml)$|\.(?:lean|tla)$)/i;
 const CI_WORKFLOW_RE = /^(?:\.github\/workflows\/|\.buildkite\/|\.gitlab-ci)/i;
-const CI_PROOF_DIFF_RE = /\b(pdd|trust[-_ ]?gate|proof[-_ ]?gate|lemmascript|verus|lean|tlc|tla\+)\b/i;
+const CI_PROOF_DIFF_RE = /\b(pdd|trust[-_ ]?gate|proof[-_ ]?gate|lemmascript|verus|lean|tlc)\b|\btla\+(?!\w)/i;
 
 /** The display file label from a PDD recipe config (never report text). */
 export function pddConfigFile(config: PddConfig): string {
@@ -105,12 +104,8 @@ function sanitizeHintText(raw: string): string {
     .replace(/\s*(?:→|->)\s*\[[^\]]*\]\([^)]*\)\s*/g, " ")
     // Unwrap Markdown links `[label](url)` to label only (never keep URLs or relative paths).
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    // Remove bare URLs and file links.
-    .replace(/\b(?:https?|file|ftp|mailto):\/\/\S+|\bmailto:\S+/gi, " ")
     // Strip HTML comments/tags without eating comparison operators like `< 50 && x > 0`.
     .replace(HTML_TAG_RE, " ")
-    // Prevent untrusted text from forging the prompt's untrusted-data delimiter.
-    .replace(/(?:BEGIN|END)\s+UNTRUSTED\s+ASSUMPTION\s+DATA/gi, " ")
     // Strip *(assumed)* noise and Markdown code/emphasis wrappers while keeping operators and underscores.
     .replace(/\*\(\s*assumed\s*\)\*/gi, "")
     .replace(/`([^`]+)`/g, "$1")
@@ -118,6 +113,9 @@ function sanitizeHintText(raw: string): string {
     .replace(/~~([^~\s](?:[^~]*?[^~\s])?)~~/g, "$1")
     // Strip control characters.
     .replace(/[\u0000-\u001f\u007f]/g, " ")
+    // Unwrap Markdown first: formatting can hide a URL or the prompt delimiter.
+    .replace(/\b(?:https?|file|ftp|mailto):\/\/\S+|\bmailto:\S+/gi, " ")
+    .replace(/(?:BEGIN|END)\s+UNTRUSTED\s+ASSUMPTION\s+DATA/gi, " ")
     .replace(/\s+/g, " ")
     .trim();
 }

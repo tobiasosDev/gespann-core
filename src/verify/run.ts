@@ -1240,16 +1240,16 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
     }
   }
   r = resumeAccess(ctx, r);
-  const pdd = resolvePdd(ctx, r);
   const state = load(ctx);
   if (state?.prepareFailure) {
     const prepareFailure = state.prepareFailure;
     const teardownErrors = await timing.during(() => teardown(ctx, r));
-    const judged: Judged = { verdict: null, outcome: "BLOCKED", problems: [prepareMessage(prepareFailure)], ...(pdd ? { pdd } : {}) };
+    const judged: Judged = { verdict: null, outcome: "BLOCKED", problems: [prepareMessage(prepareFailure)] };
     const result: Finished = { judged, outcome: "BLOCKED", alongside: [], teardownErrors, prepareFailure };
     saveResult(result, "none", []);
     return result;
   }
+  const pdd = resolvePdd(ctx, r);
   const checks = state?.alongside ?? [];
   const until = performance.now() + waitMs;
   while (left(until) && checks.some((a) => a.required && !a.stopped && !existsSync(a.statusFile) && alive(a.pid))) {
@@ -1321,7 +1321,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
   }
   const data = readDataStates(join(ctx.work, DATA_FILE));
   if (data.length) judged.data = data;
-  if (pdd) judged.pdd = pdd;
+  if (judged.verdict && pdd) judged.pdd = pdd;
   const measured = readMeasured(ctx.out);
   if (measured) {
     const origin = (u: string | undefined) => { try { return u ? new URL(u).origin : undefined; } catch { return undefined; } };
@@ -1338,7 +1338,7 @@ function resolvePdd(ctx: RunContext, r: Recipe): PddSource | undefined {
   const saved = readPddState(ctx.work);
   const expectedOrigin = r.pdd.ci ? "ci" : "commit";
   if (saved && saved.file === pddConfigFile(r.pdd) && saved.origin === expectedOrigin) return saved;
-  return loadPdd(r.pdd, { repoDir: ctx.root, base: ctx.base, head: ctx.head, work: ctx.work }).source;
+  return loadPdd(r.pdd, { repoDir: ctx.root, base: ctx.base, work: ctx.work }).source;
 }
 
 function readIfPresent(file: string): string | undefined {

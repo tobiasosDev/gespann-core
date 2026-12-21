@@ -289,7 +289,8 @@ fn merge_retest(first: &Value, second: &Value, settled: Option<&Settled>) -> (Va
     } else {
         (second.clone(), RetestCopy::None)
     };
-    if merged.get("pdd").is_none() {
+    // A settled retry only answers blocked checks. Its prompt never uses a new report.
+    if settled.is_some() || merged.get("pdd").is_none() {
         if let Some(pdd) = first.get("pdd").filter(|p| p.is_object()) {
             merged["pdd"] = pdd.clone();
         }
@@ -2674,6 +2675,21 @@ mod listing_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settled_retest_keeps_the_report_that_prompted_the_check() {
+        let report = json!({"state": "used", "file": "timer.md", "origin": "ci", "usable": 1, "ignored": 0});
+        let first = json!({"outcome": "BLOCKED", "pdd": report, "verdict": {"verdict": "BLOCKED", "checks": [
+            {"expect": "Regular check", "result": "pass"},
+            {"expect": "History after expiry", "result": "blocked", "fix": "seed", "pdd": true}
+        ]}});
+        let second = json!({"outcome": "PASS", "pdd": {"state": "missing"}, "verdict": {"verdict": "PASS", "checks": [
+            {"expect": "History after expiry", "result": "pass"}
+        ]}});
+        let (merged, _) = merge_retest(&first, &second, Some(&settle(&first).unwrap()));
+        assert_eq!(merged["pdd"], report);
+        assert_eq!(merged["verdict"]["checks"][1]["pdd"], true);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_slow_existence_check_still_makes_the_first_tests_clips() {

@@ -2286,40 +2286,8 @@ mod measure_tests {
     }
 
     #[test]
-    fn retries_keep_pdd_source_and_check_pdd_flag() {
+    fn combined_failure_keeps_its_pdd_source() {
         let pdd = json!({"state": "used", "file": "plans/completion-delay.md", "origin": "commit", "usable": 2, "ignored": 0});
-        let first = json!({
-            "outcome": "BLOCKED",
-            "problems": [],
-            "pdd": pdd,
-            "verdict": {
-                "verdict": "BLOCKED",
-                "summary": "first",
-                "checks": [
-                    {"expect": "Regular check", "observed": "ok", "result": "pass", "proof": ["a.png"]},
-                    {"expect": "Check history after expiry", "observed": "needs seed", "result": "blocked", "fix": "seed", "pdd": true}
-                ],
-                "proof": ["a.png"]
-            }
-        });
-        let settled = settle(&first).unwrap();
-        let second = json!({
-            "outcome": "PASS",
-            "problems": [],
-            "pdd": pdd,
-            "verdict": {
-                "verdict": "PASS",
-                "summary": "second",
-                "checks": [
-                    {"expect": "Check history after expiry", "observed": "history kept", "result": "pass", "proof": ["b.png"]}
-                ],
-                "proof": ["b.png"]
-            }
-        });
-        let merged = merge_settled(&settled.verdict, &second);
-        assert_eq!(merged["pdd"], pdd);
-        assert_eq!(merged["verdict"]["checks"][1]["pdd"], json!(true));
-
         let first_fail = json!({
             "outcome": "FAIL",
             "problems": [],
