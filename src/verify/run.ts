@@ -18,7 +18,7 @@ import { loadPdd, PDD_FILE, pddConfigFile, readPddState } from "./pdd.ts";
 import { KITS_FILE, type KitUse } from "./kits.ts";
 import { readMeasured } from "./measure.ts";
 import { httpUrl, probe, probeUrl, tcpUrl, READINESS_MS, type PrepareFailure, type ProbeMode } from "./readiness.ts";
-import { stepFileName, type Access, type Recipe, type Service, type Step } from "./recipe.ts";
+import { hasPddReport, stepFileName, type Access, type Recipe, type Service, type Step } from "./recipe.ts";
 import { PLACEHOLDER, type ProxyConfig, readStats } from "./proxy.ts";
 import { cutSizes, MIRROR_LAYOUT, removeStaleSizeCrops } from "./sizes.ts";
 import type { Viewport } from "./viewports.ts";
@@ -1334,7 +1334,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
 }
 
 function resolvePdd(ctx: RunContext, r: Recipe): PddSource | undefined {
-  if (!r.pdd) return undefined;
+  if (!hasPddReport(r.pdd)) return undefined;
   const saved = readPddState(ctx.work);
   const expectedOrigin = r.pdd.ci ? "ci" : "commit";
   if (saved && saved.file === pddConfigFile(r.pdd) && saved.origin === expectedOrigin) return saved;

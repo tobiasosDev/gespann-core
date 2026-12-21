@@ -19,7 +19,8 @@ import type { Judged } from "../verify/verdict.ts";
 import { parseProgress } from "../verify/progress.ts";
 import { DEFAULT_CHECKS } from "../verify/prompt.ts";
 import { catalog, KITS } from "../verify/kits.ts";
-import { ACCESS_NAME_RE, parseRecipe, type Access, type Trigger } from "../verify/recipe.ts";
+import { ACCESS_NAME_RE, isValidPddCheckApp, isValidPddCheckName, parseRecipe, type Access, type Trigger } from "../verify/recipe.ts";
+import { isProofStopWhy, proofStop } from "../verify/pdd.ts";
 import { accessPending, approvedSaved, managesAccess, savedAccess } from "./access-policy.ts";
 import { legacyWorker, LEGACY_WORKER } from "./worker-protocol.ts";
 import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
@@ -922,7 +923,8 @@ export function createApp(d: AppDeps): Hono<Env> {
       for (const key of ["verdict", "progress", "files", "conflict", "tracker_context", "ci_failed"] as const) {
         if (r[key]) Object.assign(safe, { [key]: JSON.stringify(filterEvidence(JSON.parse(r[key]!), filter, key === "verdict" ? "judged" : key === "progress" ? "progress" : "metadata")) });
       }
-      return { ...safe, publicationError: db.publicationError(r.id), waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") };
+      const stop = proofStop(r);
+      return { ...safe, ...(stop ? { proof_stop: filterEvidence(stop, filter, "metadata") } : {}), publicationError: db.publicationError(r.id), waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") };
     });
   };
 
@@ -1225,7 +1227,8 @@ export function createApp(d: AppDeps): Hono<Env> {
     const files = JSON.parse(run.files) as string[];
     const log = job?.log ?? "";
     const notices = (run.status === "done" || run.status === "failed") && !run.media_cleared ? sizeVideoNotices(log, files) : [];
-    return c.json(filterEvidence({ ...run, role: db.projectRole(me(c).id, p), publicationError: db.publicationError(run.id), history: runHistory(db, p, run), timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting }, db.evidence(run.id)));
+    const stop = proofStop(run);
+    return c.json(filterEvidence({ ...run, ...(stop ? { proof_stop: stop } : {}), role: db.projectRole(me(c).id, p), publicationError: db.publicationError(run.id), history: runHistory(db, p, run), timingPending: job?.status === "running", spans: runSpans(db, run.id), project: { id: p.id, repo: p.repo, ...(p.source ? { source: p.source } : {}) }, verdict: run.verdict ? JSON.parse(run.verdict) : null, files, progress: parseProgress(run.progress), log, sizeVideoNotices: notices, waitingForChecks: run.status === "queued" && !!job?.not_before && !job.waiting }, db.evidence(run.id)));
   });
 
   app.post("/api/runs/:id/rerun", async (c) => {
@@ -2115,10 +2118,30 @@ async function matchesAutomaticTrigger(d: AppDeps, p: Project, pr: PullRequest, 
   return (await d.github().matchChangedFiles(p.installation_id, p.repo, pr, (path) => matchesTriggerPath(trigger, path))) !== "no-match";
 }
 
+function isValidCheckIdentity(c: unknown): c is CheckIdentity {
+  if (!c || typeof c !== "object") return false;
+  const o = c as Record<string, unknown>;
+  if ((o.source !== "status" && o.source !== "check") || typeof o.name !== "string" || !o.name) return false;
+  if (o.producer !== null && typeof o.producer !== "string") return false;
+  if (o.proof !== undefined) {
+    if (o.source !== "check" || !isValidPddCheckName(o.name)) return false;
+    if (typeof o.app !== "string" || !isValidPddCheckApp(o.app)) return false;
+    if (o.proof === "failed") return o.why === undefined;
+    if (o.proof === "inconclusive") return isProofStopWhy(o.why);
+    return false;
+  }
+  return o.app === undefined && o.why === undefined;
+}
+
 function failedCiChecks(run: Run): (string | CheckIdentity)[] {
   if (run.ci_failed !== null) {
-    const parsed: unknown = JSON.parse(run.ci_failed);
-    return Array.isArray(parsed) && parsed.every((c) => typeof c === "string" ? c.length > 0 : c && (c.source === "status" || c.source === "check") && typeof c.name === "string" && (c.producer === null || typeof c.producer === "string")) ? parsed : [];
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(run.ci_failed);
+    } catch {
+      return [];
+    }
+    return Array.isArray(parsed) && parsed.every((c) => (typeof c === "string" ? c.length > 0 : isValidCheckIdentity(c))) ? parsed : [];
   }
   const legacy = /^the PR's other checks failed first \((.+)\); gespann tests once they pass$/.exec(run.error ?? "")?.[1];
   // The legacy summary joined names without escaping. A comma may be part of a name.
@@ -2129,6 +2152,11 @@ function failedCiChecks(run: Run): (string | CheckIdentity)[] {
 function recovered(checks: OtherChecks, failed: string | CheckIdentity): boolean {
   if (typeof failed === "string" && !(checks.complete ?? checks.statuses)) return false;
   if (!checks.observations) return typeof failed === "string" && checks.successful?.includes(failed) === true;
+  if (typeof failed !== "string" && failed.proof !== undefined) {
+    if (checks.checkRuns === false || !failed.app) return false;
+    const matches = checks.observations.filter((obs) => obs.check.source === "check" && obs.check.name === failed.name && obs.app === failed.app);
+    return matches.length === 1 && matches[0]?.status === "completed" && matches[0]?.conclusion === "success";
+  }
   const matches = checks.observations.filter(({ check }) => typeof failed === "string" ? check.name === failed
     : check.source === failed.source && check.name === failed.name && (failed.producer === null || check.producer === failed.producer));
   return matches.length === 1 && matches[0]?.result === "success";

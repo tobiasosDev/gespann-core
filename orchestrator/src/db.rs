@@ -2416,6 +2416,46 @@ mod tests {
     }
 
     #[test]
+    fn ci_proof_check_skip_marker_roundtrips_without_starting_sandbox() {
+        for (run_id, payload) in [
+            (
+                10_i64,
+                serde_json::json!({
+                    "kind": "skip",
+                    "reason": "the PR's other checks failed first: proof check proof-gate (github-actions) failed; no browser test ran",
+                    "failed": [{ "source": "check", "name": "proof-gate", "producer": "15368", "app": "github-actions", "proof": "failed" }]
+                }),
+            ),
+            (
+                11_i64,
+                serde_json::json!({
+                    "kind": "skip",
+                    "reason": "could not read the PR's other checks: proof check proof-gate (github-actions) missing after 60 min; no browser test ran",
+                    "failed": [{ "source": "check", "name": "proof-gate", "producer": null, "app": "github-actions", "proof": "inconclusive", "why": "missing" }]
+                }),
+            ),
+        ] {
+            let db = Db::memory().unwrap();
+            let (_, a, _) = owner(&db, 1, "t");
+            set(&db, "insert into runs (id, project_id, pr, head, base, base_ref, status, token, created) values (?, ?, 7, 'h', 'b', 'main', 'queued', 't', '2026')", rusqlite::params![run_id, a]);
+            let j = db.enqueue(a, "run", Some(run_id)).unwrap();
+            let job = db.claim_eligible_job(j, "worker-1", true).unwrap().unwrap();
+            let decision: crate::ui::CiDecision = serde_json::from_value(payload.clone()).unwrap();
+            let crate::ui::CiDecision::Skip { reason, blocked, failed } = decision else {
+                panic!("expected CiDecision::Skip");
+            };
+            assert!(!blocked);
+            assert!(db.skip_ci(&job, &reason, blocked, failed.as_deref()).unwrap());
+            let saved_failed: String = db.with(|c| c.query_row("select ci_failed from runs where id = ?", [run_id], |row| row.get(0))).unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&saved_failed).unwrap(), payload["failed"]);
+            let ended = db.job(j).unwrap().unwrap();
+            assert_eq!(ended.status, "done");
+            assert!(ended.started.is_none(), "proof-check skip must never start a sandbox");
+            assert_eq!(db.run(run_id).unwrap().unwrap().outcome.as_deref(), Some("SKIP"));
+        }
+    }
+
+    #[test]
     fn next_job_honours_a_running_setup() {
         let db = Db::memory().unwrap();
         let (_, a, b) = owner(&db, 1, "t");

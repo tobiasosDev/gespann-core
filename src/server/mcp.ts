@@ -7,7 +7,7 @@ import { GrantCheckError, permits, roleNeeded } from "./roles.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { sizeOfFile } from "../verify/sizes.ts";
-import { pddNote } from "../verify/pdd.ts";
+import { pddNote, proofStop } from "../verify/pdd.ts";
 import { parseRecipe } from "../verify/recipe.ts";
 import { preExisting, type Before, type Judged } from "../verify/verdict.ts";
 import { conflictOf, issuesOf } from "./issues.ts";
@@ -399,8 +399,10 @@ const TOOLS: Tool[] = [
       const { run, project } = runOf(d, v, a);
       const judged = judgedOf(run);
       const files = filesOf(run);
+      const stop = proofStop(run);
       const result = {
         ...runRow(d, run),
+        ...(stop ? { proof_stop: stop } : {}),
         repo: project.repo,
         started: run.started,
         ...(run.status === "queued" || run.status === "running" ? { wait: waitHint(d.db.runMinutes(project.id), run, Date.now(), d.lite ? `get_run with run_id ${run.id}` : "get_run", !d.lite) } : {}),

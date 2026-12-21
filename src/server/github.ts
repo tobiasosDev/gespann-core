@@ -1,4 +1,5 @@
 import { createHmac, createSign, timingSafeEqual } from "node:crypto";
+import type { ProofStopWhy } from "../verify/pdd.ts";
 import type { GithubApp } from "./config.ts";
 import type { Db } from "./db.ts";
 import type { ImageLink } from "./references.ts";
@@ -178,10 +179,27 @@ export interface CheckIdentity {
   source: "check" | "status";
   name: string;
   producer: string | null;
+  /** For a configured `pdd.check` proof stop: trusted GitHub App slug. */
+  app?: string;
+  /** For a configured `pdd.check` proof stop: whether the proof check failed or was inconclusive. */
+  proof?: "failed" | "inconclusive";
+  /** For an inconclusive `pdd.check` proof stop: bounded reason why no proof result was available. */
+  why?: ProofStopWhy;
+}
+
+export interface CheckObservation {
+  check: CheckIdentity;
+  result: "failed" | "success" | "other";
+  /** For check runs: actual GitHub App slug (never equated with a numeric app ID). */
+  app?: string | null;
+  /** For check runs: raw GitHub check-run status (`queued`, `in_progress`, `completed`, ...). */
+  status?: string;
+  /** For check runs: raw GitHub check-run conclusion (`success`, `failure`, `cancelled`, ...). */
+  conclusion?: string | null;
 }
 
 export interface OtherChecks {
-  observations?: { check: CheckIdentity; result: "failed" | "success" | "other" }[];
+  observations?: CheckObservation[];
   complete?: boolean;
   pending: string[];
   failed: string[];
@@ -198,12 +216,17 @@ export interface OtherChecks {
 const FAILED = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale", "error"]);
 
 export function otherChecks(runs: CheckRun[], statuses: CommitStatus[] | null, slug?: string, complete = statuses !== null): OtherChecks {
-  const observations: NonNullable<OtherChecks["observations"]> = [];
+  const observations: CheckObservation[] = [];
   const out = { observations, complete, pending: [] as string[], failed: [] as string[], passed: [] as string[], successful: [] as string[], statuses: statuses !== null };
   for (const r of runs) {
     if (r.name === CHECK_NAME || (slug && r.app?.slug === slug)) continue;
-    observations.push({ check: { source: "check", name: r.name, producer: r.app?.id !== undefined ? String(r.app.id) : r.app?.slug ?? null },
-      result: r.status !== "completed" ? "other" : r.conclusion === "success" ? "success" : FAILED.has(r.conclusion ?? "") ? "failed" : "other" });
+    observations.push({
+      check: { source: "check", name: r.name, producer: r.app?.id !== undefined ? String(r.app.id) : r.app?.slug ?? null },
+      result: r.status !== "completed" ? "other" : r.conclusion === "success" ? "success" : FAILED.has(r.conclusion ?? "") ? "failed" : "other",
+      app: r.app?.slug ?? null,
+      status: r.status,
+      conclusion: r.conclusion,
+    });
     if (r.status !== "completed") out.pending.push(r.name);
     else if (FAILED.has(r.conclusion ?? "")) out.failed.push(r.name);
     else out.passed.push(r.name);

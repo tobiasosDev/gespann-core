@@ -16,7 +16,8 @@ import { legacyJiraProjects, readTrackerPolicy, type TrackerIssueTitle } from ".
 import { type ImageLink, imagesInHtml, imagesInMarkdown } from "./references.ts";
 import { sweepSupersededMedia } from "./retention.ts";
 import { isRuntimeFile } from "../verify/plan.ts";
-import { parseRecipe } from "../verify/recipe.ts";
+import { proofStop, type ProofStopWhy } from "../verify/pdd.ts";
+import { parseRecipe, recipePddCheck, type PddCheckConfig } from "../verify/recipe.ts";
 import type { Judged } from "../verify/verdict.ts";
 import { runSummary, runWebhook, type WebhookDeps } from "./webhooks.ts";
 
@@ -420,6 +421,18 @@ async function ciSkipCheck(d: ReportDeps, p: Project, run: Run, history = true):
   const filter = d.db.evidence(run.id);
   const reason = run.error;
   if (!reason) return;
+  const stop = proofStop(run);
+  if (stop) {
+    const title = stop.state === "failed"
+      ? `Skipped: proof check ${stop.check} failed`
+      : `Skipped: proof check ${stop.check} did not report`;
+    return {
+      status: "completed",
+      conclusion: "skipped",
+      title: filter(title).slice(0, 200),
+      summary: filter(`${reason[0]?.toUpperCase()}${reason.slice(1)}.${acceptanceHistory(d.db, d.config.baseUrl, run)}${history ? await earlierCiFailures(d, p, run) : ""}`).slice(0, 60_000),
+    };
+  }
   const blocked = ciPageLimitBlocked(run);
   const unread = run.outcome === "SKIP" && reason.startsWith("could not read the PR's other checks");
   const failed = run.outcome === "SKIP" && reason.startsWith("the PR's other checks failed first");
@@ -565,10 +578,83 @@ export type CiDecision = Exclude<CiStep, { kind: "skip" }> | {
   kind: "skip"; reason: string; blocked?: true; failed?: (string | CheckIdentity)[];
 };
 
+type ProofCheckEval =
+  | { kind: "pass" }
+  | { kind: "failed"; identity: CheckIdentity }
+  | { kind: "inconclusive"; why: ProofStopWhy; identity: CheckIdentity };
+
+function conclusionWhy(conclusion: string | null | undefined): ProofStopWhy {
+  switch (conclusion) {
+    case "cancelled":
+      return "cancelled";
+    case "timed_out":
+      return "timed out";
+    case "skipped":
+      return "skipped";
+    case "neutral":
+      return "neutral";
+    case "stale":
+      return "stale";
+    default:
+      return "inconclusive";
+  }
+}
+
+function proofWaitLabel(why: ProofStopWhy): string {
+  if (why === "missing") return "not reported yet";
+  if (why === "other app") return "reported by another app";
+  return why;
+}
+
+/**
+ * Evaluates a configured `pdd.check` against unmasked GitHub observations on the PR head.
+ * Matches only `source === "check"` with exact `name` and actual GitHub App slug (`obs.app === pddCheck.app`).
+ * Only a completed `failure` is a proof failure; only a completed `success` passes; everything else is inconclusive.
+ */
+function evaluateProofCheck(checks: OtherChecks | null, pddCheck: PddCheckConfig): ProofCheckEval {
+  const inconclusive = (why: ProofStopWhy, producer: string | null = null): ProofCheckEval => ({
+    kind: "inconclusive",
+    why,
+    identity: { source: "check", name: pddCheck.name, producer, app: pddCheck.app, proof: "inconclusive", why },
+  });
+  if (!checks || checks.checkRuns === false) return inconclusive("unreadable");
+  const obs = checks.observations ?? [];
+  const matches = obs.filter((o) => o.check.source === "check" && o.check.name === pddCheck.name && o.app === pddCheck.app);
+  if (matches.length > 1) return inconclusive("ambiguous");
+  if (matches.length === 0) {
+    const namesake = obs.some((o) => o.check.name === pddCheck.name);
+    return inconclusive(namesake ? "other app" : "missing");
+  }
+  const m = matches[0]!;
+  if (m.status !== "completed") return inconclusive("pending", m.check.producer);
+  if (m.conclusion === "success") return { kind: "pass" };
+  if (m.conclusion === "failure") {
+    return {
+      kind: "failed",
+      identity: { source: "check", name: pddCheck.name, producer: m.check.producer, app: pddCheck.app, proof: "failed" },
+    };
+  }
+  return inconclusive(conclusionWhy(m.conclusion), m.check.producer);
+}
+
+/** True when unrelated CI (other than the configured proof check itself) is already failing. */
+function hasUnrelatedFailedCi(checks: OtherChecks | null, pddCheck: PddCheckConfig): boolean {
+  if (!checks || !checks.failed.length) return false;
+  if (!checks.observations) return true;
+  const failedNames = new Set(checks.failed);
+  return checks.observations.some(
+    (o) =>
+      o.result === "failed" &&
+      failedNames.has(o.check.name) &&
+      !(o.check.source === "check" && o.check.name === pddCheck.name && o.app === pddCheck.app),
+  );
+}
+
 /** The worker applies this decision under its job lease. */
 export async function ciDecision(d: ReportDeps, job: Job, p: Project, run: Run): Promise<{ decision: CiDecision; rateLimited: boolean }> {
   const created = Date.parse(run.created);
   const parallelCi = d.config.parallelCi === true;
+  const pddCheck = recipePddCheck(p.recipe);
   let checks: OtherChecks | null = null;
   let unread = "";
   let retryAt = 0;
@@ -584,15 +670,45 @@ export async function ciDecision(d: ReportDeps, job: Job, p: Project, run: Run):
   const age = now - created;
   // Spread retries across jobs that were deferred to the same installation reset time.
   const retryIn = retryAt ? retryAt - now + (job.id % 30) * 1000 : 0;
-  const step: CiStep = checks
-    ? ciStep(checks, age, parallelCi)
-    : pageLimit
-      ? { kind: "skip", blocked: true, reason: unread }
+  let step: CiStep;
+  let proofFailed: CheckIdentity[] | undefined;
+  if (pageLimit) {
+    step = { kind: "skip", blocked: true, reason: unread };
+  } else if (pddCheck) {
+    const proof = evaluateProofCheck(checks, pddCheck);
+    if (proof.kind === "failed") {
+      step = {
+        kind: "skip",
+        reason: `the PR's other checks failed first: proof check ${pddCheck.name} (${pddCheck.app}) failed; no browser test ran`,
+      };
+      proofFailed = [proof.identity];
+    } else if (proof.kind === "inconclusive" && !hasUnrelatedFailedCi(checks, pddCheck)) {
+      if (age >= CI_MAX_WAIT_MS) {
+        step = {
+          kind: "skip",
+          reason: `could not read the PR's other checks: proof check ${pddCheck.name} (${pddCheck.app}) ${proof.why} after 60 min; no browser test ran`,
+        };
+        proofFailed = [proof.identity];
+      } else {
+        step = {
+          kind: "wait",
+          ms: Math.max(age >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, retryIn),
+          line: `waiting for the proof check ${pddCheck.name}: ${proofWaitLabel(proof.why)}`,
+        };
+      }
+    } else {
+      // Explicit proof success, or unrelated red CI that should fail fast instead of waiting an hour.
+      step = ciStep(checks!, age, parallelCi);
+    }
+  } else {
+    step = checks
+      ? ciStep(checks, age, parallelCi)
       : parallelCi
         ? { kind: "go", note: `could not read the PR's other checks (${unread}): testing in parallel` }
         : age >= CI_MAX_WAIT_MS
           ? { kind: "skip", unread: true, reason: `could not read the PR's other checks for an hour (${unread})` }
           : { kind: "wait", ms: Math.max(age >= CI_SLOW_AFTER_MS ? CI_SLOW_POLL_MS : CI_POLL_MS, retryIn), line: `could not read the PR's other checks (${unread}): trying again` };
+  }
   if (step.kind === "go") {
     // Pre-boot triage: skip PRs that only touch tests, docs, CI, or recipe-ignored files without starting a sandbox.
     const gh = d.github();
@@ -626,7 +742,7 @@ export async function ciDecision(d: ReportDeps, job: Job, p: Project, run: Run):
     return { decision: { kind: "go", ...(note ? { note } : {}) }, rateLimited: false };
   }
   if (step.kind === "skip") {
-    const failed = checks?.failed.length ? checks.observations?.filter((o) => o.result === "failed").map((o) => o.check) ?? checks.failed : undefined;
+    const failed = proofFailed ?? (checks?.failed.length ? checks.observations?.filter((o) => o.result === "failed").map((o) => o.check) ?? checks.failed : undefined);
     return { decision: { kind: "skip", reason: step.reason, ...(step.blocked ? { blocked: true } : {}), ...(failed ? { failed } : {}) }, rateLimited: false };
   }
   // Keep a short cooldown from aligning the entire queue on the polling floor.

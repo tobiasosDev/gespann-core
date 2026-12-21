@@ -1,3 +1,4 @@
+import { proofStop } from "../verify/pdd.ts";
 import { preExisting, untestedFlagFix, type Judged } from "../verify/verdict.ts";
 import { conflictNote } from "./comment.ts";
 import type { Run } from "./db.ts";
@@ -18,7 +19,15 @@ export function issuesOf(run: Run, judged: Judged | null) {
     const n = conflictNote(run.base_ref, conflict);
     issues.push({ kind: "merge_conflict", text: n.title, fix: n.fix });
   }
-  if (run.error) issues.push({ kind: judged?.verdict ? "run_note" : "run_error", text: run.error });
+  const stop = proofStop(run);
+  if (stop) {
+    issues.push({
+      kind: stop.state === "failed" ? "proof_failed" : "proof_missing",
+      text: run.error ?? (stop.state === "failed" ? `proof check ${stop.check} (${stop.app}) failed` : `proof check ${stop.check} (${stop.app}) ${stop.why ?? "inconclusive"}`),
+    });
+  } else if (run.error) {
+    issues.push({ kind: judged?.verdict ? "run_note" : "run_error", text: run.error });
+  }
   for (const p of judged?.problems ?? []) issues.push({ kind: "verdict_rejected", text: p });
   for (const c of judged?.verdict?.checks ?? []) {
     if (c.result === "pass" || c.result === "not_applicable") continue;

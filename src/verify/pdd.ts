@@ -2,8 +2,75 @@ import { spawnSync } from "node:child_process";
 import { closeSync, constants, fstatSync, openSync, readSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { isValidPddCiFile, isValidPddReportPath, parseRecipe, RECIPE_PATH, type PddConfig } from "./recipe.ts";
+import { isValidPddCheckApp, isValidPddCheckName, isValidPddCiFile, isValidPddReportPath, parseRecipe, RECIPE_PATH, type PddConfig } from "./recipe.ts";
 import type { PddSource, PddState } from "./verdict.ts";
+
+/** Bounded reason why a configured `pdd.check` did not report a usable proof outcome. */
+export type ProofStopWhy =
+  | "pending"
+  | "missing"
+  | "other app"
+  | "ambiguous"
+  | "unreadable"
+  | "cancelled"
+  | "timed out"
+  | "skipped"
+  | "neutral"
+  | "stale"
+  | "inconclusive";
+
+export const PROOF_STOP_WHYS = new Set<ProofStopWhy>([
+  "pending",
+  "missing",
+  "other app",
+  "ambiguous",
+  "unreadable",
+  "cancelled",
+  "timed out",
+  "skipped",
+  "neutral",
+  "stale",
+  "inconclusive",
+]);
+
+export function isProofStopWhy(value: unknown): value is ProofStopWhy {
+  return typeof value === "string" && PROOF_STOP_WHYS.has(value as ProofStopWhy);
+}
+
+/** Server-derived proof-check stop state parsed solely from the validated typed marker in `ci_failed`. */
+export interface ProofStop {
+  check: string;
+  app: string;
+  state: "failed" | "inconclusive";
+  why?: ProofStopWhy;
+}
+
+/**
+ * Derives a proof-check stop from a run's persisted `outcome`, `verdict`, and typed `ci_failed` marker.
+ * Never parses untrusted check names from prose; returns null when no browser-free proof stop applies.
+ */
+export function proofStop(run: { outcome?: string | null; verdict?: string | null; ci_failed?: string | null }): ProofStop | null {
+  if (run.outcome !== "SKIP" || run.verdict || !run.ci_failed) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(run.ci_failed);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 1) return null;
+  const entry = parsed[0] as Record<string, unknown> | null;
+  if (!entry || typeof entry !== "object") return null;
+  if (entry.source !== "check" || typeof entry.name !== "string" || !isValidPddCheckName(entry.name)) return null;
+  if (entry.producer !== null && typeof entry.producer !== "string") return null;
+  if (typeof entry.app !== "string" || !isValidPddCheckApp(entry.app)) return null;
+  if (entry.proof === "failed") {
+    return entry.why === undefined ? { check: entry.name, app: entry.app, state: "failed" } : null;
+  }
+  if (entry.proof === "inconclusive" && isProofStopWhy(entry.why)) {
+    return { check: entry.name, app: entry.app, state: "inconclusive", why: entry.why };
+  }
+  return null;
+}
 
 /** Metadata-only PDD status saved in `$GESPANN_WORK`; never holds raw report text or raw hints. */
 export const PDD_FILE = "pdd.json";
