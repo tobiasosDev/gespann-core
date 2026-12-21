@@ -1,5 +1,6 @@
+import { pddNote } from "../verify/pdd.ts";
 import { sizeFile, sizeOfFile } from "../verify/sizes.ts";
-import { preExisting, unshown, untestedFlagFix, type AccessUse, type Check, type DataState, type Goal, type Judged, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
+import { preExisting, unshown, untestedFlagFix, type AccessUse, type Check, type DataState, type Goal, type Judged, type PddSource, type Reference, type Verdict, type VerdictKind } from "../verify/verdict.ts";
 import type { TrackerIssueTitle } from "./tracker-policy.ts";
 import { VIEWPORTS, type Viewport } from "../verify/viewports.ts";
 
@@ -350,6 +351,24 @@ export function dataLines(data: DataState[]): string[] {
   return ["", `**Data set up for this test:** ${list}. gespann wrote ${data.length === 1 ? "this record" : "these records"} straight into the copy, because no user can create ${data.length === 1 ? "it" : "them"} there during a test; checks on ${data.length === 1 ? "it" : "them"} show how the app treats such data, not how it comes about.`];
 }
 
+/** Checks the PR comment lists under the PDD Kit report note; the rest are on the run page. */
+const PDD_MAX = 5;
+
+/**
+ * An opted-in PDD Kit report (docs/recipe.md#pdd-kit-report): the note MCP gives too, then the checks the
+ * tester added from it. Advisory: those checks also stand in the usual lists, and the title count is unchanged.
+ */
+export function pddLines(base: string, pdd: PddSource, checks: Check[], runUrl: string): string[] {
+  const related = checks.filter((x) => x.pdd);
+  const more = related.length - PDD_MAX;
+  return [
+    "",
+    `**PDD Kit report:** ${pddNote(pdd, related.length)}`,
+    ...(related.length ? ["", ...related.slice(0, PDD_MAX).map((x) => `- ${icon(base, MARK[x.result] ?? UNKNOWN)} ${checkText(x, 80)}`)] : []),
+    ...(more > 0 ? ["", `${count(more, "more check")} on the [run page](${runUrl}).`] : []),
+  ];
+}
+
 /** `1 check`, `3 checks`. */
 const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const cap = (s: string) => `${s[0]?.toUpperCase() ?? ""}${s.slice(1)}`;
@@ -579,6 +598,10 @@ export function renderComment(c: CommentInput): string {
   const access = v ? (c.judged?.access ?? []) : [];
   const data = v ? (c.judged?.data ?? []) : [];
   if (access.length || data.length) parts.push({ lines: ["", `<details><summary>${setupSummary(access, data)}</summary>`, ...accessLines(access, c.fork), ...dataLines(data), "", "</details>"] });
+  if (v && c.judged?.pdd) {
+    const note = pddLines(base, c.judged.pdd, checks, c.runUrl);
+    parts.push({ lines: note, short: note.slice(0, 2) });
+  }
 
   const media: string[] = [];
   // The other videos, next to the one the button plays: the flag's two states and the whole test.
