@@ -5,33 +5,10 @@ import { isDeepStrictEqual } from "node:util";
 import { isValidPddCheckApp, isValidPddCheckName, isValidPddCiFile, isValidPddReportPath, parseRecipe, RECIPE_PATH, type PddConfig } from "./recipe.ts";
 import type { PddSource, PddState } from "./verdict.ts";
 
+const WHYS = ["pending", "missing", "other app", "ambiguous", "unreadable", "cancelled", "timed out", "skipped", "neutral", "stale", "inconclusive"] as const;
 /** Bounded reason why a configured `pdd.check` did not report a usable proof outcome. */
-export type ProofStopWhy =
-  | "pending"
-  | "missing"
-  | "other app"
-  | "ambiguous"
-  | "unreadable"
-  | "cancelled"
-  | "timed out"
-  | "skipped"
-  | "neutral"
-  | "stale"
-  | "inconclusive";
-
-export const PROOF_STOP_WHYS = new Set<ProofStopWhy>([
-  "pending",
-  "missing",
-  "other app",
-  "ambiguous",
-  "unreadable",
-  "cancelled",
-  "timed out",
-  "skipped",
-  "neutral",
-  "stale",
-  "inconclusive",
-]);
+export type ProofStopWhy = (typeof WHYS)[number];
+export const PROOF_STOP_WHYS = new Set<ProofStopWhy>(WHYS);
 
 export function isProofStopWhy(value: unknown): value is ProofStopWhy {
   return typeof value === "string" && PROOF_STOP_WHYS.has(value as ProofStopWhy);
@@ -65,17 +42,11 @@ export function proofStop(run: { outcome?: string | null; verdict?: string | nul
     return null;
   }
   if (!Array.isArray(parsed) || parsed.length !== 1) return null;
-  const entry = parsed[0] as Record<string, unknown> | null;
-  if (!entry || typeof entry !== "object") return null;
-  if (entry.source !== "check" || typeof entry.name !== "string" || !isValidPddCheckName(entry.name)) return null;
-  if (entry.producer !== null && typeof entry.producer !== "string") return null;
-  if (typeof entry.app !== "string" || !isValidPddCheckApp(entry.app)) return null;
-  if (entry.proof === "failed") {
-    return entry.why === undefined ? { check: entry.name, app: entry.app, state: "failed" } : null;
-  }
-  if (entry.proof === "inconclusive" && isProofStopWhy(entry.why)) {
-    return { check: entry.name, app: entry.app, state: "inconclusive", why: entry.why };
-  }
+  const e = parsed[0] as Record<string, unknown> | null;
+  if (!e || typeof e !== "object" || e.source !== "check" || (e.producer !== null && typeof e.producer !== "string")) return null;
+  if (typeof e.name !== "string" || !isValidPddCheckName(e.name) || typeof e.app !== "string" || !isValidPddCheckApp(e.app)) return null;
+  if (e.proof === "failed" && e.why === undefined) return { check: e.name, app: e.app, state: "failed" };
+  if (e.proof === "inconclusive" && isProofStopWhy(e.why)) return { check: e.name, app: e.app, state: "inconclusive", why: e.why };
   return null;
 }
 

@@ -2125,14 +2125,9 @@ function isValidCheckIdentity(c: unknown): c is CheckIdentity {
   const o = c as Record<string, unknown>;
   if ((o.source !== "status" && o.source !== "check") || typeof o.name !== "string" || !o.name) return false;
   if (o.producer !== null && typeof o.producer !== "string") return false;
-  if (o.proof !== undefined) {
-    if (o.source !== "check" || !isValidPddCheckName(o.name)) return false;
-    if (typeof o.app !== "string" || !isValidPddCheckApp(o.app)) return false;
-    if (o.proof === "failed") return o.why === undefined;
-    if (o.proof === "inconclusive") return isProofStopWhy(o.why);
-    return false;
-  }
-  return o.app === undefined && o.why === undefined;
+  if (o.proof === undefined) return o.app === undefined && o.why === undefined;
+  if (o.source !== "check" || !isValidPddCheckName(o.name) || typeof o.app !== "string" || !isValidPddCheckApp(o.app)) return false;
+  return o.proof === "failed" ? o.why === undefined : o.proof === "inconclusive" && isProofStopWhy(o.why);
 }
 
 function failedCiChecks(run: Run): (string | CheckIdentity)[] {
@@ -2156,8 +2151,8 @@ function recovered(checks: OtherChecks, failed: string | CheckIdentity): boolean
   if (!checks.observations) return typeof failed === "string" && checks.successful?.includes(failed) === true;
   if (typeof failed !== "string" && failed.proof !== undefined) {
     if (checks.checkRuns === false || !failed.app) return false;
-    const matches = checks.observations.filter((obs) => obs.check.source === "check" && obs.check.name === failed.name && obs.app === failed.app);
-    return matches.length === 1 && matches[0]?.status === "completed" && matches[0]?.conclusion === "success";
+    const [m, ...more] = checks.observations.filter((obs) => obs.check.source === "check" && obs.check.name === failed.name && obs.app === failed.app);
+    return !more.length && m?.status === "completed" && m.conclusion === "success";
   }
   const matches = checks.observations.filter(({ check }) => typeof failed === "string" ? check.name === failed
     : check.source === failed.source && check.name === failed.name && (failed.producer === null || check.producer === failed.producer));
