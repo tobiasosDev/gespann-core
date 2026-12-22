@@ -123,9 +123,12 @@ test("API: an iOS app is added as one, so its first setup already runs on a Mac"
   const refused = await add(11, "macos");
   assert.equal(refused.status, 409);
   assert.match(await refused.text(), /no Macs right now/);
+  const canChoose = async () => ((await (await app.request("/api/repos", { headers: { Cookie: `gs=${"s".repeat(64)}` } })).json()) as { macos_available: boolean }).macos_available;
+  assert.equal(await canChoose(), false);
   assert.equal(db.projects(u.id).length, 0, "a refused project is not added as a web app instead");
 
   db.setSetting("orchestrator", JSON.stringify({ kind: "cloud", parallel: 90, why: "", providers: [linux, mac], instance: "i", beat: Date.now() }));
+  assert.equal(await canChoose(), true, "the page asks only where a Mac can take the job");
   const { id } = (await (await add(11, "macos")).json()) as { id: number };
   assert.deepEqual([db.project(id)?.platform, db.project(id)?.setup, db.jobs(id).length], ["macos", "queued", 1]);
   const web = (await (await add(12)).json()) as { id: number };

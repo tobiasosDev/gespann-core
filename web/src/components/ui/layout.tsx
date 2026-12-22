@@ -74,11 +74,12 @@ export function List({ className, children, label }: { className?: string; child
  * One row of a List: what it is on the left, its state on the right. A short `end` (a badge) stays
  * beside the text at every width; set `stack` when `end` holds buttons, so they move under the text on phones.
  */
-export function ListRow({ children, end, stack, className }: { children: ReactNode; end?: ReactNode; stack?: boolean; className?: string }) {
+export function ListRow({ children, end, below, stack, className }: { children: ReactNode; end?: ReactNode; below?: ReactNode; stack?: boolean; className?: string }) {
   return (
     <li className={cn("flex min-w-0 gap-x-4 gap-y-2 px-4 py-3", stack ? "flex-col sm:flex-row sm:items-center" : "items-start", className)}>
       <div className="min-w-0 flex-1">{children}</div>
       {end && <div className={cn("flex shrink-0 flex-wrap items-center gap-2", !stack && "max-w-[50%] justify-end")}>{end}</div>}
+      {below && <div className="basis-full">{below}</div>}
     </li>
   );
 }

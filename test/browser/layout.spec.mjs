@@ -41,6 +41,61 @@ test("repository reader cannot add a project", async ({ page, context }, info) =
   }
 });
 
+test("adding a repository asks for web or iOS first, and only where Macs exist", async ({ page, context }, info) => {
+  const demo = await startDemoServer();
+  try {
+    await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
+    const sent = [];
+    await page.route("**/api/projects", (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      sent.push(route.request().postDataJSON());
+      return route.fulfill({ status: 409, json: { error: "this gespann has no Macs right now, so it cannot test iOS apps" } });
+    });
+    const macs = (on) => page.route("**/api/repos", async (route) => {
+      const response = await route.fetch();
+      return route.fulfill({ response, json: { ...(await response.json()), macos_available: on } });
+    });
+    await macs(true);
+    await page.goto(demo.baseURL + "/projects/new");
+    const row = page.getByRole("listitem").filter({ hasText: "acceptance-fixture/extra-demo" });
+    const add = row.getByRole("button", { name: "Add", exact: true });
+    await add.focus();
+    await page.keyboard.press("Enter");
+    const start = row.getByRole("button", { name: "Add and start setup" });
+    await expect(start).toBeDisabled();
+    await expect(row.getByRole("button", { name: "Cancel" })).toBeFocused();
+    await row.getByText("iOS app", { exact: true }).click();
+    await expect(row.getByRole("radio", { name: /^iOS app/ })).toBeChecked();
+    for (const width of [375, 1280]) {
+      for (const theme of ["light", "dark"]) {
+        await page.setViewportSize({ width, height: width === 375 ? 812 : 1080 });
+        await page.emulateMedia({ colorScheme: theme });
+        await page.evaluate(() => document.fonts.ready);
+        await page.screenshot({ path: info.outputPath(`new-project-platform-${width}-${theme}.png`), animations: "disabled" });
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+      }
+    }
+    expect(sent).toEqual([]);
+    await start.click();
+    await expect(row.getByText(/no Macs right now/)).toBeVisible();
+    expect(sent.map((s) => s.platform)).toEqual(["macos"]);
+    // Cancel forgets the answer and the error.
+    await row.getByRole("button", { name: "Cancel" }).click();
+    await add.click();
+    await expect(start).toBeDisabled();
+    await expect(row.getByText(/no Macs right now/)).toHaveCount(0);
+
+    await page.unroute("**/api/repos");
+    await macs(false);
+    await page.reload();
+    await add.click();
+    await expect.poll(() => sent.length).toBe(2);
+    expect(sent[1].platform).toBe("linux");
+  } finally {
+    await demo.close();
+  }
+});
+
 test("a link to Setup's environment lands there once and then leaves the scroll to the user", async ({ page, context, demo }) => {
   await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
   await page.setViewportSize({ width: 375, height: 812 });

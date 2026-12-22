@@ -830,7 +830,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       g.repos.push({ id: r.repo_id, full_name: r.full_name, private: !!r.private, canAdd: r.role === null ? null : r.role === "manage", project: db.projectByRepoId(r.repo_id)?.id ?? null });
       groups.set(r.installation_id, g);
     }
-    return c.json({ groups: [...groups.values()] });
+    return c.json({ groups: [...groups.values()], macos_available: servesMacos(orchestratorState(db)) });
   });
 
   app.post("/api/projects", async (c) => {
