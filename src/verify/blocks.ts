@@ -246,6 +246,8 @@ export async function startBlock(run: BlockRun): Promise<RunningBlock> {
   const fetchHandler = async (req: Request): Promise<Response> => {
     const path = new URL(req.url).pathname;
     if (path === "/__gespann/health") return Response.json({ ok: true, block: block.name });
+    // The browser asks for these by itself on a block's page; the app never does.
+    if (req.method === "GET" && (path === "/favicon.ico" || path.startsWith("/.well-known/appspecific/"))) return new Response(null, { status: 404 });
     let res: Response;
     try {
       res = (await handler(req)) ?? refuse(`${req.method} ${plainPath(path)} is not in it`);

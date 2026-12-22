@@ -33,5 +33,14 @@ export function withFixtureKits(recipe, kits) {
         test -z "$ids" && printf '%s\\n' "Redis container removed"
 `;
   }
+  // A covered call passes; an uncovered one, hidden with `|| true` as an app might, has to block the run.
+  if (kits.includes("fixture-parcels")) recipe = recipe.replace("setup:\n", `setup:
+  - name: Send a parcel through the stand-in
+    run: 'curl -fsS -X POST "$PARCELS_URL/parcels"'
+`);
+  if (kits.includes("fixture-rates")) recipe = recipe.replace("setup:\n", `setup:
+  - name: Ask the stand-in for a rate it does not cover and hide the error
+    run: 'curl -fsS "$RATES_URL/rates" || true'
+`);
   return `uses: ${JSON.stringify(kits)}\n${recipe}`;
 }

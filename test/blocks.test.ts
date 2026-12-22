@@ -98,6 +98,7 @@ test("a call the program does not answer fails and is written down, never answer
     assert.equal((await fetch(`${b.url}/v1/customers/jane%40example.test?token=abc`)).status, 400);
     assert.equal((await fetch(`${b.url}/v1/crash`)).status, 400);
     assert.equal((await fetch(`${b.url}/v1/rates/eu`)).status, 400, "an ignored call still fails");
+    assert.equal((await fetch(`${b.url}/favicon.ico`)).status, 404, "a browser's own request is no gap");
     assert.deepEqual(readUncovered(dir, "parcels"), [
       { method: "POST", path: "/v1/parcels", why: "parameter insured" },
       { method: "GET", path: "/v1/customers/*", why: "GET /v1/customers/* is not in it" },
