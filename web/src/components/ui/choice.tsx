@@ -121,12 +121,13 @@ export interface RadioOption<V extends string> {
  * One of several options that each need a line of explanation, as rows in a bordered list: the
  * model, the sign-in. Native radios underneath, so arrow keys and screen readers work as usual.
  * Controlled with `value` and `onChange`, or in a plain form with `name`, `defaultValue` and `required`.
+ * `tiles`: two or three options side by side, each with its own border, for a question asked in place.
  */
-export function RadioList<V extends string>({ label, options, value, defaultValue = null, onChange, name, form, required, disabled, className }: { label: string; options: RadioOption<V>[]; value?: V | null; defaultValue?: V | null; onChange?: (v: V) => void; required?: boolean; disabled?: boolean; className?: string } & FormProps) {
+export function RadioList<V extends string>({ label, options, value, defaultValue = null, onChange, name, form, required, disabled, tiles, className }: { label: string; options: RadioOption<V>[]; tiles?: boolean; value?: V | null; defaultValue?: V | null; onChange?: (v: V) => void; required?: boolean; disabled?: boolean; className?: string } & FormProps) {
   const autoName = useId();
   const [current, set] = useControllable<V | null>(value, defaultValue, onChange as ((v: V | null) => void) | undefined);
   return (
-    <fieldset className={cn("min-w-0 divide-y divide-border overflow-hidden rounded-lg border border-border bg-card", className)}>
+    <fieldset className={cn("min-w-0", tiles ? "grid gap-3 sm:grid-cols-2" : "divide-y divide-border overflow-hidden rounded-lg border border-border bg-card", className)}>
       <legend className="sr-only">{label}</legend>
       {options.map((o) => {
         const on = current === o.value;
@@ -136,7 +137,8 @@ export function RadioList<V extends string>({ label, options, value, defaultValu
             key={o.value}
             className={cn(
               "flex min-w-0 cursor-pointer flex-wrap items-start gap-x-3 gap-y-1 px-4 py-3 transition-colors has-focus-visible:outline-2 has-focus-visible:-outline-offset-2 has-focus-visible:outline-info",
-              on ? "bg-accent" : "hover:bg-accent/60",
+              tiles && "rounded-lg border bg-card",
+              tiles ? (on ? "border-primary ring-1 ring-primary" : "border-border hover:bg-accent/60") : on ? "bg-accent" : "hover:bg-accent/60",
               off && "cursor-not-allowed opacity-50",
             )}
           >

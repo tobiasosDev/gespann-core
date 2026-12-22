@@ -39,7 +39,7 @@ import { legacyJiraProjects, parseTrackerPolicy, readTrackerPolicy } from "./tra
 import { appManifest, CHECK_NAME, convertManifest, Github, githubUnavailable, type CheckIdentity, type OtherChecks, type PullRequest, verifySignature } from "./github.ts";
 import { capFor, firstRunFor, type ServerModule, supportEmail } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
-import { hostSizeFor, jiraNet, mountInternal, orchestratorPresent, orchestratorState, readBeats, sandboxPlacement, serverReadiness, servesMacos, unservedBy } from "./internal.ts";
+import { hostSizeFor, jiraNet, mountInternal, NO_MACOS, orchestratorPresent, orchestratorState, readBeats, sandboxPlacement, serverReadiness, servesMacos, unservedBy } from "./internal.ts";
 import { completeRead, proofWaitOf, publishRun, unreadCiSkip } from "./jobs.ts";
 import { linearWorkspace } from "./linear.ts";
 import { LiteError, queueLite, rereadTarget } from "./local.ts";
@@ -830,17 +830,21 @@ export function createApp(d: AppDeps): Hono<Env> {
       g.repos.push({ id: r.repo_id, full_name: r.full_name, private: !!r.private, canAdd: r.role === null ? null : r.role === "manage", project: db.projectByRepoId(r.repo_id)?.id ?? null });
       groups.set(r.installation_id, g);
     }
-    return c.json({ groups: [...groups.values()] });
+    return c.json({ groups: [...groups.values()], macos_available: servesMacos(orchestratorState(db)) });
   });
 
   app.post("/api/projects", async (c) => {
-    const body = await c.req.json<{ installation: number; repo: number }>();
+    const body = await c.req.json<{ installation: number; repo: number; platform?: unknown }>();
+    // Chosen here, because adding a project starts its setup at once, in a sandbox of its platform.
+    const platform = body.platform ?? "linux";
+    if (platform !== "linux" && platform !== "macos") throw new HttpError(400, "platform: linux or macos");
     if (Number.isSafeInteger(body.repo)) await resolveGrant(me(c).id, body.repo);
     const repo = db.repos(me(c).id).find((r) => r.repo_id === body.repo && r.installation_id === body.installation);
     if (!repo) throw new HttpError(404, "you have no access to that repository through the app");
     const existing = db.projectByRepoId(repo.repo_id);
     if (!existing && repo.role !== "manage") throw new HttpError(403, roleNeeded.add);
-    const id = existing?.id ?? db.createProject({ owner_id: me(c).id, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private });
+    if (!existing && platform === "macos" && !servesMacos(orchestratorState(db))) throw new HttpError(409, NO_MACOS);
+    const id = existing?.id ?? db.createProject({ owner_id: me(c).id, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private, platform });
     // Adding the project asks for its first setup: recorded, so that setup's list counts as the owner's approval
     // (db.settleFirstSetup, docs/access.md#who-approves-the-list).
     if (!existing) {

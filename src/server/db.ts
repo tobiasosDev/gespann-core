@@ -1375,15 +1375,16 @@ export class Db {
   }
 
   /** `private` defaults to true: a project counts as private until GitHub says the repository is public. */
-  createProject(p: { owner_id: number; installation_id: number; repo: string; repo_id: number; default_branch: string; private?: boolean }): number {
+  createProject(p: { owner_id: number; installation_id: number; repo: string; repo_id: number; default_branch: string; private?: boolean; platform?: Platform }): number {
     return this.run(
-      "insert into projects (owner_id, installation_id, repo, repo_id, default_branch, private, created) values (?, ?, ?, ?, ?, ?, ?)",
+      "insert into projects (owner_id, installation_id, repo, repo_id, default_branch, private, platform, created) values (?, ?, ?, ?, ?, ?, ?, ?)",
       p.owner_id,
       p.installation_id,
       p.repo,
       p.repo_id,
       p.default_branch,
       p.private === false ? 0 : 1,
+      p.platform ?? "linux",
       now(),
     );
   }

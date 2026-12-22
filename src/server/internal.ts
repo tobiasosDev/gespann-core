@@ -208,6 +208,9 @@ export function servesMacos(s: OrchestratorState | null): boolean {
   return !!s && Array.isArray(s.providers) && s.providers.some((x) => x.platform === "macos");
 }
 
+/** Said when a person or their agent adds an iOS app where no Mac can build it. */
+export const NO_MACOS = "this gespann has no Macs right now, so it cannot test iOS apps";
+
 /** The orchestrator counts as present while its last beat is younger than this. */
 export const PRESENT_MS = 60_000;
 

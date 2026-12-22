@@ -2,21 +2,36 @@ import { ExternalLink, Lock, UserLock } from "lucide-react";
 import { useState } from "react";
 import { api, type RepoGroup, type Settings } from "../api.ts";
 import { PageState } from "../components/states.tsx";
-import { Button, Card, CardHeader, EmptyState, Input, LinkButton, List, ListRow, Log, Notice, PageHeader, Section, Toolbar } from "../components/ui.tsx";
+import { Button, Card, CardHeader, cn, EmptyState, Input, LinkButton, List, ListRow, Log, Notice, PageHeader, RadioList, Section, Toolbar } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
 import { agentReady } from "./Settings.tsx";
 
+type Platform = "linux" | "macos";
+const PLATFORMS: { value: Platform; label: string; description: string }[] = [
+  { value: "linux", label: "Web app", description: "Runs on Linux. The tester clicks through it in Chrome." },
+  { value: "macos", label: "iOS app", description: "Runs on a Mac. The tester taps through it in the iOS Simulator." },
+];
+
 export function NewProject({ installUrl }: { installUrl: string | null }) {
-  const { data } = useResource<{ groups: RepoGroup[] }>("/repos");
+  const { data } = useResource<{ groups: RepoGroup[]; macos_available: boolean }>("/repos");
   const settings = useResource<Settings>("/settings").data;
   const [filter, setFilter] = useState("");
   const [busy, setBusy] = useState<number | null>(null);
   const [addError, setAddError] = useState("");
-  const add = async (installation: number, repo: number) => {
+  // The repository whose platform is being asked, and the answer. Adding starts the setup at once, on the
+  // platform's own machines, so the question comes before it. Without Macs there is nothing to ask.
+  const [asking, setAsking] = useState<number | null>(null);
+  const [platform, setPlatform] = useState<Platform | null>(null);
+  const ask = (repo: number | null) => {
+    setAddError("");
+    setPlatform(null);
+    setAsking(repo);
+  };
+  const add = async (installation: number, repo: number, platform: Platform) => {
     setAddError("");
     setBusy(repo);
     try {
-      const r = await api<{ id: number }>("/projects", { installation, repo });
+      const r = await api<{ id: number }>("/projects", { installation, repo, platform });
       navigate(`/projects/${r.id}/setup`);
     } catch (err) {
       setAddError((err as Error).message);
@@ -79,7 +94,7 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
           </Toolbar>
         )
       )}
-      {addError && (
+      {addError && asking === null && (
         <Notice tone="bad" className="mb-3">
           {addError}
         </Notice>
@@ -106,7 +121,19 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
                   // On a phone a long label moves below the name, so the name is never clipped.
                   <ListRow
                     key={r.id}
-                    className="flex-wrap items-center py-2.5"
+                    className={cn("flex-wrap items-center py-2.5", asking === r.id && "bg-muted/45")}
+                    below={
+                      asking === r.id && (
+                        <div className="space-y-3 pt-1 pb-2">
+                          <p>What does this repository build?</p>
+                          <RadioList<Platform> tiles label={`What ${r.full_name} builds`} options={PLATFORMS} value={platform} onChange={setPlatform} disabled={busy !== null} />
+                          {addError && <Notice tone="bad">{addError}</Notice>}
+                          <Button size="sm" disabled={platform === null || busy !== null} onClick={() => platform && void add(g.installation, r.id, platform)}>
+                            {busy === r.id ? "Adding…" : "Add and start setup"}
+                          </Button>
+                        </div>
+                      )
+                    }
                     end={
                       <>
                         {r.private && <Lock className="size-3.5 text-muted-foreground" aria-label="private" />}
@@ -121,8 +148,9 @@ export function NewProject({ installUrl }: { installUrl: string | null }) {
                             Admin access required
                           </span>
                         ) : (
-                          <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => void add(g.installation, r.id)}>
-                            {busy === r.id ? "Adding…" : "Add"}
+                          // One button for both, so keyboard focus stays on it when the question opens or closes.
+                          <Button variant="outline" size="sm" aria-expanded={data?.macos_available ? asking === r.id : undefined} disabled={busy !== null} onClick={() => (!data?.macos_available ? void add(g.installation, r.id, "linux") : ask(asking === r.id ? null : r.id))}>
+                            {asking === r.id ? "Cancel" : busy === r.id ? "Adding…" : "Add"}
                           </Button>
                         )}
                       </>
