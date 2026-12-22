@@ -20,7 +20,7 @@ export function KitsCard({ projectId, kits, own, open, onChange }: { projectId: 
   return (
     <Fold id="kits" className="scroll-mt-16 md:scroll-mt-4" defaultOpen={open} title="Building blocks" meta={inUse === 0 ? "none in the recipe" : `${inUse} in the recipe`}>
       <p className="border-b border-border px-4 py-3 text-body text-muted-foreground">
-        Services a copy often needs, ready in gespann: each starts in its own container before the copy and is removed after the run. Choose per block what the setup does; a change applies the next time the setup runs.
+        Services a copy often needs, ready in gespann: each starts before the copy and is removed after the run. Choose per block what the setup does; a change applies the next time the setup runs.
       </p>
       {kits.catalog.map((k) => (
         <KitRow key={k.name} projectId={projectId} kit={k} choice={kits.chosen[k.name] ?? "auto"} used={kits.used.find((u) => u.kit === k.name)} own={own} onChange={onChange} />

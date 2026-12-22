@@ -13,8 +13,9 @@ import { accessUses, proxyMode, type AccessPolicy } from "./access.ts";
 export { accessUses, proxyMode, FORK_WHY } from "./access.ts";
 import { DIFF_LINES, FLAG_CHANGES } from "./flags.ts";
 import { referenceImages } from "./prompt.ts";
-import { adjustedKind, judge, SETTLED, type AccessUse, type DataState, type Judged, type PddSource } from "./verdict.ts";
+import { adjustedKind, judge, SETTLED, type AccessUse, type Check, type DataState, type Judged, type PddSource } from "./verdict.ts";
 import { loadPdd, PDD_FILE, pddConfigFile, readPddState } from "./pdd.ts";
+import { readUncovered } from "./blocks.ts";
 import { KITS_FILE, type KitUse } from "./kits.ts";
 import { readMeasured } from "./measure.ts";
 import { httpUrl, probe, probeUrl, tcpUrl, READINESS_MS, type PrepareFailure, type ProbeMode } from "./readiness.ts";
@@ -980,6 +981,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
     if (i < 0) uses.push(denied);
     else uses[i] = denied;
   }
+  uses.push(...r.uses.filter((u) => u.kind === "fake").map((u): AccessUse => ({ name: u.kit, about: u.about, real: false, block: true, why: "a building block of gespann stands in for it" })));
   writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(uses, null, 2)}\n`);
   for (const u of uses) log(ctx, `${u.real ? "real" : "fake"} ${u.about} (${u.name}): ${u.why}`);
   useAccess(ctx, r, keys, proposed);
@@ -1319,6 +1321,14 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
     judged.verdict.verdict = judged.outcome = outcome;
     writeJson(file, judged.verdict);
   }
+  // The app may hide an error a stand-in answered, so a call one does not cover never leaves a PASS.
+  const uncovered = uncoveredChecks(ctx, r);
+  if (judged.verdict && uncovered.length && (outcome === "PASS" || outcome === "BLOCKED")) {
+    const checks = judged.verdict.checks;
+    checks.push(...uncovered.filter((u) => !checks.some((c) => c.expect === u.expect && c.observed === u.observed)));
+    judged.verdict.verdict = judged.outcome = outcome = "BLOCKED";
+    writeJson(file, judged.verdict);
+  }
   const data = readDataStates(join(ctx.work, DATA_FILE));
   if (data.length) judged.data = data;
   if (judged.verdict && pdd) judged.pdd = pdd;
@@ -1331,6 +1341,27 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
   const result: Finished = { judged, alongside, outcome, teardownErrors };
   saveResult(result, raw === null ? "none" : !judged.verdict ? "unreadable" : rule.length ? "rejected" : "valid", rule);
   return result;
+}
+
+/** One blocked check per host block that got calls it does not cover, apart from those the recipe ignores. */
+function uncoveredChecks(ctx: RunContext, r: Recipe): Check[] {
+  return r.uses.filter((u) => u.host).flatMap((u): Check[] => {
+    const calls = new Map<string, number>();
+    for (const m of readUncovered(ctx.work, u.kit)) {
+      if (m.ignored) continue;
+      const call = m.method === "WEBHOOK" ? `webhook ${m.path} (${m.why})` : `${m.method} ${m.path} (${m.why})`;
+      calls.set(call, (calls.get(call) ?? 0) + 1);
+    }
+    if (!calls.size) return [];
+    const list = [...calls].map(([call, n]) => `${call}${n > 1 ? `, ${n} times` : ""}`);
+    const shown = list.slice(0, 5).join("; ") + (list.length > 5 ? `; and ${list.length - 5} more` : "");
+    return [{
+      expect: `The app's calls to ${u.about} work on the copy`,
+      result: "blocked",
+      observed: `The building block \`${u.kit}\` stood in for it and does not cover: ${shown}. This is a gap of the test copy, not a fault of the change.`,
+      fix: `cover these calls with a fake of the recipe's own instead of the building block ${u.kit}, or list them in its \`ignore\` option when no test depends on them`,
+    }];
+  });
 }
 
 function resolvePdd(ctx: RunContext, r: Recipe): PddSource | undefined {

@@ -413,6 +413,8 @@ export interface AccessUse {
   real: boolean;
   /** Answers recorded from the real service, replayed by gespann's recording proxy. */
   recorded?: boolean;
+  /** A building block of the recipe stood in for it: no key switches it to the real one. */
+  block?: boolean;
   why: string;
 }
 

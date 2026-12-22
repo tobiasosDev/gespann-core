@@ -1,13 +1,18 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { type HostBlock, IGNORE_OPTION, readHostBlocks } from "./blocks.ts";
+
 /**
  * Building blocks (docs/kits.md): services a copy often needs, kept once in gespann so a recipe names
  * them in `uses` instead of scripting them again. Each one runs as a Docker container on the sandbox,
  * starts before `setup`, appends its addresses to $GESPANN_ENV once ready and is removed at the end.
+ * A host can add blocks of its own (blocks.ts); those run as a process instead of a container.
  */
 
 export interface KitOption {
   about: string;
-  /** `env`: the name of an environment variable the block sets. `path`: a file, relative to the repo. */
-  kind: "version" | "name" | "env" | "path";
+  /** `env`: the name of an environment variable the block sets. `path`: a file, relative to the repo. `url`, `text`: see blocks.ts. */
+  kind: "version" | "name" | "env" | "path" | "url" | "text";
   default?: string;
 }
 
@@ -44,6 +49,10 @@ export interface KitUse {
   kit: string;
   options: Options;
   about: string;
+  /** `fake`: the report names it as a stand-in. */
+  kind: Kit["kind"];
+  /** One of the host's blocks: it writes down the calls it does not cover (blocks.ts). */
+  host?: boolean;
   provides: string[];
   note: string;
   run: string;
@@ -124,6 +133,36 @@ export const KITS: Record<string, Kit> = {
   },
 };
 
+let hostBlocks: HostBlock[] | undefined;
+
+/** Sets the blocks this host adds; returns why some were left out. The server calls it with its module's list. */
+export function setHostBlocks(list: unknown): string[] {
+  const { blocks, problems } = readHostBlocks(list, Object.keys(KITS));
+  hostBlocks = blocks;
+  return problems;
+}
+
+/** The host's blocks: as set, else from the file `$GESPANN_BLOCKS` names (a sandbox or a CI runner), else none. */
+export function hostKits(): HostBlock[] {
+  if (hostBlocks) return hostBlocks;
+  const file = process.env.GESPANN_BLOCKS;
+  if (!file) return [];
+  let list: unknown;
+  try {
+    list = JSON.parse(readFileSync(file, "utf8"));
+  } catch (err) {
+    throw new Error(`could not read the building blocks in GESPANN_BLOCKS (${file}): ${(err as Error).message}`);
+  }
+  for (const p of setHostBlocks(list)) process.stderr.write(`GESPANN_BLOCKS: ${p}\n`);
+  return hostBlocks ?? [];
+}
+
+/** Every block a recipe can name here. */
+export const kitNames = (): string[] => [...Object.keys(KITS), ...hostKits().map((b) => b.name)];
+export const isKit = (name: string): boolean => Object.hasOwn(KITS, name) || hostKits().some((b) => b.name === name);
+
+const hostOptions = (b: HostBlock): Record<string, KitOption> => ({ ...b.options, ignore: IGNORE_OPTION });
+
 const NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$/;
 const VERSION_RE = /^[0-9][0-9.]{0,15}$/;
 const ENV_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
@@ -134,6 +173,8 @@ function badOption(o: KitOption, v: string): string | undefined {
   if (o.kind === "name" && !NAME_RE.test(v)) return "letters, digits, _ . -";
   if (o.kind === "env" && (!ENV_RE.test(v) || v.startsWith("GESPANN_"))) return "an environment variable in upper case, not starting with GESPANN_";
   if (o.kind === "path" && (v.startsWith("/") || v.split("/").includes("..") || /["`\\\n]/.test(v))) return "a file relative to the repo, or under $GESPANN_PROJECT";
+  if ((o.kind === "url" || o.kind === "text") && /[\r\n]/.test(v)) return "one line";
+  if (o.kind === "url" && !/^(https?:\/\/|\$)[^\s"'`\\]+$/.test(v)) return "an http address on the copy, such as http://127.0.0.1:3000/webhook or $APP_URL/webhook";
   return undefined;
 }
 
@@ -142,14 +183,16 @@ function badOption(o: KitOption, v: string): string | undefined {
  * instead when the kit or an option is unknown or invalid.
  */
 export function useKit(name: string, raw: Record<string, unknown>, at: string): KitUse | string[] {
-  const kit = KITS[name];
-  if (!kit) return [`${at}: unknown building block "${name}"; known: ${Object.keys(KITS).join(", ")}`];
+  const kit = Object.hasOwn(KITS, name) ? KITS[name] : undefined;
+  const block = kit ? undefined : hostKits().find((b) => b.name === name);
+  const known = kit?.options ?? (block && hostOptions(block));
+  if (!known) return [`${at}: unknown building block "${name}"; known: ${kitNames().join(", ")}`];
   const problems: string[] = [];
   const options: Options = {};
   for (const [k, v] of Object.entries(raw)) {
-    const o = kit.options[k];
+    const o = Object.hasOwn(known, k) ? known[k] : undefined;
     if (!o) {
-      problems.push(`${at}.${k}: unknown option of ${name}${Object.keys(kit.options).length ? `; known: ${Object.keys(kit.options).join(", ")}` : ", which takes none"}`);
+      problems.push(`${at}.${k}: unknown option of ${name}${Object.keys(known).length ? `; known: ${Object.keys(known).join(", ")}` : ", which takes none"}`);
       continue;
     }
     const s = typeof v === "number" ? String(v) : v;
@@ -162,7 +205,10 @@ export function useKit(name: string, raw: Record<string, unknown>, at: string): 
     else options[k] = s;
   }
   if (problems.length) return problems;
-  for (const [k, o] of Object.entries(kit.options)) if (options[k] === undefined && o.default !== undefined) options[k] = o.default;
+  for (const [k, o] of Object.entries(known)) if (options[k] === undefined && o.default !== undefined) options[k] = o.default;
+
+  if (block) return hostUse(block, options);
+  if (!kit) return problems;
 
   const container = `gespann-$GESPANN_RUN-${name}`;
   const publish = kit.ports.flatMap((p) => ["-p", `127.0.0.1::${p}`]);
@@ -185,6 +231,7 @@ export function useKit(name: string, raw: Record<string, unknown>, at: string): 
     kit: name,
     options,
     about: kit.about,
+    kind: kit.kind,
     provides: kit.provides(options),
     note: kit.note(options),
     run,
@@ -198,16 +245,32 @@ export function useKit(name: string, raw: Record<string, unknown>, at: string): 
   };
 }
 
+/** A host block runs as a process of the runner (`gespann verify block`), which teardown stops like any service. */
+function hostUse(block: HostBlock, options: Options): KitUse {
+  const bin = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "../bin.js", import.meta.url));
+  const env = `"$GESPANN_WORK/block-${block.name}.env"`;
+  return {
+    kit: block.name,
+    options,
+    about: block.about,
+    kind: "fake",
+    host: true,
+    provides: Object.keys(block.provides),
+    note: block.note,
+    run: `rm -f ${env}\nexec ${q(process.execPath)} ${q(bin)} verify block ${q(block.name)} --options ${q(JSON.stringify(options))} --vars-file ${env}`,
+    ready: `[ -s ${env} ] || exit 1\ncat ${env} >> "$GESPANN_ENV"`,
+    readyTimeout: 30,
+    stop: ":",
+  };
+}
+
 /** The catalog as the Setup page and the setup agent see it. */
 export function catalog(): { name: string; about: string; kind: Kit["kind"]; provides: string[]; options: { name: string; about: string; default?: string }[] }[] {
-  return Object.values(KITS).map((k) => {
+  const listed = (options: Record<string, KitOption>) => Object.entries(options).map(([n, o]) => ({ name: n, about: o.about, ...(o.default !== undefined ? { default: o.default } : {}) }));
+  const own = Object.values(KITS).map((k) => {
     const defaults = Object.fromEntries(Object.entries(k.options).flatMap(([n, o]) => (o.default !== undefined ? [[n, o.default]] : [])));
-    return {
-      name: k.name,
-      about: k.about,
-      kind: k.kind,
-      provides: k.provides(defaults),
-      options: Object.entries(k.options).map(([n, o]) => ({ name: n, about: o.about, ...(o.default !== undefined ? { default: o.default } : {}) })),
-    };
+    return { name: k.name, about: k.about, kind: k.kind, provides: k.provides(defaults), options: listed(k.options) };
   });
+  const host = hostKits().map((b) => ({ name: b.name, about: b.about, kind: "fake" as const, provides: Object.keys(b.provides), options: listed(hostOptions(b)) }));
+  return [...own, ...host];
 }

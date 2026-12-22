@@ -1,6 +1,8 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Context, Hono } from "hono";
+import type { HostBlock } from "../verify/blocks.ts";
+import { setHostBlocks } from "../verify/kits.ts";
 
 /** What a module's routes get from the server to see who asks and what they may change. */
 export interface ModuleHelpers {
@@ -178,6 +180,8 @@ export interface ServerModule {
   firstRun?(user: ModuleUser): Promise<FirstRunStep[]> | FirstRunStep[];
   /** An email address for help, shown in the sidebar and on error pages. `SUPPORT_EMAIL` wins over it. */
   readonly support?: string;
+  /** Building blocks of its own next to gespann's catalog, for every project's recipe (docs/kits.md). Unusable ones are left out and logged. */
+  readonly blocks?: HostBlock[];
   /**
    * Before a job takes a sandbox. A string is the reason it does not start; it fails with that reason. A wait
    * puts the job back into the queue for `ms` (no sandbox time); it is asked again when it comes up next.
@@ -264,6 +268,7 @@ export async function loadServerModule(path: string, env: NodeJS.ProcessEnv = pr
   if (typeof mod.default !== "function") throw new Error(`SERVER_MODULE ${file} has no default export function`);
   const m = await mod.default(env);
   if (!m || typeof m.name !== "string") throw new Error(`SERVER_MODULE ${file} returned no module with a name`);
+  for (const problem of setHostBlocks(m.blocks)) console.error(JSON.stringify({ level: "error", at: `${m.name} blocks`, message: problem }));
   return m;
 }
 

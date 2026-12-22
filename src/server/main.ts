@@ -5,6 +5,8 @@ import { serve as listen } from "@hono/node-server";
 import { createApp, drainWebhooks, githubApp, sealStoredGithubApp, startCiRecovery } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import { AGENT_READY, Db } from "./db.ts";
+import { publishBlocks } from "../verify/blocks.ts";
+import { hostKits } from "../verify/kits.ts";
 import { capFor, loadServerModule, priorityFor } from "./extension.ts";
 import { watchBeats } from "./internal.ts";
 import { Github } from "./github.ts";
@@ -35,6 +37,8 @@ export async function serve(): Promise<void> {
   };
   const serverModule = await loadServerModule(config.serverModule);
   if (serverModule) console.log(JSON.stringify({ level: "info", message: `server module: ${serverModule.name}` }));
+  // The orchestrator shares this directory and puts the blocks into each sandbox.
+  publishBlocks(config.dataDir, hostKits());
   const mailer = createMailer(config.mail);
   console.log(JSON.stringify({ level: "info", message: config.mail.smtpUrl ? `mail: over ${new URL(config.mail.smtpUrl).hostname} from ${config.mail.from}` : "mail: off (no SMTP_URL), mails only go to this log" }));
   const deps = { config, db, github, githubReady: () => !!githubApp(config, db), module: serverModule, mailer };

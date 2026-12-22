@@ -113,6 +113,11 @@ if (config.serverModule) {
   const { loadServerModule } = await import("/app/dist/server/extension.js");
   serverModule = await loadServerModule(config.serverModule);
   if (serverModule) console.log(JSON.stringify({ level: "info", message: `server module: ${serverModule.name}` }));
+  // As dist/server/main.js does on revisions whose server module can add building blocks: the worker takes them from here.
+  if (existsSync("/app/dist/verify/blocks.js")) {
+    const { publishBlocks } = await import("/app/dist/verify/blocks.js");
+    publishBlocks(config.dataDir, serverModule?.blocks ?? []);
+  }
 }
 
 const commits = createFixtureRepos();

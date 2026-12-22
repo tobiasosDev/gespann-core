@@ -10,7 +10,7 @@ uses:
   - oauth
 ```
 
-Each block runs as a Docker container on the sandbox (Linux sandboxes only). For each run:
+Each block of the catalog below runs as a Docker container on the sandbox (Linux sandboxes only). For each run:
 
 1. The blocks start first, before `setup`, so setup steps can already migrate the database.
 2. Once a block answers, it appends its addresses to `$GESPANN_ENV`, and every later step sees them as variables (`$DATABASE_URL`, `$SMTP_URL`, …).
@@ -41,6 +41,48 @@ The project's Setup page lists every block. For each, the owner picks what the s
 - **Own setup**: the setup starts that service its own way (a script, a fake of its own), for example when the app needs a database extension the block has not got.
 
 A choice applies the next time the setup runs. The row says when the recipe does not match the choice yet.
+
+## Blocks from the host
+
+Whoever runs gespann can add blocks of their own: stand-ins for outside HTTP services that many of their projects use, such as a payment provider or a parcel carrier. They show up in the catalog and on the Setup page next to gespann's own, and a recipe names them in `uses` the same way. Without any, gespann works exactly as described above. A recipe that names a block this host does not have fails with *unknown building block*.
+
+A host block is a small program instead of a container. gespann runs it behind a server of its own on `127.0.0.1`, on Linux and macOS sandboxes. That server enforces three rules:
+
+- **An uncovered call always fails.** A call the program does not answer, or supports only in part, gets HTTP 400 with an error of type `gespann_uncovered_call`. It is written to `$GESPANN_WORK/misses/<block>.jsonl`.
+- **An uncovered call never leaves a PASS.** The run is BLOCKED, with a check that names the call and what to do, even when the app hid the error. A real failure stays FAIL. If no test depends on a call, list it in the block's `ignore` option: `- parcels: { ignore: "POST /v1/usage, GET /v1/stats/*" }`. The call still fails, but does not block the run.
+- **Nothing leaves the copy.** A block sends webhooks to local and private addresses only, never to the real service.
+
+The run page, the PR comment and `get_run` name every stand-in a run used, `mail` and `oauth` included. `$GESPANN_WORK/kit-<block>.log` lists each call and webhook without bodies or query strings.
+
+### Adding them
+
+A [server module](self-host.md#server-module) returns them as `blocks`. The runner on its own (a CI runner, your laptop) reads them from the JSON file that `GESPANN_BLOCKS` names, a list of the same objects:
+
+```js
+export default () => ({
+  name: "blocks",
+  blocks: [{
+    name: "parcels",                                  // in a recipe: `- parcels`
+    about: "Parcel carrier",                          // on the Setup page and in the report
+    provides: { PARCELS_URL: "$URL/v1", PARCELS_KEY: "stand-in" },   // $URL: the block's address
+    note: "Every parcel ships at once.",              // one line for the tester
+    options: { webhook: { about: "where status changes go", kind: "url" } },
+    program: `export default (ctx) => async (req) => {
+      const { pathname } = new URL(req.url);
+      if (req.method !== "POST" || pathname !== "/v1/parcels") return;        // uncovered
+      const body = await req.json();
+      if (body.insured) return ctx.uncovered("parameter insured");
+      const hook = ctx.option("webhook");
+      if (hook) void ctx.deliver(hook, { headers: { "content-type": "application/json" }, body: '{"status":"shipped"}' });
+      return Response.json({ id: ctx.id("par_") });
+    }`,
+  }],
+});
+```
+
+`program` is the source of one ES module without imports of its own files. Its default export gets the context (`url`, `option`, `id`, `uncovered`, `deliver`, `log`, see [blocks.ts](../src/verify/blocks.ts)) and returns a function from `Request` to `Response`, or to nothing for a call it does not know. A `url` option may use `$VAR` from `$GESPANN_ENV`; it is read when the call comes, so `env.up` can still set it.
+
+The code of a pull request runs in the same sandbox and can read a block's program: never put a secret in one.
 
 ## When a block is not enough
 

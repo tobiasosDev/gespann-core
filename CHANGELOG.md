@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A server module can add building blocks: stand-ins for outside services that recipes name in `uses`. A call a stand-in does not cover fails and blocks the run instead of passing. ([docs/kits.md](docs/kits.md#blocks-from-the-host))
+- The run page, the PR comment and `get_run` also name the `mail` and `oauth` building blocks as fakes.
 - When a PR changes what a person sees, the PR comment, the run page and MCP `get_run` show up to two checks before and after: the same steps on the base branch next to the PR.
 - A reviewer comments `/gespann prove <goal>` on a PR: gespann replies at once with the run's link and the tester checks that goal next to the diff and the PR text.
 - When a PR claims a request got faster, gespann times it on the base branch and on the PR in the same sandbox. The PR comment's first line states p50, p99 and successes before and after; a claim the numbers do not support fails the run.
