@@ -631,20 +631,25 @@ fn agent_command(b: &Sbx, files: AgentFiles<'_>, agent: &Agent, effort: &str, ap
     // Codex opens -o before working. If validation replaces that path, even a
     // successful repair exits 1. Publish the JSONL reply only after a clean exit,
     // in the same durable step so an older worker can resume with the same file.
-    let (output, finish) = if repair {
+    let (resolve, output, finish) = if repair {
         let script = q(include_str!("repair-reply.mjs"));
-        ("/dev/null", format!(" else node --input-type=module -e {script} {} < {} || exit 1;", q(last_file), q(jsonl_file)))
+        (String::new(), q("/dev/null"), format!(" else node --input-type=module -e {script} {} < {} || exit 1;", q(last_file), q(jsonl_file)))
+    } else if last_file == "/dev/null" {
+        (String::new(), q(last_file), String::new())
     } else {
-        (last_file, String::new())
+        // Codex follows no symlink anywhere in this path, and a cloud Mac's home is one (to its drive):
+        // name the file by its real directory.
+        let (dir, name) = last_file.rsplit_once('/').unwrap_or((".", last_file));
+        (format!("last=\"$(cd {} && pwd -P)\"/{} && ", q(&format!("{dir}/")), q(name)), "\"$last\"".to_string(), String::new())
     };
     with_env(
         b,
         &format!(
             // After Codex, its `turn.completed` line (the step's tokens) goes to stdout; on nonzero exit,
             // include the tail of its log so auth/CLI diagnostics reach the run log; the exit stays Codex's.
-            "cd {} && {env}codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check{m}{provider} -c model_reasoning_effort={effort} -o {} - < {} > {log} 2>&1; s=$?; grep -h '\"type\":\"turn.completed\"' {log} 2>/dev/null | tail -n 1; if [ $s -ne 0 ]; then tail -n 20 {log} 2>/dev/null;{finish} fi; exit $s",
+            "cd {} && {resolve}{env}codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check{m}{provider} -c model_reasoning_effort={effort} -o {} - < {} > {log} 2>&1; s=$?; grep -h '\"type\":\"turn.completed\"' {log} 2>/dev/null | tail -n 1; if [ $s -ne 0 ]; then tail -n 20 {log} 2>/dev/null;{finish} fi; exit $s",
             b.repo,
-            q(output),
+            output,
             q(prompt_file),
             log = q(jsonl_file)
         ),
@@ -1615,6 +1620,35 @@ mod tests {
         assert!(c.ends_with(r#"> '/j' 2>&1; s=$?; grep -h '"type":"turn.completed"' '/j' 2>/dev/null | tail -n 1; if [ $s -ne 0 ]; then tail -n 20 '/j' 2>/dev/null; fi; exit $s"#), "{c}");
     }
 
+    /// Codex opens `-o` without following a symlink anywhere in its path, and fails before it works. A cloud
+    /// Mac's home is a symlink to its drive, so every iOS setup ended there.
+    #[cfg(unix)]
+    #[test]
+    fn codex_gets_the_real_path_of_its_reply_when_the_home_is_a_symlink() {
+        use std::{fs, process::Command};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("drive/gespann")).unwrap();
+        std::os::unix::fs::symlink(root.join("drive"), root.join("home")).unwrap();
+        let dir = root.join("home/gespann").to_str().unwrap().to_string();
+        fs::write(root.join("drive/gespann/prompt"), "hi").unwrap();
+        // The fake CLI prints the path it was given and writes its reply there.
+        fs::write(root.join("drive/gespann/env.sh"), r#"codex() { while [ "$1" != -o ]; do shift; done; echo "$2"; echo reply > "$2"; }"#).unwrap();
+        let b = Sbx { gespann: dir.clone(), repo: dir.clone(), ..test_sbx() };
+        let agent = Agent { provider: Provider::Codex, model: None, context: None, auth: false };
+        let (prompt, last, log) = (format!("{dir}/prompt"), format!("{dir}/setup-last.txt"), format!("{dir}/setup.jsonl"));
+        let files = |last| AgentFiles { prompt: &prompt, last, log: &log, repair: false };
+        let run = |last| Command::new("bash").arg("-c").arg(agent_command(&b, files(last), &agent, "high", None, None)).output().unwrap();
+        assert!(run(&last).status.success());
+        let real = root.join("drive/gespann/setup-last.txt");
+        assert_eq!(fs::read_to_string(&log).unwrap().trim(), real.to_str().unwrap());
+        assert_eq!(fs::read_to_string(&last).unwrap(), "reply\n", "the worker reads it at the path it knows");
+        assert!(run("/dev/null").status.success());
+        assert_eq!(fs::read_to_string(&log).unwrap().trim(), "/dev/null");
+        assert!(!run(&format!("{dir}/gone/last.txt")).status.success(), "a missing directory fails the step");
+    }
+
     #[cfg(unix)]
     #[test]
     fn codex_repair_publishes_only_a_completed_reply_without_following_a_replaced_path() {
@@ -1692,7 +1726,7 @@ mod tests {
         let cmd = agent_exec(&b, "/p", "/l", "/j", &codex, "medium", Some(&api));
         assert_eq!(
             cmd,
-            ". /g/env.sh 2>/dev/null; cd /r && codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -m 'qwen3' -c model_provider=gespann -c 'model_providers.gespann={name=\"gespann\",base_url=\"http://host.docker.internal:8080/v1\",env_key=\"GESPANN_CODEX_KEY\",wire_api=\"responses\"}' -c model_reasoning_effort=medium -o '/l' - < '/p' > '/j' 2>&1; s=$?; grep -h '\"type\":\"turn.completed\"' '/j' 2>/dev/null | tail -n 1; if [ $s -ne 0 ]; then tail -n 20 '/j' 2>/dev/null; fi; exit $s"
+            ". /g/env.sh 2>/dev/null; cd /r && last=\"$(cd '/' && pwd -P)\"/'l' && codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -m 'qwen3' -c model_provider=gespann -c 'model_providers.gespann={name=\"gespann\",base_url=\"http://host.docker.internal:8080/v1\",env_key=\"GESPANN_CODEX_KEY\",wire_api=\"responses\"}' -c model_reasoning_effort=medium -o \"$last\" - < '/p' > '/j' 2>&1; s=$?; grep -h '\"type\":\"turn.completed\"' '/j' 2>/dev/null | tail -n 1; if [ $s -ne 0 ]; then tail -n 20 '/j' 2>/dev/null; fi; exit $s"
         );
         assert!(!cmd.contains("sk-secret-123"), "the key never appears on the command line");
         let keyless = CodexApi { key: None, ..api.clone() };

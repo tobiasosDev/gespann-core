@@ -2,7 +2,7 @@
 import { spawnSync, execFileSync, spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout } from "node:timers/promises";
@@ -329,6 +329,13 @@ if (args[0] === "app-server") {
   console.log("Fixture Codex refreshed its sign-in.");
 } else if (args[0] === "exec") {
   const output = args[args.indexOf("-o") + 1];
+  if (process.env.ACCEPTANCE_SANDBOX_KIND === "fixture-macos") {
+    for (let path = output; path !== dirname(path); path = dirname(path)) {
+      if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        throw new Error(`Codex refuses a symlink in the output path: ${path}`);
+      }
+    }
+  }
   const input = output === "/dev/null" ? readlinkSync("/proc/self/fd/0") : "";
   const streamedRepair = input.endsWith("/repair-prompt.txt");
   const last = streamedRepair ? join(dirname(input), "repair-last.txt") : output;

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -83,12 +83,19 @@ function sandboxFile(sandbox, path) {
   return file.startsWith(sandbox.directory + "/") ? file : null;
 }
 
-export async function startSandboxFixture() {
-  const url = new URL(process.env.SANDBOX_REMOTE_URL);
-  const token = process.env.SANDBOX_REMOTE_TOKEN;
-  const kind = process.env.ACCEPTANCE_REMOTE_KIND;
-  const maxJobs = Number(process.env.ACCEPTANCE_REMOTE_JOBS);
-  const root = await mkdtemp(join(tmpdir(), "acceptance-sandboxes-"));
+export async function startSandboxFixture(mac = false) {
+  const url = new URL(mac ? process.env.MACOS_SANDBOX_REMOTE_URL : process.env.SANDBOX_REMOTE_URL);
+  const token = mac ? process.env.MACOS_SANDBOX_REMOTE_TOKEN : process.env.SANDBOX_REMOTE_TOKEN;
+  const kind = mac ? "fixture-macos" : process.env.ACCEPTANCE_REMOTE_KIND;
+  const maxJobs = mac ? 1 : Number(process.env.ACCEPTANCE_REMOTE_JOBS);
+  const root = mac ? "/tmp/gespann" : await mkdtemp(join(tmpdir(), "acceptance-sandboxes-"));
+  if (mac) {
+    const drive = join(process.env.ACCEPTANCE_STATE_DIR, "mac-drive");
+    await mkdir(drive, { recursive: true });
+    // A restarted copy still has the link of its first start.
+    await rm(root, { force: true });
+    await symlink(drive, root);
+  }
   const sandboxes = new Map();
   let nextPid = 0;
   let cleanupArmed = false;

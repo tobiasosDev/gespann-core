@@ -363,3 +363,7 @@ On revisions with repository roles, use the Default fixture and project 1. All G
 - As `acceptance-mail` (reader), open Runs, a run's checks, screenshot and video. On Setup expand **Screenshot after setup**, open it full screen and close it. Open release notes. Project editing and starting tests are unavailable.
 - As `acceptance-writer` (GitHub push without admin), start PR #42. Create release notes covering 2026-11-20 and publish them. Project setup and adding extra-demo require admin.
 - Open `/fixture/upgrade-session` to restore an authenticated pre-upgrade writer with an unknown grant. Without signing in, open project 1 and start PR #42. Reload and verify writer access persists and setup stays read-only. Restart the copy to seed another unresolved session.
+
+## iOS Setup on a symlinked Mac home
+
+Choose **HTTP sandbox service** at `/fixture/profiles`, sign in as `acceptance-tester`, and open **Setup** for `gespann-demo` (project 1). Select **iOS app** and start Setup. Check the Setup log for **Codex: Prepared the local demo recipe.** and wait for **Recipe ready**. The simulated Mac puts each home under `/tmp/gespann`, a symlink to the profile's persistent drive. Fixture Codex refuses symlinks in its output path. This exercises Setup without Xcode or a simulator. Set `MACOS_SANDBOX_JSON` to an object with `url` and `token` for a real remote Mac service. `CODEX_AUTH_JSON` selects real Codex.
