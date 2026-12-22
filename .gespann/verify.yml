@@ -4,6 +4,9 @@ timeout: 25
 trigger:
   paths: ["**"]
 access:
+  - name: MACOS_SANDBOX_JSON
+    about: macOS remote sandbox URL and token
+    paths: ["orchestrator/src/config.rs", "orchestrator/src/sandbox/**", "orchestrator/src/jobs/**", "src/server/app.ts"]
   - name: CODEX_AUTH_JSON
     about: Codex ChatGPT account and token refresh
     paths: ["orchestrator/src/codex.rs", "orchestrator/src/jobs/**", "src/server/codex.ts", "src/server/worker.ts", "src/server/local.ts", "src/server/mcp.ts", "lite/**"]
@@ -338,6 +341,9 @@ flags:
       printf '%s\n' 'Open /fixture/profiles for Module default + SSH override or SSH override only. Both accounts have seeded PR #42 projects. See NOTES.md for the provider, queue, and Codex sign-in checks.'
     else
       printf '%s\n' 'Skip the per-user sandbox provider checks on this revision.'
+    fi
+    if grep -Fq SANDBOX_PROVIDER_MACOS orchestrator/src/config.rs; then
+      printf '%s\n' 'Choose HTTP sandbox service at /fixture/profiles for iOS Setup with a symlinked Mac home. See NOTES.md.'
     fi
     if [ "$ACCEPTANCE_REMOTE_PROFILE" = 1 ]; then
       printf '%s\n' 'Choose HTTP sandbox service at /fixture/profiles. Test demo PR #42 and open Settings → Sandboxes to see the service-reported capacity. See NOTES.md.'

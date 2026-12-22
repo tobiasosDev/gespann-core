@@ -45,7 +45,7 @@ case "$action" in
   up)
     image=$3
     fixture_network=none
-    if [[ -n "${LINEAR_API_KEY:-}" || -n "${JIRA_API_TOKEN:-}" || -n "${COPILOT_GITHUB_TOKEN:-}" || -n "${CODEX_AUTH_JSON:-}" || -n "${GITHUB_COMPARE_TOKEN:-}" ]]; then fixture_network=bridge; fi
+    if [[ -n "${MACOS_SANDBOX_JSON:-}" || -n "${LINEAR_API_KEY:-}" || -n "${JIRA_API_TOKEN:-}" || -n "${COPILOT_GITHUB_TOKEN:-}" || -n "${CODEX_AUTH_JSON:-}" || -n "${GITHUB_COMPARE_TOKEN:-}" ]]; then fixture_network=bridge; fi
     profiles=()
     if [[ "${ACCEPTANCE_CAPTURE_PROFILES:-0}" == 1 ]]; then profiles+=(ssh docker); fi
     if [[ "${ACCEPTANCE_ROUTING_PROFILES:-0}" == 1 ]]; then profiles+=(module-ssh ssh-only); fi
@@ -124,7 +124,7 @@ case "$action" in
           fi
           ;;
         remote)
-          profile_args=("${remote_args[@]}" --env ACCEPTANCE_REMOTE_KIND=fixture-http --env ACCEPTANCE_REMOTE_JOBS=3)
+          profile_args=("${remote_args[@]}" --env ACCEPTANCE_REMOTE_KIND=fixture-http --env ACCEPTANCE_REMOTE_JOBS=3 --env MACOS_SANDBOX_JSON)
           ;;
         external)
           profile_args=(--env SANDBOX_TRUSTED_OWNER=acceptance-tester --env SANDBOX_PROVIDER=ssh --env "MAX_PARALLEL_JOBS=${MAX_PARALLEL_JOBS:-}"

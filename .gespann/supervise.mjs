@@ -459,7 +459,17 @@ if (process.env.ACCEPTANCE_OPENROUTER === "1") await startOpenRouterFixture();
 if (quoteProxySupported) await startQuoteProvider();
 if (process.env.ACCEPTANCE_REMOTE_KIND) {
   const cleanup = await startSandboxFixture();
-  if (process.env.ACCEPTANCE_REMOTE_KIND === "fixture-http") proofCleanup = cleanup;
+  if (process.env.ACCEPTANCE_REMOTE_KIND === "fixture-http") {
+    proofCleanup = cleanup;
+    const mac = process.env.MACOS_SANDBOX_JSON;
+    const { url, token } = mac ? JSON.parse(mac) : {
+      url: "http://127.0.0.1:3081", token: "gespann-acceptance-fake-macos-token",
+    };
+    process.env.SANDBOX_PROVIDER_MACOS = "remote";
+    process.env.MACOS_SANDBOX_REMOTE_URL = url;
+    process.env.MACOS_SANDBOX_REMOTE_TOKEN = token;
+    if (!mac) await startSandboxFixture(true);
+  }
 }
 if (webhookSupported) webhookReceiver = await startWebhookReceiver();
 startApp();
