@@ -362,7 +362,7 @@ function fixAction(r: RunDetail, blocked: Check[]): Action | null {
   const lacking = blocked.filter((c) => c.fix && !c.pre_existing);
   const first = lacking[0];
   if (!first?.fix) return null;
-  const fakes = r.verdict?.access?.filter((a) => !a.real && !a.recorded) ?? [];
+  const fakes = r.verdict?.access?.filter((a) => !a.real && !a.recorded && !a.block) ?? [];
   const words = (s: string) => s.toLowerCase();
   // A faked service the tester named in its fix: its key row in Setup.
   const fake = fakes.find((a) => lacking.some((c) => words(c.fix ?? "").includes(words(a.name)) || words(c.fix ?? "").includes(words(a.about))));

@@ -332,8 +332,10 @@ export function accessLines(access: AccessUse[], fork = false): string[] {
   const lines: string[] = [];
   if (fakes.length) {
     const one = fakes.length === 1;
-    const why = fork ? `, because ${FORK_FAKES}` : "";
-    const key = fork ? "" : `; a key on the project's Setup page tests the real one on PRs that change its code`;
+    // No key switches a building block to the real service.
+    const keyed = fakes.some((a) => !a.block);
+    const why = fork && keyed ? `, because ${FORK_FAKES}` : "";
+    const key = fork || !keyed ? "" : `; a key on the project's Setup page tests the real one on PRs that change its code`;
     lines.push("", `**Tested against a fake:** ${fakes.map((a) => a.about).join(", ")}${why}. What the app does with ${one ? "this service" : "these services"} was tested, not the real ${one ? "one" : "ones"}${key}.`);
   }
   for (const a of access.filter((x) => !x.real && x.recorded)) lines.push("", `**Recorded answers of ${a.about}**, replayed instead of the live service: ${a.why}.`);

@@ -18,7 +18,7 @@ import { matchesTriggerPath, triggerByMetadata } from "../verify/plan.ts";
 import type { Judged } from "../verify/verdict.ts";
 import { parseProgress } from "../verify/progress.ts";
 import { DEFAULT_CHECKS } from "../verify/prompt.ts";
-import { catalog, KITS } from "../verify/kits.ts";
+import { catalog, isKit, kitNames } from "../verify/kits.ts";
 import { ACCESS_NAME_RE, isValidPddCheckApp, isValidPddCheckName, parseRecipe, type Access, type Trigger } from "../verify/recipe.ts";
 import { isProofStopWhy, proofStop } from "../verify/pdd.ts";
 import { accessPending, approvedSaved, managesAccess, savedAccess } from "./access-policy.ts";
@@ -1128,7 +1128,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.post("/api/projects/:id/kits", async (c) => {
     const { kit, choice } = await c.req.json<{ kit: string; choice: string }>();
     const p = await project(c, "manage");
-    if (typeof kit !== "string" || !KITS[kit]) throw new HttpError(400, `kit: one of ${Object.keys(KITS).join(", ")}`);
+    if (typeof kit !== "string" || !isKit(kit)) throw new HttpError(400, `kit: one of ${kitNames().join(", ")}`);
     if (choice !== "use" && choice !== "own" && choice !== "auto") throw new HttpError(400, "choice: use, own or auto");
     // Read again after the body: a second choice saved meanwhile must not be lost.
     const chosen = kitChoices(db.project(p.id)?.kits);
@@ -2223,7 +2223,7 @@ export function startCiRecovery(d: AppDeps): void {
 export function kitChoices(raw: string | null | undefined): Record<string, "use" | "own"> {
   try {
     const o = JSON.parse(raw || "{}") as Record<string, unknown>;
-    return Object.fromEntries(Object.entries(o).filter(([k, v]) => KITS[k] && (v === "use" || v === "own"))) as Record<string, "use" | "own">;
+    return Object.fromEntries(Object.entries(o).filter(([k, v]) => isKit(k) && (v === "use" || v === "own"))) as Record<string, "use" | "own">;
   } catch {
     return {};
   }

@@ -711,13 +711,13 @@ export function Run({ id }: { id: number }) {
               {fakes.length > 0 && (
                 <p className="text-muted-foreground">
                   Faked: {fakes.map((a) => a.about).join(", ")}.{" "}
-                  {r.fork ? (
+                  {fakes.every((a) => a.block) ? null : r.fork ? (
                     <>The PR comes from a fork, and gespann never hands the project's keys to code from a fork.</>
                   ) : r.role !== "manage" ? (
                     "Ask a project manager to store a key."
                   ) : (
                     <>
-                      <Link to={`/projects/${r.project.id}/setup?access=${fakes[0]?.name ?? ""}`} className="text-info underline-offset-2 hover:underline">
+                      <Link to={`/projects/${r.project.id}/setup?access=${fakes.find((a) => !a.block)?.name ?? ""}`} className="text-info underline-offset-2 hover:underline">
                         Store a key
                       </Link>{" "}
                       to test the real one.

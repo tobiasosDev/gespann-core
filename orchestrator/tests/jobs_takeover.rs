@@ -694,6 +694,24 @@ async fn takeover_recovers_the_sandbox_when_the_create_reply_is_lost() {
 }
 
 #[tokio::test]
+async fn the_servers_building_blocks_reach_the_sandbox_and_a_later_job_without_them_removes_them() {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.tester_done = true);
+    std::fs::write(format!("{}/blocks.json", w.ctx.cfg.data_dir), r#"[{"name":"parcels"}]"#).unwrap();
+    process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    let file = w.sb.state(|s| s.files.iter().find(|(path, _)| path.ends_with("/gespann/blocks.json")).map(|(_, b)| b.clone()));
+    assert_eq!(file.as_deref(), Some(br#"[{"name":"parcels"}]"#.as_slice()));
+    assert_eq!(w.sb.started("export GESPANN_BLOCKS="), 1);
+
+    let w = world("run", None).await;
+    w.sb.state(|s| s.tester_done = true);
+    process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
+    assert!(w.sb.state(|s| s.files.keys().all(|path| !path.ends_with("/blocks.json"))));
+    assert_eq!(w.sb.started("GESPANN_BLOCKS"), 0);
+    assert_eq!(w.sb.started("/gespann/blocks.json"), 1, "what an earlier job left is removed");
+}
+
+#[tokio::test]
 async fn ready_work_starts_before_a_slow_ci_preflight_returns() {
     let w = world_with_ci("run", None, true).await;
     w.ctx.db.with(|c| {

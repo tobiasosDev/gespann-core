@@ -1,7 +1,7 @@
 import { outputFilter } from "./verify/output.ts";
 import { writeProgress } from "./verify/timings.ts";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -16,9 +16,11 @@ import { renderPlan, triggered } from "./verify/plan.ts";
 import { PROMPT_KINDS, type PromptKind, promptFor } from "./verify/prompt.ts";
 import { loadRecipe, RECIPE_PATH, recipeLine } from "./verify/recipe.ts";
 import { startMirror } from "./verify/mirror.ts";
+import { blockEnv, startBlock } from "./verify/blocks.ts";
+import { hostKits } from "./verify/kits.ts";
 import { PRESETS, type ProxyConfig, startProxy } from "./verify/proxy.ts";
 import { measure, measureLine, parseMeasureArgs } from "./verify/measure.ts";
-import { contextOf, FACTS, finish, prepare, type RunContext, screenshot, switchFlag } from "./verify/run.ts";
+import { contextOf, FACTS, finish, prepare, readEnvFile, type RunContext, screenshot, switchFlag } from "./verify/run.ts";
 import { VIEWPORTS, viewportsOf } from "./verify/viewports.ts";
 
 const VERSION = "0.3.2";
@@ -218,6 +220,30 @@ async function cmdProxy(args: Args, internal: boolean) {
   process.once("SIGINT", stop);
 }
 
+/** `gespann verify block <name>`: one of the host's building blocks for a run (started by prepare). */
+async function cmdBlock(args: Args) {
+  const name = need(args._[2], "the block's name");
+  const block = hostKits().find((b) => b.name === name);
+  if (!block) throw new Error(`no building block "${name}" in GESPANN_BLOCKS`);
+  const work = need(process.env.GESPANN_WORK, "GESPANN_WORK");
+  const envFile = process.env.GESPANN_ENV;
+  const b = await startBlock({
+    block,
+    options: JSON.parse(str(args, "options") ?? "{}") as Record<string, string>,
+    work,
+    env: () => ({ ...process.env, ...(envFile ? readEnvFile(envFile) : {}) }),
+    log: say,
+  });
+  const file = need(str(args, "vars-file"), "--vars-file");
+  // Renamed into place: the ready check must never read half of it.
+  writeFileSync(`${file}.tmp`, blockEnv(block, b.url));
+  renameSync(`${file}.tmp`, file);
+  say(`${block.name} answers at ${b.url}`);
+  const stop = () => process.exit(0);
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+}
+
 async function cmdVerify(root: string, args: Args) {
   const sub = args._[1];
   if (sub === "prepare") {
@@ -278,6 +304,9 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
   verify prompt <tester|base|setup|repair|suggest|release> --input f.json
                                          print an agent prompt (used by the orchestrator)
   verify proxy --config f --url-file f   one outside service's recording proxy for a run, key on stdin
+                                         (started by verify prepare)
+  verify block <name> --options json --vars-file f
+                                         one building block of the host (GESPANN_BLOCKS) for a run
                                          (started by verify prepare)
   proxy <anthropic|openai|openrouter|mistral> --recordings dir [--key-env NAME] [--budget n] [--port n] [--ignore paths] [--url-file f]
   proxy --upstream u --auth bearer|<header> --recordings dir [--key-env NAME]
@@ -376,6 +405,7 @@ export async function main(argv: string[]): Promise<void> {
   }
   if (cmd === "proxy") return cmdProxy(args, false);
   if (cmd === "verify" && args._[1] === "proxy") return cmdProxy(args, true);
+  if (cmd === "verify" && args._[1] === "block") return cmdBlock(args);
   if (cmd === "verify" && (args._[1] === "recipe" || args._[1] === "prompt")) return cmdVerifyTool(args);
   if (cmd === "agent") {
     const agent = need(args._[1], `agent (${TESTER_AGENTS.join(", ")})`);

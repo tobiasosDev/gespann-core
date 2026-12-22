@@ -310,6 +310,22 @@ pub(crate) async fn runner_of(cx: &Cx<'_>, key: &str) -> Result<crate::runner::R
         .await
 }
 
+/// The building blocks the server's module adds (docs/kits.md), which the server left in the data directory
+/// both share: brings them into the sandbox. Returns the script line that points the runner at them, or that
+/// removes what an earlier job left.
+async fn host_blocks(cx: &Cx<'_>, b: &Sbx) -> Result<String> {
+    let dest = format!("{}/blocks.json", b.gespann);
+    match std::fs::read(Path::new(&cx.ctx.cfg.data_dir).join("blocks.json")) {
+        Ok(blocks) => {
+            cx.sb().exec(&b.id, &format!("mkdir -p {}", q(&b.gespann)), 30).await?;
+            cx.sb().write_file(&b.id, &dest, &blocks).await?;
+            Ok(format!("printf 'export GESPANN_BLOCKS=%s\\n' {} >> {}/env.sh", q(&q(&dest)), b.gespann))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(format!("rm -f {}", q(&dest))),
+        Err(e) => Err(e).context("could not read the server's building blocks"),
+    }
+}
+
 /// Installs the runner and returns which one, as the worker established it on its own side before the
 /// install: the commit `GESPANN_REF` names in the runner's repository and its key file format, or the
 /// runner bundled with the worker (Lite's image runner included). Journaled, so a resumed job keeps the same answer. Nothing the sandbox prints enters it.
@@ -332,6 +348,9 @@ async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
     let mut script = vec![runner_install(already_in_image, bundled, &b.gespann, &install)];
     // env.sh is the provider's to fill; emptied first, so a job never sources what an older script left.
     script.push(format!(": > {}/env.sh", b.gespann));
+    if !step_complete {
+        script.push(host_blocks(cx, b).await?);
+    }
     if let Some(extra) = cx.sb().job_script(&home) {
         script.push(format!("(\n{extra}\n)"));
     }

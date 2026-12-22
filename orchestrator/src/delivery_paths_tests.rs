@@ -328,6 +328,7 @@ const WRITES: &[(&str, &str, &str)] = &[
     ("jobs::boxes::bundled_install", "sends write_file & archive", "the runner bundled with the worker (its sources and dependency lock)"),
     ("jobs::boxes::ensure_sandbox", "sends write_file & marker", "the job's random sandbox generation marker"),
     ("jobs::boxes::fetch_bundle", "sends write_file & dest", "a lite project's Git bundle"),
+    ("jobs::boxes::host_blocks", "sends write_file & dest", "the building blocks the server's module adds (docs/kits.md), the same for every project"),
     ("jobs::boxes::sync_recipe", "sends write_file & format ! (\"{tgz}.b64\")", "the recipe archive"),
     ("jobs::boxes::write_prompt", "sends write_file & input_file", "an agent step's prompt input"),
     ("jobs::run::attempt", "sends write_file & format ! (\"{dir}/work/progress-observed.json\")", "the tester's observed plan"),

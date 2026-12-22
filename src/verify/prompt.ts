@@ -3,7 +3,8 @@ import { join } from "node:path";
 import type { BatchPlan } from "./batch.ts";
 import { buildContextPacket, formatContextPacket, type ContextPacket } from "./context.ts";
 import { changedLines, DIFF_LINES, FLAG_CHANGES, flagChanges, prDiff, type FlagChange } from "./flags.ts";
-import { catalog, KITS, KITS_FILE } from "./kits.ts";
+import { UNCOVERED_TYPE } from "./blocks.ts";
+import { catalog, isKit, KITS_FILE } from "./kits.ts";
 import { compactNotes } from "./notes.ts";
 import { hasPddReport, loadRecipe, type Recipe } from "./recipe.ts";
 import { loadPdd, writePddState, type PddLoaded } from "./pdd.ts";
@@ -118,10 +119,10 @@ function kitRule(chosen: Record<string, KitChoice> = {}): string {
   const list = catalog()
     .map((k) => `- ${k.name}: ${k.about}; sets ${k.provides.join(", ")}${k.options.length ? `; options: ${k.options.map((o) => `${o.name} (${o.about}${o.default ? `, default ${o.default}` : ""})`).join(", ")}` : ""}`)
     .join("\n");
-  const use = Object.keys(chosen).filter((k) => chosen[k] === "use" && KITS[k]);
-  const own = Object.keys(chosen).filter((k) => chosen[k] === "own" && KITS[k]);
+  const use = Object.keys(chosen).filter((k) => chosen[k] === "use" && isKit(k));
+  const own = Object.keys(chosen).filter((k) => chosen[k] === "own" && isKit(k));
   return [
-    "gespann's catalog has building blocks a copy often needs. Each runs as a Docker container on this machine, starts before `setup`, writes its addresses to the variables it sets and is removed after the run. List one in the recipe's `uses` (`- postgres`, or `- postgres: { version: \"15\", seed: \"$GESPANN_PROJECT/seed.sql\" }`) instead of starting that service yourself, and pass its variables to the app (the blocks listen on 127.0.0.1 only, so an app container reaches them with `network_mode: host`). Write a script of your own only for what no block covers, or when the app needs something a block cannot do (an extension, a version it has no image for).",
+    "gespann's catalog has building blocks a copy often needs. Each runs on this machine (a Docker container, or a process for a stand-in the host adds), starts before `setup`, writes its addresses to the variables it sets and is removed after the run. List one in the recipe's `uses` (`- postgres`, or `- postgres: { version: \"15\", seed: \"$GESPANN_PROJECT/seed.sql\" }`) instead of starting that service yourself, and pass its variables to the app (the blocks listen on 127.0.0.1 only, so an app container reaches them with `network_mode: host`). Write a script of your own only for what no block covers, or when the app needs something a block cannot do (an extension, a version it has no image for).",
     list,
     ...(use.length ? [`The team chose these blocks on the Setup page; use them: ${use.join(", ")}.`] : []),
     ...(own.length ? [`The team wants its own setup instead of these blocks; do not list them in \`uses\`: ${own.join(", ")}.`] : []),
@@ -281,6 +282,12 @@ export function testerPrompt(t: TesterInput): string {
     parts.push(`When a check needs a signed-in user, sign in through the normal login page${where} with ${r.login.user} / ${r.login.password}. This account exists only on the copy.${r.login.note ? ` ${r.login.note}` : ""}`);
   }
   if (r.uses.length) parts.push(`The copy runs these building blocks from gespann's catalog; ${t.work}/${KITS_FILE} says where each one is and how to use it: ${r.uses.map((u) => `${u.kit} (${u.about})`).join(", ")}.`);
+  const host = r.uses.filter((u) => u.host);
+  if (host.length) {
+    parts.push(
+      `${host.map((u) => u.about).join(", ")}: stand-ins with invented answers, never the real service. A call one does not cover fails with an error of type ${UNCOVERED_TYPE} and is listed in ${t.work}/misses/<block>.jsonl; ${t.work}/kit-<block>.log shows every call and webhook. An uncovered call is never a failed check: when the behaviour under test depends on it, the check is blocked, with the call as the observation, and \`fix\` names the block and the call. Read these files before you write the verdict, also when the app shows no error: it may hide one.`,
+    );
+  }
   if (r.flags) parts.push(`${t.work}/flags.md says which feature flags the copy runs. Judge the app in that state, apart from the flags the PR touches (below).`);
   if (r.seeds.length) {
     parts.push("You may load these data states into the copy before a check, by running the command in the repo checkout:");

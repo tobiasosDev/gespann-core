@@ -33,6 +33,15 @@ export default function acceptanceServerModule(env) {
   return {
     name: "acceptance-server-module",
     links: [{ label, href: path }],
+    // Listed on each project's Setup page under Building blocks (docs/kits.md, "Blocks from the host").
+    blocks: [{
+      name: "fixture-parcels",
+      about: "Parcel carrier (fixture)",
+      provides: { PARCELS_URL: "$URL/v1" },
+      note: "Every parcel ships at once at $PARCELS_URL.",
+      options: { webhook: { about: "where status changes go", kind: "url" } },
+      program: "export default () => (req) => new URL(req.url).pathname === '/v1/parcels' ? Response.json({ id: 'par_1' }) : undefined;",
+    }],
     firstRun: firstRunSupported ? (user) => {
       if (user.login !== onboardingUser.login) return [];
       if (state.firstRunThrows) throw new Error("Acceptance fixture firstRun failure");

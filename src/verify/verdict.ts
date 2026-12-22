@@ -208,6 +208,8 @@ export interface AccessUse {
   recorded?: boolean;
   /** The PR changes its code and a key is stored, but the key was withheld by the approved policy. */
   withheld?: boolean;
+  /** A building block of the recipe stood in for it (docs/kits.md): no key switches it to the real one. */
+  block?: boolean;
   /** Why, in a few words: the files the PR changes, or why the fake ran. */
   why: string;
 }
