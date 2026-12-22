@@ -108,3 +108,28 @@ test("prepare: the copy is a web address or an iOS app on the booted simulator",
   assert.equal(isCopyUrl("ios-simulator://"), false);
   assert.equal(isCopyUrl("ios-simulator://com.acme.shop; rm -rf /"), false, "goes into a shell command in the setup check");
 });
+
+test("API: an iOS app is added as one, so its first setup already runs on a Mac", async () => {
+  const db = new Db(":memory:");
+  const app = createApp({ config: loadConfig({ DATA_DIR: "/tmp/gespann-test-data" }), db, github: () => { throw new Error("no github"); }, githubReady: () => false });
+  const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
+  db.setRepos(u.id, [11, 12].map((repo_id) => ({ role: "manage" as const, repo_id, installation_id: 9, account: "tobi", full_name: `tobi/app${repo_id}`, private: false, default_branch: "main" })));
+  db.setCodex(u.id, { codex_state: "connected" });
+  db.createSession("s".repeat(64), u.id);
+  const add = (repo: number, platform?: unknown) =>
+    app.request("/api/projects", { method: "POST", headers: { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1", "Content-Type": "application/json" }, body: JSON.stringify({ installation: 9, repo, platform }) });
+
+  assert.equal((await add(11, "windows")).status, 400);
+  const refused = await add(11, "macos");
+  assert.equal(refused.status, 409);
+  assert.match(await refused.text(), /no Macs right now/);
+  assert.equal(db.projects(u.id).length, 0, "a refused project is not added as a web app instead");
+
+  db.setSetting("orchestrator", JSON.stringify({ kind: "cloud", parallel: 90, why: "", providers: [linux, mac], instance: "i", beat: Date.now() }));
+  const { id } = (await (await add(11, "macos")).json()) as { id: number };
+  assert.deepEqual([db.project(id)?.platform, db.project(id)?.setup, db.jobs(id).length], ["macos", "queued", 1]);
+  const web = (await (await add(12)).json()) as { id: number };
+  assert.equal(db.project(web.id)?.platform, "linux", "without a choice it is a web app, as before");
+  assert.equal(((await (await add(11, "linux")).json()) as { id: number }).id, id);
+  assert.equal(db.project(id)?.platform, "macos", "adding a project again never switches it");
+});

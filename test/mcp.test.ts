@@ -560,8 +560,10 @@ test("MCP setup: a new person goes from no repository to tested PRs, one next st
   db.updateProject(db.projectByRepoId(1)!.id, { setup: "ready", active: 1 });
   db.setCodex(neu.id, { codex_state: "connected", codex_login: null });
   assert.match((await call(token, "setup_status")).structuredContent.next, /^done: gespann tests every PR of acme\/shop\..* To test another repository, call add_project/);
+  assert.match((await call(token, "add_project", { repo: "acme/new", platform: "android" })).content[0].text, /platform: web or ios/);
+  assert.match((await call(token, "add_project", { repo: "acme/new", platform: "ios" })).content[0].text, /no Macs right now/);
   const added = (await call(token, "add_project", { repo: "ACME/new" })).structuredContent;
-  assert.deepEqual([added.added, added.repo, added.setup], [true, "acme/new", "queued"]);
+  assert.deepEqual([added.added, added.repo, added.platform, added.setup], [true, "acme/new", "web", "queued"]);
   assert.match(added.next, /preparing the copy of acme\/new/);
   const p = added.project_id as number;
   assert.equal(db.jobs(p).filter((j) => j.kind === "setup").length, 1);

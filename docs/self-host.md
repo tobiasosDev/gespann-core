@@ -263,7 +263,7 @@ When a user moves to another provider, their projects' next jobs get a new sandb
 
 ### macOS
 
-iOS apps build only with Xcode, so they need a Mac. A project chooses its platform on its Setup page: **Web app** (Linux, the providers above) or **iOS app** (macOS). The second can be chosen once the instance has macOS sandboxes. Native macOS apps are not covered yet: the tester drives the iOS Simulator. A macOS project’s sandboxes come from `SANDBOX_PROVIDER_MACOS`. With SSH, only the trusted owner’s jobs run by default. Projects without an eligible provider wait in the queue. Switching a project's platform resets its environment: Prepare runs again in a sandbox of the new platform.
+iOS apps build only with Xcode, so they need a Mac. A project’s platform is chosen when the repository is added, because its setup starts right away: **Web app** (Linux, the providers above) or **iOS app** (macOS). The Setup page can switch it later. The second can be chosen once the instance has macOS sandboxes. Native macOS apps are not covered yet: the tester drives the iOS Simulator. A macOS project’s sandboxes come from `SANDBOX_PROVIDER_MACOS`. With SSH, only the trusted owner’s jobs run by default. Projects without an eligible provider wait in the queue. Switching a project's platform resets its environment: Prepare runs again in a sandbox of the new platform.
 
 ```bash
 # your own Mac (a Mac mini, a macOS VM in Tart) over SSH

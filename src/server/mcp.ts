@@ -17,6 +17,7 @@ import { runComment, withPrLock } from "./gate.ts";
 import type { PullRequest } from "./github.ts";
 import { SKILL_ENTRY, SKILL_MD, SKILL_RESOURCE, SKILL_URI } from "./skill.ts";
 import { LiteError, liteProject, queueLite, readTarget, rereadTarget } from "./local.ts";
+import { NO_MACOS, orchestratorState, servesMacos } from "./internal.ts";
 
 /**
  * MCP server (Streamable HTTP, stateless JSON responses) for coding agents: the status of a run, its
@@ -602,12 +603,23 @@ const TOOLS: Tool[] = [
     title: "Add project",
     github: true,
     description:
-      "Adds a repository to gespann. When your tester agent is connected, gespann starts preparing the copy of the app at once (several minutes); follow it with setup_status and repo. A repository that already is a project is returned as it is.",
-    inputSchema: { type: "object", properties: { repo: { type: "string", description: "owner/repo, from list_repos" } }, required: ["repo"], additionalProperties: false },
+      "Adds a repository to gespann. When your tester agent is connected, gespann starts preparing the copy of the app at once (several minutes); follow it with setup_status and repo. Pass platform ios for an iPhone or iPad app (Swift, React Native, Expo, Flutter): it is built on a Mac and tested in the iOS Simulator. Read the repository first, and ask the person when it holds both a web app and an iOS app, because the platform can be changed only on the project page, once no job of the project runs. A repository that already is a project is returned as it is.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "owner/repo, from list_repos" },
+        platform: { type: "string", enum: ["web", "ios"], description: "default web: web apps, APIs and servers, tested in Chrome on Linux" },
+      },
+      required: ["repo"],
+      additionalProperties: false,
+    },
     writes: true,
     call: async (a, v, d) => {
       mayChange(v);
       const user = userOf(v);
+      const asked = a.platform ?? "web";
+      if (asked !== "web" && asked !== "ios") throw new ToolError("platform: web or ios");
+      const platform = asked === "ios" ? "macos" : "linux";
       const name = String(a.repo ?? "").trim().toLowerCase();
       const findRepo = () => d.db.repos(user).find((r) => r.full_name.toLowerCase() === name);
       const candidate = findRepo();
@@ -616,14 +628,15 @@ const TOOLS: Tool[] = [
       if (!repo) throw new ToolError(`the gespann GitHub App cannot reach ${JSON.stringify(String(a.repo ?? ""))} for you. ${installOf(d) ? `Install it on the repository: ${installOf(d)}. ` : ""}${REPOS_NOTE}`);
       const existing = d.db.projectByRepoId(repo.repo_id);
       if (!existing && repo.role !== "manage") throw new ToolError(roleNeeded.add);
-      const id = existing?.id ?? d.db.createProject({ owner_id: user, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private });
+      if (!existing && platform === "macos" && !servesMacos(orchestratorState(d.db))) throw new ToolError(NO_MACOS);
+      const id = existing?.id ?? d.db.createProject({ owner_id: user, installation_id: repo.installation_id, repo: repo.full_name, repo_id: repo.repo_id, default_branch: repo.default_branch, private: !!repo.private, platform });
       // Adding the project asks for its first setup: recorded, so its list counts as the owner's approval (docs/access.md).
       if (!existing) {
         d.db.updateProject(id, { setup_request_by: user });
         d.db.autoSetup(user);
       }
       const p = d.db.project(id) as Project;
-      return json({ added: !existing, project_id: p.id, repo: p.repo, setup: p.setup, url: projectUrl(d, p), next: nextFor(d, user, p) });
+      return json({ added: !existing, project_id: p.id, repo: p.repo, platform: p.platform === "macos" ? "ios" : "web", setup: p.setup, url: projectUrl(d, p), next: nextFor(d, user, p) });
     },
   },
   {
