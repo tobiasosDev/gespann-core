@@ -38,7 +38,8 @@ const galleryPages = new Map([
 if (process.argv[2] === "check") {
   const response = await fetch(process.env.DEMO_URL);
   if (!response.ok) throw new Error(`Demo site returned HTTP ${response.status}`);
-  if (!quoteScenario) {
+  // With the parcel block the recipe has no quote provider (fixture-access.mjs).
+  if (!quoteScenario && !process.env.PARCELS_URL) {
     const quote = await fetch(new URL("/quote", process.env.DEMO_URL));
     if (!quote.ok || !(await quote.text()).includes(process.env.DEMO_PROVIDER_KEY ? "keyed stand-in" : "fake")) {
       throw new Error("Demo quote provider did not respond as expected");
