@@ -227,6 +227,12 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         (url.pathname === originalDemoApi || url.pathname.startsWith(`${originalDemoApi}/`))) {
       url.pathname = demoPull.apiRepo + url.pathname.slice(originalDemoApi.length);
     }
+    // The key policy compares pinned commits by repository id.
+    const comparison = url.pathname.match(/^\/repositories\/(\d+)(\/compare\/.+)$/);
+    if (method === "GET" && comparison) {
+      const repo = repositories.find(({ id }) => id === Number(comparison[1]));
+      if (repo) url.pathname = `/repos/${repo.full_name}${comparison[2]}`;
+    }
     const path = url.pathname;
     const data = options.body === undefined ? {} : JSON.parse(options.body);
 
