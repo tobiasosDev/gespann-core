@@ -21,7 +21,7 @@ Account settings, including tester and tracker connections and sandbox limits, b
 
 When the tester is blocked because the copy lacks an outside service, it says so in the check's `fix`. gespann's repair then builds a fake for it, lists it in the recipe's `access` list and tests the PR again ([recipe.md](recipe.md)). The setup does the same for every provider it fakes from the start. A repair gives up (`cannot:`) only when not even a fake can stand in, such as physical hardware the app reads (a camera, a sensor).
 
-The run page (under *Outside services*), the PR comment and `get_run` over MCP name every service the run faked and every one it reached with the project's key.
+The run page (under *Test setup*), the PR comment and `get_run` over MCP name every service the run faked and every one it reached with the project's key.
 
 ## The recipe's `access` list
 

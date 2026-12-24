@@ -70,6 +70,47 @@
 }
 
 /*
+ * The seek bar of a ChapterPlayer: a range input over the coloured parts, with only its handle to see. The
+ * handle is the stage's text colour with a ring of the stage, so it reads on every part.
+ */
+@layer components {
+  .ui-seek {
+    margin: 0;
+    appearance: none;
+    background: transparent;
+    cursor: pointer;
+  }
+  .ui-seek:disabled {
+    cursor: default;
+  }
+  .ui-seek::-webkit-slider-runnable-track {
+    height: 1.25rem;
+    background: transparent;
+  }
+  .ui-seek::-moz-range-track {
+    height: 1.25rem;
+    background: transparent;
+  }
+  .ui-seek::-webkit-slider-thumb {
+    appearance: none;
+    width: 0.875rem;
+    height: 0.875rem;
+    margin-top: 0.1875rem;
+    border-radius: 9999px;
+    background: var(--stage-foreground);
+    box-shadow: 0 0 0 3px var(--stage);
+  }
+  .ui-seek::-moz-range-thumb {
+    width: 0.875rem;
+    height: 0.875rem;
+    border: 0;
+    border-radius: 9999px;
+    background: var(--stage-foreground);
+    box-shadow: 0 0 0 3px var(--stage);
+  }
+}
+
+/*
  * The proof lens (RunProof.tsx): a screenshot shown at a scale where the app's text can be read. The image fits
  * the frame and, if it is tall, the frame's highest height; but it never drops below 3/4 of its own CSS pixels
  * (legible) or grows past them (sharp). What still does not fit is cropped from the top left. The frame's

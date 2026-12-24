@@ -188,7 +188,7 @@ fi"#)
         // Variable frame rate: the recording has its own frames a second (at most `MAX_FPS` kept), the cards
         // 25, and neither is resampled. -fps_mode is ffmpeg 5.1 and later, -vsync the same option before it.
         format!(
-            r#"    printf '%s\n' "{filter}" > "$graph" || return 1; e=; for m in {MODES}; do r="$(ffmpeg -nostdin -loglevel error -y -ss "$ss" $len -i "$raw" -loop 1 -t 1.6 -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} "$graph_opt" "$graph" -map '[v]' -an $m {x264} -metadata comment={BRANDED} "$f.part" 2>&1)" && test -s "$f.part" && mv "$f.part" "$f" && {{ echo "branded $f"; return 0; }}; e="$e${{e:+ / }}$m: $(printf '%s\n' "$r" | tail -n 1 | cut -c1-150)"; done"#
+            r#"    printf '%s\n' "{filter}" > "$graph" || return 1; e=; for m in {MODES}; do r="$(ffmpeg -nostdin -loglevel error -y -ss "$ss" $len -i "$raw" -loop 1 -t {INTRO_SECS} -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} "$graph_opt" "$graph" -map '[v]' -an $m {x264} -metadata comment={BRANDED} "$f.part" 2>&1)" && test -s "$f.part" && mv "$f.part" "$f" && {{ echo "branded $f"; return 0; }}; e="$e${{e:+ / }}$m: $(printf '%s\n' "$r" | tail -n 1 | cut -c1-150)"; done"#
         ),
         // The last line ffmpeg wrote with each option names the reason.
         r#"    echo "not branded $f: $e""#.to_string(),
@@ -305,6 +305,35 @@ track() {{
     lines.join("\n")
 }
 
+/// Finds the stretches of the clip of the change (`length` seconds of the recording from `start`) in which the
+/// screen stands still for `STILL` seconds or more, and prints each as `still <from> <to>`, in seconds from the
+/// clip's start. A frame counts as still when it differs from the last one that did not in at most `STILL_BLOCKS`
+/// 8x8 blocks, whatever the size of the screen: a blinking caret and the recording's own noise do not count; a new
+/// number, a ticked box, a toast, a spinner or the pointer does. Prints nothing when ffmpeg cannot read the
+/// recording: the clip then keeps its waits.
+pub fn still_script(out: &str, work: &str, start: f64, length: f64) -> String {
+    [
+        format!("cd {} 2>/dev/null || exit 0", q(out)),
+        // `videos_script` links the recording into the work dir; a run taken over meanwhile finds it there.
+        format!("raw={}; [ -s \"$raw\" ] || raw=recording.mp4", q(&format!("{work}/recording.raw.mp4"))),
+        r#"{ [ -f "$raw" ] && [ ! -L "$raw" ]; } || exit 0"#.to_string(),
+        // mpdecimate takes the blocks as a share of (w/16)*(h/16), so the share depends on the screen.
+        format!(r#"frac="$(ffmpeg -nostdin -hide_banner -i "$raw" 2>&1 | sed -nE 's/.*Video: .*[ ,]([0-9]{{2,5}})x([0-9]{{2,5}})[ ,].*/\1 \2/p' | head -n 1 | awk '{{ n = int($1 / 16) * int($2 / 16); if (n > 0) printf "%.7f", ({STILL_BLOCKS} + 0.5) / n }}')""#),
+        r#"[ -n "$frac" ] || exit 0"#.to_string(),
+        format!(r#"ffmpeg -nostdin -nostats -hide_banner -ss {start} -t {length} -i "$raw" -an -vf "{CAP},mpdecimate=hi=16320:lo=768:frac=$frac,showinfo" -f null - 2>&1 | sed -nE 's/.*pts_time:([0-9.]+).*/\1/p' | awk -v end={length} '{{ if (NR > 1 && $1 - p >= {STILL}) print "still", p, $1; p = $1 }} END {{ if (NR && end - p >= {STILL}) print "still", p, end }}'"#),
+        "true".to_string(),
+    ]
+    .join("\n")
+}
+
+/// Measured on browser pixels: a caret of 2 x 20 pixels touches up to 10 of mpdecimate's overlapping blocks, the
+/// pointer 14, a total that goes from 40.00 to 36.00 18, a ticked box 22.
+const STILL_BLOCKS: u32 = 12;
+/// Shorter pauses stay in the clip of the change.
+const STILL: f64 = 2.2;
+/// How long the intro card runs in front of a video that has the cards.
+pub const INTRO_SECS: f64 = 1.6;
+
 /// The most frames a second a video keeps. The hosted recorder writes 30, and encoding scales with the
 /// frames: at 10 a 2176x2160 recording of 10 minutes took 32 s instead of 59 s, with files about as large.
 /// A screen that mostly stands still loses nothing to see; the self-hosted recorder writes 5.
@@ -375,7 +404,7 @@ fn encs(ss: &str, len: &str, outs: &[Out], i: &str, o: &str, skip: &str) -> Stri
     let ready = outs.iter().filter_map(|out| out.viewport.as_deref())
         .map(|id| format!(r#"[ -s "$tracks-{id}.filter" ] && "#)).collect::<String>();
     let run = |inputs: &str, graph: &[String], meta: &str| format!(r#"{ready}printf '%s\n' "{}" > "$graph" && ffmpeg -nostdin -loglevel error -y -ss {ss} {len}-i "$raw" {inputs}"$graph_opt" "$graph" {} >/dev/null 2>&1 && {written}"#, graph.join(";"), maps(meta));
-    let cards = format!("-loop 1 -t 1.6 -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} ");
+    let cards = format!("-loop 1 -t {INTRO_SECS} -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} ");
     let wh = outs.iter().filter(|out| out.w.starts_with('$')).map(|out| format!(" && [ -n \"{}\" ] && [ -n \"{}\" ]", out.w, out.h)).collect::<String>();
     format!(
         r#"{{ rm -f {all} {parts}; ok=; if [ "$brand" = 1 ]{wh}; then for m in {MODES}; do if {}; then {}; fi; done; else for m in {MODES}; do if {}; then {}; fi; done; fi; rm -f {parts}; [ -n "$ok" ] || {{ rm -f {all}; false; }}; }}"#,

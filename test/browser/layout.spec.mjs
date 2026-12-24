@@ -160,7 +160,7 @@ const screens = [
   // Opens the Webhook part too, so its layout and contrast are checked with the rest of Setup.
   { name: "project", path: ({ projectId }) => `/projects/${projectId}/setup#webhook`, ready: "acceptance-fixture/gespann-demo" },
   { name: "project-runs", path: ({ projectId }) => `/projects/${projectId}/runs`, ready: new RegExp(runTitle), role: "link" },
-  { name: "run", path: ({ runId }) => `/runs/${runId}`, ready: `#41 ${runTitle}` },
+  { name: "run", path: ({ runId }) => `/runs/${runId}`, ready: "Visitors now see a welcome heading" },
   { name: "settings", path: () => "/settings", ready: "Agent" },
   { name: "agent-access", path: () => "/settings#access", ready: "Agent access" },
   { name: "sandboxes", path: () => "/settings#sandboxes", ready: "Sandboxes" },
@@ -231,6 +231,8 @@ for (const screen of screens) {
           if (screen.name === "run") {
             const timeline = page.locator("summary").filter({ hasText: "Run timeline" });
             await expect(timeline).toContainText("Longest: Test the change");
+            // Opened by script, not by a click: the keyboard check below starts where the focus is.
+            await page.locator("summary").filter({ hasText: "Run details" }).evaluate((summary) => { summary.closest("details").open = true; });
             await timeline.evaluate((summary) => { summary.closest("details").open = true; });
             await expect(page.getByText("Test the change", { exact: true })).toBeVisible();
           }
@@ -294,9 +296,10 @@ for (const screen of screens) {
         for (const target of await unreachableByTab(page)) record("keyboard-unreachable", target);
         if (screen.name === "run") {
           await test.step("Load a frame of the recording", async () => {
-            // A run with nothing to look at shows its recording right under the title.
-            await expect(page.getByRole("heading", { level: 2, name: "Recording" })).toBeVisible();
-            const player = page.locator("video[controls]");
+            // What the PR is about comes first, then its video.
+            await expect(page.locator("#main h2").first()).toHaveText("Visitors now see a welcome heading");
+            await expect(page.getByRole("button", { name: "Watch the test" })).toBeVisible();
+            const player = page.locator("main video");
             await expect(player).toBeVisible();
             await expect.poll(() => player.evaluate((video) => ({
               error: video.error?.message ?? null,

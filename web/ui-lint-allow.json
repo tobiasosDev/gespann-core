@@ -29,10 +29,5 @@
     ["arbitrary","pb-[max(0.75rem,env(safe-area-inset-bottom))]","<div className=\"shrink-0 border-t border-stage-foreground/10 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]\">"],
     ["arbitrary","[overflow-wrap:anywhere]","<span className=\"min-w-0 [overflow-wrap:anywhere]\">{shot.caption}</span>"],
     ["control","<button","<button"]
-  ],
-  "src/pages/Run.tsx": [
-    ["arbitrary","max-h-[60vh]","{playVideo(file, \"aspect-video max-h-[60vh] w-full object-contain\", still ? src(still) : undefined, \"metadata\")}"],
-    ["arbitrary","max-h-[70vh]","{playVideo(c.file, \"h-auto max-h-[70vh] w-full object-contain\", still ? src(still.file) : undefined, videoCuts.length > 1 ? \"metadata\" : undefined)}"],
-    ["arbitrary","max-h-[70vh]","{playVideo(video, \"max-h-[70vh] w-full object-contain\")}"]
   ]
 }

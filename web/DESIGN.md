@@ -83,6 +83,10 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 | `Badge` | A short state next to a name ("in the recipe"). Not for run or PR states. |
 | `OutcomeBadge` | How a run, PR or job stands, in the words of `outcome.ts`, with its glyph. `verdict` makes it the large one beside a run's title, the word in Geist Pixel. |
 | `VerdictBand` | The top of a run page: the verdict word (the page's h1), whose problem it is, the counts, a detail (what the copy lacked, why a report was not accepted), the reason, notes and the actions. See "The run page" below. |
+| `Headline` | What a run's PR is about, in the tester's words: the one sentence in `text-display` that is not in Geist Pixel, a line under it, and the PR's own title in small. |
+| `ChapterPlayer` | The one video of a run page. It opens with a still picture closed in on what matters and one button; its bar shows a part per chapter in the tone of how that chapter went, on the `stage` in both themes. The bar is a range input (arrow keys move 5 s, space plays); full screen uses the browser's own controls. `quiet` outlines the button when the page's filled one is elsewhere. |
+| `ChapterList` | A line per change beside the video: how it went as a disc and, unless it works, in words, and its moment. The line plays from there, or leads to its check when the video has no moment for it. |
+| `FoldGroup` | Folds that belong together as one box: what a reader rarely opens. |
 | `Fold` | A part that starts closed and says what it holds ("27 passed checks"). Opens for printing; `open` and `onOpenChange` let a link open it. |
 | `VerdictMark` | A verdict in a small space (lists, the gallery). The only place capitals are used. |
 | `OutcomeIcon` | The outcome's glyph in its tone, e.g. in front of each check. |
@@ -137,15 +141,18 @@ Words are sentence case everywhere ("2 passed, 1 failed" inside a sentence). Cap
 
 ## The run page
 
-People land on a run from the PR's check, mostly because something failed. The page answers in this order: did my PR break something, what exactly, where is the proof, what do I do next. `web/src/run-state.ts` (no React, tested in `test/run-state.test.ts`) decides what the band says for each state; `pages/Run.tsx` lays it out.
+People land on a run from the PR's check, mostly because something failed. The page answers in this order: did it pass, what is this PR about, what of it works, where do I see it; then what failed exactly, with its proof. A person who merges ten PRs a day and never reads the diff has the answer on the first screen. `web/src/run-state.ts` (no React, tested in `test/run-state.test.ts`) decides what the band says for each state; `pages/Run.tsx` lays it out.
 
+- **The story** (`web/src/story.ts`, no React, tested in `test/story.test.ts`; drawn by `components/RunStory.tsx`) sits right below the band: the tester's `headline` and `lead`, the video, and a line per change. The tester writes the words, never how a change went: that is the worst result of the checks the change names. A change no check showed says "Not tested". A failed or blocked check, goal or target under no change gets a line of its own, so the list never looks better than the verdict. A line without a moment in the video leads to its check.
+- With a headline, the band of a passed or failed run is one line ("Everything the tester checked works.", "One thing does not work."), because the lines below say the rest. The tester's summary then moves to "Run details", and the heading of the failures drops its count, since the band counts changes and the cards are checks. A sentence that says more than passed or failed (the result no longer counts, a failure on the base) stays whole, and so does the reason of a blocked or skipped run. Runs from before testers wrote a headline keep the full band, lead with the PR's title and list their focus checks. A report gespann did not accept shows its video, but none of its words or marks.
+- One video at a time. The clip of the change comes first; its sizes, a flag's off and on, and the whole test are one choice below it. A failure that names a screen size puts that size first. The video opens with a screenshot in its own size and flag state, of the first change that does not work, else of the first change, closed in on the `area` the tester named: at least half the screenshot's width, so an area that is a little off still shows what it means.
 - The page says only what gespann knows. A sentence that puts the cause on the PR, the test copy or gespann needs a result that shows it: a check that failed with the change, a prerequisite the tester named, a comparison on the base branch, an error gespann wrote. Otherwise it states the fact. Two runs of the same commit with different results read "This commit passed in run 37. The two results differ; run 37 is the newer one." (with the base commits when they differ), never "likely a false alarm".
 - The band's form follows what was judged, not the stored verdict word, so it reads without colour too. `bandKeyOf` is the one place that decides it, and `BANDS` is the table:
 
 | State | Form | Word | Filled action |
 |---|---|---|---|
-| Passed (also with a failure on the base branch) | solid | Passed | none |
-| Failed (checks, issue goals or target images that failed with the change; also when the report broke a rule besides) | solid | Failed | none |
+| Passed (also with a failure on the base branch) | solid | Passed | none in the band; "Watch the change" on the video |
+| Failed (checks, issue goals or target images that failed with the change; also when the report broke a rule besides) | solid | Failed | none in the band; "Watch the change" on the video |
 | Skipped | solid | Skipped | none |
 | Blocked, the tester named what the copy lacked | hatched edge | Blocked | the setting: "Add the Twint key" (`?access=`), "Add the test data" or "Fix the test copy" (`#environment`) |
 | Blocked, a failure the tester put down to the base branch where the comparison gave no answer | hatched edge | Blocked | Rerun |
@@ -157,10 +164,10 @@ People land on a run from the PR's check, mostly because something failed. The p
 | Cancelled (draft, retarget, by hand) / closed | dashed grey | Cancelled | Rerun / none |
 | Running, Queued, Waiting for checks | live | the state | none |
 
-- A filled button appears only where this page offers the real next step. After a verdict the next step (fix and push) happens elsewhere, so Failed and Passed have none; "Open pull request" and "Rerun" are outlined.
+- A filled button appears only where this page offers the real next step. After a verdict the next step (fix and push) happens elsewhere, so the band of Failed and Passed has none; "Open pull request" and "Rerun" are outlined, and the filled button of the page is the video's. Where the band has a filled button, the video's is outlined.
 - The band names what it counts ("2 checks and 1 issue goal failed"), and the headings below use the same words ("What failed: 2 checks and 1 issue goal"). Blocked puts the first thing the copy lacked in the band; a report gespann did not accept lists why in the band, grouped by cause.
 - Notes under the band have a `kind`. A kind the page does not know (from a newer server or runner) shows as a plain note: never dropped, never given another meaning.
-- Below the title come only what failed, what was blocked and what is already broken on the base branch, each as a card with its proof. Passed checks fold away with their count; with nothing to look at they open by themselves. Six or more to look at get a short index first, grouped by Failed and Blocked (folded on phones). The run timeline comes after the findings.
+- Below the story come only what failed, what was blocked and what is already broken on the base branch, each as a card with its proof. Everything else is folded in one box: the passed checks ("All 6 checks" when every one passed), other screenshots, "Test setup" (fakes, replays, data) and "Run details" (the tester's summary, commit, timing, log). The passed checks open by themselves only on a run with no video and no line per change. Six or more to look at get a short index first, grouped by Failed and Blocked (folded on phones).
 - Proof is readable where it stands: the cut of the size the check names ("[Laptop 1280x800] …"), else the smallest, at 3/4 of its own pixels or more, cropped from the top left (the proof lens in `components/ui/ui.css`). A phone-shaped shot stands beside the text, a wide one takes the card's width. The frame has its height before the image loads. The full screenshot and every size are one click away.
 - Every check, goal, target, flag and loose screenshot has its own address (`#check-5`); a link opens the fold it sits in, jumps to it (no smooth scroll, in either motion setting), holds it there while the page settles and moves focus there. The browser suite checks both motion settings. The link button on each card copies it.
 - A screenshot the verdict cites but the server does not have shows a dashed frame that says so; the finding stands.

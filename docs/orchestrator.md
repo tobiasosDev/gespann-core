@@ -34,8 +34,15 @@ pictures. The run page and the current PR comment get the new evidence when read
 The job still uses sandbox time until cleanup. Failed checks that need confirmation and
 speed comparisons always run before the verdict.
 
-The change clip and its GIF skip long gaps between timed focus checks. Time spent inside
-a check stays visible. Missing timestamps leave the continuous clip intact.
+The change clip and its GIF skip long gaps between timed focus checks, and the stretches of
+more than two seconds in which nothing on the screen moved. A second of each stays, and a
+moment before the screen goes on. A blinking caret is no movement; a spinner, a toast or the
+pointer is. Looking for these stretches takes up to three minutes; when it fails, only the gaps
+between checks go. Missing timestamps leave the continuous clip intact. The clip therefore says
+nothing about how fast the app is.
+
+The worker saves where each focus check starts in the finished clip (`progress.chapters`). The
+run page jumps to those moments.
 
 ## Picking a job up again
 
