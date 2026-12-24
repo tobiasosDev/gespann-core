@@ -117,7 +117,7 @@ const TYPES: Record<string, string> = {
   ".webm": "video/webm",
 };
 const CSP =
-  "default-src 'self'; img-src 'self' data: https://avatars.githubusercontent.com; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; media-src 'self'; connect-src 'self'; frame-ancestors 'none'; form-action 'self' https://github.com; base-uri 'none'";
+  "default-src 'self'; img-src 'self' data: https://avatars.githubusercontent.com; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; form-action 'self' https://github.com; base-uri 'none'";
 
 export type Env = { Variables: { user: User | null; session: string | null } };
 

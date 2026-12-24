@@ -424,6 +424,39 @@ pub fn still_stretches(out: &str) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// What `plan_script` printed: the clips it has a plan for with their seconds, and where each check starts in the
+/// clip of the change, in seconds without the intro.
+#[derive(Debug, Default, PartialEq)]
+pub struct ClipPlan {
+    pub clips: Vec<(String, f64)>,
+    pub checks: Vec<(f64, Option<String>, String)>,
+}
+
+pub fn clip_plan(out: &str) -> ClipPlan {
+    let mut plan = ClipPlan::default();
+    let secs = |x: &str| x.parse::<f64>().ok().filter(|n| n.is_finite());
+    for l in out.lines() {
+        if let Some((name, length)) = l.strip_prefix("planned ").and_then(|l| l.split_once(' ')) {
+            if let Some(s) = secs(length) {
+                plan.clips.push((name.to_string(), s));
+            }
+        } else if let Some((at, check)) = l.strip_prefix("chapter ").and_then(|l| l.split_once(' ')) {
+            let check: Value = serde_json::from_str(check).unwrap_or_default();
+            if let (Some(at), Some(expect)) = (secs(at), text(check.get("expect"))) {
+                plan.checks.push((at, text(check.get("id")), expect));
+            }
+        }
+    }
+    plan
+}
+
+impl ClipPlan {
+    /// The chapters of the finished clip, after `lead` seconds of intro.
+    pub fn chapters(&self, lead: f64) -> Vec<Chapter> {
+        self.checks.iter().map(|(at, id, expect)| Chapter { id: id.clone(), expect: expect.clone(), ms: ((lead + at) * 1000.0).round() as i64 }).collect()
+    }
+}
+
 /// Where each check starts in the finished clip: `lead` seconds of intro, and without the parts cut out.
 pub fn chapters(marks: &[Mark], gaps: &[(f64, f64)], lead: f64) -> Vec<Chapter> {
     marks
@@ -1531,6 +1564,14 @@ mod tests {
         assert_eq!(kept, vec![(2.5, 13.0), (15.0, 27.8)], "a second on either side of a check's result stays, however still the screen is");
         let many: Vec<(f64, f64)> = (0..200).map(|i| (i as f64 * 10.0, i as f64 * 10.0 + 3.0 + (i % 5) as f64)).collect();
         assert_eq!(clip_gaps(&[], &many, &[]).len(), MAX_GAPS);
+    }
+
+    #[test]
+    fn a_clip_plan_names_its_clips_and_where_their_checks_start() {
+        let plan = clip_plan("planned change.mp4 14.25\nplanned change-flag-on.mp4 2\nchapter 0.000 {\"id\":\"a\",\"expect\":\"The \\\"list\\\" opens\"}\nchapter 6.500 {\"expect\":\"B\"}\nchapter x {}\nchapter 1 {broken\nplanned y\nnoise\n");
+        assert_eq!(plan.clips, vec![("change.mp4".to_string(), 14.25), ("change-flag-on.mp4".to_string(), 2.0)]);
+        assert_eq!(plan.chapters(1.6), vec![Chapter { id: Some("a".into()), expect: "The \"list\" opens".into(), ms: 1600 }, Chapter { id: None, expect: "B".into(), ms: 8100 }]);
+        assert_eq!(clip_plan("no clip plan: unknown command"), ClipPlan::default());
     }
 
     #[test]

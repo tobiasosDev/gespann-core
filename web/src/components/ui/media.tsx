@@ -46,13 +46,98 @@ export function MediaImage({ frameClassName, className, ...img }: ImgHTMLAttribu
   );
 }
 
+/** A larger recording streams: the whole test on a big screen can take tens of megabytes. */
+const WHOLE_FILE = 32 * 1024 * 1024;
+
+/** All of `src` in memory, or null when it is too large or does not load. */
+async function wholeFile(src: string, stop: AbortController): Promise<string | null> {
+  // Not through the cache: Chrome lets the player wait for a file that is still being written there.
+  const res = await fetch(src, { signal: stop.signal, cache: "no-store" });
+  if (Number(res.headers.get("content-length")) > WHOLE_FILE) {
+    stop.abort();
+    return null;
+  }
+  const body = res.ok ? res.body?.getReader() : undefined;
+  const chunks: BlobPart[] = [];
+  // Counted while it loads: a proxy may leave out Content-Length.
+  for (let size = 0; body; ) {
+    const { done, value } = await body.read();
+    if (done) break;
+    size += value.length;
+    if (size > WHOLE_FILE) {
+      stop.abort();
+      return null;
+    }
+    chunks.push(value);
+  }
+  return chunks.length && !stop.signal.aborted ? URL.createObjectURL(new Blob(chunks, { type: res.headers.get("content-type") ?? "video/mp4" })) : null;
+}
+
+/**
+ * Loads the whole recording right away and plays it from memory. A browser buffers only the next part of a
+ * video however it is asked (Chrome stops after about 4 MB), so every jump past it waits for the network.
+ * A video that plays already changes to the loaded file when it next jumps, runs dry or is started again. Not
+ * when it pauses: the browser's own controls pause it for a drag along the bar, and Chrome in a hidden tab.
+ */
+function playWhole(el: HTMLVideoElement) {
+  const src = el.getAttribute("src");
+  const stop = new AbortController();
+  const gone = new AbortController();
+  const signal = gone.signal;
+  let file: string | null = null;
+  let waiting = false;
+  const change = (play: boolean) => {
+    if (!file || !waiting) return;
+    waiting = false;
+    const at = el.currentTime;
+    const rate = el.playbackRate;
+    el.addEventListener("loadedmetadata", () => {
+      // A jump made meanwhile is where it already stands.
+      if (at && !el.currentTime) el.currentTime = at;
+      // A speed chosen in the browser's own menu goes with the old source.
+      if (play) void el.play().then(() => { el.playbackRate = rate; }, () => undefined);
+    }, { once: true, signal });
+    el.src = file;
+  };
+  el.addEventListener("seeking", () => { if (!el.paused) change(true); }, { signal });
+  el.addEventListener("waiting", () => change(true), { signal });
+  el.addEventListener("play", () => change(true), { signal });
+  if (src) {
+    wholeFile(src, stop).then((url) => {
+      if (!url) return;
+      if (signal.aborted) return URL.revokeObjectURL(url);
+      file = url;
+      waiting = true;
+      const stuck = el.seeking || el.readyState < HTMLMediaElement.HAVE_FUTURE_DATA;
+      const resumes = document.hidden && el.currentTime > 0;
+      if (el.paused ? !el.seeking && !resumes : stuck) change(!el.paused);
+    }, () => undefined);
+  }
+  return {
+    /** The loaded file does not play: back to the one on the server. False when that is what failed. */
+    fellBack: () => {
+      if (!file || !src || el.src !== file) return false;
+      el.src = src;
+      return true;
+    },
+    end: () => {
+      gone.abort();
+      stop.abort();
+      if (file) URL.revokeObjectURL(file);
+    },
+  };
+}
+
 /**
  * A customer recording. Letterbox bars and the moment before the first frame show the mat, not the stage.
  * Releases the media resource on unmount (iOS Safari leaks hardware decoders across SPA navigations otherwise),
  * retries transient load errors, and recovers when a backgrounded iOS tab returns with a broken player.
+ * `whole` loads it completely up front (`playWhole`); give each such video a `key` of its own.
  */
-export function MediaVideo({ frameClassName, className, errorClassName, ref, onError, onLoadedMetadata, onCanPlay, src, ...video }: ComponentProps<"video"> & { frameClassName?: string; /** Places the line that says it could not load, for a video that fills its frame. */ errorClassName?: string }) {
+export function MediaVideo({ frameClassName, className, errorClassName, ref, onError, onLoadedMetadata, onCanPlay, src, whole = false, ...video }: ComponentProps<"video"> & { frameClassName?: string; /** Places the line that says it could not load, for a video that fills its frame. */ errorClassName?: string; whole?: boolean }) {
   const nodeRef = useRef<HTMLVideoElement | null>(null);
+  const wholeRef = useRef(whole);
+  const loadedRef = useRef<ReturnType<typeof playWhole> | null>(null);
   const callerRef = useRef(ref);
   callerRef.current = ref;
   const retries = useRef(0);
@@ -63,6 +148,7 @@ export function MediaVideo({ frameClassName, className, errorClassName, ref, onE
     if (!el) return;
     nodeRef.current = el;
     const ext = callerRef.current;
+    loadedRef.current = wholeRef.current ? playWhole(el) : null;
     const extCleanup = typeof ext === "function" ? ext(el) : ext ? ((ext.current = el), undefined) : undefined;
     const recover = () => {
       if (!el.isConnected || !el.getAttribute("src")) return;
@@ -79,6 +165,8 @@ export function MediaVideo({ frameClassName, className, errorClassName, ref, onE
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       nodeRef.current = null;
+      loadedRef.current?.end();
+      loadedRef.current = null;
       window.removeEventListener("pageshow", recover);
       document.removeEventListener("visibilitychange", onVisible);
       if (typeof extCleanup === "function") extCleanup();
@@ -107,6 +195,8 @@ export function MediaVideo({ frameClassName, className, errorClassName, ref, onE
       <video
         {...video}
         src={src}
+        // The file that plays, also once its address is that of the copy in memory.
+        data-file={src}
         ref={attach}
         onLoadedMetadata={(e) => {
           retries.current = 0;
@@ -120,6 +210,7 @@ export function MediaVideo({ frameClassName, className, errorClassName, ref, onE
         }}
         onError={(e) => {
           const el = e.currentTarget;
+          if (loadedRef.current?.fellBack()) return;
           if (el.getAttribute("src") && retries.current < 2) {
             retries.current += 1;
             el.load();

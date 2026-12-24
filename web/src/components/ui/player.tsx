@@ -63,6 +63,8 @@ export function ChapterPlayer({
   const [full, setFull] = useState(false);
   const [own, setOwn] = useState(shape);
   const controls = useRef<HTMLDivElement | null>(null);
+  // Phones keep to what their browser loads by itself: they may be on mobile data.
+  const [whole] = useState(() => !window.matchMedia("(pointer: coarse)").matches);
   const speedRef = useRef<number>(speed);
   speedRef.current = speed;
 
@@ -160,6 +162,8 @@ export function ChapterPlayer({
           src={src}
           playsInline
           controls={full}
+          // Smooth jumps need the file in memory and the keyframe every 5 s that videos_script (orchestrator) gives it.
+          whole={whole}
           preload="metadata"
           onLoadedMetadata={(e) => {
             setRate(e.currentTarget, speedRef.current);

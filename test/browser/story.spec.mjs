@@ -134,11 +134,33 @@ test("the bar works by keyboard and says which change it stands on", async ({ pa
 test("the whole test is one choice away, and a line leads back to the change", async ({ page, context, demo }) => {
   await open(page, context, demo, demo.seeded.fail);
   await page.getByRole("radio", { name: "Whole test" }).click();
-  await expect(page.locator("main video")).toHaveAttribute("src", /recording\.mp4$/);
+  await expect(page.locator("main video")).toHaveAttribute("data-file", /recording\.mp4$/);
   await rows(page).nth(1).getByRole("button").click();
-  await expect(page.locator("main video")).toHaveAttribute("src", /change\.mp4$/);
+  await expect(page.locator("main video")).toHaveAttribute("data-file", /change\.mp4$/);
   await expect(page.getByRole("radio", { name: "The change" })).toBeChecked();
   await expect.poll(() => time(page)).toBeGreaterThanOrEqual(1.1);
+});
+
+test("a line keeps its moment when the completely loaded file takes over", async ({ page, context, demo }) => {
+  let release;
+  const held = new Promise((done) => { release = done; });
+  await page.route("**/change.mp4", async (route) => {
+    // The page's own download has no range; the player's requests do.
+    if (!route.request().headers().range) await held;
+    await route.continue();
+  });
+  await open(page, context, demo, demo.seeded.fail);
+  await loaded(page);
+  const video = page.locator("main video");
+  await video.evaluate((v) => { v.muted = true; });
+  await rows(page).nth(0).getByRole("button").click();
+  await expect(video).toHaveAttribute("src", /^\/proof\//);
+  release();
+  await page.waitForTimeout(200);
+  await rows(page).nth(1).getByRole("button").click();
+  await expect(video).toHaveAttribute("src", /^blob:/);
+  await expect.poll(() => time(page)).toBeGreaterThanOrEqual(1.1);
+  await expect(rows(page).nth(1).getByRole("button")).toHaveAttribute("aria-current", "true");
 });
 
 test("without a video the lines stand alone, and one that failed leads to its check", async ({ page, context, demo }) => {

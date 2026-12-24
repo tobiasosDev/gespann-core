@@ -21,10 +21,10 @@ use super::setup::{confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
 use crate::db::{now, opt_text, text, Db, Project, Run};
 use crate::journal::Long;
-use crate::sandbox::scripts::{q, still_script, videos_script_with_gaps, Cut, SizeCut, GIF, INTRO_SECS};
+use crate::sandbox::scripts::{q, plan_script, still_script, videos_script_with_gaps, Cut, SizeCut, GIF, INTRO_SECS, PLAN};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, base_asks, review_claims, base_measure, change_marks, chapters, clip_gaps, compact_notes, compare_measure, resolve_on_base, split_asks, still_stretches, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, Mark, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, base_asks, review_claims, base_measure, change_marks, chapters, clip_gaps, clip_plan, compact_notes, compare_measure, resolve_on_base, split_asks, still_stretches, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, ClipPlan, Mark, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -1859,17 +1859,24 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
                     return Ok(());
                 }
             }
+            let plan = plan_clips(cx, b, key, dir, change.as_ref(), &flags, whole, deadline, cancelled).await;
+            let planned = plan.as_ref().is_some_and(|p| p.clips.iter().any(|(name, _)| name == CLIP));
             let gaps = match &change {
-                Some(c) => cut_still(cx, b, key, dir, c, &gaps, &marks, deadline, cancelled).await,
-                None => gaps,
+                Some(c) if !planned => cut_still(cx, b, key, dir, c, &gaps, &marks, deadline, cancelled).await,
+                _ => gaps,
             };
-            let script = with_env(b, &videos_script_with_gaps(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes, whole, keep_whole_if_clipped, &gaps));
+            // A plan this job did not hear of would move the clip away from its chapters.
+            let drop_plan = if plan.is_none() { format!("rm -f {}; ", q(&format!("{dir}/work/{PLAN}"))) } else { String::new() };
+            let script = with_env(b, &format!("{drop_plan}{}", videos_script_with_gaps(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes, whole, keep_whole_if_clipped, &gaps)));
             match long(cx, b, &format!("{key}.run"), &script, deadline.saturating_duration_since(tokio::time::Instant::now()), cancelled).await {
                 Ok(r) => {
                     // The clip on the run page is this one from now on, so its chapters replace any before them.
                     if change.is_some() && !r.timed_out && r.exit_code == Some(0) {
                         let lead = if r.tail.lines().any(|l| l == format!("branded {CLIP}")) { INTRO_SECS } else { 0.0 };
-                        let chapters = chapters(&marks, &gaps, lead);
+                        let chapters = match &plan {
+                            Some(p) if planned => p.chapters(lead),
+                            _ => chapters(&marks, &gaps, lead),
+                        };
                         set_progress(db, run.id, |p| Progress { chapters, ..p });
                     }
                     let branded = r.tail.lines().filter(|l| l.starts_with("branded ")).count();
@@ -1908,12 +1915,47 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
     }
 }
 
+/// `gespann clip-plan` stops itself after 90 s of reading; the rest is for a slow start.
+const PLAN_BUDGET: Duration = Duration::from_secs(2 * 60);
+
+/// What each clip shows, planned from the recording itself (`plan_script`). None when there is no plan to go by:
+/// the clips then keep the windows of their check times.
+#[allow(clippy::too_many_arguments)]
+async fn plan_clips(cx: &Cx<'_>, b: &Sbx, key: &str, dir: &str, change: Option<&Cut>, flags: &[Cut], whole: bool, deadline: tokio::time::Instant, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Option<ClipPlan> {
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now()).min(PLAN_BUDGET);
+    let script = with_env(b, &plan_script(&format!("{dir}/out"), &format!("{dir}/work"), change, flags, whole));
+    let without = |why: &str| cx.log(&format!("✗ the clips are cut by the times of their checks alone: {}", cut(why, 300)));
+    match long(cx, b, &format!("{key}.plan"), &script, left, cancelled).await {
+        Ok(r) if !r.timed_out => {
+            for why in r.tail.lines().filter_map(|l| l.strip_prefix("no clip plan: ")) {
+                without(why);
+            }
+            let plan = clip_plan(&r.tail);
+            for (c, secs) in change.into_iter().chain(flags).filter_map(|c| plan.clips.iter().find(|(name, _)| *name == c.name).map(|(_, secs)| (c, secs))) {
+                cx.log(&format!("{} shows {} s of the {} s around its checks", c.name, js_num(secs.round()), js_num(c.length.round())));
+            }
+            Some(plan)
+        }
+        Ok(_) => {
+            if !cancelled() {
+                without("reading the recording took too long");
+            }
+            None
+        }
+        Err(e) => {
+            without(&format!("{e:#}"));
+            None
+        }
+    }
+}
+
 /// How long looking for still stretches may hold up the videos: without them the clip only keeps its waits.
 const STILL_BUDGET: Duration = Duration::from_secs(3 * 60);
 
 /// What the clip of the change leaves out: the waits between checks (`gaps`) and the stretches in which nothing
 /// on the screen moved, except a moment of each. A clip runs a minute and a half of which a person watches one;
-/// a check that waits for an answer is most of the rest. Any failure leaves `gaps` as they are.
+/// a check that waits for an answer is most of the rest. Any failure leaves `gaps` as they are. Only for a clip
+/// `plan_clips` has no plan for.
 #[allow(clippy::too_many_arguments)]
 async fn cut_still(cx: &Cx<'_>, b: &Sbx, key: &str, dir: &str, c: &Cut, gaps: &[(f64, f64)], marks: &[Mark], deadline: tokio::time::Instant, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Vec<(f64, f64)> {
     let left = deadline.saturating_duration_since(tokio::time::Instant::now()).min(STILL_BUDGET);
@@ -2280,7 +2322,6 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     // Started once: a second recording would end the first. Overlapped with transcript reset after prompt succeeds.
     let rec = format!("{dir}/out/recording.mp4");
     let rec = &rec;
-    let multi_size = viewports.len() > 1;
     let transcript = format!("{dir}/work/codex.jsonl");
     let record_key = k("record");
     let record_fut = cx.jr.step(&record_key, || async move {
@@ -2288,9 +2329,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         if claims.is_some() {
             return Ok(false);
         }
-        if viewports.len() > 1 {
-            sb.mark_recording_time(&b.id, &format!("{dir}/work/recording.before")).await;
-        }
+        sb.mark_recording_time(&b.id, &format!("{dir}/work/recording.before")).await;
         let at = now();
         match sb.start_recording(&b.id, rec).await {
             Ok(()) => {
@@ -2373,7 +2412,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             .step(&k("record.stop"), || async move {
                 if let Err(e) = sb.stop_recording(&b.id).await {
                     cx.log(&format!("could not stop the recording: {e:#}"));
-                } else if multi_size {
+                } else {
                     sb.mark_recording_time(&b.id, &format!("{dir}/work/recording.after")).await;
                 }
                 Ok(())

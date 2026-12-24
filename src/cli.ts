@@ -403,6 +403,17 @@ export async function main(argv: string[]): Promise<void> {
     });
     return (await import("./verify/mirror-video.ts")).trackMirrorVideo(timeline, clock, prefix, Number(from), Number(length), Number(width), Number(height), tiles, Number(args.flags["recording-duration"]));
   }
+  if (cmd === "clip-plan") {
+    const [, work, raw, clock, planFile, duration, width, height, ...windows] = args._;
+    const size = [duration, width, height].map(Number);
+    if (!work || !raw || !clock || !planFile || !size.every((n) => Number.isFinite(n) && n > 0)) throw new Error("Missing clip arguments");
+    const clips = windows.map((w) => {
+      const [name, pick, start, length] = w.split(":");
+      if (!name || (pick !== "change" && pick !== "off" && pick !== "on") || !start || !length || !Number.isFinite(Number(start)) || !(Number(length) > 0)) throw new Error("Invalid clip window");
+      return { name, pick, start: Number(start), length: Number(length) } as const;
+    });
+    return (await import("./verify/clip-plan.ts")).writeClipPlan({ work, raw, clock, planFile, duration: size[0]!, width: size[1]!, height: size[2]!, clips, whole: args.flags.whole === true });
+  }
   if (cmd === "proxy") return cmdProxy(args, false);
   if (cmd === "verify" && args._[1] === "proxy") return cmdProxy(args, true);
   if (cmd === "verify" && args._[1] === "block") return cmdBlock(args);

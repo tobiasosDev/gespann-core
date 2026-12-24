@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { screenshot } from "./run.ts";
 import { sizeOfFile } from "./sizes.ts";
+import { noteFootage } from "./footage.ts";
 import { writeProgress } from "./timings.ts";
 
 /**
@@ -1550,14 +1551,26 @@ export async function runBatch(
   saveProgress(plan.setup?.length ? "Running setup steps" : "Starting checks");
 
   const pw = loadPlaywright();
+  noteFootage(work, { kind: "browser", at: Date.now(), ...(headless ? { hidden: true } : {}) });
   const driver = pw ? await createPlaywrightDriver(pw, viewport, headless, kioskDisplay) : await createCdpDriver(viewport, headless, kioskDisplay);
+
+  let paged = false;
+  const run = async (step: BatchStep): Promise<unknown> => {
+    try {
+      return await runOneStep(driver, step, baseUrl, prepared.url, work, timeoutMs);
+    } finally {
+      // A page that failed to load is on the screen too, and is what the check found.
+      if (!paged && step.action === "goto") {
+        paged = true;
+        noteFootage(work, { kind: "page", at: Date.now() });
+      }
+    }
+  };
 
   try {
     if (plan.setup?.length) {
       try {
-        for (const step of plan.setup) {
-          await runOneStep(driver, step, baseUrl, prepared.url, work, timeoutMs);
-        }
+        for (const step of plan.setup) await run(step);
       } catch (err) {
         await captureProof(driver, out, "setup-error.png", headless).catch(() => false);
         const elements = await driver.elementHints();
@@ -1587,7 +1600,7 @@ export async function runBatch(
       let stepError: string | undefined;
       for (const step of check.steps ?? []) {
         try {
-          const val = await runOneStep(driver, step, baseUrl, prepared.url, work, timeoutMs);
+          const val = await run(step);
           if (val !== undefined) evals.push(val);
         } catch (err) {
           stepError = `${step.action}: ${(err as Error).message}`;
@@ -1670,6 +1683,9 @@ export async function runBatch(
       durationMs: Date.now() - started,
     };
   } finally {
+    // The recording ends on the last result, not on the desktop behind it.
+    if (paged && !headless) await new Promise((r) => setTimeout(r, 1000));
+    noteFootage(work, { kind: "closed", at: Date.now() });
     await driver.close();
   }
 }
