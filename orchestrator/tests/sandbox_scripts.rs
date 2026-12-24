@@ -281,6 +281,68 @@ fn videos_keep_ten_frames_a_second_and_clips_alone_skip_the_rest() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The plan of `gespann clip-plan` decides what each clip keeps and where the whole recording starts; a clip
+/// it does not name, and every clip without a plan, keeps the window it was given.
+#[test]
+fn clips_follow_the_plan_and_fall_back_to_their_windows() {
+    let sh = |script: &str| std::process::Command::new("sh").arg("-c").arg(script).output().expect("sh");
+    if !sh("command -v ffmpeg").status.success() {
+        eprintln!("ffmpeg is not installed: skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("gespann-plan-{}", std::process::id()));
+    let (o, w) = (format!("{}/out", dir.display()), format!("{}/work", dir.display()));
+    let cut = |name: &str, start: f64, length: f64| Cut { name: name.into(), start, length };
+    let (change, flags) = (cut("change.mp4", 2.0, 30.0), [cut("change-flag-off.mp4", 5.0, 6.0), cut("change-flag-on.mp4", 20.0, 7.0)]);
+    let sizes = [SizeCut { change: "change.size-phone.mp4".into(), whole: "recording.size-phone.mp4".into(), w: 120, h: 200, id: "phone".into() }];
+    let run = |gespann: &str, change: Option<&Cut>, flags: &[Cut], sizes: &[SizeCut]| {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&o).unwrap();
+        std::fs::create_dir_all(&w).unwrap();
+        assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size=320x180:rate=10:d=40 -pix_fmt yuv420p {}", q(&format!("{o}/recording.mp4")))).status.success());
+        let script = videos_script(&o, &w, "/no/intro.png", "/no/outro.png", change, flags, sizes, true, true);
+        let r = sh(&format!("gespann() {{ {gespann}\n}}\n{script}"));
+        assert!(r.status.success(), "{r:?}");
+        String::from_utf8_lossy(&r.stdout).to_string()
+    };
+    let secs = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -show_entries format=duration -of csv=p=0 {}", q(&format!("{o}/{f}")))).stdout).trim().parse::<f64>().unwrap_or(0.0);
+    let near = |f: &str, want: f64| assert!((secs(f) - want).abs() < 0.35, "{f}: {} s, not {want}", secs(f));
+
+    // 20 s from 0:04 without 12 s of it; the flag on for 3 s; no line for the flag off.
+    let plan = r#"[ "$1" = clip-plan ] || return 1
+  echo "$*" > "$2/args"
+  { echo "change.mp4 4.000 20.000 12.000 select='not(gte(t,5.000)*lt(t,17.000))',setpts='PTS+(0-12.000*gte(PTS*TB,17.000))/TB',"
+    echo "change-flag-on.mp4 22.000 3.000 0.000 "
+    echo "recording.mp4 6.500"; } > "$5""#;
+    let said = run(plan, Some(&change), &flags, &sizes);
+    near("change.mp4", 8.0);
+    near("change.size-phone.mp4", 8.0);
+    near("change-flag-off.mp4", 6.0);
+    near("change-flag-on.mp4", 3.0);
+    near("recording.mp4", 33.5);
+    assert!(said.contains("gif change.mp4 2.00 "), "the GIF counts the seconds that stay: {said}");
+    near(GIF, 4.0);
+    let args = std::fs::read_to_string(format!("{w}/args")).unwrap();
+    assert_eq!(args.trim(), format!("clip-plan {w} {w}/recording.raw.mp4 recording.mp4.start {w}/clips.plan 40 320 180 change.mp4:change:2:30 change-flag-off.mp4:off:5:6 change-flag-on.mp4:on:20:7 --whole"));
+    assert!(!std::path::Path::new(&format!("{w}/clips.plan")).exists());
+
+    // A plan that failed half way counts as none, and the job log gets the reason.
+    let said = run("echo 'change.mp4 9.000 1.000 0.000 ' > \"$5\"; echo 'a warning' >&2; echo 'unknown command clip-plan' >&2; return 1;", Some(&change), &flags, &[]);
+    assert!(said.contains("no clip plan: unknown command clip-plan\n"), "{said}");
+    near("change.mp4", 30.0);
+    near("recording.mp4", 40.0);
+    // One clip that could not be planned leaves the others theirs; a warning alone is no reason.
+    let said = run("echo 'change.mp4 9.000 5.000 0.000 ' > \"$5\"; echo 'clip plan: ffmpeg could not read the recording' >&2;", Some(&change), &flags, &[]);
+    assert!(said.contains("no clip plan: ffmpeg could not read the recording\n"), "{said}");
+    near("change.mp4", 5.0);
+    let said = run("echo 'change.mp4 9.000 5.000 0.000 ' > \"$5\"; echo 'a warning' >&2;", Some(&change), &flags, &[]);
+    assert!(!said.contains("no clip plan"), "{said}");
+    // Without any clip only the start of the whole test is planned, and one past the end is ignored.
+    run("echo 'recording.mp4 60.000' > \"$5\";", None, &[], &[]);
+    near("recording.mp4", 40.0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Makes the PR comment's GIF from a real 60 s clip when ffmpeg is installed (skipped without it).
 #[test]
 fn the_comment_gets_a_short_gif_of_the_change() {

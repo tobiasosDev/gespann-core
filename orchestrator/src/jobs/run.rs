@@ -1875,13 +1875,16 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
                             cx.log(&format!("the PR comment shows {from} as a GIF: {speed}x speed, {width} px wide, {} KB", js_num(kb.round())));
                         }
                     }
+                    for why in r.tail.lines().filter_map(|l| l.strip_prefix("no clip plan: ")) {
+                        cx.log(&format!("✗ the videos keep the whole time of their checks: {}", cut(why, 300)));
+                    }
                     for why in r.tail.lines().filter_map(|l| l.strip_prefix("no gif: ")) {
                         cx.log(&format!("✗ the PR comment has no GIF: {}", cut(why, 300)));
                     }
                     if r.timed_out {
                         cx.log(if cancelled() { "the videos were stopped with the run" } else { "✗ making the videos took longer than 20 minutes" });
                     } else if r.exit_code != Some(0) {
-                        let why = r.tail.lines().filter(|l| !["branded ", "not branded", "gif ", "no gif: "].iter().any(|p| l.starts_with(p))).collect::<Vec<_>>().join("\n");
+                        let why = r.tail.lines().filter(|l| !["branded ", "not branded", "gif ", "no gif: ", "no clip plan: "].iter().any(|p| l.starts_with(p))).collect::<Vec<_>>().join("\n");
                         cx.log(&format!("✗ making the videos stopped (exit {}): {}", js_code(r.exit_code), cut(why.trim(), 300)));
                     }
                 }
@@ -2235,7 +2238,6 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     // Started once: a second recording would end the first. Overlapped with transcript reset after prompt succeeds.
     let rec = format!("{dir}/out/recording.mp4");
     let rec = &rec;
-    let multi_size = viewports.len() > 1;
     let transcript = format!("{dir}/work/codex.jsonl");
     let record_key = k("record");
     let record_fut = cx.jr.step(&record_key, || async move {
@@ -2243,9 +2245,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
         if claims.is_some() {
             return Ok(false);
         }
-        if viewports.len() > 1 {
-            sb.mark_recording_time(&b.id, &format!("{dir}/work/recording.before")).await;
-        }
+        sb.mark_recording_time(&b.id, &format!("{dir}/work/recording.before")).await;
         let at = now();
         match sb.start_recording(&b.id, rec).await {
             Ok(()) => {
@@ -2328,7 +2328,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             .step(&k("record.stop"), || async move {
                 if let Err(e) = sb.stop_recording(&b.id).await {
                     cx.log(&format!("could not stop the recording: {e:#}"));
-                } else if multi_size {
+                } else {
                     sb.mark_recording_time(&b.id, &format!("{dir}/work/recording.after")).await;
                 }
                 Ok(())

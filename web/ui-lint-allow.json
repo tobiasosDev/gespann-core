@@ -31,8 +31,8 @@
     ["control","<button","<button"]
   ],
   "src/pages/Run.tsx": [
-    ["arbitrary","max-h-[60vh]","{playVideo(file, \"aspect-video max-h-[60vh] w-full object-contain\", still ? src(still) : undefined, \"metadata\")}"],
-    ["arbitrary","max-h-[70vh]","{playVideo(c.file, \"h-auto max-h-[70vh] w-full object-contain\", still ? src(still.file) : undefined, videoCuts.length > 1 ? \"metadata\" : undefined)}"],
+    ["arbitrary","max-h-[60vh]","{playVideo(file, \"aspect-video max-h-[60vh] w-full object-contain\", still ? src(still) : undefined)}"],
+    ["arbitrary","max-h-[70vh]","{playVideo(c.file, \"h-auto max-h-[70vh] w-full object-contain\", still ? src(still.file) : undefined)}"],
     ["arbitrary","max-h-[70vh]","{playVideo(video, \"max-h-[70vh] w-full object-contain\")}"]
   ]
 }

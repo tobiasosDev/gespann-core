@@ -127,6 +127,10 @@ pub struct SizeCut {
 /// Also makes the PR comment's `GIF` (see `gif_fn`), cut from the raw recording, so it shows the test
 /// and not the cards. Without `whole`, only the clips are made (the change, its sizes and the flags), not
 /// the GIF or the whole recording: a test whose result stands only through those clips (`work/clips.done`).
+///
+/// `gespann clip-plan` (src/verify/clip-plan.ts) narrows each clip to the moments where the app is on the
+/// screen and something happens, and starts the whole recording at the app's first page. The windows and
+/// `gaps` given here, from the check times alone, are what a clip keeps when the plan has no line for it.
 #[allow(clippy::too_many_arguments)]
 pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Option<&Cut>, flags: &[Cut], sizes: &[SizeCut], whole: bool, keep_whole_if_clipped: bool) -> String {
     videos_script_with_gaps(out, work, intro, outro, change, flags, sizes, whole, keep_whole_if_clipped, &[])
@@ -175,14 +179,16 @@ fi"#)
         // Read once first: ffmpeg loops a card that does not decode for ever.
         format!(r#"brand=0; if test -s {i} && test -s {o}; then brand=1; for c in {i} {o}; do ffmpeg -nostdin -v error -i "$c" -f null - >/dev/null 2>&1 || {{ echo "not branded: ffmpeg cannot read $c"; brand=0; break; }}; done; fi"#),
         r#"within() { [ -n "$d" ] && awk -v s="$1" -v d="$d" 'BEGIN { exit !(s < d) }'; }"#.to_string(),
+        // plan <clip> <from> <seconds> <removed seconds> <filters>: what the next encodes of that clip keep.
+        r#"plan() { l="$(grep "^$1 " "$plans" 2>/dev/null | head -n 1)"; if [ -n "$l" ]; then cs="$(printf '%s\n' "$l" | cut -d' ' -f2)"; cl="$(printf '%s\n' "$l" | cut -d' ' -f3)"; removed="$(printf '%s\n' "$l" | cut -d' ' -f4)"; edits="$(printf '%s\n' "$l" | cut -d' ' -f5)"; else cs="$2"; cl="$3"; removed="$4"; edits="$5"; fi; }"#.to_string(),
         // enc <file> <from> <seconds or -> <w> <h> <@viewport, overview, or -> <crf>: one encode of part of the
         // recording, with the cards when they work. `.part`, not `.mp4`: a half file is never collected.
-        format!("edits={}; removed={removed:.3}", q(&skip)),
+        "cs=; cl=; edits=; removed=0; ge=; gl=0".to_string(),
         r#"enc() {"#.to_string(),
         r#"  f="$1"; ss="$2"; len=; [ "$3" = - ] || len="-t $3"; w="$4"; h="$5"; crf="$7"; pre="#.to_string(),
         r#"  rm -f "$f.part""#.to_string(),
         format!(r#"  case "$6" in -) pre="[0:v]{CAP},";; @*) id="${{6#@}}"; pre="$(cat "$tracks-$id.filter" 2>/dev/null)" && [ -n "$pre" ] || return 1; pre="[0:v]null[$id-in];$pre;[$id-out]";; overview) pre="[0:v]{CAP},scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2,";; *) return 1;; esac"#),
-        r#"  case "$f" in change.mp4|change.size-*.mp4) pre="$pre$edits";; esac"#.to_string(),
+        r#"  case "$f" in change*.mp4) pre="$pre$edits";; esac"#.to_string(),
         r#"  if [ "$brand" = 1 ] && [ -n "$w" ] && [ -n "$h" ]; then"#.to_string(),
         r#"    iw=$((w * 6 / 10)); ih=$((h * 3 / 10)); ow=$((w * 9 / 10)); oh=$((h * 6 / 10))"#.to_string(),
         // Variable frame rate: the recording has its own frames a second (at most `MAX_FPS` kept), the cards
@@ -201,10 +207,24 @@ fi"#)
     if whole {
         lines.extend(gif_fn());
     }
+    // Best effort: an older gespann in the sandbox, or a recording it cannot read, leaves no plan.
+    let windows: Vec<String> = change.iter().map(|c| (*c, "change")).chain(flags.iter().map(|c| (c, if c.name == FLAG_ON { "on" } else { "off" })))
+        .map(|(c, pick)| q(&format!("{}:{pick}:{}:{}", c.name, c.start, c.length))).collect();
+    lines.push(format!("plans={}; why=; rm -f \"$plans\"", q(&format!("{work}/clips.plan"))));
+    if !windows.is_empty() || whole {
+        lines.push(format!(
+            r#"if [ -n "$d" ] && [ -n "$W" ]; then why="$(gespann clip-plan {} "$raw" recording.mp4.start "$plans" "$d" "$W" "$H" {}{} 2>&1 >/dev/null)" || {{ rm -f "$plans"; why="clip plan: $(printf '%s\n' "$why" | tail -n 1)"; }}; fi"#,
+            q(work), windows.join(" "), if whole { " --whole" } else { "" },
+        ));
+    }
+    if whole {
+        lines.push(r#"p="$(sed -n 's/^recording\.mp4 \([0-9.]*\)$/\1/p' "$plans" 2>/dev/null | head -n 1)"; if [ -n "$p" ] && awk -v p="$p" -v s="$s" -v d="$d" 'BEGIN { exit !(p > s && p < d - 0.5) }'; then s="$p"; fi"#.to_string());
+    }
+    let plan = |c: &Cut, skip: &str, removed: f64| format!("plan {} {} {} {removed:.3} {}", q(&c.name), c.start, c.length, q(skip));
     // The clips count from the recording's first frame: cut from it before its black start is trimmed.
-    let clip = |c: &Cut, extra: &str| format!("if within {s}; then enc {} {s} {} \"$W\" \"$H\" - 26{extra}; fi", q(&c.name), c.length, s = c.start);
+    let clip = |c: &Cut, extra: &str| format!("if within \"$cs\"; then enc {} \"$cs\" \"$cl\" \"$W\" \"$H\" - 26{extra}; fi", q(&c.name));
     // The GIF shows the clip of the change, else the flag's on state, else the whole test: the first of them made.
-    let gif_from = |c: &Cut| format!("[ -n \"${{g:-}}\" ] || g={}", q(&format!("{} {} {}", c.name, c.start, c.length)));
+    let gif_from = |c: &Cut| format!("[ -n \"${{g:-}}\" ] || {{ g={}\" $cs $cl\"; ge=\"$edits\"; gl=\"$removed\"; }}", q(&c.name));
     let selector = |z: &SizeCut| format!("@{}", z.id);
     let size_out = |file: &str, z: &SizeCut| Out { file: file.to_string(), w: z.w.to_string(), h: z.h.to_string(), viewport: Some(z.id.clone()), crf: 24 };
     let tracked: Vec<_> = sizes.iter().map(|z| q(&format!("{}:{}:{}", z.id, z.w, z.h))).collect();
@@ -230,29 +250,33 @@ track() {{
     let mut sized = false;
     if let Some(c) = change {
         let found = format!("changed=1; {}", gif_from(c));
+        lines.push(plan(c, &skip, removed));
         if sizes.is_empty() {
             lines.push(clip(c, &format!(" && {{ {found}; }}")));
         } else {
             // The clip of the change and every size cut out of it from one decode of that part; when that
             // fails, each on its own as before.
             let outs: Vec<Out> = std::iter::once(Out { file: c.name.clone(), w: "${W}".into(), h: "${H}".into(), viewport: None, crf: 26 }).chain(sizes.iter().map(|z| size_out(&z.change, z))).collect();
-            lines.push(format!("if within {s}; then {}if {}; then sized=1; {found}; else {}; fi; fi", track(&c.start.to_string(), &c.length.to_string()), encs(&c.start.to_string(), &c.length.to_string(), &outs, &i, &o, &skip), clip(c, &format!(" && {{ {found}; }}")), s = c.start));
+            lines.push(format!("if within \"$cs\"; then {}if {}; then sized=1; {found}; else {}; fi; fi", track("\"$cs\"", "\"$cl\""), encs("\"$cs\"", "\"$cl\"", &outs, &i, &o, "${edits}"), clip(c, &format!(" && {{ {found}; }}"))));
             sized = true;
         }
     }
     for c in flags {
+        lines.push(plan(c, "", 0.0));
         lines.push(clip(c, &if c.name == FLAG_ON { format!(" && {{ {}; }}", gif_from(c)) } else { String::new() }));
     }
     // Each size from the change's own part of the recording when it has a clip, else from the whole test.
     if !sizes.is_empty() && (whole || change.is_some()) {
-        let (start, length) = change.map_or((0.0, 0.0), |c| (c.start, c.length));
         let one_by_one = |file: &str, start: &str, length: &str, z: &SizeCut|
             format!("  size_video {} {start} {length} {} {} {}", q(file), z.w, z.h, q(&selector(z)));
-        let change_size = |z: &SizeCut| one_by_one(&z.change, &start.to_string(), &length.to_string(), z);
+        let change_size = |z: &SizeCut| one_by_one(&z.change, "\"$cs\"", "\"$cl\"", z);
         let notice = |file: &str, id: &str| format!(
             r#"if [ ! -s {f} ]; then echo 'size video {file} encode-failed'; elif [ -e "$tracks-{id}.overview" ]; then echo 'size video {file} overview'; fi"#,
             f = q(file),
         );
+        if let Some(c) = change {
+            lines.push(plan(c, &skip, removed));
+        }
         lines.push("if [ -n \"${changed:-}\" ]; then".to_string());
         if sized {
             lines.push("  if [ -z \"${sized:-}\" ]; then".to_string());
@@ -272,15 +296,17 @@ track() {{
         }
         lines.push("fi".to_string());
     }
-    lines.push(r#"if [ -n "${tracks:-}" ]; then rm -f "$tracks"-*.filter "$tracks"-*.overview; fi"#.to_string());
+    lines.push(r#"if [ -n "${tracks:-}" ]; then rm -f "$tracks"-*.filter "$tracks"-*.overview; fi; rm -f "$plans""#.to_string());
+    let no_plan = r#"why="$(printf '%s\n' "$why" | sed -n 's/^clip plan: //p' | tail -n 1 | cut -c1-200)"; [ -z "$why" ] || echo "no clip plan: $why""#.to_string();
     if !whole {
         // Nothing else is ever cut from this recording: it goes, or it would stay in `work` (the proof's
         // cleanup deletes only `out`).
-        lines.extend([r#": > "$done"; rm -f "$raw" "$graph" recording.mp4"#.to_string(), "true".to_string()]);
+        lines.extend([no_plan, r#": > "$done"; rm -f "$raw" "$graph" recording.mp4"#.to_string(), "true".to_string()]);
         return lines.join("\n");
     }
     // From the raw recording before it is encoded: the GIF has no cards.
     lines.push(r#"if [ -n "${g:-}" ]; then gif $g; else gif recording.mp4 "$s" -; fi"#.to_string());
+    lines.push(no_plan);
     if keep_whole_if_clipped {
         lines.extend([
             // Last, from the black start. When ffmpeg cannot encode it, its index still goes to the front, or
@@ -405,7 +431,7 @@ fn gif_fn() -> Vec<String> {
         "gif() {".to_string(),
         r#"  gn="$1"; gs="$2"; gt=; [ "$3" = - ] || gt="-t $3""#.to_string(),
         r#"  [ -n "$d" ] || { echo "no gif: ffmpeg names no length for $gn"; return 0; }"#.to_string(),
-        r#"  edit=; lost=0; if [ "$gn" = change.mp4 ]; then edit=$edits; lost=$removed; fi"#.to_string(),
+        r#"  edit="$ge"; lost="$gl""#.to_string(),
         r#"  gx="$(awk -v lost="$lost" -v d="$d" -v s="$gs" -v l="$3" 'BEGIN { e = d - s; if (l != "-" && l + 0 < e) e = l + 0; x = (e - lost) / 16; if (x < 2) x = 2; printf "%.2f", x }')""#.to_string(),
         // A screen mostly stands still: the palette counts only what changes, and only changed rectangles are stored.
         r#"  for a in "720 8" "560 6" "400 5"; do"#.to_string(),

@@ -498,7 +498,7 @@ export function Run({ id }: { id: number }) {
 
   const coarsePointer = typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
 
-  function playVideo(file: string, className: string, poster = images[0] ? src(images[0]) : undefined, preload: "auto" | "metadata" = coarsePointer ? "metadata" : "auto") {
+  function playVideo(file: string, className: string, poster = images[0] ? src(images[0]) : undefined) {
     return (
       <MediaVideo
         key={file}
@@ -512,7 +512,9 @@ export function Run({ id }: { id: number }) {
         onPlay={(e) => playAt(e.currentTarget, speedRef.current)}
         controls
         playsInline
-        preload={preload}
+        // Phones keep to what their browser loads by itself: they may be on mobile data.
+        whole={!coarsePointer}
+        preload="metadata"
         src={src(file)}
         poster={poster}
         className={className}
@@ -535,7 +537,7 @@ export function Run({ id }: { id: number }) {
                 <span>{stateLabel(st)}</span>
                 {lengths[file] ? <span className="ml-auto font-mono text-small font-normal text-muted-foreground">{minutes(lengths[file])}</span> : null}
               </figcaption>
-              {playVideo(file, "aspect-video max-h-[60vh] w-full object-contain", still ? src(still) : undefined, "metadata")}
+              {playVideo(file, "aspect-video max-h-[60vh] w-full object-contain", still ? src(still) : undefined)}
             </figure>
           );
         })}
@@ -555,15 +557,14 @@ export function Run({ id }: { id: number }) {
                   {lengths[c.file] ? `, ${minutes(lengths[c.file] ?? 0)}` : ""}
                 </span>
               </figcaption>
-              {playVideo(c.file, "h-auto max-h-[70vh] w-full object-contain", still ? src(still.file) : undefined, videoCuts.length > 1 ? "metadata" : undefined)}
+              {playVideo(c.file, "h-auto max-h-[70vh] w-full object-contain", still ? src(still.file) : undefined)}
             </figure>
           );
         })}
       </div>
     ) : video ? (
       <div className="p-4">
-        {/* Asks the browser to buffer the whole recording up front (7 minutes are about 1.5 MB): with only the
-            metadata it fetches each spot on a seek. Smooth scrubbing also needs the keyframe every 5 s that
+        {/* Smooth scrubbing needs the file in memory (`whole`) and the keyframe every 5 s that
             videos_script (orchestrator/src/sandbox/scripts.rs) gives the recording. */}
         {playVideo(video, "max-h-[70vh] w-full object-contain")}
       </div>

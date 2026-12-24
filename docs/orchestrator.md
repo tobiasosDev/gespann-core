@@ -34,8 +34,16 @@ pictures. The run page and the current PR comment get the new evidence when read
 The job still uses sandbox time until cleanup. Failed checks that need confirmation and
 speed comparisons always run before the verdict.
 
-The change clip and its GIF skip long gaps between timed focus checks. Time spent inside
-a check stays visible. Missing timestamps leave the continuous clip intact.
+The change clip, the clip of each flag state and the GIF show only the moments where the app is on the
+screen and something happens. The clip plan (`src/verify/clip-plan.ts`) looks at the recording in
+the sandbox and leaves out the empty desktop, a browser that still shows about:blank or its new-tab page,
+and the time a page stands still or only counts down. The result of a check stays for at least 1.5 seconds.
+When a check ran more than once, the clip shows its last time on the screen. A repeat by `curl` or in a
+headless browser does not count. The whole recording starts at the app's first page and is otherwise uncut.
+
+The plan reads the times in `work/footage.jsonl`, which `gespann batch` and `gespann progress` write, and the
+recording's clock (`recording.mp4.start`, or the time before and after the recording). Without a plan a
+clip keeps the window from its first check to its last, minus long gaps between them, and the job log says why.
 
 ## Picking a job up again
 

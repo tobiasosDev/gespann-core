@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The video of the change shows only the change: no empty browser tab, no desktop, no waiting. The result of each check stays on screen long enough to read, and a check the tester repeated out of sight is shown from the time it was visible.
+- On a computer, the run page loads videos completely before you play them, so they play and jump without buffering. Files over 32 MB still stream.
 - A server module can add building blocks: stand-ins for outside services that recipes name in `uses`. A call a stand-in does not cover fails and blocks the run instead of passing. ([docs/kits.md](docs/kits.md#blocks-from-the-host))
 - The run page, the PR comment and `get_run` also name the `mail` and `oauth` building blocks as fakes.
 - When a PR changes what a person sees, the PR comment, the run page and MCP `get_run` show up to two checks before and after: the same steps on the base branch next to the PR.

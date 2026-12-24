@@ -26,7 +26,8 @@ function clock(file: string): number {
   try { return Number(readFileSync(file, "utf8").trim()) * 1000; } catch { return NaN; }
 }
 
-function epochBounds(file: string, work: string, duration: number): [number, number] | null {
+/** When the recording's first frame was taken, in ms: exact from the recorder's clock file, else the earliest and latest it can be. */
+export function epochBounds(file: string, work: string, duration: number): [number, number] | null {
   const exact = clock(file);
   if (Number.isFinite(exact) && exact > 0) return [exact, exact];
   // The first frame is after the start request's sandbox-clock sample.
