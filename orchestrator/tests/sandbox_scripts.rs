@@ -213,6 +213,34 @@ fn each_video_is_cut_and_branded_in_one_encode() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The stretches in which the screen stands still, from a real recording: a page that changes at 6 s and at 20 s,
+/// with a caret that blinks throughout, which is no movement (skipped without ffmpeg).
+#[test]
+fn still_stretches_of_a_recording_are_found() {
+    let sh = |script: &str| std::process::Command::new("bash").arg("-c").arg(script).output().expect("bash");
+    if !sh("command -v ffmpeg").status.success() {
+        eprintln!("ffmpeg is not installed: skipped");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().to_str().unwrap();
+    let (out, work) = (format!("{d}/out"), format!("{d}/work"));
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let page = "drawbox=x=100:y=100:w=300:h=80:color=black:t=fill:enable='gte(t,6)',drawbox=x=100:y=300:w=500:h=60:color=blue:t=fill:enable='gte(t,20)',drawbox=x=700:y=500:w=2:h=16:color=black:t=fill:enable='lt(mod(t,1),0.5)'";
+    let made = sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i color=white:size=1280x720:rate=5:d=32 -vf \"{page}\" -c:v libx264 -preset veryfast -crf 26 -g 25 -pix_fmt yuv420p {}", q(&format!("{out}/recording.mp4"))));
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let found = |start: f64, length: f64| gespann_orchestrator::verify::still_stretches(&String::from_utf8_lossy(&sh(&still_script(&out, &work, start, length)).stdout));
+    let near = |a: &[(f64, f64)], b: &[(f64, f64)]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x.0 - y.0).abs() < 0.35 && (x.1 - y.1).abs() < 0.35);
+    let got = found(2.0, 24.0);
+    assert!(near(&got, &[(0.0, 4.0), (4.0, 18.0), (18.0, 24.0)]), "counted from the clip's start: {got:?}");
+    // A run taken over while its videos were made finds the recording in the work dir; none at all is no error.
+    std::fs::rename(format!("{out}/recording.mp4"), format!("{work}/recording.raw.mp4")).unwrap();
+    assert_eq!(found(2.0, 24.0).len(), 3);
+    std::fs::remove_file(format!("{work}/recording.raw.mp4")).unwrap();
+    assert!(found(2.0, 24.0).is_empty());
+}
+
 /// The hosted recorder writes 30 frames a second: the videos keep at most `MAX_FPS`, cut from one decode;
 /// a test whose result stands only through its clips gets those alone (when ffmpeg is installed).
 #[test]
@@ -300,10 +328,11 @@ fn clips_follow_the_plan_and_fall_back_to_their_windows() {
         std::fs::create_dir_all(&o).unwrap();
         std::fs::create_dir_all(&w).unwrap();
         assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size=320x180:rate=10:d=40 -pix_fmt yuv420p {}", q(&format!("{o}/recording.mp4")))).status.success());
-        let script = videos_script(&o, &w, "/no/intro.png", "/no/outro.png", change, flags, sizes, true, true);
-        let r = sh(&format!("gespann() {{ {gespann}\n}}\n{script}"));
+        let plan = sh(&format!("gespann() {{ {gespann}\n}}\n{}", plan_script(&o, &w, change, flags, true)));
+        assert!(plan.status.success(), "{plan:?}");
+        let r = sh(&format!("gespann() {{ return 1; }}\n{}", videos_script(&o, &w, "/no/intro.png", "/no/outro.png", change, flags, sizes, true, true)));
         assert!(r.status.success(), "{r:?}");
-        String::from_utf8_lossy(&r.stdout).to_string()
+        format!("{}{}", String::from_utf8_lossy(&plan.stdout), String::from_utf8_lossy(&r.stdout))
     };
     let secs = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -show_entries format=duration -of csv=p=0 {}", q(&format!("{o}/{f}")))).stdout).trim().parse::<f64>().unwrap_or(0.0);
     let near = |f: &str, want: f64| assert!((secs(f) - want).abs() < 0.35, "{f}: {} s, not {want}", secs(f));
@@ -313,22 +342,26 @@ fn clips_follow_the_plan_and_fall_back_to_their_windows() {
   echo "$*" > "$2/args"
   { echo "change.mp4 4.000 20.000 12.000 select='not(gte(t,5.000)*lt(t,17.000))',setpts='PTS+(0-12.000*gte(PTS*TB,17.000))/TB',"
     echo "change-flag-on.mp4 22.000 3.000 0.000 "
-    echo "recording.mp4 6.500"; } > "$5""#;
+    echo "recording.mp4 6.500"
+    echo 'chapter 1.500 {"id":"a","expect":"It'"'"'s \\"open\\""}'; } > "$5""#;
     let said = run(plan, Some(&change), &flags, &sizes);
     near("change.mp4", 8.0);
     near("change.size-phone.mp4", 8.0);
     near("change-flag-off.mp4", 6.0);
     near("change-flag-on.mp4", 3.0);
     near("recording.mp4", 33.5);
+    let plan = gespann_orchestrator::verify::clip_plan(&said);
+    assert_eq!(plan.clips, vec![("change.mp4".to_string(), 8.0), ("change-flag-on.mp4".to_string(), 3.0)]);
+    assert_eq!(plan.checks, vec![(1.5, Some("a".to_string()), "It's \"open\"".to_string())]);
     assert!(said.contains("gif change.mp4 2.00 "), "the GIF counts the seconds that stay: {said}");
     near(GIF, 4.0);
     let args = std::fs::read_to_string(format!("{w}/args")).unwrap();
-    assert_eq!(args.trim(), format!("clip-plan {w} {w}/recording.raw.mp4 recording.mp4.start {w}/clips.plan 40 320 180 change.mp4:change:2:30 change-flag-off.mp4:off:5:6 change-flag-on.mp4:on:20:7 --whole"));
+    assert_eq!(args.trim(), format!("clip-plan {w} recording.mp4 recording.mp4.start {w}/clips.plan 40 320 180 change.mp4:change:2:30 change-flag-off.mp4:off:5:6 change-flag-on.mp4:on:20:7 --whole"));
     assert!(!std::path::Path::new(&format!("{w}/clips.plan")).exists());
 
     // A plan that failed half way counts as none, and the job log gets the reason.
     let said = run("echo 'change.mp4 9.000 1.000 0.000 ' > \"$5\"; echo 'a warning' >&2; echo 'unknown command clip-plan' >&2; return 1;", Some(&change), &flags, &[]);
-    assert!(said.contains("no clip plan: unknown command clip-plan\n"), "{said}");
+    assert!(said.contains("no clip plan: unknown command clip-plan\n") && !said.contains("planned "), "{said}");
     near("change.mp4", 30.0);
     near("recording.mp4", 40.0);
     // One clip that could not be planned leaves the others theirs; a warning alone is no reason.

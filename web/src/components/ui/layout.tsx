@@ -21,6 +21,20 @@ export function PageHeader({ title, meta, actions, back, className }: { title: R
 }
 
 /**
+ * What a page is about, in a sentence a person reads first: larger than any other text in Archivo, one line of
+ * context under it, and where it comes from in small. For the user's own thing (a run's change), under the h1.
+ */
+export function Headline({ title, lead, source }: { title: ReactNode; lead?: ReactNode; source?: ReactNode }) {
+  return (
+    <div className="min-w-0">
+      <h2 className="max-w-[60rem] text-title font-semibold tracking-tight text-balance break-words sm:text-display">{title}</h2>
+      {lead && <p className="mt-2 max-w-[72ch] text-body break-words">{lead}</p>}
+      {source && <p className="mt-2 text-small break-words text-muted-foreground">{source}</p>}
+    </div>
+  );
+}
+
+/**
  * A titled part of a page. `level` 2 for the parts of a page, 3 for the parts of a part. The
  * description says what the part is for in one sentence; `action` sits on the right of the title.
  */

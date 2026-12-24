@@ -42,8 +42,13 @@ When a check ran more than once, the clip shows its last time on the screen. A r
 headless browser does not count. The whole recording starts at the app's first page and is otherwise uncut.
 
 The plan reads the times in `work/footage.jsonl`, which `gespann batch` and `gespann progress` write, and the
-recording's clock (`recording.mp4.start`, or the time before and after the recording). Without a plan a
-clip keeps the window from its first check to its last, minus long gaps between them, and the job log says why.
+recording's clock (`recording.mp4.start`, or the time before and after the recording). Without a plan the
+job log says why, and a clip keeps the window from its first check to its last. The change clip and its GIF
+then still skip long gaps between timed focus checks, and the stretches of more than two seconds in which
+nothing on the screen moved. The clip therefore says nothing about how fast the app is.
+
+The worker saves where each focus check starts in the finished clip (`progress.chapters`). The
+run page jumps to those moments.
 
 ## Picking a job up again
 

@@ -15,7 +15,10 @@ import {
   Drawer,
   EmptyState,
   ErrorState,
+  ChapterList,
+  ChapterPlayer,
   Fold,
+  Headline,
   Field,
   Input,
   LinkButton,
@@ -139,6 +142,27 @@ function Gallery() {
             </a>
           ))}
         </nav>
+
+        <Spec id="player" name="Headline, ChapterPlayer, ChapterList" use="The top of a finished run: what the PR is about in one sentence, its video, and a line per change that says how it went and plays from its moment. A change that does not work is filled red, one nobody tested is hollow and says so.">
+          <div className="space-y-5">
+            <Headline title="Shoppers can pay less with a coupon" lead="The field is there, but the price does not change." source={<><Mono>#412</Mono> feat(cart): add coupons</>} />
+            <div className="grid gap-x-6 gap-y-5 lg:grid-cols-[minmax(0,1.8fr)_minmax(0,1fr)]">
+              <ChapterPlayer src="" picture={null} chapters={[{ at: 4, title: "The cart takes a coupon", state: "works" }, { at: 11, title: "The total ignores the coupon", state: "broken" }, { at: 19, title: "Receipts by mail", state: "blocked" }]} />
+              <ChapterList
+                label="What changed"
+                onPlay={() => undefined}
+                current="field"
+                rows={[
+                  { key: "field", title: "The cart takes a coupon", detail: "A field under the items.", state: "works", at: 4 },
+                  { key: "total", title: "The total ignores the coupon", detail: "It stays at 40.00.", state: "broken", at: 11 },
+                  { key: "mail", title: "The receipt names the coupon", detail: "The copy has no mail server.", state: "blocked", at: 19 },
+                  { key: "old", title: "The cart keeps its items", state: "base", href: "#player" },
+                  { key: "expiry", title: "Coupons expire", state: "untested" },
+                ]}
+              />
+            </div>
+          </div>
+        </Spec>
 
         <Spec id="band" name="VerdictBand, Fold" use="The top of a run: the verdict word, whose problem it is, the counts, the reason and one primary action. The form says whose problem it is without colour: solid for a verdict on the PR, a hatched edge when the test copy lacked something, a dashed outline when nothing was judged.">
           <div className="flex flex-col gap-4">

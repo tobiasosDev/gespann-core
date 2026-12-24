@@ -128,9 +128,9 @@ pub struct SizeCut {
 /// and not the cards. Without `whole`, only the clips are made (the change, its sizes and the flags), not
 /// the GIF or the whole recording: a test whose result stands only through those clips (`work/clips.done`).
 ///
-/// `gespann clip-plan` (src/verify/clip-plan.ts) narrows each clip to the moments where the app is on the
-/// screen and something happens, and starts the whole recording at the app's first page. The windows and
-/// `gaps` given here, from the check times alone, are what a clip keeps when the plan has no line for it.
+/// `plan_script` runs first: it narrows each clip to the moments where the app is on the screen and something
+/// happens, and starts the whole recording at the app's first page. The windows and `gaps` given here are what a
+/// clip keeps when the plan has no line for it.
 #[allow(clippy::too_many_arguments)]
 pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Option<&Cut>, flags: &[Cut], sizes: &[SizeCut], whole: bool, keep_whole_if_clipped: bool) -> String {
     videos_script_with_gaps(out, work, intro, outro, change, flags, sizes, whole, keep_whole_if_clipped, &[])
@@ -172,10 +172,10 @@ pub fn videos_script_with_gaps(out: &str, work: &str, intro: &str, outro: &str, 
   b="$(ffmpeg -nostdin -nostats -hide_banner -t {BLACK_SCAN} -i "$raw" -vf '{BLACK},metadata=mode=select:key=lavfi.black_end' -frames:v 1 -an -f null - 2>&1 | sed -n 's/.*black_start:0 black_end:\([0-9.]*\).*/\1/p' | head -n 1)"
 fi"#)
         } else { String::new() },
-        r#"d="$(printf '%s\n' "$info" | sed -n 's/.*Duration: \([0-9]*\):\([0-9]*\):\([0-9.]*\).*/\1 \2 \3/p' | head -n 1 | awk '{ print $1 * 3600 + $2 * 60 + $3 }')""#.to_string(),
+        LENGTH.to_string(),
         // A video that is black throughout keeps its start.
         r#"s=0; if [ -n "$b" ] && [ -n "$d" ] && awk -v b="$b" -v d="$d" 'BEGIN { exit !(b < d - 0.5) }'; then s="$b"; fi"#.to_string(),
-        r#"wh="$(printf '%s\n' "$info" | sed -n 's/.*Video: .*, \([0-9][0-9]*\)x\([0-9][0-9]*\)[] ,[].*/\1 \2/p' | head -n 1)"; W=; H=; [ -n "$wh" ] && { W="${wh% *}"; H="${wh#* }"; }"#.to_string(),
+        SIZE.to_string(),
         // Read once first: ffmpeg loops a card that does not decode for ever.
         format!(r#"brand=0; if test -s {i} && test -s {o}; then brand=1; for c in {i} {o}; do ffmpeg -nostdin -v error -i "$c" -f null - >/dev/null 2>&1 || {{ echo "not branded: ffmpeg cannot read $c"; brand=0; break; }}; done; fi"#),
         r#"within() { [ -n "$d" ] && awk -v s="$1" -v d="$d" 'BEGIN { exit !(s < d) }'; }"#.to_string(),
@@ -194,7 +194,7 @@ fi"#)
         // Variable frame rate: the recording has its own frames a second (at most `MAX_FPS` kept), the cards
         // 25, and neither is resampled. -fps_mode is ffmpeg 5.1 and later, -vsync the same option before it.
         format!(
-            r#"    printf '%s\n' "{filter}" > "$graph" || return 1; e=; for m in {MODES}; do r="$(ffmpeg -nostdin -loglevel error -y -ss "$ss" $len -i "$raw" -loop 1 -t 1.6 -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} "$graph_opt" "$graph" -map '[v]' -an $m {x264} -metadata comment={BRANDED} "$f.part" 2>&1)" && test -s "$f.part" && mv "$f.part" "$f" && {{ echo "branded $f"; return 0; }}; e="$e${{e:+ / }}$m: $(printf '%s\n' "$r" | tail -n 1 | cut -c1-150)"; done"#
+            r#"    printf '%s\n' "{filter}" > "$graph" || return 1; e=; for m in {MODES}; do r="$(ffmpeg -nostdin -loglevel error -y -ss "$ss" $len -i "$raw" -loop 1 -t {INTRO_SECS} -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} "$graph_opt" "$graph" -map '[v]' -an $m {x264} -metadata comment={BRANDED} "$f.part" 2>&1)" && test -s "$f.part" && mv "$f.part" "$f" && {{ echo "branded $f"; return 0; }}; e="$e${{e:+ / }}$m: $(printf '%s\n' "$r" | tail -n 1 | cut -c1-150)"; done"#
         ),
         // The last line ffmpeg wrote with each option names the reason.
         r#"    echo "not branded $f: $e""#.to_string(),
@@ -207,16 +207,7 @@ fi"#)
     if whole {
         lines.extend(gif_fn());
     }
-    // Best effort: an older gespann in the sandbox, or a recording it cannot read, leaves no plan.
-    let windows: Vec<String> = change.iter().map(|c| (*c, "change")).chain(flags.iter().map(|c| (c, if c.name == FLAG_ON { "on" } else { "off" })))
-        .map(|(c, pick)| q(&format!("{}:{pick}:{}:{}", c.name, c.start, c.length))).collect();
-    lines.push(format!("plans={}; why=; rm -f \"$plans\"", q(&format!("{work}/clips.plan"))));
-    if !windows.is_empty() || whole {
-        lines.push(format!(
-            r#"if [ -n "$d" ] && [ -n "$W" ]; then why="$(gespann clip-plan {} "$raw" recording.mp4.start "$plans" "$d" "$W" "$H" {}{} 2>&1 >/dev/null)" || {{ rm -f "$plans"; why="clip plan: $(printf '%s\n' "$why" | tail -n 1)"; }}; fi"#,
-            q(work), windows.join(" "), if whole { " --whole" } else { "" },
-        ));
-    }
+    lines.push(format!("plans={}", q(&format!("{work}/{PLAN}"))));
     if whole {
         lines.push(r#"p="$(sed -n 's/^recording\.mp4 \([0-9.]*\)$/\1/p' "$plans" 2>/dev/null | head -n 1)"; if [ -n "$p" ] && awk -v p="$p" -v s="$s" -v d="$d" 'BEGIN { exit !(p > s && p < d - 0.5) }'; then s="$p"; fi"#.to_string());
     }
@@ -297,16 +288,14 @@ track() {{
         lines.push("fi".to_string());
     }
     lines.push(r#"if [ -n "${tracks:-}" ]; then rm -f "$tracks"-*.filter "$tracks"-*.overview; fi; rm -f "$plans""#.to_string());
-    let no_plan = r#"why="$(printf '%s\n' "$why" | sed -n 's/^clip plan: //p' | tail -n 1 | cut -c1-200)"; [ -z "$why" ] || echo "no clip plan: $why""#.to_string();
     if !whole {
         // Nothing else is ever cut from this recording: it goes, or it would stay in `work` (the proof's
         // cleanup deletes only `out`).
-        lines.extend([no_plan, r#": > "$done"; rm -f "$raw" "$graph" recording.mp4"#.to_string(), "true".to_string()]);
+        lines.extend([r#": > "$done"; rm -f "$raw" "$graph" recording.mp4"#.to_string(), "true".to_string()]);
         return lines.join("\n");
     }
     // From the raw recording before it is encoded: the GIF has no cards.
     lines.push(r#"if [ -n "${g:-}" ]; then gif $g; else gif recording.mp4 "$s" -; fi"#.to_string());
-    lines.push(no_plan);
     if keep_whole_if_clipped {
         lines.extend([
             // Last, from the black start. When ffmpeg cannot encode it, its index still goes to the front, or
@@ -330,6 +319,70 @@ track() {{
     }
     lines.join("\n")
 }
+
+/// The plan `plan_script` leaves for `videos_script`, in the work dir.
+pub const PLAN: &str = "clips.plan";
+/// What `ffmpeg -i` says in `$info`: the length in seconds as `$d`, the size as `$W` and `$H`.
+const LENGTH: &str = r#"d="$(printf '%s\n' "$info" | sed -n 's/.*Duration: \([0-9]*\):\([0-9]*\):\([0-9.]*\).*/\1 \2 \3/p' | head -n 1 | awk '{ print $1 * 3600 + $2 * 60 + $3 }')""#;
+const SIZE: &str = r#"wh="$(printf '%s\n' "$info" | sed -n 's/.*Video: .*, \([0-9][0-9]*\)x\([0-9][0-9]*\)[] ,[].*/\1 \2/p' | head -n 1)"; W=; H=; [ -n "$wh" ] && { W="${wh% *}"; H="${wh#* }"; }"#;
+
+/// Plans the clips from what the recording shows (`gespann clip-plan`, src/verify/clip-plan.ts) and leaves the plan
+/// for `videos_script`. Prints `planned <clip> <seconds>` per clip it has a plan for, `chapter <seconds> <check>` per
+/// check in the clip of the change, and `no clip plan: <reason>`. Best effort: an older gespann in the sandbox, or a
+/// recording it cannot read, leaves no plan.
+pub fn plan_script(out: &str, work: &str, change: Option<&Cut>, flags: &[Cut], whole: bool) -> String {
+    let windows: String = change.iter().map(|c| (*c, "change")).chain(flags.iter().map(|c| (c, if c.name == FLAG_ON { "on" } else { "off" })))
+        .map(|(c, pick)| format!(" {}", q(&format!("{}:{pick}:{}:{}", c.name, c.start, c.length)))).collect();
+    [
+        format!("cd {} 2>/dev/null || exit 0", q(out)),
+        format!("plans={}; rm -f \"$plans\"", q(&format!("{work}/{PLAN}"))),
+        find_raw(work),
+        r#"info="$(ffmpeg -nostdin -hide_banner -i "$raw" 2>&1)""#.to_string(),
+        LENGTH.to_string(),
+        SIZE.to_string(),
+        r#"{ [ -n "$d" ] && [ -n "$W" ]; } || exit 0"#.to_string(),
+        format!(
+            r#"why="$(gespann clip-plan {} "$raw" recording.mp4.start "$plans" "$d" "$W" "$H"{windows}{} 2>&1 >/dev/null)" || {{ rm -f "$plans"; why="clip plan: $(printf '%s\n' "$why" | tail -n 1)"; }}"#,
+            q(work), if whole { " --whole" } else { "" },
+        ),
+        r#"why="$(printf '%s\n' "$why" | sed -n 's/^clip plan: //p' | tail -n 1 | cut -c1-200)"; [ -z "$why" ] || echo "no clip plan: $why""#.to_string(),
+        r#"awk '/^change/ { print "planned", $1, $3 - $4 } /^chapter /' "$plans" 2>/dev/null"#.to_string(),
+        "true".to_string(),
+    ]
+    .join("\n")
+}
+
+/// The recording as `$raw`. `videos_script` links it into the work dir; a run taken over meanwhile finds it there.
+fn find_raw(work: &str) -> String {
+    format!("raw={}; [ -s \"$raw\" ] || raw=recording.mp4\n{{ [ -f \"$raw\" ] && [ ! -L \"$raw\" ]; }} || exit 0", q(&format!("{work}/recording.raw.mp4")))
+}
+
+/// Finds the stretches of the clip of the change (`length` seconds of the recording from `start`) in which the
+/// screen stands still for `STILL` seconds or more, and prints each as `still <from> <to>`, in seconds from the
+/// clip's start. A frame counts as still when it differs from the last one that did not in at most `STILL_BLOCKS`
+/// 8x8 blocks, whatever the size of the screen: a blinking caret and the recording's own noise do not count; a new
+/// number, a ticked box, a toast, a spinner or the pointer does. Prints nothing when ffmpeg cannot read the
+/// recording: the clip then keeps its waits.
+pub fn still_script(out: &str, work: &str, start: f64, length: f64) -> String {
+    [
+        format!("cd {} 2>/dev/null || exit 0", q(out)),
+        find_raw(work),
+        // mpdecimate takes the blocks as a share of (w/16)*(h/16), so the share depends on the screen.
+        format!(r#"frac="$(ffmpeg -nostdin -hide_banner -i "$raw" 2>&1 | sed -nE 's/.*Video: .*[ ,]([0-9]{{2,5}})x([0-9]{{2,5}})[ ,].*/\1 \2/p' | head -n 1 | awk '{{ n = int($1 / 16) * int($2 / 16); if (n > 0) printf "%.7f", ({STILL_BLOCKS} + 0.5) / n }}')""#),
+        r#"[ -n "$frac" ] || exit 0"#.to_string(),
+        format!(r#"ffmpeg -nostdin -nostats -hide_banner -ss {start} -t {length} -i "$raw" -an -vf "{CAP},mpdecimate=hi=16320:lo=768:frac=$frac,showinfo" -f null - 2>&1 | sed -nE 's/.*pts_time:([0-9.]+).*/\1/p' | awk -v end={length} '{{ if (NR > 1 && $1 - p >= {STILL}) print "still", p, $1; p = $1 }} END {{ if (NR && end - p >= {STILL}) print "still", p, end }}'"#),
+        "true".to_string(),
+    ]
+    .join("\n")
+}
+
+/// Measured on browser pixels: a caret of 2 x 20 pixels touches up to 10 of mpdecimate's overlapping blocks, the
+/// pointer 14, a total that goes from 40.00 to 36.00 18, a ticked box 22.
+const STILL_BLOCKS: u32 = 12;
+/// Shorter pauses stay in the clip of the change.
+const STILL: f64 = 2.2;
+/// How long the intro card runs in front of a video that has the cards.
+pub const INTRO_SECS: f64 = 1.6;
 
 /// The most frames a second a video keeps. The hosted recorder writes 30, and encoding scales with the
 /// frames: at 10 a 2176x2160 recording of 10 minutes took 32 s instead of 59 s, with files about as large.
@@ -401,7 +454,7 @@ fn encs(ss: &str, len: &str, outs: &[Out], i: &str, o: &str, skip: &str) -> Stri
     let ready = outs.iter().filter_map(|out| out.viewport.as_deref())
         .map(|id| format!(r#"[ -s "$tracks-{id}.filter" ] && "#)).collect::<String>();
     let run = |inputs: &str, graph: &[String], meta: &str| format!(r#"{ready}printf '%s\n' "{}" > "$graph" && ffmpeg -nostdin -loglevel error -y -ss {ss} {len}-i "$raw" {inputs}"$graph_opt" "$graph" {} >/dev/null 2>&1 && {written}"#, graph.join(";"), maps(meta));
-    let cards = format!("-loop 1 -t 1.6 -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} ");
+    let cards = format!("-loop 1 -t {INTRO_SECS} -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} ");
     let wh = outs.iter().filter(|out| out.w.starts_with('$')).map(|out| format!(" && [ -n \"{}\" ] && [ -n \"{}\" ]", out.w, out.h)).collect::<String>();
     format!(
         r#"{{ rm -f {all} {parts}; ok=; if [ "$brand" = 1 ]{wh}; then for m in {MODES}; do if {}; then {}; fi; done; else for m in {MODES}; do if {}; then {}; fi; done; fi; rm -f {parts}; [ -n "$ok" ] || {{ rm -f {all}; false; }}; }}"#,

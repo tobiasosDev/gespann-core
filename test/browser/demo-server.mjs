@@ -131,7 +131,12 @@ export async function startDemoServer({ role = "manage", extraProjects = 0, seed
     const at = `${mergedDay}T12:00:00.000Z`;
     const summary = "The demo page now shows a clear welcome heading.";
     const verdict = {
-      verdict: { verdict: "PASS", summary, checks: [{ expect: "The demo page shows its welcome heading.", observed: summary, result: "pass", proof: ["welcome.png"] }], proof: ["welcome.png"] },
+      verdict: {
+        verdict: "PASS", summary,
+        headline: "Visitors now see a welcome heading", lead: "Before, the demo page started without a title.",
+        changes: [{ title: "The demo page greets its visitors", detail: "The heading reads Welcome.", checks: ["heading"] }, { title: "The heading is translated", detail: "The copy has one language." }],
+        checks: [{ id: "heading", expect: "The demo page shows its welcome heading.", observed: summary, result: "pass", focus: true, proof: ["welcome.png"], area: [40, 40, 400, 120] }], proof: ["welcome.png"],
+      },
       outcome: "PASS", problems: [],
       decision: { v: 2, row: "D-14", outcome: "PASS", headline: "Passed: 1 check", fix: null, lines: [], changed: [], proof: [],
         attempts: [{ n: 1, tester: "ok", finish: "acked", doc: "valid", counts: true, partial: [] }] },

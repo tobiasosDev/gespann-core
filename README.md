@@ -212,6 +212,7 @@ A project that writes PDD Kit plans or research reports can name one in the reci
 
 ## What you get
 
+- **The run page** opens with what the PR is about in plain words, a short video of the change, and one line per change that says whether it works and plays the video from its moment. The checks, the test setup and the log are folded below.
 - **Evidence:** when available, screenshots and a recording on the run page. The PR comment can also link to the recording or show a short GIF.
 - **Merge gate:** PRs labeled `gespann` on selected branches stay in draft until the test passes or an authorized person releases them. Switching the merge gate off releases failed checks on open PRs and keeps the test results. How to release a held PR: [troubleshooting](docs/troubleshooting.md#the-merge-gate-holds-a-pr-as-draft).
 - **Runs page:** reopened PRs return to the active list. A periodic sync catches missed events.

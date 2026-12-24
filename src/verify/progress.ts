@@ -10,6 +10,8 @@ export const STAGES = ["sandbox", "copy", "read", "checks", "verdict"] as const;
 export type Stage = (typeof STAGES)[number];
 
 export interface LiveCheck {
+  /** The tester's ID for it, which verdict.json uses too. */
+  id?: string;
   expect: string;
   /** null while the check is planned or running. */
   result: CheckResult | null;
@@ -38,6 +40,8 @@ export interface Progress {
   now: { at: string; text: string }[];
   /** When the recording of this attempt started. */
   recordingAt?: string;
+  /** Where each check of the change starts in the clip the run shows, once it is made: the run page jumps there. */
+  chapters?: { id?: string; expect: string; ms: number }[];
 }
 
 /** What the tester said it is doing: at most this many lines. */

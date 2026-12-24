@@ -56,8 +56,9 @@ for (const theme of ["light", "dark"]) {
     await page.emulateMedia({ colorScheme: theme });
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.goto(`${demo.baseURL}/runs/${demo.runId}`);
-    // The screenshot of the passed check and the recording show together on the page.
-    await expect(page.locator("main video[controls]")).toBeVisible();
+    // The recording with its still picture, and the screenshot of the passed check once its fold opens.
+    await page.locator("#passed summary").click();
+    await expect(page.locator("main video")).toBeVisible();
     await expect(page.locator("main img").first()).toBeVisible();
     const found = await expectOnMat(page, theme, "run");
     expect(found.some((m) => m.media.startsWith("img")), "the screenshot").toBe(true);
@@ -84,6 +85,7 @@ test("the full-screen viewer stays on the dark stage in the light theme", async 
   await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
   await page.emulateMedia({ colorScheme: "light" });
   await page.goto(`${demo.baseURL}/runs/${demo.runId}`);
+  await page.locator("#passed summary").click();
   await page.getByRole("button", { name: /^View full screen/ }).first().click();
   const viewer = page.getByRole("dialog");
   await expect(viewer).toBeVisible();

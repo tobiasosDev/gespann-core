@@ -59,7 +59,9 @@ export interface Clip {
   length: number;
 }
 /** `gaps` and `holds` count from the clip's start. A hold keeps the picture before `at` for `seconds` more. */
-export interface ClipPlan { name: string; start: number; length: number; gaps: Range[]; holds: Hold[] }
+export interface ClipPlan { name: string; start: number; length: number; gaps: Range[]; holds: Hold[]; chapters: Chapter[] }
+/** Where a check starts in the finished clip, in seconds without the intro. */
+export interface Chapter { id?: string; expect: string; at: number }
 export interface Hold { at: number; seconds: number }
 
 /** Grey frames, `FPS` a second, the first at `from` seconds of the recording. */
@@ -92,6 +94,7 @@ export function readFootage(raw: string, epoch: number): Footage {
     else if (e.kind === "check" && typeof e.expect === "string" && Number.isFinite(e.start) && e.end >= e.start) {
       const c = checks.get(keyOf(e)) ?? { ...(e.id ? { id: e.id } : {}), expect: e.expect, ...(e.state ? { state: e.state } : {}), focus: false, times: [] };
       c.focus = e.focus === true;
+      c.expect = e.expect;
       c.times.push([secs(e.start), secs(e.end)]);
       checks.set(keyOf(e), c);
     }
@@ -265,7 +268,7 @@ export function moments(frames: Frames, screen: Screen, check: Range): Moments {
 }
 
 /** Drops the shortest cuts until ffmpeg has few enough to evaluate. */
-function toPlan(name: string, parts: Range[], holds: Hold[]): ClipPlan | null {
+function toPlan(name: string, parts: Range[], holds: Hold[]): Omit<ClipPlan, "chapters"> | null {
   const keep = merge(parts);
   if (!keep.length) return null;
   const start = keep[0]![0];
@@ -276,6 +279,13 @@ function toPlan(name: string, parts: Range[], holds: Hold[]): ClipPlan | null {
 
 /** What progress.json says about the checks now: which are marked focus, null when it cannot say, and which are blocked. */
 export interface Marks { focus: Set<string> | null; blocked: Set<string> }
+
+/** The second of the finished clip that shows the second `t` of the recording. */
+const placeOf = (plan: Omit<ClipPlan, "chapters">, t: number): number => {
+  const at = t - plan.start;
+  const cut = plan.gaps.reduce((s, [a, b]) => s + Math.min(Math.max(at - a, 0), b - a), 0);
+  return at - cut + plan.holds.reduce((s, h) => s + (h.at <= at ? h.seconds : 0), 0);
+};
 
 export function planClips(clips: Clip[], footage: Footage, marks: Marks, duration: number, slack: number, scan: Scan, idleStart: boolean): ClipPlan[] {
   const screen: Screen = { browsers: footage.browsers, idle: [], slack };
@@ -312,18 +322,20 @@ export function planClips(clips: Clip[], footage: Footage, marks: Marks, duratio
     const checks = footage.checks.filter((c) => (clip.pick === "change" ? (marks.focus ? marks.focus.has(keyOf(c)) : c.focus) : c.state === clip.pick && !marks.blocked.has(keyOf(c))));
     // Without noted times (a tester that writes progress.json itself), what the orchestrator saw is one stretch of footage.
     const from = clip.start + WINDOW_LEAD;
-    const times = checks.length ? checks.map((c) => c.times) : [[[from, Math.max(from, clip.start + clip.length - WINDOW_TAIL)] as Range]];
-    const found = times.flatMap((ran) => {
-      for (const time of [...ran].reverse()) {
+    const ran: { check: Checked | null; times: Range[] }[] = checks.length ? checks.map((check) => ({ check, times: check.times })) : [{ check: null, times: [[from, Math.max(from, clip.start + clip.length - WINDOW_TAIL)]] }];
+    const found = ran.flatMap(({ check, times }) => {
+      for (const time of [...times].reverse()) {
         const m = look(time);
-        if (m.seconds >= MIN_SHOWN) return [m];
+        if (m.seconds >= MIN_SHOWN) return [{ check, m }];
       }
       return [];
     });
     // Checks run at the same time share one stretch of footage.
-    const once = [...new Set(found)];
+    const once = [...new Set(found.map((f) => f.m))];
     const made = toPlan(clip.name, once.flatMap((m) => m.keep), once.flatMap((m) => m.hold ?? []));
-    return made ? [made] : [];
+    if (!made) return [];
+    const chapters = found.flatMap(({ check, m }): Chapter[] => (check && m.keep[0] ? [{ ...(check.id ? { id: check.id } : {}), expect: check.expect, at: placeOf(made, m.keep[0][0]) }] : []));
+    return [{ ...made, chapters: chapters.sort((a, b) => a.at - b.at) }];
   };
   // One clip the recording cannot give does not cost the others their plan.
   return clips.flatMap((clip) => {
@@ -411,7 +423,8 @@ function readMarks(progress: string): Marks {
 /**
  * `gespann clip-plan`: writes one line per clip to `planFile`, `<name> <start> <length> <saved> <filters>`,
  * and `recording.mp4 <start>` for the whole test. videos_script (orchestrator/src/sandbox/scripts.rs) reads
- * them; a clip without a line keeps the window of the check times.
+ * them; a clip without a line keeps the window of the check times. `chapter <seconds> <check>` says where a
+ * check starts in the clip of the change.
  */
 export function writeClipPlan(o: { work: string; raw: string; clock: string; planFile: string; duration: number; width: number; height: number; clips: Clip[]; whole: boolean }): void {
   const scan = ffmpegScan(o.raw, o.width, o.height);
@@ -423,8 +436,11 @@ export function writeClipPlan(o: { work: string; raw: string; clock: string; pla
   const footage = bounds ? readFootage(read(join(o.work, FOOTAGE)), bounds[0] + Math.min(500, spread / 2)) : { browsers: [], checks: [] };
   // The iOS Simulator already shows the app when the recording starts.
   const idleStart = !/"url"\s*:\s*"ios-simulator:/.test(read(join(o.work, "prepared.json")));
-  const lines = planClips(o.clips, footage, readMarks(read(join(o.work, "progress.json"))), o.duration, slack, scan, idleStart)
-    .map((p) => [p.name, p.start.toFixed(3), p.length.toFixed(3), saved(p).toFixed(3), editFilter(p)].join(" "));
+  const plans = planClips(o.clips, footage, readMarks(read(join(o.work, "progress.json"))), o.duration, slack, scan, idleStart);
+  const lines = plans.map((p) => [p.name, p.start.toFixed(3), p.length.toFixed(3), saved(p).toFixed(3), editFilter(p)].join(" "));
+  const change = o.clips.find((c) => c.pick === "change")?.name;
+  // One line each, and no longer than the orchestrator keeps a check's text (MAX_TEXT in verify.rs).
+  for (const { at, id, expect } of plans.find((p) => p.name === change)?.chapters ?? []) lines.push(`chapter ${at.toFixed(3)} ${JSON.stringify({ ...(id ? { id } : {}), expect: expect.slice(0, 300) })}`);
   try {
     const start = o.whole ? firstShown(footage, o.duration, slack, scan, idleStart) : null;
     if (start !== null) lines.push(`recording.mp4 ${start.toFixed(3)}`);

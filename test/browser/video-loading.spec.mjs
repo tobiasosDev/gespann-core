@@ -17,7 +17,7 @@ async function openRun({ page, context, demo }, answer) {
   await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
   await page.route("**/recording.webm", answer);
   await page.goto(`${demo.baseURL}/runs/${demo.runId}`);
-  return page.locator("main video[controls]");
+  return page.locator("main video");
 }
 
 const buffered = (video) => video.evaluate((v) => (v.buffered.length ? v.buffered.end(v.buffered.length - 1) - v.buffered.start(0) : 0) / v.duration);

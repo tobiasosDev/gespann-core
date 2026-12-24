@@ -171,7 +171,8 @@ test("checks run at the same time hold their picture once", () => {
   const footage = (n: number) => events(at("browser", 8), at("page", 10), ...Array.from({ length: n }, (_, i) => check(`size ${i}`, 12, 19)), check("next", 19, 20, { focus: false }), at("closed", 30));
   const [one, four] = [1, 4].map((n) => planClips([change], footage(n), none, 40, 0.2, scan, true)[0]);
   assert.equal(one!.holds.length, 1);
-  assert.deepEqual(four, one);
+  assert.deepEqual({ ...four, chapters: [] }, { ...one, chapters: [] });
+  assert.deepEqual(four!.chapters.map((c) => c.at), [0, 0, 0, 0]);
 });
 
 test("another screen between two moments is never bridged, nor one that closed before the check", () => {
@@ -180,6 +181,17 @@ test("another screen between two moments is never bridged, nor one that closed b
   assert.ok(plan!.start >= 11, `the page before the check stays out: ${JSON.stringify(plan)}`);
   assert.ok(plan!.gaps.some(([a, b]) => plan!.start + a <= 13 && plan!.start + b >= 13.4), `the empty tab is cut: ${JSON.stringify(plan)}`);
   assert.ok(plan!.start + plan!.length <= 17, JSON.stringify(plan));
+});
+
+test("each check of the change has its place in the finished clip", () => {
+  const scan = recording([[0, desktop], [10, page(1)], [30, page(2)], [36, page(3)], [40, desktop]]);
+  const footage = events(at("browser", 9), at("page", 10), { ...check("Lists the orders", 11, 20), id: "a" } as FootageEvent, check("refunds one", 30, 35), check("smoke", 35, 38, { focus: false }), at("closed", 40));
+  const [plan] = planClips([change], footage, none, 60, 0.2, scan, true);
+  assert.deepEqual(plan!.chapters.map((c) => [c.id, c.expect]), [["a", "Lists the orders"], [undefined, "refunds one"]]);
+  assert.equal(plan!.chapters[0]!.at, 0);
+  // The second starts where the first one's part ends, not 19 s later as in the recording.
+  const first = plan!.gaps[0]![0] + plan!.holds.filter((h) => h.at <= plan!.gaps[0]![0]).reduce((s, h) => s + h.seconds, 0);
+  near(plan!.chapters[1]!.at, first, 0.01, "the second");
 });
 
 test("a page that stands still is shown long enough to read", () => {
@@ -240,8 +252,9 @@ test("the command plans a recording whose recorder writes a frame only on a chan
   const run = spawnSync(process.execPath, ["src/bin.ts", "clip-plan", work, raw, join(work, "start"), planFile, "30", "640", "360", "change.mp4:change:12:13", "--whole"], { encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   const lines = readFileSync(planFile, "utf8").trim().split("\n").map((l) => l.split(" "));
-  assert.deepEqual(lines.map((l) => l[0]), ["change.mp4", "recording.mp4"], run.stderr);
+  assert.deepEqual(lines.map((l) => l[0]), ["change.mp4", "chapter", "recording.mp4"], run.stderr);
+  assert.equal(lines[1]!.slice(2).join(" "), '{"expect":"switches"}');
   const [start, length] = [Number(lines[0]![1]), Number(lines[0]![2])];
   assert.ok(start < 20 && start + length > 20.5, `the change at 20 s is in the clip: ${lines[0]!.join(" ")}`);
-  near(Number(lines[1]![1]), 8, 0.4, "the whole test starts with the first picture");
+  near(Number(lines[2]![1]), 8, 0.4, "the whole test starts with the first picture");
 });

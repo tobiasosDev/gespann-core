@@ -846,7 +846,25 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       if (ref.alt === "Old unrelated setup screen") return { image: ref.file, target: false, why: "The before image shows an old setup screen, not the intended result." };
       throw new Error(`Unknown fixture reference: ${ref.alt}`);
     }) : [];
+    // The words that open the run page, on revisions whose tester writes them. Each change names its checks by ID.
+    let story = {};
+    if (demoPr && prompt.includes('"headline"')) {
+      const named = /** @type {Record<string, unknown>[]} */ (checks);
+      named.forEach((check, i) => { check.id ??= `check-${i + 1}`; });
+      const ids = (/** @type {object[]} */ list) => named.filter((check) => list.includes(check)).map((check) => check.id);
+      const states = named.filter((check) => check.flag);
+      const ok = headings.every(({ result }) => result === "pass");
+      story = {
+        headline: "The demo page now says which pull request it shows",
+        lead: ok ? "Before, its heading was the same on every branch." : "The new heading does not show.",
+        changes: [
+          { title: ok ? "The heading names the pull request" : "The heading does not name the pull request", detail: headings[0].observed, checks: ids(headings) },
+          ...(states.length ? [{ title: "The new welcome text waits behind its flag", checks: ids(states) }] : []),
+        ],
+      };
+    }
     const verdict = {
+      ...story,
       verdict: references.some((ref) => ref.target && ref.result === "missed") || goals.some((goal) => goal.result === "missed") || checks.some((check) => check.result === "fail") ? "FAIL" : "PASS",
       summary,
       checks,

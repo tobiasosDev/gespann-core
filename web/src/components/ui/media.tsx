@@ -92,7 +92,8 @@ function playWhole(el: HTMLVideoElement) {
     const at = el.currentTime;
     const rate = el.playbackRate;
     el.addEventListener("loadedmetadata", () => {
-      if (at) el.currentTime = at;
+      // A jump made meanwhile is where it already stands.
+      if (at && !el.currentTime) el.currentTime = at;
       // A speed chosen in the browser's own menu goes with the old source.
       if (play) void el.play().then(() => { el.playbackRate = rate; }, () => undefined);
     }, { once: true, signal });
@@ -133,7 +134,7 @@ function playWhole(el: HTMLVideoElement) {
  * retries transient load errors, and recovers when a backgrounded iOS tab returns with a broken player.
  * `whole` loads it completely up front (`playWhole`); give each such video a `key` of its own.
  */
-export function MediaVideo({ frameClassName, className, ref, onError, onLoadedMetadata, onCanPlay, src, whole = false, ...video }: ComponentProps<"video"> & { frameClassName?: string; whole?: boolean }) {
+export function MediaVideo({ frameClassName, className, errorClassName, ref, onError, onLoadedMetadata, onCanPlay, src, whole = false, ...video }: ComponentProps<"video"> & { frameClassName?: string; /** Places the line that says it could not load, for a video that fills its frame. */ errorClassName?: string; whole?: boolean }) {
   const nodeRef = useRef<HTMLVideoElement | null>(null);
   const wholeRef = useRef(whole);
   const loadedRef = useRef<ReturnType<typeof playWhole> | null>(null);
@@ -194,6 +195,8 @@ export function MediaVideo({ frameClassName, className, ref, onError, onLoadedMe
       <video
         {...video}
         src={src}
+        // The file that plays, also once its address is that of the copy in memory.
+        data-file={src}
         ref={attach}
         onLoadedMetadata={(e) => {
           retries.current = 0;
@@ -219,7 +222,7 @@ export function MediaVideo({ frameClassName, className, ref, onError, onLoadedMe
         className={cn("block bg-transparent", className)}
       />
       {failed && (
-        <div className="flex items-center justify-between gap-3 border-t border-border bg-card px-3 py-2 text-small text-muted-foreground">
+        <div className={cn("flex items-center justify-between gap-3 border-t border-border bg-card px-3 py-2 text-small text-muted-foreground", errorClassName)}>
           <span>Video could not load.</span>
           <Button size="sm" variant="outline" onClick={reload}>
             Reload video

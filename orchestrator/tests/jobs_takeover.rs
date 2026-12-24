@@ -1652,7 +1652,8 @@ async fn after_a_repair_the_second_test_runs_only_the_blocked_check_and_the_fixe
     assert_eq!(w.sb.executed(&format!("'{SB}/gespann/runs/0123456789ab/out/cart.png' '{again}/out/first-cart.png'")), 1, "its screenshot came along");
     // The first test's videos are never made: its copy was fixed and the PR gets the second test's.
     assert_eq!(w.sb.started("gespann-replay"), 1, "{log}");
-    assert_eq!(w.sb.started(&format!("cd '{again}/out'")), 1, "the second test's videos");
+    assert_eq!(w.sb.started(&format!("cd '{again}/out' 2>/dev/null || exit 0\nraw=")), 1, "the second test's videos");
+    assert_eq!(w.sb.started("gespann clip-plan "), 1, "planned once, for the test whose videos are made");
     assert!(log.contains("the videos wait until the copy is fixed and the second test ran"), "{log}");
     // The fixed recipe is checked on the base branch after the second test, then kept.
     let pos = |needle: &str| w.sb.state(|s| s.starts.iter().position(|(_, c)| c.contains(needle))).unwrap_or_else(|| panic!("no {needle}"));
@@ -1917,7 +1918,8 @@ async fn the_first_tests_videos_are_made_after_all_when_its_result_stands() {
     assert!(log.contains("the second test did not count; the result of the first test stands"), "{log}");
     assert!(log.contains("the first test's result stands: its videos took"), "{log}");
     // Both tests' videos: the second's alongside its finish, then the first's, which the PR gets.
-    assert_eq!(w.sb.started(&format!("cd '{SB}/gespann/runs/0123456789ab/out'")), 1, "{log}");
+    assert_eq!(w.sb.started(&format!("cd '{SB}/gespann/runs/0123456789ab/out' 2>/dev/null || exit 0\nraw=")), 1, "{log}");
+    assert_eq!(w.sb.started("gespann clip-plan "), 2, "each test's clips are planned from its own recording: {log}");
     assert_eq!(w.sb.started("gespann-replay"), 2, "{log}");
     let (outcome, _) = result_of(&w);
     assert_eq!(outcome.as_deref(), Some("FAIL"), "the first test's result");

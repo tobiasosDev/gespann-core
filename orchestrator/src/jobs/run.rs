@@ -21,10 +21,10 @@ use super::setup::{confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
 use crate::db::{now, opt_text, text, Db, Project, Run};
 use crate::journal::Long;
-use crate::sandbox::scripts::{q, videos_script_with_gaps, Cut, SizeCut, GIF};
+use crate::sandbox::scripts::{q, plan_script, still_script, videos_script_with_gaps, Cut, SizeCut, GIF, INTRO_SECS, PLAN};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, base_asks, review_claims, base_measure, compact_notes, compare_measure, resolve_on_base, split_asks, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, base_asks, review_claims, base_measure, change_marks, chapters, clip_gaps, clip_plan, compact_notes, compare_measure, resolve_on_base, split_asks, still_stretches, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, ClipPlan, Mark, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -219,6 +219,9 @@ pub(crate) struct Windows {
     change: Option<Cut>,
     #[serde(default)]
     gaps: Vec<(f64, f64)>,
+    /// The checks the clip of the change shows, for its chapters.
+    #[serde(default)]
+    marks: Vec<Mark>,
     flags: Vec<Cut>,
 }
 
@@ -228,7 +231,8 @@ fn windows(progress: Option<&Progress>, poll: f64) -> Windows {
     // With a feature flag, one clip per state, shown side by side: off as on the base, on with the change.
     let flags = progress.map(|p| flag_windows(p, poll)).unwrap_or_default().into_iter().map(|(state, start, length)| Cut { name: flag_clip(state), start, length }).collect();
     let gaps = progress.zip(change.as_ref()).map(|(p, c)| crate::verify::change_gaps(p, c.start, poll)).unwrap_or_default();
-    Windows { change, flags, gaps }
+    let marks = progress.zip(change.as_ref()).map(|(p, c)| change_marks(p, c.start)).unwrap_or_default();
+    Windows { change, flags, gaps, marks }
 }
 
 fn has_verdict(judged: Option<&Value>) -> bool {
@@ -1825,7 +1829,7 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
     let deadline = tokio::time::Instant::now() + MEDIA_BUDGET;
     let work = cx.jr.step(key, || async move {
             let poll = sb.min_poll().max(Duration::from_secs(2)).as_secs_f64();
-            let Windows { change, flags, gaps } = match kept {
+            let Windows { change, flags, gaps, marks } = match kept {
                 Some(w) => w.clone(),
                 None => windows(db.run(run.id)?.and_then(|r| parse_progress(r.progress.as_deref())).as_ref(), poll),
             };
@@ -1855,9 +1859,26 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
                     return Ok(());
                 }
             }
-            let script = with_env(b, &videos_script_with_gaps(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes, whole, keep_whole_if_clipped, &gaps));
+            let plan = plan_clips(cx, b, key, dir, change.as_ref(), &flags, whole, deadline, cancelled).await;
+            let planned = plan.as_ref().is_some_and(|p| p.clips.iter().any(|(name, _)| name == CLIP));
+            let gaps = match &change {
+                Some(c) if !planned => cut_still(cx, b, key, dir, c, &gaps, &marks, deadline, cancelled).await,
+                _ => gaps,
+            };
+            // A plan this job did not hear of would move the clip away from its chapters.
+            let drop_plan = if plan.is_none() { format!("rm -f {}; ", q(&format!("{dir}/work/{PLAN}"))) } else { String::new() };
+            let script = with_env(b, &format!("{drop_plan}{}", videos_script_with_gaps(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes, whole, keep_whole_if_clipped, &gaps)));
             match long(cx, b, &format!("{key}.run"), &script, deadline.saturating_duration_since(tokio::time::Instant::now()), cancelled).await {
                 Ok(r) => {
+                    // The clip on the run page is this one from now on, so its chapters replace any before them.
+                    if change.is_some() && !r.timed_out && r.exit_code == Some(0) {
+                        let lead = if r.tail.lines().any(|l| l == format!("branded {CLIP}")) { INTRO_SECS } else { 0.0 };
+                        let chapters = match &plan {
+                            Some(p) if planned => p.chapters(lead),
+                            _ => chapters(&marks, &gaps, lead),
+                        };
+                        set_progress(db, run.id, |p| Progress { chapters, ..p });
+                    }
                     let branded = r.tail.lines().filter(|l| l.starts_with("branded ")).count();
                     if branded > 0 {
                         cx.log(&format!("{branded} videos open and end with the gespann intro and outro"));
@@ -1875,16 +1896,13 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
                             cx.log(&format!("the PR comment shows {from} as a GIF: {speed}x speed, {width} px wide, {} KB", js_num(kb.round())));
                         }
                     }
-                    for why in r.tail.lines().filter_map(|l| l.strip_prefix("no clip plan: ")) {
-                        cx.log(&format!("✗ the videos keep the whole time of their checks: {}", cut(why, 300)));
-                    }
                     for why in r.tail.lines().filter_map(|l| l.strip_prefix("no gif: ")) {
                         cx.log(&format!("✗ the PR comment has no GIF: {}", cut(why, 300)));
                     }
                     if r.timed_out {
                         cx.log(if cancelled() { "the videos were stopped with the run" } else { "✗ making the videos took longer than 20 minutes" });
                     } else if r.exit_code != Some(0) {
-                        let why = r.tail.lines().filter(|l| !["branded ", "not branded", "gif ", "no gif: ", "no clip plan: "].iter().any(|p| l.starts_with(p))).collect::<Vec<_>>().join("\n");
+                        let why = r.tail.lines().filter(|l| !["branded ", "not branded", "gif ", "no gif: "].iter().any(|p| l.starts_with(p))).collect::<Vec<_>>().join("\n");
                         cx.log(&format!("✗ making the videos stopped (exit {}): {}", js_code(r.exit_code), cut(why.trim(), 300)));
                     }
                 }
@@ -1894,6 +1912,72 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
         });
     if tokio::time::timeout_at(deadline + MEDIA_STOP_GRACE, work).await.is_err() {
         cx.log("✗ the sandbox did not confirm video processing ended; continuing with the available proof");
+    }
+}
+
+/// `gespann clip-plan` stops itself after 90 s of reading; the rest is for a slow start.
+const PLAN_BUDGET: Duration = Duration::from_secs(2 * 60);
+
+/// What each clip shows, planned from the recording itself (`plan_script`). None when there is no plan to go by:
+/// the clips then keep the windows of their check times.
+#[allow(clippy::too_many_arguments)]
+async fn plan_clips(cx: &Cx<'_>, b: &Sbx, key: &str, dir: &str, change: Option<&Cut>, flags: &[Cut], whole: bool, deadline: tokio::time::Instant, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Option<ClipPlan> {
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now()).min(PLAN_BUDGET);
+    let script = with_env(b, &plan_script(&format!("{dir}/out"), &format!("{dir}/work"), change, flags, whole));
+    let without = |why: &str| cx.log(&format!("✗ the clips are cut by the times of their checks alone: {}", cut(why, 300)));
+    match long(cx, b, &format!("{key}.plan"), &script, left, cancelled).await {
+        Ok(r) if !r.timed_out => {
+            for why in r.tail.lines().filter_map(|l| l.strip_prefix("no clip plan: ")) {
+                without(why);
+            }
+            let plan = clip_plan(&r.tail);
+            for (c, secs) in change.into_iter().chain(flags).filter_map(|c| plan.clips.iter().find(|(name, _)| *name == c.name).map(|(_, secs)| (c, secs))) {
+                cx.log(&format!("{} shows {} s of the {} s around its checks", c.name, js_num(secs.round()), js_num(c.length.round())));
+            }
+            Some(plan)
+        }
+        Ok(_) => {
+            if !cancelled() {
+                without("reading the recording took too long");
+            }
+            None
+        }
+        Err(e) => {
+            without(&format!("{e:#}"));
+            None
+        }
+    }
+}
+
+/// How long looking for still stretches may hold up the videos: without them the clip only keeps its waits.
+const STILL_BUDGET: Duration = Duration::from_secs(3 * 60);
+
+/// What the clip of the change leaves out: the waits between checks (`gaps`) and the stretches in which nothing
+/// on the screen moved, except a moment of each. A clip runs a minute and a half of which a person watches one;
+/// a check that waits for an answer is most of the rest. Any failure leaves `gaps` as they are. Only for a clip
+/// `plan_clips` has no plan for.
+#[allow(clippy::too_many_arguments)]
+async fn cut_still(cx: &Cx<'_>, b: &Sbx, key: &str, dir: &str, c: &Cut, gaps: &[(f64, f64)], marks: &[Mark], deadline: tokio::time::Instant, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Vec<(f64, f64)> {
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now()).min(STILL_BUDGET);
+    let script = with_env(b, &still_script(&format!("{dir}/out"), &format!("{dir}/work"), c.start, c.length));
+    match long(cx, b, &format!("{key}.still"), &script, left, cancelled).await {
+        Ok(r) if !r.timed_out => {
+            let all = clip_gaps(gaps, &still_stretches(&r.tail), marks);
+            let cut = |g: &[(f64, f64)]| g.iter().map(|(a, b)| b - a).sum::<f64>();
+            let secs = (cut(&all) - cut(gaps)).round();
+            if secs > 0.0 {
+                cx.log(&format!("the video of the change leaves out {} s in which nothing on the screen moved", js_num(secs)));
+            }
+            all
+        }
+        Ok(_) => {
+            cx.log("the video of the change keeps its waits: looking for them took too long");
+            gaps.to_vec()
+        }
+        Err(e) => {
+            cx.log(&format!("the video of the change keeps its waits: {e:#}"));
+            gaps.to_vec()
+        }
     }
 }
 
@@ -1931,7 +2015,7 @@ async fn clips_to_make<F: std::future::Future<Output = bool>>(w: &Windows, has: 
     let flags = futures::future::join_all(w.flags.iter().map(|f| async { (!has(f.name.clone()).await).then(|| f.clone()) }));
     let (change, flags) = tokio::join!(change, flags);
     let flags: Vec<_> = flags.into_iter().flatten().collect();
-    (change.is_some() || !flags.is_empty()).then_some(Windows { change, flags, gaps: w.gaps.clone() })
+    (change.is_some() || !flags.is_empty()).then_some(Windows { change, flags, gaps: w.gaps.clone(), marks: w.marks.clone() })
 }
 
 /// The part of an attempt that may fail: the copy up, the prompt, the tester and its recording.
@@ -2694,7 +2778,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_slow_existence_check_still_makes_the_first_tests_clips() {
         let cut = |name: &str| Cut { name: name.into(), start: 1.0, length: 2.0 };
-        let w = Windows { gaps: vec![], change: Some(cut(CLIP)), flags: vec![cut("flag-on.mp4")] };
+        let w = Windows { gaps: vec![], marks: vec![], change: Some(cut(CLIP)), flags: vec![cut("flag-on.mp4")] };
         let slow = |_: String| async {
             tokio::time::sleep(Duration::from_secs(20)).await;
             false

@@ -49,6 +49,22 @@ export interface Check {
   state?: FlagState;
   /** An extra browser check the tester added from an opted-in PDD Kit report. */
   pdd?: boolean;
+  /**
+   * The part of the check's first screenshot that shows the result, as [x, y, width, height] in the pixels of
+   * that image: the run page's picture of the change closes in on it. Presentation only, never a rule.
+   */
+  area?: Area;
+}
+
+export type Area = [number, number, number, number];
+
+/** One thing the PR changes for a user, in plain words, and the checks that show it. How it went follows from those checks. */
+export interface Change {
+  title: string;
+  /** One more short sentence: what to expect of it, a number before and after. */
+  detail?: string;
+  /** IDs of the checks that show it. Empty: the tester says none does. Absent: it did not say (older reports, IDs of no check). */
+  checks?: string[];
 }
 
 export type PddState = "used" | "missing" | "unreadable" | "stale" | "changed";
@@ -177,8 +193,12 @@ export interface Reference {
 export interface Verdict {
   verdict: VerdictKind;
   summary: string;
-  /** What a user can observe that the diff changes, 2 to 4 short lines; absent in older verdicts. */
-  changes?: string[];
+  /** What the PR does for a user, one plain sentence: the run page's headline. Absent in older verdicts. */
+  headline?: string;
+  /** The sentence under the headline: how it was before, or what works and what does not. */
+  lead?: string;
+  /** What a user can observe that the diff changes; absent in older verdicts. */
+  changes?: Change[];
   checks: Check[];
   /** One per issue the PR resolves; absent when it links none. */
   goals?: Goal[];
@@ -296,6 +316,11 @@ const sameRef = (a: string, b: string) => a.trim().toLowerCase() === b.trim().to
 /** A check's text as progress.json and verdict.json may both write it: without a leading `[size]`, case or extra spaces. */
 export const sameCheck = (text: string) => text.replace(/^\s*\[[^\]]*\]\s*/, "").replace(/\s+/g, " ").trim().toLowerCase();
 
+/** Longest texts of the run page's top: a longer one is cut at a word, never refused. */
+const HEADLINE_MAX = 120;
+const LEAD_MAX = 220;
+const CHANGES_MAX = 6;
+
 type Entry = Record<string, unknown>;
 const object = (v: unknown): v is Entry => typeof v === "object" && v !== null && !Array.isArray(v);
 const string = (v: unknown): string => typeof v === "string" ? v : "";
@@ -303,6 +328,42 @@ const nonempty = (v: unknown): v is string => string(v).trim().length > 0;
 const checkId = (v: unknown): string => typeof v === "number" && Number.isFinite(v) ? String(v) : string(v).trim();
 const listOf = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
 const proofFiles = (v: unknown): string[] => listOf(v).filter(nonempty);
+
+/** One line of text of at most `max` characters, cut at a word. */
+function line(v: unknown, max: number): string {
+  const text = squash(string(v));
+  if (text.length <= max) return text;
+  // By character, not by UTF-16 unit: half an emoji is no valid JSON for the worker, which would lose the whole result.
+  const cut = [...text].slice(0, max - 1).join("");
+  const space = cut.lastIndexOf(" ");
+  return `${(space > max / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
+}
+
+/**
+ * The changes as the run page lists them. An older runner wrote plain lines. Nothing here is a rule: what is
+ * unreadable is left out, and an ID of no check is dropped, so a change never claims a check that did not run.
+ */
+function changesOf(v: unknown, checks: Check[]): Change[] {
+  const ids = new Set(checks.flatMap((c) => (c.id ? [c.id] : [])));
+  return listOf(v)
+    .flatMap((c): Change[] => {
+      const e: Entry = object(c) ? c : { title: c };
+      const title = line(e.title, HEADLINE_MAX);
+      if (!title) return [];
+      const detail = line(e.detail, LEAD_MAX);
+      const own = [...new Set(listOf(e.checks).map(checkId))].filter((id) => ids.has(id));
+      const none = Array.isArray(e.checks) && !e.checks.length;
+      return [{ title, ...(detail ? { detail } : {}), ...(own.length || none ? { checks: own } : {}) }];
+    })
+    .slice(0, CHANGES_MAX);
+}
+
+/** The area as four whole numbers with a size, else none. The page checks it against the image once that loads. */
+function areaOf(v: unknown): Area | undefined {
+  if (!Array.isArray(v) || v.length !== 4 || !v.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0 && n < 100_000)) return undefined;
+  const [x, y, w, h] = v.map(Math.round) as Area;
+  return w > 0 && h > 0 ? [x, y, w, h] : undefined;
+}
 
 function validateEntries(v: Entry, problems: string[]): void {
   const requiredText = (e: Entry, name: string, fields: string[]) => {
@@ -517,6 +578,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     if (state !== undefined && !STATES.has(state)) problems.push(`check state ${JSON.stringify(state)} is not off or on`);
     if (!!flag !== (state !== undefined)) problems.push("a flag check needs both flag and state");
     const pdd = c.pdd === true && attempt.pddUsable !== false;
+    const area = areaOf(c.area);
     checks.push({
       ...(id ? { id } : {}),
       expect: string(c.expect),
@@ -532,6 +594,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
       ...(compare ? { compare: true } : {}),
       ...(flag && state && STATES.has(state) ? { flag, state: state as FlagState } : {}),
       ...(pdd ? { pdd: true } : {}),
+      ...(area ? { area } : {}),
     });
   }
   const flagged: FlagVerdict[] = [];
@@ -593,8 +656,10 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   // A FAIL whose only failures are already on the base branch is what the other checks make it; the verdict keeps what the tester wrote.
   const kind = adjustedKind(written, checks, missed, blockedGoal);
   const untested = untestedFlags(flagged);
-  const changes = listOf(entries.changes).map((c) => string(c).trim()).filter(Boolean);
-  const verdict: Verdict = { verdict: written as VerdictKind, summary: string(entries.summary), ...(changes.length ? { changes } : {}), checks, ...(goals.length ? { goals } : {}), ...(refs.length ? { references: refs } : {}), ...(flagged.length ? { flags: flagged } : {}), untestedFlags: untested, proof };
+  const changes = changesOf(entries.changes, checks);
+  const headline = line(entries.headline, HEADLINE_MAX);
+  const lead = line(entries.lead, LEAD_MAX);
+  const verdict: Verdict = { verdict: written as VerdictKind, summary: string(entries.summary), ...(headline ? { headline } : {}), ...(lead ? { lead } : {}), ...(changes.length ? { changes } : {}), checks, ...(goals.length ? { goals } : {}), ...(refs.length ? { references: refs } : {}), ...(flagged.length ? { flags: flagged } : {}), untestedFlags: untested, proof };
 
   if (kind === "PASS") {
     if (!checks.some((c) => c.result !== "not_applicable")) problems.push("PASS without checks that ran. Use SKIP when there is nothing to test.");
@@ -681,19 +746,20 @@ export function mergeSettled(settled: Entry, second: Entry): Entry {
     const i = next.findIndex((n, j) => !used[j] && same(n, left));
     if (i >= 0) used[i] = true;
   }
-  const answers = first.map((f) => {
+  /** The ID a blocked check had, and the second test's entries that answered it: the changes name those from then on. */
+  const answeredBy = new Map<string, number[]>();
+  /** Per check of the first test: itself, or the places in `next` of what answered it. */
+  const answers = first.map((f): (Entry | number)[] => {
     if (!blocked(f)) return [f];
     const key = checkKey(f);
     let found = next.flatMap((n, i) => (!used[i] && checkKey(n) === key ? [i] : []));
     if (!found.length) found = next.flatMap((n, i) => (copy[i] && checkKey(n) === key ? [i] : [])).slice(0, 1);
     for (const i of found) used[i] = true;
     for (const i of found) copy[i] = false;
-    return found.length
-      ? found.map((i) => {
-          const n = next[i] as Entry;
-          return f.pdd === true && n.pdd !== true ? { ...n, pdd: true } : n;
-        })
-      : [noted(f, NOT_AGAIN)];
+    if (found.length && checkId(f.id)) answeredBy.set(checkId(f.id), found);
+    if (!found.length) return [noted(f, NOT_AGAIN)];
+    for (const i of found) if (f.pdd === true && next[i]?.pdd !== true) next[i] = { ...next[i], pdd: true };
+    return found;
   });
   for (const f of first.filter((f) => !blocked(f))) {
     const key = checkKey(f);
@@ -701,7 +767,21 @@ export function mergeSettled(settled: Entry, second: Entry): Entry {
       if (!used[i] && checkKey(n) === key && n.result === f.result) used[i] = true;
     });
   }
-  const checks: Entry[] = [...answers.flat(), ...next.filter((_, i) => !used[i])];
+  // Both tests number their checks on their own: an ID the first test's result still uses goes to that check, and the
+  // second test's gets a new one, so a change and a chapter never point to the wrong check.
+  const kept = new Set(first.flatMap((f, k) => (blocked(f) && answeredBy.has(checkId(f.id)) ? [] : answers[k]?.length ? [checkId(f.id)] : [])).filter(Boolean));
+  const renamed = new Map<number, string>();
+  const fresh = (i: number): Entry => {
+    const n = next[i] as Entry;
+    const own = checkId(n.id);
+    if (!own) return n;
+    let id = own;
+    for (let k = 2; kept.has(id); k++) id = `${own}-${k}`;
+    kept.add(id);
+    renamed.set(i, id);
+    return id === own ? n : { ...n, id };
+  };
+  const checks: Entry[] = [...answers.flatMap((list) => list.map((x) => (typeof x === "number" ? fresh(x) : x))), ...next.flatMap((_, i) => (used[i] ? [] : [fresh(i)]))];
   const has = (v: Entry, key: string) => Array.isArray(v[key]);
   // `fits`: which of the second test's entries can answer one; a blocked target image only a comparison with it as a target.
   const byKey = (key: string, id: string, open: (e: Entry) => boolean, fits: (e: Entry) => boolean): Entry[] | undefined => {
@@ -733,7 +813,12 @@ export function mergeSettled(settled: Entry, second: Entry): Entry {
   const verdict = all.some((e) => e.result === "fail" || e.result === "missed") ? "FAIL" : all.some(blocked) ? "BLOCKED" : "PASS";
   const s2 = String(second.summary ?? "").trim();
   const summary = s2.includes(AFTER_FIX) ? s2 : [String(settled.summary ?? "").trim(), s2 ? `${AFTER_FIX}: ${s2}` : `${AFTER_FIX}.`].filter(Boolean).join(" ");
-  // Both attempts read the same diff; the first one's list stands unless it wrote none.
-  const changes = listOf(settled.changes).length ? settled.changes : second.changes;
-  return { verdict, summary, ...(changes === undefined ? {} : { changes }), checks, ...(goals ? { goals } : {}), ...(references ? { references } : {}), ...(flags ? { flags } : {}), proof };
+  // Both attempts read the same diff: the first one's headline and list stand unless it wrote none. What works and
+  // what does not is the second test's to say, since it saw the fixed copy.
+  const changes = listOf(settled.changes).length
+    ? listOf(settled.changes).map((c) => (object(c) && Array.isArray(c.checks) ? { ...c, checks: [...new Set(c.checks.flatMap((id) => answeredBy.get(checkId(id))?.flatMap((i) => renamed.get(i) ?? []) ?? [id]))] } : c))
+    : second.changes;
+  const headline = nonempty(settled.headline) ? settled.headline : second.headline;
+  const lead = nonempty(second.lead) ? second.lead : settled.lead;
+  return { verdict, summary, ...(nonempty(headline) ? { headline } : {}), ...(nonempty(lead) ? { lead } : {}), ...(changes === undefined ? {} : { changes }), checks, ...(goals ? { goals } : {}), ...(references ? { references } : {}), ...(flags ? { flags } : {}), proof };
 }

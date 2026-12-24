@@ -508,6 +508,8 @@ export interface RunsPage {
 }
 
 export interface Check {
+  /** The tester's ID for it (newer runs): changes and chapters name it. */
+  id?: string;
   expect: string;
   observed: string;
   result: "pass" | "fail" | "blocked" | "not_applicable";
@@ -527,6 +529,22 @@ export interface Check {
   before?: { observed: string; proof?: string[] };
   /** An extra browser check the tester added from an opted-in PDD Kit report. */
   pdd?: boolean;
+  /** The part of its first screenshot that shows the result, [x, y, width, height] in the image's pixels (newer runs). */
+  area?: [number, number, number, number];
+}
+
+/** One thing the PR changes for a user, in the tester's words, and the IDs of the checks that show it. */
+export interface Change {
+  title: string;
+  detail?: string;
+  checks?: string[];
+}
+
+/** Where a check of the change starts in `change.mp4` and its size cuts. */
+export interface Chapter {
+  id?: string;
+  expect: string;
+  ms: number;
 }
 
 export type PddState = "used" | "missing" | "unreadable" | "stale" | "changed";
@@ -580,6 +598,8 @@ export interface Progress {
   sandboxDone?: string;
   checks: { expect: string; result: Check["result"] | null; active?: true; observed?: string; at?: string; started?: string; focus?: true; state?: "off" | "on" }[];
   now: { at: string; text: string }[];
+  /** The chapters of the clip of the change, once it is made. */
+  chapters?: Chapter[];
 }
 
 export interface RunSpan {
@@ -624,7 +644,8 @@ export interface RunNotice {
 export interface Judged {
   /** The worker's one decision about the run; absent on runs saved before it. */
   decision?: Decision;
-  verdict: { verdict: Outcome; summary: string; changes?: string[]; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; untestedFlags?: string[]; proof: string[] } | null;
+  /** `headline`, `lead` and `changes` open the run page (newer runs); older runners wrote `changes` as plain lines. */
+  verdict: { verdict: Outcome; summary: string; headline?: string; lead?: string; changes?: (Change | string)[]; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; untestedFlags?: string[]; proof: string[] } | null;
   problems: string[];
   /** Screenshots that were valid in the sandbox but could not be shown later: the verdict stands. */
   proofWarnings?: string[];

@@ -81,6 +81,8 @@ export interface Band {
   word: string;
   /** Whose problem this is, or the plain fact when that is not known, in one or two sentences. Always under the word. */
   kicker: string;
+  /** The kicker in a few words, for a page that tells the rest right below. Null where the whole sentence is needed. */
+  short: string | null;
   /** What gespann found, in one sentence or two. */
   reason: string | null;
   /** "27 of 30 checks passed, 2 failed, 1 blocked". Null when nothing was judged. */
@@ -389,6 +391,7 @@ export function bandOf(r: RunDetail): Band {
     word,
     outcome,
     kicker: "",
+    short: null,
     reason: v?.summary?.trim() || null,
     counts: v ? countLine(t, r.base_ref) : null,
     lacked: null,
@@ -544,6 +547,7 @@ export function bandOf(r: RunDetail): Band {
     case "fail": {
       const what = named(failedWith(t)) || "the tester's checks";
       band.kicker = `A verdict on this PR: ${what} failed with your change. Fix ${t.failed + t.goalsMissed + t.targetsMissed === 1 ? "it" : "them"} and push, and gespann tests the new head.`;
+      band.short = "Something in this change does not work.";
       band.secondary = [...open, rerun];
       if (problems.length) band.notes.push({ kind: "rules", text: `gespann did not accept all of the report: ${problems.flatMap((p) => p.items).join(" ")}` });
       break;
@@ -552,6 +556,7 @@ export function bandOf(r: RunDetail): Band {
       band.kicker = t.onBase
         ? `A verdict on this PR: the checks of your change passed. ${t.onBase === 1 ? "One check fails" : `${t.onBase} checks fail`} on ${r.base_ref} too, without your change, so ${t.onBase === 1 ? "it does" : "they do"} not count against the PR.`
         : "A verdict on this PR: everything the tester checked worked.";
+      if (!t.onBase) band.short = "Everything the tester checked works.";
       band.secondary = [...open, rerun];
       break;
   }
@@ -573,6 +578,7 @@ export function bandOf(r: RunDetail): Band {
   const finished = r.status === "done" || r.status === "failed";
   if (r.obsolete && finished) {
     band.kicker = `This result no longer counts: the pull request changed its target branch since. ${band.kicker}`;
+    band.short = null;
     band.primary = null;
     band.secondary = [rerun, ...open];
   }

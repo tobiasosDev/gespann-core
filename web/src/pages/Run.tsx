@@ -1,22 +1,20 @@
 import { Check as CheckIcon, Database, ExternalLink, FileSearch, Link2, Plug, RotateCw } from "lucide-react";
-import { type MouseEvent, type ReactNode, useCallback, useRef, useState } from "react";
+import { type MouseEvent, type ReactNode, useState } from "react";
 import { ago, api, attempt, changeLabel, duration, type Check, type Decision, type Goal, type Progress, type Reference, type RunDetail } from "../api.ts";
 import { LiveChecks, RESULT_ICON, StageStrip, waitingText } from "../components/Live.tsx";
-import { MissingProof, type ProofShot, ProofPreview, ProofShots, sizeCell } from "../components/RunProof.tsx";
+import { MissingProof, type ProofShot, ProofPreview, ProofShots } from "../components/RunProof.tsx";
+import { RunStory } from "../components/RunStory.tsx";
 import { Timeline } from "../components/Timeline.tsx";
 import { PageState } from "../components/states.tsx";
-import { Button, Card, CardHeader, Empty, Fold, LinkButton, Log, MediaVideo, Mono, Notice, Section, Segmented, VerdictBand } from "../components/ui.tsx";
+import { Button, Card, CardHeader, Empty, Fold, FoldGroup, LinkButton, Log, Mono, Notice, Section, VerdictBand } from "../components/ui.tsx";
 import { cn } from "../cn.ts";
 import { holdInView, navigate, setHash, useHash, useResource, useTick } from "../live.ts";
 import { Link } from "../nav.tsx";
 import { pddCopy } from "../pdd.ts";
 import { type Action, bandOf, conflictHelp, errorSteps, named as nameCount, type Note, type Span } from "../run-state.ts";
-import { cutsOf, proofCut, sizeOfFile, sizesNamed } from "../sizes.ts";
+import { proofCut, sizeOfFile, sizesNamed } from "../sizes.ts";
+import { CLIP, sourcesOf, type Story, storyOf } from "../story.ts";
 
-// The part of the recording that shows the change, and that part per state of the PR's feature flags (orchestrator/src/jobs/run.rs).
-const CLIP = "change.mp4";
-const FLAG_CLIP = { off: "change-flag-off.mp4", on: "change-flag-on.mp4" } as const;
-const CLIPS = new Set<string>([CLIP, ...Object.values(FLAG_CLIP)]);
 const STATES = ["off", "on"] as const;
 type State = (typeof STATES)[number];
 
@@ -28,11 +26,6 @@ function stateResult(checks: Check[], state: State, flag?: string): Check["resul
   return own.some((c) => c.result !== "not_applicable") ? "pass" : undefined;
 }
 
-/** 84.2 → "1:24". */
-const minutes = (s: number) => {
-  const t = Math.round(s);
-  return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
-};
 const GOAL_RESULT = { met: "pass", missed: "fail", blocked: "blocked" } as const;
 const FROM_PDD = "From the PDD Kit report";
 
@@ -132,9 +125,9 @@ function clearHash() {
 const runLive = (d: RunDetail) => d.status === "queued" || d.status === "running" || d.timingPending;
 
 /** Why the run has its outcome, from the one decision the worker saved: shown when there is more to say than the title. */
-function DecisionCard({ decision: d }: { decision: Decision }) {
+function DecisionCard({ decision: d, told }: { decision: Decision; /** The page already says in words what works and what does not. */ told: boolean }) {
   const partial = d.attempts.filter((a) => a.partial.length);
-  if (!d.lines.length && !d.fix && !partial.length) return null;
+  if (!d.lines.length && (!d.fix || told) && !partial.length) return null;
   return (
     <Card className={`mb-4 ${d.outcome === "FAIL" ? "border-bad/40" : ""}`}>
       <CardHeader title={d.headline} description={d.fix ?? undefined} />
@@ -159,19 +152,10 @@ function DecisionCard({ decision: d }: { decision: Decision }) {
   );
 }
 
-/** The speeds a recording plays at: most tests are long and the screen mostly stands still. */
-type Speed = "1" | "1.5" | "2";
-const SPEEDS: { value: Speed; label: string; title: string }[] = [
-  { value: "1", label: "1×", title: "Normal speed" },
-  { value: "1.5", label: "1.5×", title: "1.5 times as fast" },
-  { value: "2", label: "2×", title: "Twice as fast" },
-];
-
-/** Plays `video` at `speed`; the default rate too, which the browser uses after it loads a source. */
-function playAt(video: HTMLVideoElement, speed: Speed) {
-  const rate = Number(speed);
-  video.defaultPlaybackRate = rate;
-  if (video.playbackRate !== rate) video.playbackRate = rate;
+/** "One thing does not work." for the band of a run whose changes stand below it. */
+function brokenText(story: Story): string | null {
+  const n = story.rows.filter((x) => x.state === "broken").length;
+  return n === 1 ? "One thing does not work." : n ? `${n} things do not work.` : null;
 }
 
 export function Run({ id }: { id: number }) {
@@ -180,28 +164,6 @@ export function Run({ id }: { id: number }) {
   /** Why the server did not start the rerun (e.g. a fork head that waits for `/gespann test`). */
   const [rerunError, setRerunError] = useState<string | null>(null);
   const [fullLog, setFullLog] = useState(false);
-  const [wholeTest, setWholeTest] = useState(false);
-  // With the mirror, each screen size plays on its own; this shows the video with every size instead.
-  const [together, setTogether] = useState(false);
-  // How fast the videos play. It stays when the video on screen changes.
-  const [speed, setSpeed] = useState<Speed>("1");
-  const speedRef = useRef<Speed>(speed);
-  speedRef.current = speed;
-  const videoEls = useRef<Set<HTMLVideoElement>>(new Set());
-  const registerVideo = useCallback((el: HTMLVideoElement | null) => {
-    if (!el) return;
-    videoEls.current.add(el);
-    playAt(el, speedRef.current);
-    return () => {
-      videoEls.current.delete(el);
-    };
-  }, []);
-  const changeSpeed = (next: Speed) => {
-    setSpeed(next);
-    for (const el of videoEls.current) playAt(el, next);
-  };
-  // The length of each video on screen, read from the file once it loads.
-  const [lengths, setLengths] = useState<Record<string, number>>({});
   /** The passed checks' fold; null until someone opens or closes it, or a link points into it. */
   const [passOpen, setPassOpen] = useState<boolean | null>(null);
   /** The item whose link was just copied, for the button's confirmation. */
@@ -222,22 +184,16 @@ export function Run({ id }: { id: number }) {
   const isImageName = (f: string) => /\.(png|jpe?g|gif|webp)$/i.test(f);
   const images = r.files.filter((f) => isImageName(f) && f !== "change.gif" && !sizeOfFile(f) && !/^(private-)?reference-\d+\./.test(f));
   const isImage = (f: string) => images.includes(f);
-  const videos = r.files.filter((f) => /\.(mp4|webm)$/i.test(f) && !sizeOfFile(f));
-  // change.mp4 is the part of the recording that shows what the PR changes (orchestrator/src/jobs/run.rs).
-  const clip = videos.find((f) => f === CLIP);
-  const whole = videos.find((f) => !CLIPS.has(f));
-  // With a feature flag, off and on side by side lead instead of the one clip of the change.
-  const pair = videos.includes(FLAG_CLIP.off) && videos.includes(FLAG_CLIP.on);
-  const short = pair || !!clip;
-  const video = short && !wholeTest ? (pair ? null : clip) : (whole ?? clip);
-  // The video on screen, cut to each screen size of the mirror (src/verify/sizes.ts).
-  const videoCuts = cutsOf(r.files, video);
-  const bySize = videoCuts.length > 0 && !together;
-  const hasVideo = pair || !!video;
   const live = r.status === "queued" || r.status === "running";
+  const conflict = r.conflict ? (JSON.parse(r.conflict) as string[]) : null;
+  /** The tester's report leads the page: what the PR is about, the video, a line per change. Not when nothing was judged. */
+  const reported = !live && !conflict && band.key !== "interrupted" && (!!v || (band.key !== "error" && r.files.length > 0));
+  const whole = storyOf(r);
+  // A report gespann did not accept is the tester's claim: its video stands, its words and marks do not.
+  const story: Story = band.form === "untested" ? { ...whole, headline: null, lead: null, rows: [], sizes: [] } : whole;
+  const hasVideo = sourcesOf(r.files, r.base_ref).length > 0;
   const livePlan = r.status === "running" && r.progress?.checks.length ? r.progress : null;
   const logLines = r.log.split("\n").filter(Boolean);
-  const conflict = r.conflict ? (JSON.parse(r.conflict) as string[]) : null;
   const checks = v?.checks ?? [];
   const goals = v?.goals ?? [];
   const stateLabel = (st: State) => (st === "off" ? `Flag off: as on ${r.base_ref}` : "Flag on: with the change");
@@ -280,11 +236,14 @@ export function Run({ id }: { id: number }) {
   const onBase = of("base");
   const look = [...failed, ...blocked, ...onBase];
   const passed = [...of("pass"), ...of("na")];
+  /** Passed or failed with the changes told below: the band is one line, unless its sentence says more (a result that no longer counts). */
+  const slim = !!story.headline && band.short !== null;
   // A long list keeps each card short: a smaller screenshot beside it, the full size one click away.
   const many = look.length >= 6;
-  // With nothing to look at, the passes are the report: they open by themselves. A link to one opens them too.
+  // With nothing else to look at, no video and no line per change, the passes are the report: they open by themselves.
+  // A link to one opens them too.
   const linkedPass = passed.some((it) => it.key === hash);
-  const passShown = linkedPass || (passOpen ?? look.length === 0);
+  const passShown = linkedPass || (passOpen ?? (look.length === 0 && !hasVideo && !story.rows.length));
 
   /** The screenshots that prove an item, with what each one shows. */
   const shotsOf = (it: Item): ProofShot[] => it.proof.filter(isImage).map((f) => ({ file: f, caption: it.title, result: it.result }));
@@ -491,118 +450,11 @@ export function Run({ id }: { id: number }) {
   const countOf = (list: Item[]) => nameCount({ checks: list.filter((x) => x.kind === "check").length, goals: list.filter((x) => x.kind === "goal").length, targets: list.filter((x) => x.kind === "target").length });
   const group = (title: string, list: Item[], description?: string) =>
     list.length > 0 && (
-      <Section title={`${title}: ${countOf(list)}`} description={description}>
+      // Under a headline the band counts changes, not checks: two counts of two things would only puzzle.
+      <Section title={slim ? title : `${title}: ${countOf(list)}`} description={description}>
         <div className="flex flex-col gap-3">{list.map(card)}</div>
       </Section>
     );
-
-  const coarsePointer = typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
-
-  function playVideo(file: string, className: string, poster = images[0] ? src(images[0]) : undefined) {
-    return (
-      <MediaVideo
-        key={file}
-        ref={registerVideo}
-        // Loading a source resets the rate (Safari does even for defaultPlaybackRate): set it again.
-        onLoadedMetadata={(e) => {
-          playAt(e.currentTarget, speedRef.current);
-          const d = e.currentTarget.duration;
-          if (Number.isFinite(d)) setLengths((l) => ({ ...l, [file]: d }));
-        }}
-        onPlay={(e) => playAt(e.currentTarget, speedRef.current)}
-        controls
-        playsInline
-        // Phones keep to what their browser loads by itself: they may be on mobile data.
-        whole={!coarsePointer}
-        preload="metadata"
-        src={src(file)}
-        poster={poster}
-        className={className}
-      />
-    );
-  }
-
-  const recording =
-    pair && !video ? (
-      <div className="grid grid-cols-1 gap-4 p-4 sm:grid-cols-2">
-        {STATES.map((st) => {
-          const result = stateResult(checks, st);
-          const file = FLAG_CLIP[st];
-          // Before it plays, each clip shows a screenshot of its own state.
-          const still = flagShots.flatMap((f) => f.states.find((x) => x.state === st)?.files ?? [])[0];
-          return (
-            <figure key={st} className="min-w-0">
-              <figcaption className="mb-2 flex items-center gap-2 text-body font-medium">
-                {result && <span className="flex h-6 items-center">{RESULT_ICON[result]}</span>}
-                <span>{stateLabel(st)}</span>
-                {lengths[file] ? <span className="ml-auto font-mono text-small font-normal text-muted-foreground">{minutes(lengths[file])}</span> : null}
-              </figcaption>
-              {playVideo(file, "aspect-video max-h-[60vh] w-full object-contain", still ? src(still) : undefined)}
-            </figure>
-          );
-        })}
-      </div>
-    ) : video && bySize ? (
-      // Every size at the same height, each as wide as its shape needs; on a narrow screen they wrap. Largest first.
-      <div className="flex flex-wrap items-start gap-3 p-4 sm:flex-nowrap">
-        {[...videoCuts].reverse().map((c) => {
-          // Before it plays, each size shows the first screenshot at that size.
-          const still = images.map((f) => cutsOf(r.files, f).find((x) => x.size.id === c.size.id)).find(Boolean);
-          return (
-            <figure key={c.file} {...sizeCell(c.size)}>
-              <figcaption className="mb-1.5 text-small leading-tight text-muted-foreground">
-                <span className="block truncate font-medium text-foreground">{c.size.name}</span>
-                <span className="block truncate font-mono">
-                  {`${c.size.width}x${c.size.height}`}
-                  {lengths[c.file] ? `, ${minutes(lengths[c.file] ?? 0)}` : ""}
-                </span>
-              </figcaption>
-              {playVideo(c.file, "h-auto max-h-[70vh] w-full object-contain", still ? src(still.file) : undefined)}
-            </figure>
-          );
-        })}
-      </div>
-    ) : video ? (
-      <div className="p-4">
-        {/* Smooth scrubbing needs the file in memory (`whole`) and the keyframe every 5 s that
-            videos_script (orchestrator/src/sandbox/scripts.rs) gives the recording. */}
-        {playVideo(video, "max-h-[70vh] w-full object-contain")}
-      </div>
-    ) : null;
-  const videoLength = video ? (lengths[video] ?? lengths[videoCuts.at(-1)?.file ?? ""]) : pair ? lengths[FLAG_CLIP.on] : undefined;
-
-  const recordingSection = hasVideo && (
-    <Section
-      title="Recording"
-      description={short && !wholeTest ? `The part of the test that shows the change${videoLength ? `, ${minutes(videoLength)}` : ""}.` : `The whole test${videoLength ? `, ${minutes(videoLength)}` : ""}.`}
-      action={
-        <div className="flex flex-wrap items-center gap-2 print:hidden">
-          <Segmented<Speed> label="Playback speed" size="sm" value={speed} options={SPEEDS} onChange={changeSpeed} />
-          {videoCuts.length > 1 && (
-            <Button size="sm" variant="outline" onClick={() => setTogether(!together)}>
-              {together ? "Each size on its own" : "All sizes together"}
-            </Button>
-          )}
-          {short && whole && (
-            <Button size="sm" variant="outline" onClick={() => setWholeTest(!wholeTest)}>
-              {wholeTest ? "Only the change" : "Whole test"}
-            </Button>
-          )}
-        </div>
-      }
-    >
-      <Card className="min-w-0">
-        {!!r.sizeVideoNotices?.length && (
-          <ul aria-label="Screen-size videos" className="space-y-1 border-b border-border px-4 py-2 text-small text-muted-foreground">
-            {r.sizeVideoNotices.map((notice) => (
-              <li key={notice}>{notice}</li>
-            ))}
-          </ul>
-        )}
-        {recording}
-      </Card>
-    </Section>
-  );
 
   const passedTitle = (() => {
     const p = passed.filter((it) => it.group === "pass");
@@ -614,11 +466,15 @@ export function Run({ id }: { id: number }) {
     return band.form === "untested" ? `Reported by the tester: ${what}` : what;
   })();
 
+  // With every check passed the fold is the whole report; next to failures it holds only the rest of it.
+  const allPassed = look.length === 0 && band.form !== "untested" && passed.every((it) => it.kind === "check");
+  const pairs = passed.filter((it) => beforeOf(it)).length;
+  const passedMeta = [`${of("pass").length} passed`, of("na").length && `${of("na").length} did not apply`, pairs && `${pairs} before and after`].filter(Boolean).join(", ");
   const passedFold = passed.length > 0 && (
     <Fold
       id="passed"
-      title={passedTitle}
-      meta={passShown ? undefined : "Show"}
+      title={allPassed ? (passed.length === 1 ? "The check" : `All ${passed.length} checks`) : passedTitle}
+      meta={allPassed ? passedMeta : pairs ? `${pairs} before and after` : undefined}
       open={passShown}
       onOpenChange={(next) => {
         setPassOpen(next);
@@ -701,9 +557,11 @@ export function Run({ id }: { id: number }) {
   const data = r.verdict?.data ?? [];
   const otherImages = references.filter((x) => !x.target);
 
+  const setupMeta = [fakes.length && `${fakes.length} ${fakes.length === 1 ? "service" : "services"} faked`, replays.length && `${replays.length} replayed`, reals.length && `${reals.length} real`, data.length && `${data.length} data ${data.length === 1 ? "record" : "records"} added`].filter(Boolean).join(", ");
   const copySetup = (access.length > 0 || data.length > 0) && (
-    <Section title="How the copy was set up" description="What stood in for outside services, and data gespann wrote so the tester could reach the change.">
-      <Card className="divide-y divide-border">
+    <Fold title="Test setup" meta={setupMeta}>
+      <p className="px-4 pt-3 text-body text-muted-foreground">What stood in for outside services, and data gespann wrote so the tester could reach the change.</p>
+      <div className="divide-y divide-border">
         {access.length > 0 && (
           <div className="grid grid-cols-[1rem_minmax(0,1fr)] gap-x-2.5 px-4 py-3">
             <Plug className="mt-1 size-4 text-muted-foreground" aria-hidden />
@@ -756,8 +614,8 @@ export function Run({ id }: { id: number }) {
             </div>
           </div>
         )}
-      </Card>
-    </Section>
+      </div>
+    </Fold>
   );
 
   const pddText = pdd && pddCopy(pdd, pddItems.length);
@@ -862,6 +720,24 @@ export function Run({ id }: { id: number }) {
     </Fold>
   );
 
+  const facts = (
+    <dl className="flex flex-wrap gap-x-6 gap-y-1 text-small text-muted-foreground">
+      {[
+        ["Head", r.head.slice(0, 12)],
+        ["Base", `${r.base_ref} @ ${r.base.slice(0, 7)}`],
+        [live ? "Running for" : "Took", duration(r.started, r.finished)],
+        ["Started", ago(r.started ?? r.created)],
+      ].map(([k, val], i) => (
+        // On a phone the line above a run's body keeps to one row (head and base); folded away it shows everything.
+        <div key={k} className={cn("flex gap-1.5 whitespace-nowrap", i > 1 && !reported && "max-sm:hidden")}>
+          <dt>{k}</dt>
+          <dd className="font-mono text-foreground">{val}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+  const mediaNote = r.files.some((f) => isImageName(f) || /\.(mp4|webm)$/i.test(f)) && <p className="text-small text-muted-foreground">Screenshots and recordings can show credentials visible on the test screen.</p>;
+
   const logFold = (
     <Fold title="Log" meta={`${logLines.length} lines`} defaultOpen={!v && r.status === "failed"}>
       <div className="p-3">{r.log ? <Log text={r.log} /> : <span className="text-body text-muted-foreground">No log yet.</span>}</div>
@@ -869,6 +745,30 @@ export function Run({ id }: { id: number }) {
   );
 
   const warnings = r.verdict?.proofWarnings ?? [];
+
+  /** What a reviewer rarely needs: the tester's own summary, the commit, the timing and the log. */
+  const detailsFold = (
+    <Fold title="Run details" meta={
+        <>
+          Took {duration(r.started, r.finished)}
+          <span className="max-sm:hidden">{`, commit ${r.head.slice(0, 7)} on ${r.base_ref}`}</span>
+        </>
+      }
+    >
+      <div className="space-y-4 p-4">
+        {facts}
+        {story.headline && (band.key === "pass" || band.key === "fail") && v?.summary?.trim() && (
+          <div>
+            <p className="text-body font-medium">What the tester wrote</p>
+            <p className="mt-0.5 max-w-prose text-body break-words text-muted-foreground">{v.summary.trim()}</p>
+          </div>
+        )}
+        {r.files.includes(CLIP) && <p className="text-small text-muted-foreground">The video of the change leaves out most of the time in which nothing on the screen moved, so it says nothing about how fast the app is.</p>}
+        <Timeline spans={r.spans ?? []} />
+        {logFold}
+      </div>
+    </Fold>
+  );
 
   /** The parts below the title, by state: what was judged, or why nothing was. */
   let body: ReactNode;
@@ -978,20 +878,21 @@ export function Run({ id }: { id: number }) {
             Screenshots and recordings were deleted {ago(r.media_cleared)}, {clearedWhy}. The verdict stands.
           </p>
         )}
-        {group(band.form === "untested" ? "Reported as failed" : "What failed", failed, band.form === "untested" ? "What the tester reported. gespann did not accept the report, so these are no verdict on the PR." : undefined)}
+        {group(band.form === "untested" ? "Reported as failed" : "What failed", failed, band.form === "untested" ? "What the tester reported. gespann did not accept the report, so these are no verdict on the PR." : slim ? "Fix it and push, and gespann tests the new head." : undefined)}
         {group("Blocked", blocked, "The tester could not finish these in the test copy; each says what it lacked where the tester named it.")}
         {group(`Already broken on ${r.base_ref}`, onBase, `These fail on ${r.base_ref} too, without this PR, so they do not count against it.`)}
         {look.length === 0 && !passed.length && !hasVideo && !flagShots.length && !loose.length && (
           <Empty>{r.media_cleared ? `The recording and screenshots were deleted ${ago(r.media_cleared)}, ${clearedWhy}.` : "The tester reported no checks. The log says why."}</Empty>
         )}
-        {look.length === 0 && recordingSection}
-        {passedFold}
-        {look.length > 0 && recordingSection}
         {flagsSection}
         {pddSection}
-        {othersFold}
-        {copySetup}
-        {logFold}
+        <FoldGroup>
+          {passedFold}
+          {othersFold}
+          {copySetup}
+          {detailsFold}
+        </FoldGroup>
+        {mediaNote}
       </div>
     );
   }
@@ -1015,8 +916,9 @@ export function Run({ id }: { id: number }) {
         outcome={band.outcome}
         form={band.form}
         word={band.word}
-        kicker={band.spans ? <Spans spans={band.spans.kicker} /> : band.kicker}
-        counts={band.counts}
+        // With the changes right below it, the band only says whether they work.
+        kicker={slim ? (band.key === "fail" ? brokenText(story) : null) ?? band.short : band.spans ? <Spans spans={band.spans.kicker} /> : band.kicker}
+        counts={slim ? null : band.counts}
         detail={
           (band.lacked || band.problems.length > 0) && (
             <>
@@ -1041,7 +943,8 @@ export function Run({ id }: { id: number }) {
             </>
           )
         }
-        reason={band.reason}
+        // The tester's summary: under a headline it moves to the run's details, except where it is the reason itself.
+        reason={story.headline && (band.key === "pass" || band.key === "fail") ? null : band.reason}
         notes={band.notes.length > 0 && band.notes.map((n) => <BandNote key={`${n.kind}|${n.text}`} note={n} primary={band.primary} />)}
         actions={actions.length > 0 && actions}
       />
@@ -1057,26 +960,17 @@ export function Run({ id }: { id: number }) {
         </Notice>
       )}
 
-      <div className="mt-6 mb-6">
-        <h2 className="text-title font-semibold break-words">
-          <Mono className="text-title font-normal text-muted-foreground">{changeLabel(r)}</Mono> {r.title}
-        </h2>
-        {/* On a phone the line keeps to one row (head and base), so the first finding starts on the first screen. */}
-        <dl className="mt-2 flex flex-wrap gap-x-6 gap-y-1 text-small text-muted-foreground">
-          {[
-            ["Head", r.head.slice(0, 12)],
-            ["Base", `${r.base_ref} @ ${r.base.slice(0, 7)}`],
-            [live ? "Running for" : "Took", duration(r.started, r.finished)],
-            ["Started", ago(r.started ?? r.created)],
-          ].map(([k, val], i) => (
-            <div key={k} className={cn("flex gap-1.5 whitespace-nowrap", i > 1 && "max-sm:hidden")}>
-              <dt>{k}</dt>
-              <dd className="font-mono text-foreground">{val}</dd>
-            </div>
-          ))}
-        </dl>
-        {r.files.some((f) => isImageName(f) || /\.(mp4|webm)$/i.test(f)) && <p className="mt-2 text-small text-muted-foreground">Screenshots and recordings can show credentials visible on the test screen.</p>}
-      </div>
+      {reported ? (
+        <RunStory r={r} story={story} src={src} quiet={!!band.primary} />
+      ) : (
+        <div className="mt-6 mb-6 space-y-2">
+          <h2 className="text-title font-semibold break-words">
+            <Mono className="text-title font-normal text-muted-foreground">{changeLabel(r)}</Mono> {r.title}
+          </h2>
+          {facts}
+          {mediaNote}
+        </div>
+      )}
 
       {live && <Timeline spans={r.spans ?? []} />}
       {r.tracker_notice && (
@@ -1098,7 +992,7 @@ export function Run({ id }: { id: number }) {
           in a PR to keep this fix in the repository.
         </Notice>
       )}
-      {r.verdict?.decision && <DecisionCard decision={r.verdict.decision} />}
+      {r.verdict?.decision && <DecisionCard decision={r.verdict.decision} told={!!story.headline} />}
       {warnings.length > 0 && (
         <Card className="mb-6">
           <CardHeader title="Could not show all proof" />
@@ -1113,7 +1007,7 @@ export function Run({ id }: { id: number }) {
       )}
       {body}
       {/* A finished run's timing comes after its findings: it answers "why did it take so long", not "what broke". */}
-      {!live && (
+      {!live && !reported && (
         <div className="mt-6">
           <Timeline spans={r.spans ?? []} />
         </div>
