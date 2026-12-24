@@ -16,6 +16,9 @@ import { epochBounds } from "./mirror-video.ts";
 /** Frames a second the plan looks at, and their width. A checkbox on a 1920-pixel screen is still about 6 pixels. */
 const FPS = 5;
 const WIDTH = 320;
+/** Seconds the orchestrator's window adds around the check times it saw (CLIP_LEAD and CLIP_TAIL in verify.rs). */
+const WINDOW_LEAD = 4;
+const WINDOW_TAIL = 3;
 /** Seconds kept before a check starts and after it ends. */
 const LEAD = 0.4;
 const TAIL = 1;
@@ -217,13 +220,15 @@ function shown(frames: Frames, screen: Screen): boolean[] {
   });
 }
 
-/** The parts of `frames` worth watching: the app is shown, and something happens or just happened. */
-export function moments(frames: Frames, screen: Screen): { keep: Range[]; seconds: number; hold: Hold | null } {
+interface Moments { keep: Range[]; seconds: number; hold: Hold | null }
+
+/**
+ * The parts of `frames` worth watching: the app is shown, and something happens or just happened. `check` is
+ * the time the check ran. A window that closed before it or opened after it belongs to another check.
+ */
+export function moments(frames: Frames, screen: Screen, check: Range): Moments {
   const on = shown(frames, screen);
-  const acts = activity(frames);
-  const keep: Range[] = [];
-  let seconds = 0;
-  let hold: Hold | null = null;
+  const runs: { i: number; end: number; from: number; to: number }[] = [];
   for (let i = 0; i < on.length; i++) {
     if (!on[i]) continue;
     let end = i;
@@ -231,28 +236,37 @@ export function moments(frames: Frames, screen: Screen): { keep: Range[]; second
     // A sampled frame is up to half a step away from its time: stay clear of the screen next to it.
     const from = frames.from + (i === 0 ? 0 : i + 0.5) / FPS;
     const to = frames.from + (end === on.length ? end : end - 0.5) / FPS;
-    seconds += Math.max(0, to - from);
-    if (to - from > 1 / FPS) {
-      const part = (a: number, b: number) => keep.push([Math.max(from, a), Math.min(to, b)]);
-      part(from, from + HOLD_DETAIL);
-      let last = from;
-      for (let k = i + 1; k < end; k++) {
-        const t = frames.from + k / FPS;
-        if (!acts[k]) continue;
-        last = t;
-        part(t - 0.4, t + (acts[k] === "page" ? HOLD_PAGE : HOLD_DETAIL));
-      }
-      // Between two frames of the same picture, so it also works where the clip ends.
-      hold = to - last < HOLD_RESULT ? { at: to - Math.min(0.25, (to - last) / 2), seconds: HOLD_RESULT - (to - last) } : null;
-    }
+    if (to > from) runs.push({ i, end, from, to });
     i = end;
   }
-  return { keep: merge(keep), seconds, hold };
+  const during = runs.filter((r) => r.to > check[0] && r.from < check[1] + screen.slack);
+  const acts = activity(frames);
+  const found: Moments = { keep: [], seconds: 0, hold: null };
+  for (const { i, end, from, to } of during.length ? during : runs) {
+    found.seconds += to - from;
+    if (to - from <= 1 / FPS) continue;
+    const parts: Range[] = [];
+    const part = (a: number, b: number) => parts.push([Math.max(from, a), Math.min(to, b)]);
+    part(from, from + HOLD_PAGE);
+    let last = from;
+    for (let k = i + 1; k < end; k++) {
+      const t = frames.from + k / FPS;
+      if (!acts[k]) continue;
+      last = t;
+      part(t - 0.4, t + (acts[k] === "page" ? HOLD_PAGE : HOLD_DETAIL));
+    }
+    part(last, last + HOLD_RESULT);
+    // Only pauses on the app are bridged, never the moment another screen was in between.
+    found.keep.push(...merge(parts, MIN_GAP));
+    // Between two frames of the same picture, so it also works where the clip ends.
+    found.hold = to - last < HOLD_RESULT ? { at: to - Math.min(0.25, (to - last) / 2), seconds: HOLD_RESULT - (to - last) } : null;
+  }
+  return found;
 }
 
 /** Drops the shortest cuts until ffmpeg has few enough to evaluate. */
 function toPlan(name: string, parts: Range[], holds: Hold[]): ClipPlan | null {
-  const keep = merge(parts, MIN_GAP);
+  const keep = merge(parts);
   if (!keep.length) return null;
   const start = keep[0]![0];
   const gaps = keep.slice(1).map((k, i): Range => [keep[i]![1] - start, k[0] - start]);
@@ -276,11 +290,11 @@ export function planClips(clips: Clip[], footage: Footage, marks: Marks, duratio
     if (!b.hidden && back < (footage.browsers[i + 1]?.opened ?? Infinity) - slack) glimpse(back);
   });
 
-  const seen = new Map<string, ReturnType<typeof moments>>();
+  const seen = new Map<string, Moments>();
   // A clock that may be off starts the clip a little earlier rather than after the first click.
   const lead = LEAD + slack / 2;
   const all = footage.checks.flatMap((c) => c.times);
-  const look = ([a, b]: Range) => {
+  const look = ([a, b]: Range): Moments => {
     // The moments before and after a check belong to it only as far as no other check ran then.
     const before = Math.max(...all.filter((t) => t[1] <= a).map((t) => t[1] - slack / 2));
     const after = Math.min(...all.filter((t) => t[0] >= b).map((t) => t[0] + slack / 2));
@@ -288,16 +302,17 @@ export function planClips(clips: Clip[], footage: Footage, marks: Marks, duratio
     // A check that only looks takes no time. Its picture then came up during the check before it.
     const from = Math.max(0, Math.min(Math.max(a - lead, before), to - MIN_SHOWN - 2 / FPS));
     if (to - from < 1 / FPS) return { keep: [], seconds: 0, hold: null };
-    const key = `${from} ${to}`;
+    const key = `${a} ${b}`;
     let m = seen.get(key);
-    if (!m) seen.set(key, (m = moments(scan(from, to), screen)));
+    if (!m) seen.set(key, (m = moments(scan(from, to), screen, [a, b])));
     return m;
   };
   const plan = (clip: Clip): ClipPlan[] => {
     // The copy never reached the flag state of a blocked check.
     const checks = footage.checks.filter((c) => (clip.pick === "change" ? (marks.focus ? marks.focus.has(keyOf(c)) : c.focus) : c.state === clip.pick && !marks.blocked.has(keyOf(c))));
-    // Without noted times, the window of the check times is one stretch of footage.
-    const times = checks.length ? checks.map((c) => c.times) : [[[clip.start + lead, clip.start + clip.length - TAIL] as Range]];
+    // Without noted times (a tester that writes progress.json itself), what the orchestrator saw is one stretch of footage.
+    const from = clip.start + WINDOW_LEAD;
+    const times = checks.length ? checks.map((c) => c.times) : [[[from, Math.max(from, clip.start + clip.length - WINDOW_TAIL)] as Range]];
     const found = times.flatMap((ran) => {
       for (const time of [...ran].reverse()) {
         const m = look(time);

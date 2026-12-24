@@ -174,6 +174,27 @@ test("checks run at the same time hold their picture once", () => {
   assert.deepEqual(four, one);
 });
 
+test("another screen between two moments is never bridged, nor one that closed before the check", () => {
+  const scan = recording([[0, desktop], [5, page(9)], [10, desktop], [10.4, blank], [11, page(1)], [13, blank], [13.4, page(2)], [17, desktop], [17.4, page(8)]]);
+  const [plan] = planClips([change], events(check("opens twice", 10.2, 17)), none, 40, 0.2, scan, true);
+  assert.ok(plan!.start >= 11, `the page before the check stays out: ${JSON.stringify(plan)}`);
+  assert.ok(plan!.gaps.some(([a, b]) => plan!.start + a <= 13 && plan!.start + b >= 13.4), `the empty tab is cut: ${JSON.stringify(plan)}`);
+  assert.ok(plan!.start + plan!.length <= 17, JSON.stringify(plan));
+});
+
+test("a page that stands still is shown long enough to read", () => {
+  const scan = recording([[0, desktop], [10, page(1)], [18, desktop]]);
+  const [plan] = planClips([change], events(check("shows it", 9.8, 18)), none, 40, 0.2, scan, true);
+  assert.ok(plan!.length >= 1.9, JSON.stringify(plan));
+});
+
+test("without noted times, the seconds the orchestrator adds around a check are not searched", () => {
+  const scan = recording([[0, page(7)], [9.5, desktop], [11, page(1)], [16, desktop], [17.6, page(2)]]);
+  // Seen running at 12 s and passed at 16.5 s: 12 less 4 and a poll of 2 s, 16.5 plus 3 s.
+  const [plan] = planClips([{ name: "change-flag-off.mp4", pick: "off", start: 6, length: 13.5 }], { browsers: [], checks: [] }, none, 40, 0.2, scan, true);
+  assert.ok(plan!.start >= 10.9 && plan!.start + plan!.length <= 16.1, JSON.stringify(plan));
+});
+
 test("the first page is found when the tester starts late", () => {
   const scan = recording([[0, desktop], [396, blank], [400, page(1)]]);
   near(firstShown(events(at("browser", 395), at("page", 400.3)), 430, 0.2, scan, true) ?? undefined, 400, 0.3, "start");

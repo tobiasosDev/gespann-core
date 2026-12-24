@@ -253,7 +253,7 @@ async function retestCheckoutOnBase(prompt, url, mirror, out) {
   return { verdict, summary: checks[0].observed, checks, proof: checks.flatMap(({ proof }) => proof) };
 }
 
-async function showTesterOnDisplay(url, generation, recordingPage = true) {
+async function showTesterOnDisplay(url, generation, recordingPage = true, release = recordingPage) {
   const window = displayWindow();
   const profile = mkdtempSync(join(tmpdir(), "acceptance-screen-chrome-"));
   const browser = spawn("chromium", [
@@ -267,7 +267,7 @@ async function showTesterOnDisplay(url, generation, recordingPage = true) {
       setTimeout(5000),
       exited.then(([code, signal]) => { throw new Error(`Display Chromium exited (${code ?? signal})`); }),
     ]);
-    if (recordingPage) await waitForRelease("tester", generation);
+    if (release) await waitForRelease("tester", generation);
   } finally {
     browser.kill("SIGTERM");
     try {
@@ -715,8 +715,11 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     const smokeProgress = smokePlan?.planned.map(({ check }) => ({ expect: check, result: null })) ?? [];
     const progressChecks = [{ expect: headings[0].expect, result: null, focus: true }, ...smokeProgress];
     const writeProgress = (now) => {
+      const input = JSON.stringify({ checks: progressChecks, now });
+      // As the prompt asks. The clips are cut by the times this command notes.
+      if (spawnSync("gespann", ["progress", work], { input, timeout: 15_000 }).status === 0) return;
       const file = join(work, "progress.json");
-      writeFileSync(file + ".part", JSON.stringify({ checks: progressChecks, now }) + "\n");
+      writeFileSync(file + ".part", input + "\n");
       renameSync(file + ".part", file);
     };
     const progress = (result, observed) => {
@@ -725,8 +728,10 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     };
     const stateProgress = focused && prompt.includes('mark them "state"');
     if (smokePlan) writeProgress("Checking the demo change");
+    // The timer page shows that the recorder runs. The focus check then shows what it checks.
+    if (focused && !canvas) await showTesterOnDisplay(url, generation, true, false);
     if (focused) progress("running");
-    if (headings.some((check) => check.result === "pass") && ownedDisplay) await showTesterOnDisplay(canvas ? mirror : url, generation, !canvas);
+    if (headings.some((check) => check.result === "pass") && ownedDisplay) await showTesterOnDisplay(canvas ? mirror : url, generation, !canvas && !focused, !canvas);
     else await waitForRelease("tester", generation);
     if (focused || smokePlan) progress(headings[0].result, headings[0].observed);
     if ((demoPr || redisPr) && existsSync(flagFile) && JSON.parse(readFileSync(flagFile, "utf8")).some((flag) => flag.key === "new-welcome")) {
