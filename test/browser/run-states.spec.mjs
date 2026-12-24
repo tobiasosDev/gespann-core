@@ -265,7 +265,7 @@ test("a passed check shows the base branch before and the PR after, side by side
   for (const width of [375, 1280]) {
     await open(page, context, demo, `/runs/${demo.seeded.beforeAfter}`, width);
     const passed = page.locator("#check-1");
-    if (!(await passed.isVisible())) await page.getByText(/passed check/i).first().click();
+    if (!(await passed.isVisible())) await page.locator("#passed summary").click();
     await expect(passed.getByText("Before: main")).toBeVisible();
     await expect(passed.getByText("After: this PR")).toBeVisible();
     const shots = await passed.locator("img").evaluateAll((imgs) => imgs.map((i) => i.getAttribute("src") ?? ""));

@@ -75,7 +75,7 @@ measured milliseconds across runs finished that week. Overlapping and enclosing
 phases (for example, screenshots inside checks) are timed independently. Their
 sum is not wall time.
 
-Open **Run timeline** on a run, read `spans` in `GET /api/runs/:id` or use MCP
+Open **Run details**, then **Run timeline** on a run, read `spans` in `GET /api/runs/:id` or use MCP
 `get_run`. Attempt 1 tests the PR, 2 repairs and retests it, 3 checks the base,
 and 0 covers final publication and artifact transfer. Endpoints are Unix
 milliseconds. A null end means the worker never recorded completion, including

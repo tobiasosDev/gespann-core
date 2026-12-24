@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The run page opens with what the PR is about: a headline in plain words, one video, and a line per change that says whether it works and plays the video from its moment. A change nobody tested says so. The checks, the test setup and the log are folded below.
+- The video of the change and the comment's GIF leave out most of the time in which nothing on the screen moved.
 - A server module can add building blocks: stand-ins for outside services that recipes name in `uses`. A call a stand-in does not cover fails and blocks the run instead of passing. ([docs/kits.md](docs/kits.md#blocks-from-the-host))
 - The run page, the PR comment and `get_run` also name the `mail` and `oauth` building blocks as fakes.
 - When a PR changes what a person sees, the PR comment, the run page and MCP `get_run` show up to two checks before and after: the same steps on the base branch next to the PR.

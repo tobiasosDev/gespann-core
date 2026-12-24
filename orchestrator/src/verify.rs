@@ -141,6 +141,9 @@ impl StageTimes {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveCheck {
+    /// The tester's ID for it, which verdict.json uses too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub expect: String,
     /// None while the check is planned or running.
     pub result: Option<String>,
@@ -170,6 +173,27 @@ pub struct Said {
     pub text: String,
 }
 
+/// Where a check of the change starts in the clip of the change (`change.mp4` and its size cuts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chapter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub expect: String,
+    pub ms: i64,
+}
+
+/// A focus check in the clip of the change before anything is cut out of it: when it starts, in seconds
+/// from the clip's start.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mark {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub expect: String,
+    pub start: f64,
+    /// When it got its result: what it proves is on the screen then.
+    pub end: f64,
+}
+
 /// Live progress of a run, as `runs.progress` holds it for the run page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -190,6 +214,9 @@ pub struct Progress {
     /// When the recording of this attempt started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording_at: Option<String>,
+    /// The chapters of the clip the run shows, once it is made: the run page jumps to them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chapters: Vec<Chapter>,
 }
 
 fn one() -> u32 {
@@ -201,7 +228,7 @@ const MAX_CHECKS: usize = 20;
 const MAX_TEXT: usize = 300;
 
 pub fn empty_progress() -> Progress {
-    Progress { at: StageTimes::default(), attempt: 1, sandbox_done: None, checks: vec![], now: vec![], recording_at: None }
+    Progress { at: StageTimes::default(), attempt: 1, sandbox_done: None, checks: vec![], now: vec![], recording_at: None, chapters: vec![] }
 }
 
 fn current(p: &Progress) -> Option<Stage> {
@@ -219,7 +246,7 @@ pub fn start_stage(p: &Progress, stage: Stage, at: &str, attempt: Option<u32>) -
     let mut next = if attempt == p.attempt {
         p.clone()
     } else {
-        Progress { at: StageTimes { sandbox: p.at.sandbox.clone(), ..Default::default() }, attempt, sandbox_done, checks: vec![], now: vec![], recording_at: None }
+        Progress { at: StageTimes { sandbox: p.at.sandbox.clone(), ..Default::default() }, attempt, sandbox_done, checks: vec![], now: vec![], recording_at: None, chapters: vec![] }
     };
     // A stage that starts again (a second attempt) drops the stages after it.
     let from = STAGES.iter().position(|s| *s == stage).unwrap_or(0);
@@ -273,7 +300,11 @@ pub fn merge_tester(p: &Progress, raw: Option<&str>, at: &str) -> Progress {
             };
             let focus = c.get("focus").and_then(Value::as_bool) == Some(true);
             let state = c.get("state").and_then(Value::as_str).filter(|s| FLAG_STATES.contains(s)).map(String::from);
-            checks.push(LiveCheck { expect, result, active: active.then_some(true), observed, at: seen, started, focus: focus.then_some(true), state });
+            let id = match c.get("id") {
+                Some(Value::Number(n)) => Some(n.to_string()),
+                id => text(id),
+            };
+            checks.push(LiveCheck { id, expect, result, active: active.then_some(true), observed, at: seen, started, focus: focus.then_some(true), state });
         }
     }
     let mut next = p.clone();
@@ -326,6 +357,82 @@ pub fn change_gaps(p: &Progress, start: f64, poll: f64) -> Vec<(f64, f64)> {
         end = end.max(b);
     }
     gaps
+}
+
+/// The focus checks inside the clip that starts at `start` (`change_window`), in the order they started.
+/// A check whose start nobody saw is left out: a wrong jump is worse than none.
+pub fn change_marks(p: &Progress, start: f64) -> Vec<Mark> {
+    let secs = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok().map(|d| d.timestamp_millis() as f64 / 1000.0);
+    let Some(rec) = p.recording_at.as_deref().and_then(secs) else { return vec![] };
+    let mut marks: Vec<Mark> = p
+        .checks
+        .iter()
+        .filter(|c| c.focus == Some(true) && c.result.is_some())
+        .filter_map(|c| {
+            let from = secs(c.started.as_deref()?)? - rec - start;
+            Some(Mark { id: c.id.clone(), expect: c.expect.clone(), start: from, end: c.at.as_deref().and_then(secs).map_or(from, |t| t - rec - start) })
+        })
+        .filter(|m| m.start >= 0.0)
+        .collect();
+    marks.sort_by(|a, b| a.start.total_cmp(&b.start));
+    marks
+}
+
+/// How much of a stretch in which the screen stands still the clip keeps: a moment to read what is there, and a
+/// moment before it goes on, since a change too small to count as movement (one digit) may have come in between.
+const STILL_HEAD: f64 = 1.0;
+const STILL_TAIL: f64 = 1.0;
+/// Around the moment a check got its result the clip keeps this much on either side, still or not: that is the
+/// picture the reviewer came for, and what changed in it can be a single number.
+const RESULT_KEEP: f64 = 1.0;
+/// The most parts the clip is cut into: the filter that cuts them grows with each.
+const MAX_GAPS: usize = 60;
+
+/// The stretches `still` (seconds in the clip, as `still_script` prints them) without what the clip keeps of each
+/// and of the checks' results, joined with the waits between checks that already go (`change_gaps`). In order, none
+/// touching another.
+pub fn clip_gaps(gaps: &[(f64, f64)], still: &[(f64, f64)], marks: &[Mark]) -> Vec<(f64, f64)> {
+    let mut cuts: Vec<(f64, f64)> = still.iter().map(|(a, b)| (a + STILL_HEAD, b - STILL_TAIL)).collect();
+    for m in marks {
+        let (from, to) = (m.end - RESULT_KEEP, m.end + RESULT_KEEP);
+        cuts = cuts.into_iter().flat_map(|(a, b)| if to <= a || from >= b { vec![(a, b)] } else { vec![(a, from), (to, b)] }).collect();
+    }
+    let mut all: Vec<(f64, f64)> = gaps.to_vec();
+    all.extend(cuts.into_iter().filter(|(a, b)| b - a >= 0.5));
+    // The longest stay when there are too many.
+    all.sort_by(|a, b| (b.1 - b.0).total_cmp(&(a.1 - a.0)));
+    all.truncate(MAX_GAPS);
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<(f64, f64)> = vec![];
+    for (a, b) in all {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// The stretches `still_script` printed, `still <from> <to>` each.
+pub fn still_stretches(out: &str) -> Vec<(f64, f64)> {
+    out.lines()
+        .filter_map(|l| {
+            let mut parts = l.strip_prefix("still ")?.split_whitespace().map(|x| x.parse::<f64>().ok().filter(|n| n.is_finite()));
+            Some((parts.next()??, parts.next()??))
+        })
+        .filter(|(a, b)| *a >= 0.0 && b > a)
+        .collect()
+}
+
+/// Where each check starts in the finished clip: `lead` seconds of intro, and without the parts cut out.
+pub fn chapters(marks: &[Mark], gaps: &[(f64, f64)], lead: f64) -> Vec<Chapter> {
+    marks
+        .iter()
+        .map(|m| {
+            let cut: f64 = gaps.iter().map(|(a, b)| (m.start - a).clamp(0.0, b - a)).sum();
+            Chapter { id: m.id.clone(), expect: m.expect.clone(), ms: ((lead + m.start - cut) * 1000.0).round() as i64 }
+        })
+        .collect()
 }
 
 /// The states a feature flag the PR touches is tested in, off first.
@@ -681,6 +788,11 @@ pub fn settle(first: &Value) -> Option<Settled> {
     // A screenshot only the top-level proof names comes along too.
     add(&names(v, "proof"));
     let mut verdict = serde_json::json!({ "summary": v["summary"].as_str().unwrap_or(""), "checks": kept_checks, "proof": renamed(&files) });
+    for key in ["headline", "lead", "changes"] {
+        if let Some(x) = v.get(key).filter(|x| !x.is_null()) {
+            verdict[key] = x.clone();
+        }
+    }
     if v.get("goals").is_some_and(Value::is_array) {
         verdict["goals"] = Value::Array(kept_goals);
     }
@@ -768,6 +880,10 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
         }
     }
     let mut checks: Vec<Value> = vec![];
+    // The ID a blocked check had, and where in `checks` stands what answered it: the changes name those from then on.
+    let mut answered_by: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    // Where in `checks` the second test's own entries stand.
+    let mut from_second: Vec<usize> = vec![];
     for f in &first_checks {
         if !is_blocked(f) {
             checks.push(f.clone());
@@ -785,10 +901,13 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
             if f["pdd"] == true && answered["pdd"] != true {
                 answered["pdd"] = Value::Bool(true);
             }
+            from_second.push(checks.len());
             checks.push(answered);
         }
         if found.is_empty() {
             checks.push(noted(f, NOT_AGAIN));
+        } else if let Some(id) = f["id"].as_str() {
+            answered_by.insert(id.to_string(), (checks.len() - found.len()..checks.len()).collect());
         }
     }
     for f in first_checks.iter().filter(|f| !is_blocked(f)) {
@@ -799,7 +918,19 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
             }
         }
     }
-    checks.extend(next_checks.iter().zip(&used).filter(|(_, u)| !**u).map(|(n, _)| n.clone()));
+    for (n, _) in next_checks.iter().zip(&used).filter(|(_, u)| !**u) {
+        from_second.push(checks.len());
+        checks.push(n.clone());
+    }
+    // Both tests number their checks on their own: an ID the first test's result still uses goes to that check, and the
+    // second test's gets a new one, so a change and a chapter never point to the wrong check.
+    let mut kept: Vec<String> = (0..checks.len()).filter(|i| !from_second.contains(i)).filter_map(|i| checks[i]["id"].as_str().map(String::from)).collect();
+    for &i in &from_second {
+        let Some(own) = checks[i]["id"].as_str().map(String::from) else { continue };
+        let id = std::iter::once(own.clone()).chain((2..).map(|k| format!("{own}-{k}"))).find(|id| !kept.contains(id)).unwrap_or(own);
+        checks[i]["id"] = Value::String(id.clone());
+        kept.push(id);
+    }
     let has = |v: &Value, key: &str| v.get(key).is_some_and(Value::is_array);
     let goals = (has(settled, "goals") || has(sv, "goals")).then(|| merge_by(&list(settled, "goals"), &list(sv, "goals"), "issue", is_blocked, |_| true));
     let references = (has(settled, "references") || has(sv, "references")).then(|| merge_by(&list(settled, "references"), &list(sv, "references"), "image", open_reference, |n| n["target"] == true));
@@ -866,6 +997,38 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     }
     if let Some(u) = untested {
         verdict["untestedFlags"] = Value::Array(u);
+    }
+    // The run page's top (`mergeSettled` in verdict.ts): the first test's headline and changes stand unless it wrote
+    // none; what works and what does not is the second test's to say, since it saw the fixed copy.
+    let said = |v: &Value, key: &str| v.get(key).filter(|x| x.as_str().is_some_and(|x| !x.trim().is_empty())).cloned();
+    if let Some(x) = said(settled, "headline").or_else(|| said(sv, "headline")) {
+        verdict["headline"] = x;
+    }
+    if let Some(x) = said(sv, "lead").or_else(|| said(settled, "lead")) {
+        verdict["lead"] = x;
+    }
+    let first_changes = list(settled, "changes");
+    let changes = if first_changes.is_empty() { list(sv, "changes") } else { first_changes };
+    if !changes.is_empty() {
+        verdict["changes"] = changes
+            .into_iter()
+            .map(|mut c| {
+                if let Some(ids) = c.get("checks").and_then(Value::as_array).cloned() {
+                    let mut own: Vec<Value> = vec![];
+                    let now = |id: &Value| match id.as_str().and_then(|k| answered_by.get(k)) {
+                        Some(at) => at.iter().filter_map(|&i| checks[i].get("id").filter(|x| x.is_string()).cloned()).collect(),
+                        None => vec![id.clone()],
+                    };
+                    for id in ids.iter().flat_map(now) {
+                        if !own.contains(&id) {
+                            own.push(id);
+                        }
+                    }
+                    c["checks"] = Value::Array(own);
+                }
+                c
+            })
+            .collect();
     }
     let mut judged = second.clone();
     judged["verdict"] = verdict;
@@ -1283,7 +1446,7 @@ mod tests {
     }
 
     fn check(expect: &str, result: Option<&str>) -> LiveCheck {
-        LiveCheck { expect: expect.into(), result: result.map(String::from), active: None, observed: None, at: None, started: None, focus: None, state: None }
+        LiveCheck { id: None, expect: expect.into(), result: result.map(String::from), active: None, observed: None, at: None, started: None, focus: None, state: None }
     }
 
     #[test]
@@ -1320,7 +1483,7 @@ mod tests {
         assert_eq!(p.checks, vec![check("A", None), check("B", None)]);
         p = merge_tester(&p, Some(&json!({"checks": [{"expect": "A", "result": "pass", "observed": "fine"}, {"expect": "B"}], "now": "Opening B"}).to_string()), T1);
         p = merge_tester(&p, Some(&json!({"checks": [{"expect": "A", "result": "pass", "observed": "fine"}, {"expect": "B", "result": "weird"}], "now": "Opening B"}).to_string()), T2);
-        assert_eq!(p.checks[0], LiveCheck { expect: "A".into(), result: Some("pass".into()), active: None, observed: Some("fine".into()), at: Some(T1.into()), started: None, focus: None, state: None });
+        assert_eq!(p.checks[0], LiveCheck { id: None, expect: "A".into(), result: Some("pass".into()), active: None, observed: Some("fine".into()), at: Some(T1.into()), started: None, focus: None, state: None });
         assert_eq!(p.checks[1], check("B", None), "an unknown result counts as not done");
         assert_eq!(p.now.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["Reading the diff", "Opening B"], "the same sentence twice is one entry");
     }
@@ -1352,6 +1515,66 @@ mod tests {
     fn the_check_the_tester_marks_running_is_the_active_one() {
         let p = merge_tester(&empty_progress(), Some(r#"{"checks":[{"expect":"A","result":null},{"expect":"B","result":"running"}]}"#), T1);
         assert_eq!(serde_json::to_value(&p.checks).unwrap(), json!([{"expect": "A", "result": null}, {"expect": "B", "result": null, "active": true, "started": T1}]));
+    }
+
+    #[test]
+    fn the_clip_leaves_out_what_stands_still_and_its_chapters_follow() {
+        let still = still_stretches("still 10.0 20.0\nnoise\nstill x 3\nstill 30 31\nstill 40.5 60\n");
+        assert_eq!(still, vec![(10.0, 20.0), (30.0, 31.0), (40.5, 60.0)], "unreadable lines are skipped");
+        let gaps = clip_gaps(&[(55.0, 70.0)], &still, &[]);
+        assert_eq!(gaps, vec![(11.0, 19.0), (41.5, 70.0)], "a moment of each stays, a short pause stays whole, and what overlaps is one cut");
+        let marks = |starts: &[f64]| starts.iter().map(|s| Mark { id: Some(format!("c{s}")), expect: "e".into(), start: *s, end: *s }).collect::<Vec<_>>();
+        let at: Vec<i64> = chapters(&marks(&[5.0, 15.0, 25.0, 80.0]), &gaps, 1.6).iter().map(|c| c.ms).collect();
+        assert_eq!(at, vec![6600, 12600, 18600, 45100], "a check that starts inside a cut starts where the clip goes on");
+        assert_eq!(clip_gaps(&[(1.0, 2.0)], &[], &[]), vec![(1.0, 2.0)]);
+        let kept = clip_gaps(&[], &[(0.0, 30.0)], &marks(&[1.5, 14.0, 28.8]));
+        assert_eq!(kept, vec![(2.5, 13.0), (15.0, 27.8)], "a second on either side of a check's result stays, however still the screen is");
+        let many: Vec<(f64, f64)> = (0..200).map(|i| (i as f64 * 10.0, i as f64 * 10.0 + 3.0 + (i % 5) as f64)).collect();
+        assert_eq!(clip_gaps(&[], &many, &[]).len(), MAX_GAPS);
+    }
+
+    #[test]
+    fn a_mark_is_a_focus_check_that_somebody_saw_start() {
+        let mut p = empty_progress();
+        p.recording_at = Some("2026-01-01T00:00:00.000Z".into());
+        let raw = json!({"checks": [
+            {"id": "signin", "expect": "Sign in", "result": "pass", "startedMs": 1767225605000_i64, "endedMs": 1767225606000_i64},
+            {"id": 2, "expect": "B", "focus": true, "result": "pass", "startedMs": 1767225630000_i64, "endedMs": 1767225632000_i64},
+            {"id": "a", "expect": "A", "focus": true, "result": "fail", "startedMs": 1767225620000_i64, "endedMs": 1767225622000_i64},
+            {"id": "never", "expect": "C", "focus": true, "result": "blocked"},
+        ]}).to_string();
+        let p = merge_tester(&p, Some(&raw), "2026-01-01T00:01:00.000Z");
+        assert_eq!(change_marks(&p, 14.0), vec![Mark { id: Some("a".into()), expect: "A".into(), start: 6.0, end: 8.0 }, Mark { id: Some("2".into()), expect: "B".into(), start: 16.0, end: 18.0 }]);
+        assert_eq!(change_marks(&Progress { recording_at: None, ..p }, 14.0), vec![]);
+    }
+
+    #[test]
+    fn the_run_page_story_survives_a_second_test() {
+        let first = judged_of(json!({"verdict": "BLOCKED", "summary": "s1", "headline": "Mails go out", "lead": "The mail could not be shown.", "changes": [
+                {"title": "The list opens", "checks": ["a"]}, {"title": "The mail arrives", "detail": "Within a minute.", "checks": ["b", "a"]}, {"title": "Not shown"},
+            ], "proof": ["a.png"], "checks": [
+            {"id": "a", "expect": "A", "observed": "ok", "result": "pass", "proof": ["a.png"]},
+            {"id": "b", "expect": "B", "observed": "no mail", "result": "blocked", "fix": "a mail server"},
+        ]}));
+        let s = settle(&first).unwrap();
+        assert_eq!(s.verdict["headline"], "Mails go out");
+        let second = judged_of(json!({"verdict": "PASS", "summary": "s2", "headline": "Something else", "lead": "Before, no mail went out.", "proof": ["b.png"], "checks": [{"id": "retest-1", "expect": "B", "observed": "sent", "result": "pass", "proof": ["b.png"]}]}));
+        let m = merge_settled(&s.verdict, &second);
+        assert_eq!(m["outcome"], "PASS");
+        assert_eq!(m["verdict"]["headline"], "Mails go out", "both tests read the same diff");
+        assert_eq!(m["verdict"]["lead"], "Before, no mail went out.", "the second test saw the fixed copy");
+        assert_eq!(m["verdict"]["changes"], json!([{"title": "The list opens", "checks": ["a"]}, {"title": "The mail arrives", "detail": "Within a minute.", "checks": ["retest-1", "a"]}, {"title": "Not shown"}]));
+        assert_eq!(merge_settled(&s.verdict, &m), m, "merging again changes nothing");
+        // The second test numbers its checks on its own: its "a" is another check than the first test's.
+        let clash = judged_of(json!({"verdict": "FAIL", "summary": "s2", "checks": [{"id": "a", "expect": "B", "observed": "still no mail", "result": "fail"}, {"id": "a-2", "expect": "C", "observed": "ok", "result": "pass"}]}));
+        let m = merge_settled(&s.verdict, &clash);
+        assert_eq!(m["verdict"]["checks"].as_array().unwrap().iter().map(|c| (c["id"].as_str().unwrap(), c["result"].as_str().unwrap())).collect::<Vec<_>>(), vec![("a", "pass"), ("a-2", "fail"), ("a-2-2", "pass")]);
+        assert_eq!(m["verdict"]["changes"][1]["checks"], json!(["a-2", "a"]), "the mail change names the check that failed");
+        assert_eq!(merge_settled(&s.verdict, &m), m, "merging again changes nothing");
+        // An older runner's second test says nothing of it, and one that skipped leaves the check blocked under its own ID.
+        let skip = judged_of(json!({"verdict": "SKIP", "summary": "", "checks": [], "proof": []}));
+        let left = merge_settled(&s.verdict, &skip);
+        assert_eq!((&left["verdict"]["lead"], &left["verdict"]["changes"][1]["checks"]), (&json!("The mail could not be shown."), &json!(["b", "a"])));
     }
 
     #[test]

@@ -230,8 +230,16 @@ if (existsSync("/app/dist/server/releases.js")) {
   if (!db.sql.prepare("select 1 from pulls where project_id = ? and pr = 41").get(project.id)) {
     const at = "2026-11-20T12:00:00.000Z";
     const summary = "The demo page now shows a clear welcome heading.";
-    const verdict = { verdict: { verdict: "PASS", summary, checks: [{ expect: "The demo page shows its welcome heading.", observed: summary, result: "pass", proof: ["welcome.png"] }], proof: ["welcome.png"] }, outcome: "PASS", problems: [] };
-    const result = db.sql.prepare("insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished) values (?, 41, ?, ?, ?, 'main', 'done', 'PASS', ?, ?, ?, ?, ?, ?)").run(project.id, "Show a welcome heading", commits.head, commits.base, JSON.stringify(verdict), randomBytes(16).toString("hex"), JSON.stringify(["welcome.png", "change.mp4"]), at, at, at);
+    // Older revisions ignore the words and moments for the top of the run page.
+    const verdict = {
+      verdict: {
+        verdict: "PASS", summary, headline: "Visitors now see a welcome heading", lead: "Before, the demo page started without a title.",
+        changes: [{ title: "The demo page greets its visitors", detail: "The heading reads “Welcome to the demo”.", checks: ["heading"] }, { title: "The heading is translated" }],
+        checks: [{ id: "heading", expect: "The demo page shows its welcome heading.", observed: summary, result: "pass", focus: true, proof: ["welcome.png"], area: [120, 60, 520, 160] }], proof: ["welcome.png"],
+      }, outcome: "PASS", problems: [],
+    };
+    const progress = { at: {}, attempt: 1, checks: [], now: [], chapters: [{ id: "heading", expect: "The demo page shows its welcome heading.", ms: 1000 }] };
+    const result = db.sql.prepare("insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, progress, token, files, created, started, finished) values (?, 41, ?, ?, ?, 'main', 'done', 'PASS', ?, ?, ?, ?, ?, ?, ?)").run(project.id, "Show a welcome heading", commits.head, commits.base, JSON.stringify(verdict), JSON.stringify(progress), randomBytes(16).toString("hex"), JSON.stringify(["welcome.png", "change.mp4"]), at, at, at);
     db.setPrClosed(project.id, 41, { at, merged: true, title: "Show a welcome heading" });
     const dir = join(config.dataDir, "runs", String(result.lastInsertRowid));
     mkdirSync(dir, { recursive: true });

@@ -213,6 +213,34 @@ fn each_video_is_cut_and_branded_in_one_encode() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The stretches in which the screen stands still, from a real recording: a page that changes at 6 s and at 20 s,
+/// with a caret that blinks throughout, which is no movement (skipped without ffmpeg).
+#[test]
+fn still_stretches_of_a_recording_are_found() {
+    let sh = |script: &str| std::process::Command::new("bash").arg("-c").arg(script).output().expect("bash");
+    if !sh("command -v ffmpeg").status.success() {
+        eprintln!("ffmpeg is not installed: skipped");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().to_str().unwrap();
+    let (out, work) = (format!("{d}/out"), format!("{d}/work"));
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let page = "drawbox=x=100:y=100:w=300:h=80:color=black:t=fill:enable='gte(t,6)',drawbox=x=100:y=300:w=500:h=60:color=blue:t=fill:enable='gte(t,20)',drawbox=x=700:y=500:w=2:h=16:color=black:t=fill:enable='lt(mod(t,1),0.5)'";
+    let made = sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i color=white:size=1280x720:rate=5:d=32 -vf \"{page}\" -c:v libx264 -preset veryfast -crf 26 -g 25 -pix_fmt yuv420p {}", q(&format!("{out}/recording.mp4"))));
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let found = |start: f64, length: f64| gespann_orchestrator::verify::still_stretches(&String::from_utf8_lossy(&sh(&still_script(&out, &work, start, length)).stdout));
+    let near = |a: &[(f64, f64)], b: &[(f64, f64)]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x.0 - y.0).abs() < 0.35 && (x.1 - y.1).abs() < 0.35);
+    let got = found(2.0, 24.0);
+    assert!(near(&got, &[(0.0, 4.0), (4.0, 18.0), (18.0, 24.0)]), "counted from the clip's start: {got:?}");
+    // A run taken over while its videos were made finds the recording in the work dir; none at all is no error.
+    std::fs::rename(format!("{out}/recording.mp4"), format!("{work}/recording.raw.mp4")).unwrap();
+    assert_eq!(found(2.0, 24.0).len(), 3);
+    std::fs::remove_file(format!("{work}/recording.raw.mp4")).unwrap();
+    assert!(found(2.0, 24.0).is_empty());
+}
+
 /// The hosted recorder writes 30 frames a second: the videos keep at most `MAX_FPS`, cut from one decode;
 /// a test whose result stands only through its clips gets those alone (when ffmpeg is installed).
 #[test]

@@ -51,7 +51,7 @@ export function MediaImage({ frameClassName, className, ...img }: ImgHTMLAttribu
  * Releases the media resource on unmount (iOS Safari leaks hardware decoders across SPA navigations otherwise),
  * retries transient load errors, and recovers when a backgrounded iOS tab returns with a broken player.
  */
-export function MediaVideo({ frameClassName, className, ref, onError, onLoadedMetadata, onCanPlay, src, ...video }: ComponentProps<"video"> & { frameClassName?: string }) {
+export function MediaVideo({ frameClassName, className, errorClassName, ref, onError, onLoadedMetadata, onCanPlay, src, ...video }: ComponentProps<"video"> & { frameClassName?: string; /** Places the line that says it could not load, for a video that fills its frame. */ errorClassName?: string }) {
   const nodeRef = useRef<HTMLVideoElement | null>(null);
   const callerRef = useRef(ref);
   callerRef.current = ref;
@@ -131,7 +131,7 @@ export function MediaVideo({ frameClassName, className, ref, onError, onLoadedMe
         className={cn("block bg-transparent", className)}
       />
       {failed && (
-        <div className="flex items-center justify-between gap-3 border-t border-border bg-card px-3 py-2 text-small text-muted-foreground">
+        <div className={cn("flex items-center justify-between gap-3 border-t border-border bg-card px-3 py-2 text-small text-muted-foreground", errorClassName)}>
           <span>Video could not load.</span>
           <Button size="sm" variant="outline" onClick={reload}>
             Reload video

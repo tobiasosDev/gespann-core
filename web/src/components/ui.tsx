@@ -17,4 +17,5 @@ export * from "./ui/tabs.tsx";
 export * from "./ui/text.tsx";
 export * from "./ui/drawer.tsx";
 export * from "./ui/picker.tsx";
+export * from "./ui/player.tsx";
 export * from "./ui/verdict-band.tsx";

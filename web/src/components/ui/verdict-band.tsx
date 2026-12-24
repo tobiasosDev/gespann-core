@@ -59,6 +59,8 @@ export function VerdictBand({
   level?: 1 | 2;
   className?: string;
 }) {
+  /** Nothing but the word and its sentence: they share one line, so the page's own first screen starts sooner. */
+  const slim = !counts && !detail && !reason && form === "verdict";
   const o = OUTCOMES[outcome];
   const H = level === 1 ? "h1" : "h2";
   const id = useId();
@@ -101,15 +103,16 @@ export function VerdictBand({
         // Hazard tape on the leading edge: the test copy got in the way, not the code.
         <span aria-hidden="true" className="absolute inset-y-0 left-0 w-2 bg-[repeating-linear-gradient(135deg,var(--color-warn)_0_5px,transparent_5px_10px)] sm:w-2.5" />
       )}
-      <div className={cn("grid gap-x-8 gap-y-4 p-4 sm:p-6 lg:grid-cols-[minmax(0,1fr)_auto]", form === "copy" && "pl-6 sm:pl-9")}>
+      <div className={cn("grid gap-x-8 gap-y-4 p-4 lg:grid-cols-[minmax(0,1fr)_auto]", slim ? "sm:px-5 sm:py-3.5 lg:items-center" : "sm:p-6", form === "copy" && "pl-6 sm:pl-9")}>
         <div className="min-w-0">
-          <div className="flex items-center gap-3">
+          <div className={cn("flex items-center gap-3", slim && "flex-wrap gap-y-1")}>
             {disc}
             <H id={id} className={cn("min-w-0 font-display text-display break-words", TEXT[tone])}>
               {word}
             </H>
+            {slim && <p className="min-w-0 text-body text-foreground sm:ml-1">{kicker}</p>}
           </div>
-          <p className="mt-3 max-w-[68ch] text-body font-semibold text-foreground">{kicker}</p>
+          {!slim && <p className="mt-3 max-w-[68ch] text-body font-semibold text-foreground">{kicker}</p>}
           {counts && <p className="mt-1 max-w-[68ch] text-body text-foreground">{counts}</p>}
           {detail && <div className="mt-3 max-w-[72ch] space-y-2 text-body text-foreground">{detail}</div>}
           {reason && <p className="mt-3 max-w-[72ch] text-body break-words text-muted-foreground">{reason}</p>}
@@ -168,6 +171,11 @@ export function Fold({
       <div className="border-t border-border">{children}</div>
     </details>
   );
+}
+
+/** Folds that belong together, as one box with a line between them: a page's details in a place of their own. */
+export function FoldGroup({ children, className }: { children: ReactNode; className?: string }) {
+  return <div className={cn("min-w-0 rounded-lg border border-border bg-card [&>details]:rounded-none [&>details]:border-0 [&>details+details]:border-t [&>details:first-child]:rounded-t-lg [&>details:last-child]:rounded-b-lg", className)}>{children}</div>;
 }
 
 /** Printing shows what is folded; afterwards the fold goes back to how it was. A ref, so it needs no effect. */
