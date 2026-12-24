@@ -343,7 +343,7 @@ fn clips_follow_the_plan_and_fall_back_to_their_windows() {
   { echo "change.mp4 4.000 20.000 12.000 select='not(gte(t,5.000)*lt(t,17.000))',setpts='PTS+(0-12.000*gte(PTS*TB,17.000))/TB',"
     echo "change-flag-on.mp4 22.000 3.000 0.000 "
     echo "recording.mp4 6.500"
-    echo 'chapter 1.500 {"id":"a","expect":"It'"'"'s \\"open\\""}'; } > "$5""#;
+    printf '%s\n' 'chapter 1.500 {"id":"a","expect":"It'"'"'s \"open\""}'; } > "$5""#;
     let said = run(plan, Some(&change), &flags, &sizes);
     near("change.mp4", 8.0);
     near("change.size-phone.mp4", 8.0);
