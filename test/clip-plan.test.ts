@@ -245,11 +245,11 @@ test("the command plans a recording whose recorder writes a frame only on a chan
   const raw = join(work, "raw.mp4");
   // Black, then a picture, then its negative; four frames in 30 s.
   execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=10:d=30", "-vf",
-    "drawbox=c=black:t=fill:enable='lt(t,8)',negate=enable='gte(t,20)',select='eq(n,0)+eq(n,80)+eq(n,200)+eq(n,299)'", "-fps_mode", "vfr", "-pix_fmt", "yuv420p", raw]);
+    "drawbox=c=black:t=fill:enable='lt(t,8)',negate=enable='gte(t,20)',select='eq(n,0)+eq(n,80)+eq(n,200)+eq(n,299)'", "-fps_mode", "vfr", "-pix_fmt", "yuv420p", raw], { timeout: 60_000 });
   writeFileSync(join(work, "start"), "1000");
   writeFileSync(join(work, FOOTAGE), JSON.stringify({ kind: "check", expect: "switches", focus: true, start: 1_018_000, end: 1_022_000 }));
   const planFile = join(work, "plan");
-  const run = spawnSync(process.execPath, ["src/bin.ts", "clip-plan", work, raw, join(work, "start"), planFile, "30", "640", "360", "change.mp4:change:12:13", "--whole"], { encoding: "utf8" });
+  const run = spawnSync(process.execPath, ["src/bin.ts", "clip-plan", work, raw, join(work, "start"), planFile, "30", "640", "360", "change.mp4:change:12:13", "--whole"], { encoding: "utf8", timeout: 60_000 });
   assert.equal(run.status, 0, run.stderr);
   const lines = readFileSync(planFile, "utf8").trim().split("\n").map((l) => l.split(" "));
   assert.deepEqual(lines.map((l) => l[0]), ["change.mp4", "chapter", "recording.mp4"], run.stderr);
