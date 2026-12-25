@@ -401,13 +401,25 @@ const TOOLS: Tool[] = [
       const judged = judgedOf(run);
       const files = filesOf(run);
       const stop = proofStop(run);
+      const allSpans = runSpans(d.db, run.id);
+      const spans = [];
+      let shortCount = 0;
+      let shortMs = 0;
+      for (const s of allSpans) {
+        if (s.phase === "Timing incomplete" || s.ended == null || s.elapsed_ms == null || s.elapsed_ms >= 1000) spans.push(s);
+        else {
+          shortCount++;
+          shortMs += s.elapsed_ms;
+        }
+      }
       const result = {
         ...runRow(d, run),
         ...(stop ? { proof_stop: stop } : {}),
         repo: project.repo,
         started: run.started,
         ...(run.status === "queued" || run.status === "running" ? { wait: waitHint(d.db.runMinutes(project.id), run, Date.now(), d.lite ? `get_run with run_id ${run.id}` : "get_run", !d.lite) } : {}),
-        spans: runSpans(d.db, run.id),
+        spans,
+        ...(shortCount ? { spans_under_1s: { count: shortCount, elapsed_ms: shortMs } } : {}),
         // Tokens the run's Codex steps used (tester, repair, base test); null before any reported.
         tokens: d.db.tokensOfRuns([run.id]).get(run.id) ?? null,
         merge_gate: mergeGate(d, project, run),
