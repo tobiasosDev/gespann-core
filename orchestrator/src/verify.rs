@@ -1299,6 +1299,12 @@ pub fn base_asks(claims: Vec<Value>, measure: Option<Value>) -> Vec<Value> {
     claims.into_iter().chain(measure.map(|m| serde_json::json!({ "measure": m }))).collect()
 }
 
+/// The base test only takes before pictures: no answer of it can change the verdict. A failure to confirm or
+/// investigate and a speed claim are never `compare`.
+pub fn only_pictures(asks: &[Value]) -> bool {
+    !asks.is_empty() && asks.iter().all(|a| a["compare"] == true)
+}
+
 /// The base test's input from its asks: the checks for `claims`, the speed claim for `measure`.
 pub fn split_asks(asks: &[Value]) -> (Vec<Value>, Option<Value>) {
     let measure = asks.iter().find_map(|a| a.get("measure").cloned());
@@ -2413,6 +2419,23 @@ mod tests {
         assert_eq!(claims.len(), 2);
         assert!(claims[0].get("pre_existing").is_some());
         assert_eq!(claims[1]["compare"], true);
+    }
+
+    #[test]
+    fn only_a_base_test_without_a_failure_or_a_measurement_is_about_pictures() {
+        let pictures = base_claims(Some(&compared("PASS")));
+        assert_eq!(pictures.len(), 2);
+        assert!(only_pictures(&base_asks(pictures.clone(), None)));
+        assert!(!only_pictures(&base_asks(pictures, Some(json!({"p50": 200.0})))), "a speed claim is measured there too");
+        let mut both = claimed("PASS");
+        both["verdict"]["checks"][0] = compared("PASS")["verdict"]["checks"][0].clone();
+        assert!(!only_pictures(&base_asks(base_claims(Some(&both)), None)), "a claimed old failure decides the verdict");
+        let mut failed = compared("FAIL");
+        failed["verdict"]["checks"][0]["result"] = json!("fail");
+        let investigated = review_claims(Some(&failed), true);
+        assert_eq!(investigated.len(), 1);
+        assert!(!only_pictures(&investigated), "nor does an investigated failure count as a picture");
+        assert!(!only_pictures(&[]));
     }
 
     #[test]

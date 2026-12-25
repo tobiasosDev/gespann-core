@@ -2779,6 +2779,45 @@ async fn optional_before_pictures_publish_verdict_before_delayed_comparison_and_
     assert_eq!(queued, (1, true), "a late picture queues a comment refresh only");
     assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1, "no second verdict report");
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done");
+    assert_eq!(finishes(&w), [("0123456789ab", false), ("00000000ba5e", true)], "only the base test is judged as pictures");
+    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+    assert!(log.contains("before pictures from main at dddddddddddd: 1 of 1; the verdict stays PASS"), "{log}");
+}
+
+/// The first `verify finish` of each test of the run, and whether it has `--pictures`.
+fn finishes(w: &World) -> Vec<(&'static str, bool)> {
+    w.sb.state(|s| ["0123456789ab", "00000000ba5e"].into_iter().filter_map(|run| {
+        let (_, command) = s.starts.iter().find(|(_, c)| c.contains("gespann verify finish") && c.contains(&format!("--run {run}")))?;
+        Some((run, command.contains(" --pictures ")))
+    }).collect())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_base_report_without_a_kept_picture_says_why_in_the_job_log() {
+    let mut rejected = compare_only_base_verdict();
+    rejected["outcome"] = "FAIL".into();
+    rejected["problems"] = serde_json::json!(["proof file before.png is missing", "a second problem"]);
+    let mut blocked = compare_only_base_verdict();
+    blocked["verdict"]["verdict"] = "BLOCKED".into();
+    blocked["verdict"]["checks"][0]["result"] = "blocked".into();
+    blocked["outcome"] = "BLOCKED".into();
+    for (base, why) in [(rejected, "its report was rejected: proof file before.png is missing"), (blocked, "the test there gave no picture to use")] {
+        let w = world("run", None).await;
+        w.sb.state(|s| {
+            s.tester_done = true;
+            s.first = Some(compare_only_pr_verdict());
+            s.first_files = vec!["after.png".into()];
+            s.base_result = Some(base);
+            s.base_files = vec!["before.png".into()];
+        });
+        let job = w.ctx.db.job(1).unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
+        let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
+        assert!(log.contains(&format!("before pictures from main at dddddddddddd: 0 of 1 ({why}); the verdict stays PASS")), "{log}");
+        let (outcome, judged) = result_of(&w);
+        assert_eq!(outcome.as_deref(), Some("PASS"));
+        assert!(judged["verdict"]["checks"][0].get("before").is_none(), "no picture is attached");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2830,6 +2869,7 @@ async fn mandatory_base_comparisons_wait_before_publishing_verdict() {
         w.sb.state(|s| s.hold_base = false);
         tokio::time::timeout(Duration::from_secs(15), worker).await.unwrap().unwrap();
         assert_eq!(result_of(&w).0.as_deref(), Some("FAIL"), "unconfirmed pre_existing claim fails the run");
+        assert_eq!(finishes(&w), [("0123456789ab", false), ("00000000ba5e", false)], "a claimed old failure keeps the strict rules");
         assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
     }
 
@@ -2859,6 +2899,7 @@ async fn mandatory_base_comparisons_wait_before_publishing_verdict() {
         w.sb.state(|s| s.hold_base = false);
         tokio::time::timeout(Duration::from_secs(15), worker).await.unwrap().unwrap();
         assert_eq!(result_of(&w).0.as_deref(), Some("FAIL"), "slower measured p50 fails the run");
+        assert_eq!(finishes(&w), [("0123456789ab", false), ("00000000ba5e", false)], "a measurement keeps the strict rules");
         assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
     }
 
@@ -2891,6 +2932,7 @@ async fn mandatory_base_comparisons_wait_before_publishing_verdict() {
         assert_eq!(outcome.as_deref(), Some("FAIL"));
         assert_eq!(judged["decision"]["confirmed"], true);
         assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
+        assert_eq!(finishes(&w), [("0123456789ab", false), ("00000000ba5e", false)], "an investigated failure keeps the strict rules");
     }
 }
 

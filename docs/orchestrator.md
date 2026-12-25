@@ -34,6 +34,13 @@ pictures. The run page and the current PR comment get the new evidence when read
 The job still uses sandbox time until cleanup. Failed checks that need confirmation and
 speed comparisons always run before the verdict.
 
+The base branch lacks the change, so a prepared step can fail there although its picture is right.
+When the base test only takes before pictures, the worker calls `gespann verify finish --pictures`,
+and the tester's answers need not match the results recorded in `progress.json`. All other rules
+stay, and so does the check that each named screenshot exists. A base test that also confirms or
+investigates a failure, or measures speed, never gets the flag. A runner that does not know the flag
+ignores it. When no picture was kept, the job log says why.
+
 The change clip, the clip of each flag state and the GIF show only the moments where the app is on the
 screen and something happens. The clip plan (`src/verify/clip-plan.ts`) looks at the recording in
 the sandbox and leaves out the empty desktop, a browser that still shows about:blank or its new-tab page,

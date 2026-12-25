@@ -24,7 +24,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{q, plan_script, still_script, videos_script_with_gaps, Cut, SizeCut, GIF, INTRO_SECS, PLAN};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, base_asks, review_claims, base_measure, change_marks, chapters, clip_gaps, clip_plan, compact_notes, compare_measure, resolve_on_base, split_asks, still_stretches, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, ClipPlan, Mark, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, base_asks, review_claims, base_measure, change_marks, chapters, clip_gaps, clip_plan, compact_notes, compare_measure, only_pictures, resolve_on_base, split_asks, still_stretches, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, ClipPlan, Mark, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -1117,7 +1117,8 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     let message = if measured && claims.is_empty() {
         format!("{}; the verdict is {outcome}", judged["measure"]["line"].as_str().unwrap_or("the speed claim was compared"))
     } else if !failures {
-        format!("before pictures from {on}: {pictures} of {}; the verdict stays {outcome}", claims.len())
+        let lost = if pictures == 0 { format!(" ({})", no_picture(tested.as_ref(), &why)) } else { String::new() };
+        format!("before pictures from {on}: {pictures} of {}{lost}; the verdict stays {outcome}", claims.len())
     } else if p.confirmed_gate {
         format!("comparison with {on}: {}", judged["verdict"]["summary"].as_str().unwrap_or(&outcome))
     } else if !a.clean {
@@ -1131,6 +1132,19 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     let (from, to, files, verdict) = (&format!("{bdir}/out"), &format!("{dir}/out"), &carried, &judged);
     keep_for_rollback(cx,"base.keep",keep_first(cx,b,from,to,BASE,files,verdict)).await?;
     Ok(Attempt { judged: Some(judged), outcome, clean: a.clean && tested.as_ref().is_none_or(|t| t.clean), ..a })
+}
+
+/// Why no before picture was kept: what stopped the base test (`why`), else the first rule its report broke.
+fn no_picture(tested: Option<&Attempt>, why: &str) -> String {
+    let reason = match tested.filter(|t| t.error.is_none()) {
+        None => why.to_string(),
+        Some(t) => match t.judged.as_ref().and_then(|j| j["problems"][0].as_str()) {
+            Some(problem) => format!("its report was rejected: {problem}"),
+            None if t.counts => "the test there gave no picture to use".into(),
+            None => "the test there did not finish".into(),
+        },
+    };
+    cut(&reason.replace('\n', " "), 300)
 }
 
 /// The journal also saves a timed-out result when cancellation prevented launch.
@@ -1741,11 +1755,13 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     // a process started before takeover. Record the selection before launching our own finish.
     let protocol = finish_protocol(cx, n).await?;
     let switch = if protocol == 2 { " --facts" } else { "" };
+    // Decided here, from what this worker asked for; an older runner ignores the flag and stays strict.
+    let pictures = if claims.is_some_and(|(asks, _)| only_pictures(asks)) { " --pictures" } else { "" };
     let wait = if cancelled() { 0 } else { 600 };
     let command = with_env(
         b,
         &format!(
-            "cd {} && gespann verify finish{switch} --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir} --wait {wait}",
+            "cd {} && gespann verify finish{switch}{pictures} --recipe {} --pr {} --head {} --base {} --run {gid} --dir {dir} --wait {wait}",
             b.repo, b.recipe, run.pr, run.head, run.base
         ),
     );
