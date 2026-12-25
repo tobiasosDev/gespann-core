@@ -330,6 +330,8 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     const pull = pulls.find(({ apiRepo }) => path.startsWith(`${apiRepo}/`));
     if (!pull || !(method === "GET" ? canReadPull(pull) : scopedPull(pull))) return json({ message: `No fixture endpoint for ${method} ${path}` }, 404);
     const { apiRepo, pr, checks, comments } = pull;
+    // The seeded branches were never pushed: a run's push time stays unknown, as in test/process/github.mjs.
+    if (method === "GET" && path === `${apiRepo}/activity`) return json([]);
     const pullMatch = path.slice(apiRepo.length).match(/^\/pulls\/(\d+)(\/files)?$/);
     const scenarioPull = pull === demoPull && pullMatch && scenarioPulls.get(Number(pullMatch[1]));
     if (method === "GET" && scenarioPull) {
