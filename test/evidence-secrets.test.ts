@@ -52,7 +52,7 @@ function setup(t: { after: (fn: () => void) => void }) {
   const server = createApp({ config, db, github: () => { throw new Error("no github in this test"); }, githubReady: () => false });
   const pages = async () => {
     const answers: { path: string; status: number; body: string }[] = [];
-    for (const path of [`/api/projects/${p}`, `/api/projects/${p}/runs`, `/api/runs/${run}`]) {
+    for (const path of ["/api/projects", `/api/projects/${p}`, `/api/projects/${p}/runs`, `/api/runs/${run}`]) {
       const res = await server.request(path, { headers: { Cookie: `gs=${"o".repeat(64)}`, "x-gespann": "1" } });
       answers.push({ path, status: res.status, body: await res.text() });
     }
@@ -61,12 +61,21 @@ function setup(t: { after: (fn: () => void) => void }) {
   return { db, p, run, job, pages, owner };
 }
 
-test("the project, its runs and a run load with every kind of stored secret, and none of them shows", async (t) => {
+test("the project list, a project, its runs and a run load with every kind of stored secret, and none of them shows", async (t) => {
   const { pages } = setup(t);
   for (const { path, status, body } of await pages()) {
     assert.equal(status, 200, path);
     for (const [kind, plain] of Object.entries(PLAIN)) assert.equal(body.includes(plain), false, `${path} shows the ${kind} secret`);
   }
+});
+
+test("the project list sends of the newest run only the fields it shows", async (t) => {
+  const { db, run, pages } = setup(t);
+  db.updateRun(run, { conflict: JSON.stringify(["src/checkout.ts"]) });
+  const list = (await pages()).find((a) => a.path === "/api/projects")!;
+  const { last } = (JSON.parse(list.body) as { projects: { last: Record<string, unknown> }[] }).projects[0]!;
+  assert.deepEqual(Object.keys(last), ["id", "pr", "branch", "status", "outcome", "conflict", "created", "started"]);
+  assert.equal(last.conflict, "[]", "that there is a conflict, not in which files");
 });
 
 // A value no writer stores, one sealed with another key, and a sealed sign-in that is not the JSON its writer stores.

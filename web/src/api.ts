@@ -292,7 +292,8 @@ export interface ProjectRow {
   default_branch: string;
   setup: "none" | "queued" | "running" | "ready" | "failed";
   active: number;
-  last?: RunRow;
+  /** The newest run, only with what the list shows; `conflict` is set or null, without the files. */
+  last?: Pick<RunRow, "id" | "pr" | "branch" | "status" | "outcome" | "conflict" | "created" | "started">;
 }
 
 /** What wants a person now, across the user's projects: the sidebar's "Needs a look" (src/server/attention.ts). */

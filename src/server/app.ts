@@ -810,7 +810,10 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   app.get("/api/projects", (c) => {
     const projects = db.projects(me(c).id).map((p) => {
-      const last = db.runs(p.id, 1)[0];
+      const r = db.runs(p.id, 1)[0];
+      // Only what the list shows. A run's texts (title, error, verdict) need the evidence filter, so they stay out.
+      // `conflict` says only that there is one, not in which files.
+      const last = r && { id: r.id, pr: r.pr, branch: r.branch, status: r.status, outcome: r.outcome, conflict: r.conflict && "[]", created: r.created, started: r.started };
       return { id: p.id, repo: p.repo, source: p.source, default_branch: p.default_branch, setup: p.setup, active: p.active, ...(last ? { last } : {}) };
     });
     return c.json({ projects });
