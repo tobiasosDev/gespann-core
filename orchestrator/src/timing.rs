@@ -24,7 +24,9 @@ impl Writer {
     pub(crate) fn file(path: String) -> Self {
         Self::start(move |rx| {
             let Ok(c) = rusqlite::Connection::open(path) else { return };
-            if c.execute_batch("pragma foreign_keys=on; pragma busy_timeout=0").is_err() {
+            // This connection runs on its own thread, so no run waits for it. Absorb other
+            // writes without dropping timing spans, while keeping the wait bounded.
+            if c.execute_batch("pragma foreign_keys=on; pragma busy_timeout=1000").is_err() {
                 return;
             }
             for task in rx {
