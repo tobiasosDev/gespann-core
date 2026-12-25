@@ -70,6 +70,9 @@ struct Binding {
 
 const BINDING: &str = "sandbox.binding";
 
+/// How long a run waits for the sandbox an older run of its PR still holds.
+const OLDER_RUN_WAIT: Duration = Duration::from_secs(20);
+
 /// A sandbox of the project for this job, reused across jobs: it keeps the repo, the images and the
 /// build caches. Each job holds its own, so jobs of one project run side by side without sharing a
 /// checkout; a project gets another sandbox when all of its sandboxes are busy. After a takeover the
@@ -109,6 +112,9 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
     }
     let force_new = binding.is_none() && fresh;
     let take = || if force_new { Ok(None) } else if fork { db.own_fork_slot(p.id, cx.job.id) } else { db.take_slot_on(p.id, cx.job.id, Some(&provider)) };
+    if binding.is_none() && !fresh && !fork && cx.job.restarts == 0 {
+        wait_for_older_run(cx, p, &provider).await?;
+    }
     let mut slot = take()?;
     // A sandbox deleted by hand, or made by the provider the instance used before, is replaced.
     while let Some(s) = slot.clone() {
@@ -218,6 +224,30 @@ pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Resul
         return Err(e);
     }
     Ok(b)
+}
+
+/// A new push starts while the run it replaces still stops, and that run's sandbox has just built the same PR:
+/// a short wait for it beats building on another one. Not for an extra sandbox, which is deleted when its job
+/// ends, nor for one in cleanup quarantine, whose stop may never be confirmed.
+async fn wait_for_older_run(cx: &Cx<'_>, p: &Project, provider: &str) -> Result<()> {
+    let Some(run) = cx.job.run_id else { return Ok(()) };
+    let db = &cx.ctx.db;
+    let until = tokio::time::Instant::now() + OLDER_RUN_WAIT;
+    let mut said = false;
+    while let Some(slot) = db.older_run_slot(p.id, run, provider)? {
+        if tokio::time::Instant::now() >= until || !db.retained_slot_ids(p.id, provider, cx.retained_project_slots())?.contains(&slot.id) {
+            break;
+        }
+        if !said {
+            cx.log(&format!("sandbox {} still belongs to an older run of this PR; waiting up to {} s for it", slot.sandbox_id, OLDER_RUN_WAIT.as_secs()));
+            said = true;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if cx.stopped() {
+            bail!("run cancelled before sandbox");
+        }
+    }
+    Ok(())
 }
 
 /// `replace(/[^A-Za-z0-9-]+/g, "-")`.
