@@ -859,3 +859,35 @@ test("get_run's wait: this project's usual run time and when to ask again, witho
   assert.doesNotMatch(SKILL_MD, /gh pr checks/);
   assert.match(SKILL_MD, /ask_again_in_minutes/);
 });
+
+test("MCP get_run summarizes finished spans under 1 s while keeping longer, unfinished and warning spans", async () => {
+  const { db, server, tobi, shop, call } = setup();
+  const { token } = db.createToken(tobi.id, "x");
+  const id = db.createRun({ project_id: shop, pr: 11, title: "Spans", head: "7".repeat(40), base: "b".repeat(40), base_ref: "main", token: "7".repeat(32) });
+  db.updateRun(id, { status: "running", started: "2026-12-01T12:00:00.000Z" });
+  db.sql.prepare("delete from run_spans where run_id = ?").run(id);
+  const ins = db.sql.prepare("insert into run_spans(run_id,attempt,source_key,phase,detail,started,ended,elapsed_ms,outcome) values(?,1,?,?,?,?,?,?,?)");
+  ins.run(id, "short", "Prepare step", "Detect tool", 1000, 1040, 40, "ok");
+  ins.run(id, "long", "Check", "Checkout flow", 2000, 4000, 2000, "ok");
+  ins.run(id, "open", "Screenshot", "Cart view", 5000, null, null, null);
+
+  const running = (await call(token, "get_run", { run_id: id })).structuredContent;
+  assert.deepEqual(running.spans.map((s: { phase: string }) => s.phase), ["Check", "Screenshot"]);
+  assert.deepEqual(running.spans_under_1s, { count: 1, elapsed_ms: 40 });
+
+  // Web API keeps every span, including short finished ones.
+  db.createSession("s".repeat(64), tobi.id);
+  const web = (await (await server.request(`/api/runs/${id}`, { headers: { Cookie: `gs=${"s".repeat(64)}` } })).json()) as { spans: { phase: string }[] };
+  assert.deepEqual(web.spans.map((s) => s.phase), ["Prepare step", "Check", "Screenshot"]);
+
+  // A finished run with an incomplete timeline still keeps the Timing incomplete warning.
+  db.updateRun(id, { status: "done", outcome: "PASS", finished: "2026-12-01T12:01:00.000Z" });
+  const done = (await call(token, "get_run", { run_id: id })).structuredContent;
+  assert.deepEqual(done.spans.map((s: { phase: string }) => s.phase), ["Check", "Screenshot", "Timing incomplete"]);
+  assert.deepEqual(done.spans_under_1s, { count: 1, elapsed_ms: 40 });
+
+  // When no short finished span is omitted, spans_under_1s is omitted.
+  db.sql.prepare("delete from run_spans where run_id = ? and source_key = 'short'").run(id);
+  const noneShort = (await call(token, "get_run", { run_id: id })).structuredContent;
+  assert.equal(noneShort.spans_under_1s, undefined);
+});
