@@ -92,7 +92,7 @@ The tester runs on your own account, so gespann sends no model bill. Pick one:
 - Parallel PR tests use separate sandbox slots. Run data is pruned when a slot is reused.
 - **Settings** shows your running sandboxes and your sandbox time per month. You can lower how many jobs run at once.
 - PRs waiting for upstream CI leave sandbox lanes free for ready jobs.
-- A cancelled or superseded run frees its lane within seconds, also when the sandbox service stops answering. Its sandbox returns to the project once its stop is confirmed. Until then, the next run uses another sandbox.
+- A cancelled or superseded run frees its lane within seconds, also when the sandbox service stops answering. Its sandbox returns to the project once its stop is confirmed. Until then, other runs use another sandbox; the next run of the same PR first waits up to 20 seconds for it.
 
 ### The environment recipe
 

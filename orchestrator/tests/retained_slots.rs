@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gespann_orchestrator::config::Config;
-use gespann_orchestrator::db::{now, Db, Proc, SlotCleanup};
+use gespann_orchestrator::db::{now, Db, Job, Proc, SlotCleanup};
 use gespann_orchestrator::jobs;
 use gespann_orchestrator::sandbox::pool::{Pool, Provider};
 use gespann_orchestrator::sandbox::remote::Remote;
@@ -596,4 +596,114 @@ async fn sweep_retry_stops_secondary_immediately_and_primary_warm() {
     let st = h.remote.lock().unwrap();
     assert!(st.stops.contains(&("sbx-1".into(), json!({}))), "primary stop retry stays warm: {:?}", st.stops);
     assert!(st.stops.contains(&("sbx-2".into(), json!({ "immediate": true }))), "secondary stop retry is immediate: {:?}", st.stops);
+}
+
+const WAITS: &str = "waiting up to 20 s for it";
+
+/// A job of an older run of PR 5 still holds the project's warm sandbox, sbx-1.
+async fn older_run_holds_primary(retained_project_slots: Option<u32>, run_status: &str) -> (Harness, Job) {
+    let h = setup_harness(Platform::Linux, retained_project_slots).await;
+    let seed = enqueue_claimed(&h.ctx.db, "suggest", None);
+    run_job(&h, seed).await;
+    let old = enqueue_claimed_run(&h.ctx.db, 5, false);
+    assert_eq!(h.ctx.db.take_slot(1, old.id).unwrap().unwrap().sandbox_id, "sbx-1");
+    h.ctx.db.with(|c| c.execute("update runs set status = ? where id = ?", rusqlite::params![run_status, old.run_id])).unwrap();
+    (h, old)
+}
+
+/// Runs `job` to its end and calls `meanwhile` once its log says that it waits. Returns the job's status and log and
+/// every sandbox created so far.
+async fn run_replacing(h: &Harness, job: &Job, meanwhile: impl FnOnce(&Db)) -> (String, String, Vec<String>) {
+    let db = &h.ctx.db;
+    let running = tokio::spawn(jobs::process_with_poll(h.ctx.clone(), job.clone(), Duration::from_millis(5)));
+    while !running.is_finished() && !db.job_log(job.id).unwrap().unwrap().contains(WAITS) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    meanwhile(db);
+    tokio::time::timeout(Duration::from_secs(60), running).await.expect("job finishes in time").unwrap();
+    let created = h.remote.lock().unwrap().created.iter().map(|(id, _)| id.clone()).collect();
+    (db.job(job.id).unwrap().unwrap().status, db.job_log(job.id).unwrap().unwrap(), created)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_push_reuses_the_sandbox_of_the_run_it_replaces() {
+    let (h, old) = older_run_holds_primary(Some(2), "cancelled").await;
+    let new = enqueue_claimed_run(&h.ctx.db, 5, false);
+    let (status, log, created) = run_replacing(&h, &new, |db| db.finish_job(&old, "cancelled", None).unwrap()).await;
+    assert_eq!(created, ["sbx-1"], "{log}");
+    assert_eq!(status, "done", "{log}");
+    assert_eq!(log.matches(WAITS).count(), 1, "one line explains the gap: {log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_push_waits_for_a_reported_run_that_still_takes_before_pictures() {
+    let (h, old) = older_run_holds_primary(Some(2), "done").await;
+    let new = enqueue_claimed_run(&h.ctx.db, 5, false);
+    let (status, log, created) = run_replacing(&h, &new, |db| db.finish_job(&old, "done", None).unwrap()).await;
+    assert_eq!(created, ["sbx-1"], "{log}");
+    assert_eq!(status, "done", "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_push_takes_another_sandbox_when_the_replaced_run_does_not_free_its_own() {
+    let (h, _old) = older_run_holds_primary(Some(2), "cancelled").await;
+    let new = enqueue_claimed_run(&h.ctx.db, 5, false);
+    let (status, log, created) = run_replacing(&h, &new, |_| {}).await;
+    assert!(log.contains(WAITS), "{log}");
+    assert_eq!(created, ["sbx-1", "sbx-2"], "{log}");
+    assert_eq!(status, "done", "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_cancelled_while_it_waits_takes_no_sandbox() {
+    let (h, old) = older_run_holds_primary(Some(2), "cancelled").await;
+    let new = enqueue_claimed_run(&h.ctx.db, 5, false);
+    let (status, log, created) = run_replacing(&h, &new, |db| {
+        db.with(|c| c.execute("update runs set status = 'cancelled' where id = ?", [new.run_id])).unwrap();
+    }).await;
+    assert_eq!(created, ["sbx-1"], "{log}");
+    assert_eq!(status, "cancelled", "{log}");
+    assert_eq!(h.ctx.db.slots(1).unwrap()[0].job_id, Some(old.id), "the older run keeps its sandbox");
+}
+
+/// Runs `job`, which must not wait, and compares every sandbox created so far.
+async fn assert_does_not_wait(h: &Harness, job: &Job, created: [&str; 2]) {
+    let (status, log, all) = run_replacing(h, job, |_| {}).await;
+    assert!(!log.contains(WAITS), "{log}");
+    assert_eq!(all, created, "{log}");
+    assert_eq!(status, "done", "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_of_another_pr_does_not_wait() {
+    let (h, _old) = older_run_holds_primary(Some(2), "cancelled").await;
+    let new = enqueue_claimed_run(&h.ctx.db, 6, false);
+    assert_does_not_wait(&h, &new, ["sbx-1", "sbx-2"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_of_a_fork_pr_does_not_wait() {
+    let (h, _old) = older_run_holds_primary(Some(2), "cancelled").await;
+    let new = enqueue_claimed_run(&h.ctx.db, 5, true);
+    assert_does_not_wait(&h, &new, ["sbx-1", "sbx-fork-2"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_push_does_not_wait_for_a_quarantined_sandbox() {
+    let (h, _old) = older_run_holds_primary(Some(2), "cancelled").await;
+    let slot = h.ctx.db.slots(1).unwrap().remove(0);
+    let provider = h.ctx.pool.get(0).unwrap().key();
+    h.ctx.db.quarantine_slot(&SlotCleanup { scope: None, slot_id: slot.id, sandbox_id: slot.sandbox_id, provider, remove: false, teardown: None }).unwrap();
+    let new = enqueue_claimed_run(&h.ctx.db, 5, false);
+    assert_does_not_wait(&h, &new, ["sbx-1", "sbx-2"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_push_does_not_wait_for_an_extra_sandbox_that_is_deleted_when_its_job_ends() {
+    // This provider keeps one sandbox per project, and a run of another PR holds it.
+    let (h, _other) = older_run_holds_primary(None, "running").await;
+    let old = enqueue_claimed_run(&h.ctx.db, 7, false);
+    h.ctx.db.add_slot(1, "sbx-extra", old.id).unwrap();
+    let new = enqueue_claimed_run(&h.ctx.db, 7, false);
+    assert_does_not_wait(&h, &new, ["sbx-1", "sbx-2"]).await;
 }

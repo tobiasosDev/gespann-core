@@ -1400,6 +1400,22 @@ impl Db {
             Ok(None)
         })
     }
+    /// The slot `take_slot_on` would pick next, if the running job of an older run of the same PR still holds it.
+    pub(crate) fn older_run_slot(&self, project_id: i64, run_id: i64, provider: &str) -> Result<Option<Slot>> {
+        self.with(|c| {
+            let next = c.query_row(
+                "select s.*, h.id is not null as held from slots s left join jobs h on h.id = s.job_id and h.status in ('queued', 'running')
+                 where s.project_id = ?1 and s.fork = 0 and (s.provider is null or s.provider = ?3)
+                   and not exists (select 1 from slot_cleanup q where q.slot_id = s.id and q.sandbox_id = s.sandbox_id)
+                   and (h.id is null or (h.status = 'running' and exists (
+                     select 1 from runs old join runs new on new.project_id = old.project_id and new.pr = old.pr and new.id > old.id
+                     where old.id = h.run_id and new.id = ?2)))
+                 order by s.id limit 1",
+                rusqlite::params![project_id, run_id, provider], |r| Ok((slot_row(r)?, r.get::<_, bool>("held")?)),
+            ).optional()?;
+            Ok(next.and_then(|(slot, held)| held.then_some(slot)))
+        })
+    }
     pub fn add_slot(&self, project_id: i64, sandbox_id: &str, job_id: i64) -> Result<Slot> {
         self.add_slot_as(project_id, sandbox_id, job_id, false)
     }
