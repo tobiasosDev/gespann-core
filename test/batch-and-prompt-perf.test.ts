@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { defaultBaseUrl, imageLooksBlank, resolveStepUrl, safeShotName } from "../src/verify/batch.ts";
+import { defaultBaseUrl, imageLooksBlank, resolveStepUrl, runAssertions, safeShotName } from "../src/verify/batch.ts";
 import { buildContextPacket, DIFF_PATCH_FILE, DIFF_STAT_FILE, hasSpeedClaim } from "../src/verify/context.ts";
 import { compactNotes } from "../src/verify/notes.ts";
 import { picturePlan, promptFor, testerPrompt } from "../src/verify/prompt.ts";
@@ -229,4 +229,69 @@ test("imageLooksBlank distinguishes a solid blank frame from a rendered screensh
   if (!mk(["-f", "lavfi", "-i", "testsrc=s=320x180:d=0.1", "-frames:v", "1", drawn])) return;
   assert.equal(imageLooksBlank(blank), true);
   assert.equal(imageLooksBlank(drawn), false);
+});
+
+test("runAssertions checks bare selector visibility and rejects malformed or unknown assertions", async () => {
+  const visibleSelectors = new Set(["#present"]);
+  const driver = {
+    kind: "playwright",
+    setViewport: async () => undefined,
+    goto: async () => undefined,
+    waitReady: async () => undefined,
+    click: async () => undefined,
+    fill: async () => undefined,
+    type: async () => undefined,
+    select: async () => undefined,
+    press: async () => undefined,
+    hover: async () => undefined,
+    upload: async () => undefined,
+    scroll: async () => undefined,
+    expectDialog: () => undefined,
+    evaluate: async () => undefined,
+    screenshotTo: async () => true,
+    url: async () => "http://127.0.0.1:4000/",
+    title: async () => "Home",
+    textExcerpt: async () => "Home",
+    overflow: async () => ({ x: false, scrollWidth: 100, innerWidth: 100 }),
+    elementHints: async () => [],
+    isVisible: async (target: { selector?: string; text?: string }) => Boolean(target.selector && visibleSelectors.has(target.selector)),
+    waitVisible: async () => false,
+    waitHidden: async () => true,
+    textOf: async () => null,
+    mirrorWarnings: async () => [],
+    waitForShotReady: async () => undefined,
+    flushPaint: async () => undefined,
+    drainErrors: () => ({ consoleErrors: [], pageErrors: [], failedRequests: [], dialogs: [] }),
+    close: async () => undefined,
+  } as const;
+  const run = (asserts: Record<string, unknown>[]) =>
+    runAssertions(
+      driver as Parameters<typeof runAssertions>[0],
+      asserts as Parameters<typeof runAssertions>[1],
+      { consoleErrors: [], pageErrors: [], failedRequests: [], dialogs: [] },
+      { x: false, scrollWidth: 100, innerWidth: 100 },
+      "http://127.0.0.1:4000/",
+      "Home",
+      10,
+    );
+
+  const missingSelector = await run([{ selector: "#does-not-exist" }]);
+  assert.equal(missingSelector.results.length, 1);
+  assert.equal(missingSelector.results[0]?.ok, false);
+
+  const presentSelector = await run([{ selector: "#present" }]);
+  assert.equal(presentSelector.results.length, 1);
+  assert.equal(presentSelector.results[0]?.ok, true);
+
+  const bareEquals = await run([{ equals: "Home" }]);
+  assert.equal(bareEquals.results.length, 1);
+  assert.equal(bareEquals.results[0]?.ok, false);
+
+  const typoKey = await run([{ urlContain: "/home" }]);
+  assert.equal(typoKey.results.length, 1);
+  assert.equal(typoKey.results[0]?.ok, false);
+
+  const emptyAssertion = await run([{}]);
+  assert.equal(emptyAssertion.results.length, 1);
+  assert.equal(emptyAssertion.results[0]?.ok, false);
 });

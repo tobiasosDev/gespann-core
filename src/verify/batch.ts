@@ -1285,7 +1285,7 @@ async function runOneStep(driver: BrowserDriver, step: BatchStep, baseUrl: strin
   }
 }
 
-async function runAssertions(
+export async function runAssertions(
   driver: BrowserDriver,
   asserts: BatchAssertion[],
   errors: { consoleErrors: string[]; pageErrors: string[]; failedRequests: string[]; dialogs: DialogRecord[] },
@@ -1308,7 +1308,28 @@ async function runAssertions(
     for (const d of more.dialogs) if (errors.dialogs.length < 20) errors.dialogs.push(d);
   };
 
+  const assertKeys = new Set([
+    "visible",
+    "hidden",
+    "selector",
+    "contains",
+    "equals",
+    "urlContains",
+    "noConsoleErrors",
+    "noFailedRequests",
+    "noHorizontalOverflow",
+  ]);
+
   for (const a of asserts) {
+    if (!a || typeof a !== "object") {
+      results.push({ ok: false, detail: `invalid assertion: ${JSON.stringify(a)}` });
+      continue;
+    }
+    const before = results.length;
+    const unknown = Object.keys(a).filter((k) => !assertKeys.has(k));
+    if (unknown.length) {
+      results.push({ ok: false, detail: `unknown assertion key(s): ${unknown.join(", ")}` });
+    }
     if (a.visible) {
       const ok = await driver.waitVisible(a.visible, assertWaitMs);
       waited = true;
@@ -1340,6 +1361,11 @@ async function runAssertions(
         const ok = (actual ?? "").includes(a.contains);
         results.push({ ok, detail: ok ? `${a.selector} contains "${a.contains}"` : `${a.selector}: missing "${a.contains}" in "${(actual ?? "").trim().slice(0, 120)}"` });
       }
+    } else if (a.selector) {
+      const selector = a.selector;
+      const ok = await pollUntil(() => driver.isVisible({ selector }), assertWaitMs);
+      waited = true;
+      results.push({ ok, detail: ok ? `visible: ${selector}` : `expected visible: ${selector}` });
     } else if (!a.selector && a.contains !== undefined) {
       const needle = a.contains;
       let ok = latestText.includes(needle);
@@ -1351,6 +1377,8 @@ async function runAssertions(
         waited = true;
       }
       results.push({ ok, detail: ok ? `page contains "${needle}"` : `page missing "${needle}"` });
+    } else if (!a.selector && a.equals !== undefined) {
+      results.push({ ok: false, detail: 'assertion "equals" requires "selector"' });
     }
     if (a.urlContains) {
       const needle = a.urlContains;
@@ -1380,6 +1408,9 @@ async function runAssertions(
         ok: !latestOverflow.x,
         detail: !latestOverflow.x ? "no horizontal overflow" : `horizontal overflow (${latestOverflow.scrollWidth}px > ${latestOverflow.innerWidth}px)`,
       });
+    }
+    if (results.length === before) {
+      results.push({ ok: false, detail: `empty or unsupported assertion: ${JSON.stringify(a)}` });
     }
   }
   mergeErrors();
