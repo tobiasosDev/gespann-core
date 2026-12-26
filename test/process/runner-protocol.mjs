@@ -1,5 +1,4 @@
-// Drive the installed CLI with the same prepare/finish contract the worker uses. Tests can
-// point TEST_ORCHESTRATOR and TEST_GESPANN_SERVER_BIN at independently built releases.
+// Drive the installed CLI with the same prepare/finish contract the worker uses.
 import { execFile } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

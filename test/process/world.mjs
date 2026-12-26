@@ -42,7 +42,7 @@ export const previousWorker = process.env.TEST_OLD_ORCHESTRATOR;
 export const previousServer = process.env.TEST_OLD_SERVER;
 
 /** `root`: another checkout's server, e.g. the previous release's (versions.mjs). */
-export function startServer(t, dir, { port = 0, githubUrl, preload, scoped, entry = process.env.TEST_GESPANN_SERVER_BIN || "src/bin.ts", serverEnv, root: cwd = root } = {}) {
+export function startServer(t, dir, { port = 0, githubUrl, preload, scoped, entry = "src/bin.ts", serverEnv, root: cwd = root } = {}) {
   const imports = ["test/process/github-fetch.mjs", ...(preload ? [preload] : [])];
   const args = imports.flatMap((file) => ["--import", fileURLToPath(new URL(file, root))]);
   return start(t, process.execPath, [...args, entry, "serve"], {

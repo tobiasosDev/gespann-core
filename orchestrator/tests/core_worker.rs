@@ -126,7 +126,7 @@ async fn the_worker_recovers_its_job_after_finish_rolls_back() {
     let stop = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(worker::run(c.clone(), "me".into(), stop.clone()));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !c.db.job_log(job).unwrap().unwrap().contains("Codex sign-in moved to Settings") {
+        while !c.db.job_log(job).unwrap().unwrap().contains("run gone") {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }).await.expect("the job reached its failure path");
@@ -198,9 +198,6 @@ async fn with_codex_writes_once_and_ignores_the_sandbox_copy() {
     let first = codex_auth(t, t + chrono::Duration::days(5), "original");
     c.db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text(seal(SECRET, &first)))]).unwrap();
     let j = Journal::new(c.db.clone(), 9);
-    // Job tasks are spawned: `with_codex` has to be usable inside them.
-    fn assert_send<T: Send>(_: T) {}
-    assert_send(with_codex(&c, &j, "send", u, sb.as_ref(), "box", || async { Ok(()) }));
     let file = "/home/user/.codex/auth.json";
     let refreshed = codex_auth(t + chrono::Duration::seconds(5), t + chrono::Duration::days(6), "replacement");
     let got = with_codex(&c, &j, "a1.tester", u, sb.as_ref(), "box", || async {

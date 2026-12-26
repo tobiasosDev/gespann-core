@@ -1143,11 +1143,6 @@ pub fn review_claims(j: Option<&Value>, confirmed: bool) -> Vec<Value> {
 /// the change could not be shown: the run is BLOCKED, never PASS, and its summary says why. A check marked
 /// `compare` gets the base's observation and screenshots as `before`, and its outcome stays. `on` names the base (`main at 0d742738`). The list names the base
 /// test's proof files to keep, renamed with `BASE`.
-#[cfg(test)]
-fn confirm_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str) -> (Value, Vec<String>) {
-    resolve_on_base(judged, base, on, why, false)
-}
-
 pub fn resolve_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str, confirmed: bool) -> (Value, Vec<String>) {
     let mut judged = judged.clone();
     let base_checks = base.filter(|b| clean(b)).and_then(|b| b["verdict"]["checks"].as_array().cloned()).unwrap_or_default();
@@ -1271,21 +1266,10 @@ pub fn base_measure(j: Option<&Value>) -> Option<Value> {
     Some(j["measured"].clone())
 }
 
-/// The base test asks: the claimed checks, and the speed claim as `{"measure": …}` after them.
-pub fn base_asks(claims: Vec<Value>, measure: Option<Value>) -> Vec<Value> {
-    claims.into_iter().chain(measure.map(|m| serde_json::json!({ "measure": m }))).collect()
-}
-
 /// The base test only takes before pictures: no answer of it can change the verdict. A failure to confirm or
 /// investigate and a speed claim are never `compare`.
-pub fn only_pictures(asks: &[Value]) -> bool {
-    !asks.is_empty() && asks.iter().all(|a| a["compare"] == true)
-}
-
-/// The base test's input from its asks: the checks for `claims`, the speed claim for `measure`.
-pub fn split_asks(asks: &[Value]) -> (Vec<Value>, Option<Value>) {
-    let measure = asks.iter().find_map(|a| a.get("measure").cloned());
-    (asks.iter().filter(|a| a.get("measure").is_none()).cloned().collect(), measure)
+pub fn only_pictures(claims: &[Value], has_measure: bool) -> bool {
+    !has_measure && !claims.is_empty() && claims.iter().all(|a| a["compare"] == true)
 }
 
 /// One side's numbers: p50 and p99 in ms, successes and requests.
@@ -1386,7 +1370,7 @@ pub fn compare_measure(judged: &Value, base: Option<&Value>, base_ref: &str, why
     judged
 }
 
-/// Keeps large `NOTES.md` files from bloating every agent turn (mirrors `compactNotes` in `src/verify/notes.ts`).
+/// Keeps large `NOTES.md` files from bloating every agent turn.
 /// Short notes stay inline; large ones keep their overview and a line-numbered heading index pointing to `file_path`.
 pub fn compact_notes(text: &str, file_path: &str) -> String {
     const MAX_INLINE: usize = 4000;
@@ -2271,7 +2255,7 @@ mod tests {
 
     #[test]
     fn a_claim_that_fails_the_same_way_on_the_base_stays_with_the_base_proof() {
-        let (j, carried) = confirm_on_base(&claimed("PASS"), Some(&on_base("fail", true)), "main at 0d742738", "");
+        let (j, carried) = resolve_on_base(&claimed("PASS"), Some(&on_base("fail", true)), "main at 0d742738", "", false);
         assert_eq!(j["outcome"], "PASS");
         let c = &j["verdict"]["checks"][1];
         assert_eq!(c["pre_existing"], "Ran on main at 0d742738 without this PR and failed the same way: black on the right");
@@ -2284,7 +2268,7 @@ mod tests {
     fn a_rejected_verdict_on_the_base_cannot_confirm_a_claim() {
         let mut base = on_base("fail", true);
         base["problems"] = json!(["checks entry 1 needs nonempty text for observed"]);
-        let (j, carried) = confirm_on_base(&claimed("PASS"), Some(&base), "main", "");
+        let (j, carried) = resolve_on_base(&claimed("PASS"), Some(&base), "main", "", false);
         assert_eq!(j["outcome"], "FAIL");
         assert!(carried.is_empty());
     }
@@ -2297,7 +2281,7 @@ mod tests {
             (Some(on_base("blocked", false)), "it could not be run there: black on the right"),
             (None, "it could not be run there (the copy did not come up)"),
         ] {
-            let (j, _) = confirm_on_base(&claimed("PASS"), base.as_ref(), "main at 0d742738", "the copy did not come up");
+            let (j, _) = resolve_on_base(&claimed("PASS"), base.as_ref(), "main at 0d742738", "the copy did not come up", false);
             assert_eq!(j["outcome"], "FAIL", "{what}");
             assert_eq!(j["verdict"]["verdict"], "FAIL");
             let c = &j["verdict"]["checks"][1];
@@ -2314,7 +2298,7 @@ mod tests {
         two["verdict"]["checks"].as_array_mut().unwrap().push(other);
         let mut base = on_base("fail", true);
         base["verdict"]["checks"][0]["expect"] = json!("[Large desktop 1920x1080] The video is readable");
-        let (j, _) = confirm_on_base(&two, Some(&base), "main at 0d742738", "");
+        let (j, _) = resolve_on_base(&two, Some(&base), "main at 0d742738", "", false);
         assert_eq!(j["outcome"], "FAIL", "the phone claim got no answer of its own");
         assert!(j["verdict"]["checks"][1]["pre_existing"].as_str().unwrap().starts_with("Ran on main"));
         assert!(j["verdict"]["checks"][2].get("pre_existing").is_none());
@@ -2333,7 +2317,7 @@ mod tests {
         assert_eq!(base_claims(Some(&focus_claimed())).len(), 1, "the focus claim goes to the base");
         let mut base = on_base("fail", true);
         base["verdict"]["checks"][0]["expect"] = json!("The downloaded DOCX lists both findings");
-        let (j, _) = confirm_on_base(&focus_claimed(), Some(&base), "main at 0d742738", "");
+        let (j, _) = resolve_on_base(&focus_claimed(), Some(&base), "main at 0d742738", "", false);
         assert_eq!(j["outcome"], "BLOCKED", "the change could not be shown: never PASS, never FAIL");
         assert_eq!(j["verdict"]["verdict"], "BLOCKED");
         assert!(j["verdict"]["checks"][1]["pre_existing"].as_str().unwrap().starts_with("Ran on main at 0d742738"));
@@ -2342,7 +2326,7 @@ mod tests {
         let mut shown = focus_claimed();
         shown["outcome"] = json!("PASS");
         shown["verdict"]["checks"][0]["focus"] = json!(true);
-        let (j, _) = confirm_on_base(&shown, Some(&base), "main at 0d742738", "");
+        let (j, _) = resolve_on_base(&shown, Some(&base), "main at 0d742738", "", false);
         assert_eq!(j["outcome"], "PASS");
     }
 
@@ -2350,10 +2334,10 @@ mod tests {
     fn a_focus_check_the_base_does_not_confirm_fails_the_run() {
         let mut base = on_base("pass", false);
         base["verdict"]["checks"][0]["expect"] = json!("The downloaded DOCX lists both findings");
-        let (j, _) = confirm_on_base(&focus_claimed(), Some(&base), "main at 0d742738", "");
+        let (j, _) = resolve_on_base(&focus_claimed(), Some(&base), "main at 0d742738", "", false);
         assert_eq!(j["outcome"], "FAIL");
         assert!(j["verdict"]["checks"][1].get("pre_existing").is_none());
-        let (j, _) = confirm_on_base(&focus_claimed(), None, "main", "the copy did not come up");
+        let (j, _) = resolve_on_base(&focus_claimed(), None, "main", "the copy did not come up", false);
         assert_eq!(j["outcome"], "FAIL", "no base answer, no excuse");
     }
 
@@ -2398,17 +2382,17 @@ mod tests {
     fn only_a_base_test_without_a_failure_or_a_measurement_is_about_pictures() {
         let pictures = base_claims(Some(&compared("PASS")));
         assert_eq!(pictures.len(), 2);
-        assert!(only_pictures(&base_asks(pictures.clone(), None)));
-        assert!(!only_pictures(&base_asks(pictures, Some(json!({"p50": 200.0})))), "a speed claim is measured there too");
+        assert!(only_pictures(&pictures, false));
+        assert!(!only_pictures(&pictures, true), "a speed claim is measured there too");
         let mut both = claimed("PASS");
         both["verdict"]["checks"][0] = compared("PASS")["verdict"]["checks"][0].clone();
-        assert!(!only_pictures(&base_asks(base_claims(Some(&both)), None)), "a claimed old failure decides the verdict");
+        assert!(!only_pictures(&base_claims(Some(&both)), false), "a claimed old failure decides the verdict");
         let mut failed = compared("FAIL");
         failed["verdict"]["checks"][0]["result"] = json!("fail");
         let investigated = review_claims(Some(&failed), true);
         assert_eq!(investigated.len(), 1);
-        assert!(!only_pictures(&investigated), "nor does an investigated failure count as a picture");
-        assert!(!only_pictures(&[]));
+        assert!(!only_pictures(&investigated, false), "nor does an investigated failure count as a picture");
+        assert!(!only_pictures(&[], false));
     }
 
     #[test]
@@ -2417,7 +2401,7 @@ mod tests {
             {"expect": "the page shows the new  heading", "observed": "Demo main branch", "result": "pass", "proof": ["before.png"]},
             {"expect": "Second", "observed": "could not open it", "result": "blocked"}
         ], "proof": ["before.png"] } });
-        let (j, carried) = confirm_on_base(&compared("PASS"), Some(&base), "main at 0d742738", "");
+        let (j, carried) = resolve_on_base(&compared("PASS"), Some(&base), "main at 0d742738", "", false);
         assert_eq!(j["outcome"], "PASS");
         let c = &j["verdict"]["checks"][0];
         assert_eq!(c["before"], json!({"observed": "Demo main branch", "proof": ["base-before.png"]}));
@@ -2425,7 +2409,7 @@ mod tests {
         assert!(j["verdict"]["checks"][2].get("before").is_none(), "blocked on the base: no picture");
         assert_eq!(carried, vec!["before.png".to_string()]);
         // No base answer at all: nothing changes.
-        let (none, carried) = confirm_on_base(&compared("PASS"), None, "main at 0d742738", "the copy did not come up");
+        let (none, carried) = resolve_on_base(&compared("PASS"), None, "main at 0d742738", "the copy did not come up", false);
         assert_eq!(none, compared("PASS"));
         assert!(carried.is_empty());
         // A kept duplicate is named once, also in the before picture.
@@ -2437,7 +2421,7 @@ mod tests {
     fn an_answer_for_another_size_never_confirms_a_claim_by_its_place() {
         let mut base = on_base("fail", true);
         base["verdict"]["checks"][0]["expect"] = json!("[Small phone 375x667] The video is readable");
-        let (j, _) = confirm_on_base(&claimed("PASS"), Some(&base), "main at 0d742738", "");
+        let (j, _) = resolve_on_base(&claimed("PASS"), Some(&base), "main at 0d742738", "", false);
         assert_eq!(j["outcome"], "FAIL", "the desktop claim was not tested at its size");
     }
 
@@ -2446,7 +2430,7 @@ mod tests {
         // Run 314: the only answer was about a missing heading on main, and it excused a failed checkout.
         let mut base = on_base("fail", true);
         base["verdict"]["checks"][0]["expect"] = json!("The PR heading shows");
-        let (j, carried) = confirm_on_base(&claimed("PASS"), Some(&base), "main at 0d742738", "unused");
+        let (j, carried) = resolve_on_base(&claimed("PASS"), Some(&base), "main at 0d742738", "unused", false);
         assert_eq!(j["outcome"], "FAIL");
         assert!(carried.is_empty(), "its screenshot is no proof for this check");
         assert_eq!(j["verdict"]["checks"][1]["observed"], "the right side is black Not confirmed on main at 0d742738 without this PR: it could not be run there (the test there gave no answer for this check)");
@@ -2540,9 +2524,6 @@ mod measure_tests {
         let mut broken = j;
         broken["measured"]["ok"] = json!(101);
         assert!(base_measure(Some(&broken)).is_none());
-        let asks = base_asks(vec![json!({"expect": "e"})], Some(json!({"p50": 1})));
-        let (claims, m) = split_asks(&asks);
-        assert_eq!((claims, m), (vec![json!({"expect": "e"})], Some(json!({"p50": 1}))));
     }
 
     #[test]

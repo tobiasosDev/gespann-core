@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::boxes::{agent_for, agent_step, ensure_sandbox, fetch_branch, last_json, long, long_prepare, quarantine_teardown, recipe_check, save_bundle, stop_sandbox, with_env, write_prompt, Sbx};
+use super::boxes::{add_prompt_env, agent_for, agent_step, ensure_sandbox, fetch_branch, last_json, long, long_prepare, quarantine_teardown, recipe_check, save_bundle, stop_sandbox, with_env, write_prompt, Sbx};
 use super::run::repo_recipe;
 use super::{cut, tail, Cx};
 use crate::db::{opt_text, text, Project};
@@ -87,12 +87,7 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
     cx.jr
         .step(&k("prompt"), || async {
             let mut input = json!({ "repo": p.repo, "repoDir": b.repo, "projectDir": b.project, "criteria": p.criteria });
-            if crate::sandbox::Platform::parse(&p.platform) == crate::sandbox::Platform::Macos {
-                input["platform"] = json!("macos");
-            }
-            if let Some(note) = sb.tester_note() {
-                input["testerNote"] = json!(note);
-            }
+            add_prompt_env(cx, p, &mut input);
             if let Ok(kits @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(&p.kits) {
                 input["kits"] = kits;
             }
@@ -148,9 +143,7 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
 #[derive(Debug, Deserialize)]
 struct Prepared {
     ok: bool,
-    #[serde(default)]
     url: Option<String>,
-    #[serde(default)]
     error: Option<String>,
 }
 

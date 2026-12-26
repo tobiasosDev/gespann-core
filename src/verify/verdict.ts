@@ -43,7 +43,7 @@ export interface Check {
    * branch, so a reviewer sees before and after side by side. Kept on at most `COMPARE_MAX` checks.
    */
   compare?: boolean;
-  /** Added by the orchestrator (`confirm_on_base`): what the same steps showed on the base branch, without the PR. */
+  /** Added by the orchestrator (`resolve_on_base`): what the same steps showed on the base branch, without the PR. */
   before?: Before;
   /** For a check of a feature flag the PR touches: the flag's key, and the state the copy ran it in. */
   flag?: string;

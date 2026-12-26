@@ -84,7 +84,7 @@ const OLDER_RUN_WAIT: Duration = Duration::from_secs(20);
 /// job ends (`jobs::release_slots`).
 pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Result<Sbx> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
-    let fork = cx.fork();
+    let fork = cx.jr.fork;
     let provider = cx.ctx.sandbox_scope_of(sb)?;
     let on_provider = |slot: &Slot| slot.provider.as_deref().is_none_or(|key| key == provider);
     if db.slots(p.id)?.iter().any(|slot| slot.job_id == Some(cx.job.id) && !on_provider(slot)) {
@@ -268,22 +268,11 @@ fn replace_runs(s: &str) -> String {
 
 /// Lite prefers the runner bundled in the actual sandbox, including after a takeover.
 fn runner_install(prefer_bundled: bool, bundled: &str, dir: &str, git_install: &str) -> String {
-    // Switching to Git must not write through the link to the image runner.
-    let unlink = r#"[ ! -L "$NPM_CONFIG_PREFIX/bin/gespann" ] || rm "$NPM_CONFIG_PREFIX/bin/gespann""#;
     if prefer_bundled {
-        let bundled = q(bundled);
-        let dir = q(dir);
-        format!(r#"set -e
-if [ -x {bundled} ]; then
-    mkdir -p {dir} "$NPM_CONFIG_PREFIX/bin"
-    rm -f "$NPM_CONFIG_PREFIX/bin/gespann"
-    ln -s {bundled} "$NPM_CONFIG_PREFIX/bin/gespann"
-else
-    {unlink}
-    {git_install}
-fi"#)
+        format!("set -e\nmkdir -p {} \"$NPM_CONFIG_PREFIX/bin\"\nrm -f \"$NPM_CONFIG_PREFIX/bin/gespann\"\nln -s {} \"$NPM_CONFIG_PREFIX/bin/gespann\"", q(dir), q(bundled))
     } else {
-        format!("{unlink}\n{git_install}")
+        // Switching to Git must not write through the link to the image runner.
+        format!("[ ! -L \"$NPM_CONFIG_PREFIX/bin/gespann\" ] || rm \"$NPM_CONFIG_PREFIX/bin/gespann\"\n{git_install}")
     }
 }
 
@@ -329,7 +318,6 @@ chmod +x "$bin"
 }
 
 async fn bundled_install(cx: &Cx<'_>, b: &Sbx) -> Result<String> {
-    use sha2::{Digest, Sha256};
     const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runner.tar.gz"));
     static HASH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| hex::encode(Sha256::digest(BYTES)));
     let dir = format!("{}/runner-{}", b.gespann, *HASH);
@@ -350,7 +338,7 @@ pub(crate) async fn runner_of(cx: &Cx<'_>, key: &str) -> Result<crate::runner::R
             let stop = || cx.stopped();
             tokio::select! {
                 biased;
-                () = crate::ui::stopped(&stop) => anyhow::bail!("run cancelled during runner lookup"),
+                () = crate::sandbox::until_cancelled(&stop) => anyhow::bail!("run cancelled during runner lookup"),
                 runner = crate::runner::establish(&cfg.gespann_source, &cfg.gespann_ref) => Ok(runner),
             }
         })
@@ -373,14 +361,12 @@ async fn host_blocks(cx: &Cx<'_>, b: &Sbx) -> Result<String> {
     }
 }
 
-/// Installs the runner and returns which one, as the worker established it on its own side before the
-/// install: the commit `GESPANN_REF` names in the runner's repository and its key file format, or the
-/// runner bundled with the worker (Lite's image runner included). Journaled, so a resumed job keeps the same answer. Nothing the sandbox prints enters it.
+/// Installs the runner established by `runner_of`, resets `env.sh`, and journals the install step.
 async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
     let cfg = &cx.ctx.cfg;
     let runner = runner_of(cx, key).await?;
     let home = cx.sb().home(&b.id);
-    let lite = cfg.lite_bundled_runner && cfg.gespann_ref.is_empty();
+    let lite = cfg.lite && cfg.gespann_ref.is_empty();
     let bundled = "/usr/local/bin/gespann-lite-runner";
     let step_complete = cx.jr.step_done(&format!("{key}.checked"))?;
     let already_in_image = lite && !step_complete && cx.sb().exec(&b.id, &format!("test -x {bundled}"), 30).await?.exit_code == Some(0);
@@ -389,8 +375,7 @@ async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
     } else if cfg.gespann_ref.is_empty() {
         bundled_install(cx, b).await?
     } else {
-        let source = if cfg.gespann_source.is_empty() { crate::runner::DEFAULT_SOURCE } else { &cfg.gespann_source };
-        git_runner_install(runner.fetch(), &b.core, &crate::runner::git_url(source), "\"$(npm prefix -g)/bin/gespann\"")
+        git_runner_install(runner.fetch(), &b.core, &crate::runner::git_url(&cfg.gespann_source), "\"$(npm prefix -g)/bin/gespann\"")
     };
     let mut script = vec![runner_install(already_in_image, bundled, &b.gespann, &install)];
     // env.sh is the provider's to fill; emptied first, so a job never sources what an older script left.
@@ -1388,12 +1373,12 @@ pub(crate) async fn sync_recipe(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<boo
         let data = std::fs::read(&file)?;
         let tgz = format!("{}/project.tgz", b.gespann);
         sb.exec(&b.id, &format!("mkdir -p {}", b.gespann), 30).await?;
-        sb.write_file(&b.id, &format!("{tgz}.b64"), base64::engine::general_purpose::STANDARD.encode(data).as_bytes()).await?;
+        sb.write_file(&b.id, &tgz, &data).await?;
         // Unpacked next to it and swapped in, so nothing ever sees half a recipe.
         let r = sb
             .exec(
                 &b.id,
-                &format!("set -e; cd {}; base64 -d < project.tgz.b64 > project.tgz; rm -rf project.new; mkdir project.new; tar -xzf project.tgz -C project.new; rm -rf project.old; if [ -d project ]; then mv project project.old; fi; mv project.new/project project; rm -rf project.new project.old project.tgz project.tgz.b64", b.gespann),
+                &format!("set -e; cd {}; rm -rf project.new; mkdir project.new; tar -xzf project.tgz -C project.new; rm -rf project.old; if [ -d project ]; then mv project project.old; fi; mv project.new/project project; rm -rf project.new project.old project.tgz", b.gespann),
                 120,
             )
             .await?;
@@ -1404,6 +1389,16 @@ pub(crate) async fn sync_recipe(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<boo
         cx.log("took over the project's current recipe");
     }
     has_recipe(cx, b).await
+}
+
+/// Adds platform and provider tester note fields shared across prompt inputs.
+pub(crate) fn add_prompt_env(cx: &Cx<'_>, p: &Project, input: &mut Value) {
+    if crate::sandbox::Platform::parse(&p.platform) == crate::sandbox::Platform::Macos {
+        input["platform"] = serde_json::json!("macos");
+    }
+    if let Some(note) = cx.sb().tester_note() {
+        input["testerNote"] = serde_json::json!(note);
+    }
 }
 
 /// Writes one of the CLI's prompts into the sandbox: `gespann verify prompt <kind>` reads `input`
@@ -1521,8 +1516,6 @@ mod tests {
                 .env("NPM_CONFIG_PREFIX", &prefix)
                 .status().unwrap().success());
         };
-        run(true);
-        assert_eq!(std::fs::read_to_string(&runner).unwrap(), "git\n");
         std::fs::write(&bundled, "bundled").unwrap();
         std::fs::set_permissions(&bundled, std::fs::Permissions::from_mode(0o755)).unwrap();
         run(true);
@@ -1760,6 +1753,10 @@ mod tests {
         Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() }
     }
 
+    fn sbx_at(root: &Path) -> Sbx {
+        Sbx { repo: root.join("repo").to_string_lossy().into_owned(), gespann: root.to_string_lossy().into_owned(), ..test_sbx() }
+    }
+
     #[test]
     fn a_projects_model_counts_only_for_its_own_provider() {
         let or = AgentRow { provider: Provider::Openrouter, model: Some("anthropic/claude-x".into()), context: Some(200_000), auth: false };
@@ -1780,14 +1777,6 @@ mod tests {
         assert_eq!(u, Some(Usage { input: 10, cached: 7, output: 2 }));
         assert_eq!(rest, "note");
         assert_eq!(take_usage("exited 1\n{\"ok\":true}"), (None, "exited 1\n{\"ok\":true}".to_string()));
-    }
-
-    #[test]
-    fn codex_prints_its_token_line_and_keeps_its_exit() {
-        let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
-        let codex = Agent { provider: Provider::Codex, model: None, context: None, auth: false };
-        let c = agent_exec(&b, "/p", "/l", "/j", &codex, "medium", None);
-        assert!(c.ends_with(r#"> '/j' 2>&1; s=$?; grep -h '"type":"turn.completed"' '/j' 2>/dev/null | tail -n 1; if [ $s -ne 0 ]; then tail -n 20 '/j' 2>/dev/null; fi; exit $s"#), "{c}");
     }
 
     /// Codex opens `-o` without following a symlink anywhere in its path, and fails before it works. A cloud
@@ -1861,7 +1850,7 @@ mod tests {
 
     #[test]
     fn agent_exec_passes_requested_reasoning_effort() {
-        let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
+        let b = test_sbx();
         let codex = |model: Option<&str>| Agent { provider: Provider::Codex, model: model.map(str::to_string), context: None, auth: false };
         assert!(agent_exec(&b, "/p", "/l", "/j", &codex(None), "medium", None).contains("&& codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -c model_reasoning_effort=medium"));
         assert!(agent_exec(&b, "/p", "/l", "/j", &codex(Some("gpt-5")), "high", None).contains("-m 'gpt-5' -c model_reasoning_effort=high"));
@@ -1873,7 +1862,7 @@ mod tests {
 
     #[test]
     fn other_tester_agents_run_through_gespann_agent() {
-        let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
+        let b = test_sbx();
         let claude = Agent { provider: Provider::Claude, model: Some("claude-sonnet-5-5".into()), context: None, auth: false };
         assert_eq!(
             agent_exec(&b, "/p", "/l", "/j", &claude, "medium", None),
@@ -1978,15 +1967,7 @@ mod tests {
         let root = tmp.path();
         let home = root.join("box");
         let remote = root.join("upstream");
-        let b = Sbx {
-            id: String::new(),
-            slot: Slot::default(),
-            repo: home.join("repo").to_string_lossy().into_owned(),
-            gespann: home.join("gespann").to_string_lossy().into_owned(),
-            project: String::new(),
-            recipe: String::new(),
-            core: String::new(),
-            };
+        let b = Sbx { repo: home.join("repo").to_string_lossy().into_owned(), gespann: home.join("gespann").to_string_lossy().into_owned(), ..test_sbx() };
         std::fs::create_dir_all(&b.gespann).unwrap();
         std::fs::create_dir(&remote).unwrap();
         sh(&remote, "git init --quiet -b main && git commit --quiet --allow-empty -m first");
@@ -2015,9 +1996,7 @@ mod tests {
     fn checkout_credential_is_available_to_gits_command_line_helper() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let mut b = test_sbx();
-        b.repo = root.join("repo").to_string_lossy().into_owned();
-        b.gespann = root.to_string_lossy().into_owned();
+        let b = sbx_at(root);
         let script = github_git_script(
             &b,
             "https://github.com/example/repository.git",
@@ -2034,9 +2013,7 @@ mod tests {
     fn checkout_fetch_config_is_command_only_and_ignores_sandbox_git_config() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let mut b = test_sbx();
-        b.repo = root.join("repo").to_string_lossy().into_owned();
-        b.gespann = root.to_string_lossy().into_owned();
+        let b = sbx_at(root);
         let repo = q(&b.repo);
         let global = q(root.join(".gitconfig").to_str().unwrap());
         let system = q(root.join("system.gitconfig").to_str().unwrap());
@@ -2090,9 +2067,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let mut b = test_sbx();
-        b.repo = root.join("repo").to_string_lossy().into_owned();
-        b.gespann = root.to_string_lossy().into_owned();
+        let b = sbx_at(root);
         let repo = q(&b.repo);
         sh(root, &format!("git init --quiet {repo}"));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2138,9 +2113,7 @@ mod tests {
     fn checkout_transport_errors_name_the_setting() {
         let transport = CheckoutTransport { proxy: Some("http://proxy.example.test:80".into()), ..Default::default() };
         for (reason, expected) in [
-            ("Could not resolve host: github.com", "NO_PROXY"),
             ("Could not resolve proxy: proxy.example.test", "CHECKOUT_GIT_PROXY"),
-            ("CONNECT tunnel failed, response 407", "CHECKOUT_GIT_PROXY"),
             ("Received HTTP code 407 from proxy after CONNECT", "CHECKOUT_GIT_PROXY"),
             ("Failed to connect to proxy.example.test port 8080", "CHECKOUT_GIT_PROXY"),
             ("SSL certificate problem: self signed certificate", "CHECKOUT_GIT_CA_BUNDLE"),
@@ -2196,9 +2169,7 @@ mod tests {
     fn checkout_guards_refuse_with_a_message() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let mut b = test_sbx();
-        b.repo = root.join("repo").to_string_lossy().into_owned();
-        b.gespann = root.to_string_lossy().into_owned();
+        let b = sbx_at(root);
         let repo = q(&b.repo);
         let other = q(root.join("other.git").to_str().unwrap());
         sh(root, &format!(

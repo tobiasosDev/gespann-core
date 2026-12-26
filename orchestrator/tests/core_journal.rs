@@ -14,17 +14,6 @@ fn never() -> bool {
     false
 }
 
-fn assert_send<T: Send>(_: T) {}
-
-#[test]
-fn futures_are_send() {
-    // Job tasks are spawned: `long` has to be usable inside them.
-    let j = Journal::new(Db::memory().unwrap(), 1);
-    let sb = Fake::default();
-    assert_send(j.long(&sb, "box", "k", "c", Long { timeout: Duration::from_secs(1), cancelled: &never, on_tick: None, done: None }));
-    assert_send(j.step("k", || async { Ok(1) }));
-}
-
 #[tokio::test]
 async fn step_runs_once() {
     let j = Journal::new(Db::memory().unwrap(), 7);

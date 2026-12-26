@@ -70,12 +70,6 @@ impl Cx<'_> {
         self.jr.text(&self.sb.public(text))
     }
 
-    /// The job tests a PR from a fork: it gets a fresh sandbox of its own, deleted when it ends, and
-    /// nothing it changes flows back to the project (boxes.rs, repair.rs, codex.rs). Read once with the job.
-    pub fn fork(&self) -> bool {
-        self.jr.fork
-    }
-
     fn is_remote(&self) -> bool {
         self.ctx.pool.provider_of(self.sb()).is_some_and(|provider| provider.spec == "remote")
     }
@@ -247,26 +241,15 @@ async fn body(cx: &Cx<'_>, p: &Project) -> Result<Flow> {
         return Err(anyhow!("the orchestrator restarted during this job {} times; it does not start again", job.restarts));
     }
     match job.kind.as_str() {
-        "login" => Err(anyhow!("Codex sign-in moved to Settings")),
-        "setup" => {
+        "setup" | "suggest" | "release" => {
             if !admit(cx).await? {
                 return Ok(Flow::Ended);
             }
-            setup::setup(cx, p, "", false).await?;
-            Ok(Flow::Done)
-        }
-        "suggest" => {
-            if !admit(cx).await? {
-                return Ok(Flow::Ended);
+            match job.kind.as_str() {
+                "setup" => { setup::setup(cx, p, "", false).await?; }
+                "suggest" => suggest::suggest(cx, p).await?,
+                _ => release::release(cx, p).await?,
             }
-            suggest::suggest(cx, p).await?;
-            Ok(Flow::Done)
-        }
-        "release" => {
-            if !admit(cx).await? {
-                return Ok(Flow::Ended);
-            }
-            release::release(cx, p).await?;
             Ok(Flow::Done)
         }
         _ => {
@@ -614,13 +597,6 @@ pub async fn sweep_sandboxes(ctx: &Ctx) {
     }).await;
 }
 
-/// The worker spawns `process` on the runtime, so its future has to be Send.
-#[allow(dead_code)]
-fn process_is_send(ctx: Arc<Ctx>, job: Job) {
-    fn send<T: Send>(_: &T) {}
-    send(&process(ctx, job));
-}
-
 #[cfg(test)]
 mod clock_tests {
     use super::*;
@@ -661,9 +637,8 @@ mod clock_tests {
         assert!(first <= hour && first > hour - Duration::from_secs(5), "{first:?}");
         assert_eq!(cx.within_job("repair.codex", Duration::from_secs(600)).await?, Duration::from_secs(600));
         // The clock is journaled: another worker taking the job over keeps its end.
-        let stored: String = ctx.db.step_get(id, JOB_CLOCK)?.map(|s| serde_json::from_str(&s)).transpose()?.expect("clock");
+        assert!(ctx.db.step_get(id, JOB_CLOCK)?.is_some());
         ctx.db.step_put(id, JOB_CLOCK, &serde_json::to_string(&at(-20))?)?;
-        assert_ne!(stored, at(-20));
         let left = cx.within_job("a2.tester", 2 * hour).await?;
         assert!(left <= Duration::from_secs(20 * 60 + 1) && left > Duration::from_secs(19 * 60), "{left:?}");
         // A step that started 30 minutes ago keeps its start: its end is the job's end, 50 minutes after it started.

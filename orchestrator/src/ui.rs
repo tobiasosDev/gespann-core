@@ -129,12 +129,6 @@ impl std::error::Error for PolicyError {}
 pub const ACCESS_FORMAT_NUMBER: u32 = 2;
 const ACCESS_FORMAT_HEADER: &str = "x-gespann-access-format";
 
-/// Resolves when the job is cancelled or superseded, including during network requests.
-pub(crate) async fn stopped(stop: &(dyn Fn() -> bool + Send + Sync)) {
-    while !stop() {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// One request; the UI answers within this or the attempt counts as a connection error.

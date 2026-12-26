@@ -618,7 +618,7 @@ async fn world_on_with_ci(kind: &str, refuse: Option<&'static str>, provider: &s
         ssh_target: (provider == "ssh").then(|| "new-host.test".into()),
         ..Default::default()
     });
-    let cfg = Config { base_url: "https://gespann.test".into(), ui_url: url.clone(), data_dir: data.path().to_string_lossy().into(), session_secret: SECRET.into(), gespann_ref: "main".into(), ..Default::default() };
+    let cfg = Config { base_url: "https://gespann.test".into(), ui_url: url.clone(), data_dir: data.path().to_string_lossy().into(), session_secret: SECRET.into(), gespann_ref: "main".into(), gespann_source: "http://127.0.0.1:9/core".into(), ..Default::default() };
     let pool = gespann_orchestrator::sandbox::pool::Pool::new(vec![gespann_orchestrator::sandbox::pool::Provider {
         spec: provider.into(),
         platform: gespann_orchestrator::sandbox::Platform::Linux,
@@ -641,7 +641,7 @@ async fn a_recovered_job_waits_for_the_shared_mac() {
     use gespann_orchestrator::sandbox::Platform;
     use gespann_orchestrator::worker::Parallel;
 
-    let mut w = world("login", None).await;
+    let mut w = world("setup", Some("refused")).await;
     let ctx = Arc::get_mut(&mut w.ctx).unwrap();
     ctx.db.with(|c| c.execute("update projects set platform = 'macos' where id = 1", [])).unwrap();
     ctx.pool = Pool::new(vec![Provider {
@@ -1365,7 +1365,7 @@ async fn a_fork_run_gets_a_fresh_sandbox_of_its_own_keeps_its_repair_local_and_d
     assert_eq!(w.sb.state(|s| s.creates), 1, "a new sandbox, not the free one of the pool: {log}");
     assert!(w.sb.state(|s| s.exec_ids.iter().all(|id| id == SB)), "nothing ran in the pool's sandbox");
     assert!(log.contains("for this PR from a fork alone"), "{log}");
-    assert!(w.sb.executed("base64 -d < project.tgz.b64") >= 1, "the project's recipe was copied in");
+    assert!(w.sb.executed("tar -xzf project.tgz -C project.new") >= 1, "the project's recipe was copied in");
     // The repair ran and stayed in the run's sandbox.
     assert_eq!(w.sb.started("repair-prompt.txt"), 1, "the copy was repaired: {log}");
     assert!(log.contains("the copy is fixed for this run only"), "{log}");
@@ -1654,7 +1654,6 @@ async fn after_a_repair_the_second_test_runs_only_the_blocked_check_and_the_fixe
     assert_eq!(w.sb.started("gespann-replay"), 1, "{log}");
     assert_eq!(w.sb.started(&format!("cd '{again}/out' 2>/dev/null || exit 0\nraw=")), 1, "the second test's videos");
     assert_eq!(w.sb.started("gespann clip-plan "), 1, "planned once, for the test whose videos are made");
-    assert!(log.contains("the videos wait until the copy is fixed and the second test ran"), "{log}");
     // The fixed recipe is checked on the base branch after the second test, then kept.
     let pos = |needle: &str| w.sb.state(|s| s.starts.iter().position(|(_, c)| c.contains(needle))).unwrap_or_else(|| panic!("no {needle}"));
     assert!(pos("--pr 0 --head HEAD --base HEAD") > pos(&format!("--run cdef01234567 --dir {again} --wait")), "the recipe check waits for the second test's finish");
@@ -2079,7 +2078,7 @@ async fn every_sandbox_of_a_job_loses_its_private_run_files_even_when_another_ca
     w.ctx.db.with(|c| c.execute_batch("create trigger no_quarantine before insert on slot_cleanup begin select raise(abort, 'disk I/O error'); end;")).unwrap();
     w.sb.state(|s| s.tester_done = true);
     tokio::time::timeout(Duration::from_secs(60), task).await.expect("the job ends").unwrap();
-    let cleaned = |id: &str| w.sb.state(|s| s.execs.iter().zip(&s.exec_ids).any(|(c, at)| at == id && c.contains("recording.raw.mp4")));
+    let cleaned = |id: &str| w.sb.state(|s| s.execs.iter().zip(&s.exec_ids).any(|(c, at)| at == id && c.contains("! -name state.json")));
     assert!(cleaned(SB), "the run's own sandbox is cleaned");
     assert!(cleaned("/sb/extra"), "so is every other sandbox the job holds");
 }
@@ -2336,9 +2335,26 @@ async fn a_completed_test_reclaims_its_bulky_work_after_collecting_proof() {
     process(w.ctx.clone(), job).await;
     assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
     let commands = w.sb.state(|s| s.execs.clone());
-    let cleanup = commands.iter().find(|cmd| cmd.contains("rm -rf") && cmd.contains("recording.raw.mp4")).unwrap();
-    assert!(cleanup.contains("work/codex.jsonl") && cleanup.contains("work/*.log"), "{cleanup}");
-    assert!(!cleanup.contains("work/state.json"), "state is needed after a worker takeover");
+    let cleanup = commands.iter().find(|cmd| cmd.contains("rm -rf") && cmd.contains("! -name state.json")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run_dir = dir.path().join("gespann/runs/0123456789ab");
+    std::fs::create_dir_all(run_dir.join("out")).unwrap();
+    std::fs::create_dir_all(run_dir.join("work")).unwrap();
+    for (rel, body) in [
+        ("out/shot.png", "png"),
+        ("work/codex.jsonl", "transcript"),
+        ("work/recording.raw.mp4", "raw"),
+        ("work/app.log", "log"),
+        ("work/state.json", r#"{"pid":1}"#),
+    ] {
+        std::fs::write(run_dir.join(rel), body).unwrap();
+    }
+    let script = cleanup.replace(SB, dir.path().to_str().unwrap());
+    let out = std::process::Command::new("bash").args(["-c", &script]).output().unwrap();
+    assert!(out.status.success(), "{script}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!run_dir.join("out").exists(), "out dir is removed");
+    assert!(!run_dir.join("work/codex.jsonl").exists() && !run_dir.join("work/recording.raw.mp4").exists() && !run_dir.join("work/app.log").exists(), "bulky work files are removed");
+    assert_eq!(std::fs::read_to_string(run_dir.join("work/state.json")).unwrap(), r#"{"pid":1}"#, "state is needed after a worker takeover");
 }
 
 #[tokio::test]

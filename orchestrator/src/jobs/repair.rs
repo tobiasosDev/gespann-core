@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::boxes::{agent_for, agent_step, js_code, recipe_check, save_bundle_if, startup_recipe_check, write_prompt, Sbx};
+use super::boxes::{add_prompt_env, agent_for, agent_step, js_code, recipe_check, save_bundle_if, startup_recipe_check, write_prompt, Sbx};
 use super::run::gespann_ids;
 use super::setup::{check_copy, tear_down};
 use super::{cut, tail, Cx};
@@ -27,20 +27,17 @@ pub(crate) const RECIPE_PATCH: &str = "recipe-patch.diff";
 const MAX_PATCH_BYTES: usize = 256 * 1024;
 
 /// What a repair left for the second attempt.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Fixed {
     /// The data script the second attempt's `prepare --data` runs; none when only the recipe changed.
     pub data: Option<String>,
     /// The recipe changed and is to be kept for the project: `keep_fixed` checks it on the base branch
     /// and saves it once the second test is done, off the path to the PR's result.
-    #[serde(default)]
     pub keep: bool,
     /// The project's recipe version (`bundle`) the repair started from: the fix is kept only while it is
     /// still the project's, so it never replaces a fix another run saved in the meantime.
-    #[serde(default)]
     pub base: i64,
     /// Unified diff rooted at `.gespann/` when the repair fixed a repository recipe for this run only.
-    #[serde(default)]
     pub patch: Option<String>,
 }
 
@@ -60,7 +57,7 @@ pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &
     let backup = format!("{}/project.before-repair", b.gespann);
     let backup = &backup;
     // Kept: after a takeover HEAD may be the base branch the fixed recipe was checked on.
-    let merged: String = match cx
+    let merged: String = cx
         .jr
         .step("repair.merged", || async move {
             let r = sb.exec(&b.id, &format!("cd {} && git rev-parse HEAD", q(&b.repo)), 30).await?;
@@ -69,40 +66,17 @@ pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &
             }
             Ok(r.stdout.trim().to_string())
         })
-        .await
-    {
-        Ok(sha) if sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) => sha,
-        _ => {
-            cx.log("✗ could not read the merged checkout. The result of the first test stands.");
+        .await?;
+    anyhow::ensure!(merged.len() == 40 && merged.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)), "could not read the merged checkout");
+    let mut saved = false;
+    let fixed = match fix(cx, p, run, b, gaps, startup, backup, from_repo, &mut saved).await {
+        Ok(f) => f,
+        Err(e) => {
+            cx.log(&format!("✗ could not fix the copy: {e:#}. The result of the first test stands."));
+            undo(cx, b, backup, saved).await?;
             return Ok(None);
         }
     };
-    let mut saved = false;
-    let fixed = fix(cx, p, run, b, gaps, startup, backup, from_repo, &mut saved).await;
-    let ok = match fixed {
-        Ok(f) => Some(f),
-        Err(e) => {
-            cx.log(&format!("✗ could not fix the copy: {e:#}. The result of the first test stands."));
-            let _ = tear_down(cx, b, "repair.undo.teardown", None).await;
-            if saved && !cx.ctx.db.slot_needs_teardown(b.slot.id, &b.id)? {
-                let _ = cx
-                    .jr
-                    .step("repair.restore", || async move {
-                        let _ = sb.exec(&b.id, &format!("rm -rf {} && cp -a {backup} {}", b.project, b.project), 120).await;
-                        Ok(())
-                    })
-                    .await;
-            }
-            if cx.ctx.db.slot_needs_teardown(b.slot.id, &b.id)? {
-                // A teardown retry needs the checkout that ran the recipe.
-                return Ok(None);
-            }
-            None
-        }
-    };
-    if ok.is_none() {
-        return Ok(None);
-    }
     // Takeovers replay the recorded decision without altering a running retest's checkout.
     let restored: std::result::Result<(), String> = cx
         .jr
@@ -132,7 +106,21 @@ pub(crate) async fn repair(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &
         cx.log(&format!("✗ could not restore the merged checkout for the retest: {reason}. The result of the first test stands."));
         return Ok(None);
     }
-    Ok(ok)
+    Ok(Some(fixed))
+}
+
+async fn undo(cx: &Cx<'_>, b: &Sbx, backup: &str, restore: bool) -> Result<()> {
+    let _ = tear_down(cx, b, "repair.undo.teardown", None).await;
+    if restore && !cx.ctx.db.slot_needs_teardown(b.slot.id, &b.id)? {
+        let _ = cx
+            .jr
+            .step("repair.restore", || async move {
+                let _ = cx.sb().exec(&b.id, &format!("rm -rf {} && cp -a {backup} {}", b.project, b.project), 120).await;
+                Ok(())
+            })
+            .await;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -192,12 +180,7 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], start
             if from_repo {
                 input["fromRepo"] = json!(true);
             }
-            if crate::sandbox::Platform::parse(&p.platform) == crate::sandbox::Platform::Macos {
-                input["platform"] = json!("macos");
-            }
-            if let Some(note) = sb.tester_note() {
-                input["testerNote"] = json!(note);
-            }
+            add_prompt_env(cx, p, &mut input);
             write_prompt(cx, b, "repair", &input, prompt_file).await
         })
         .await?;
@@ -281,7 +264,7 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], start
             bail!("{name} made no startup fix");
         }
         cx.jr.step("repair.startup.check", || async {
-            startup_recipe_check(cx, b, &format!("{backup}/{}", recipe_name(b))).await
+            startup_recipe_check(cx, b, &format!("{backup}/verify.yml")).await
         }).await?;
     } else {
         recipe_check(cx, b, &b.recipe).await?;
@@ -317,7 +300,7 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], start
     }
     // A fix made while a PR from a fork ran next to it is that PR's to influence: it serves this run and
     // is deleted with the run's sandbox, never kept for the project.
-    if !publishes(run) {
+    if run.fork {
         cx.note("repair.local", "the copy is fixed for this run only: a fix made while testing a PR from a fork is never kept for the project; the test runs again").await;
         return Ok(Fixed { data, keep: false, base, patch: None });
     }
@@ -375,7 +358,7 @@ pub(crate) async fn keep_fixed(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, bas
         // The project's other sandboxes take the fixed recipe over before their next job.
         cx.jr
             .step("repair.save", || async move {
-                let recipe = sb.read_file(&b.id, &format!("{snap}/project/{}", recipe_name(b))).await?.unwrap_or_default();
+                let recipe = sb.read_file(&b.id, &format!("{snap}/project/verify.yml")).await?.unwrap_or_default();
                 let notes = sb.read_file(&b.id, &format!("{snap}/project/NOTES.md")).await?;
                 let _one = cx.ctx.locks.lock("publishing", p.id).await;
                 // The recipe and notes are saved before the staged copy goes (`save_bundle_if`).
@@ -389,24 +372,10 @@ pub(crate) async fn keep_fixed(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, bas
         Ok(false) => cx.log("the fixed recipe is not kept: another run saved a newer recipe for the project meanwhile, and the next run takes that one. This run's result stands."),
         Err(e) => {
             cx.log(&format!("✗ the fixed recipe is not kept for the project: {e:#}. This run's result stands."));
-            let _ = tear_down(cx, b, "repair.undo.teardown", None).await;
-            if !db.slot_needs_teardown(b.slot.id, &b.id)? {
-                let _ = cx
-                    .jr
-                    .step("repair.restore", || async move {
-                        let _ = sb.exec(&b.id, &format!("rm -rf {} && cp -a {backup} {}", b.project, b.project), 120).await;
-                        Ok(())
-                    })
-                    .await;
-            }
+            undo(cx, b, backup, true).await?;
         }
     }
     Ok(())
-}
-
-/// The recipe file's name in the recipe dir.
-fn recipe_name(b: &Sbx) -> &str {
-    b.recipe.rsplit('/').next().unwrap_or("verify.yml")
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -442,11 +411,6 @@ pub(crate) fn rewrite_recipe_patch(raw: &str, backup: &str, project: &str) -> St
     out
 }
 
-/// A repair becomes the project's recipe only from a run of a branch of the repository itself.
-fn publishes(run: &Run) -> bool {
-    !run.fork
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,12 +420,6 @@ mod tests {
         assert!(is_data_gap(&json!({"result": "blocked", "fix": "an order placed under last year's tax rule", "gap": "data"})));
         assert!(!is_data_gap(&json!({"result": "blocked", "fix": "build apps/landing", "gap": "setup"})));
         assert!(!is_data_gap(&json!({"result": "blocked", "fix": "build apps/landing"})));
-    }
-
-    #[test]
-    fn a_repair_in_a_fork_run_is_never_published() {
-        assert!(publishes(&Run::default()));
-        assert!(!publishes(&Run { fork: true, ..Default::default() }));
     }
 
     #[test]

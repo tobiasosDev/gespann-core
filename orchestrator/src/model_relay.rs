@@ -34,7 +34,7 @@ use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::codex::{seal, Agent};
+use crate::codex::seal;
 use crate::config::Config;
 use crate::db::Db;
 use crate::journal::Journal;
@@ -909,15 +909,6 @@ pub(crate) fn issue(ctx: &Ctx, j: &Journal, step: &str, launch: &str, kind: &str
         tx.commit()
     })?;
     Ok(Grant { url: format!("{base}/model/{}/{provider}/{step}", j.job_id), token, provider: provider.to_owned(), job: j.job_id, step: step.into(), db: ctx.db.clone() })
-}
-
-/// The grant `delivery::route` gives the step, or None when its credential goes in directly (or went in).
-#[allow(clippy::too_many_arguments)]
-pub async fn grant(ctx: &Ctx, j: &Journal, step: &str, launch: &str, owner: i64, kind: &str, agent: &Agent, limit: Duration) -> Result<Option<Grant>> {
-    Ok(match crate::delivery::route(ctx, j, step, launch, owner, kind, agent, limit).await? {
-        crate::delivery::Route::Relay(g) => Some(g),
-        _ => None,
-    })
 }
 
 #[cfg(test)]

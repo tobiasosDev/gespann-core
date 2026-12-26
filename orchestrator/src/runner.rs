@@ -188,9 +188,6 @@ fn fallback(entry: &Entry, git_ref: &str, why: &str) -> Runner {
 /// together (the sandbox installs exactly that commit, so its format stays true), and no new read for
 /// `FAILURE_BACKOFF`. Without one the runner is unknown (`unknown` says why) and gets the approved policy.
 pub async fn establish(source: &str, git_ref: &str) -> Runner {
-    if source.is_empty() {
-        return Runner { git_ref: git_ref.into(), commit: None, access_format: None, unknown: Some("no runner source is configured".into()) };
-    }
     let key = (source.to_string(), git_ref.to_string());
     if let Some(r) = known(&key) {
         return r;

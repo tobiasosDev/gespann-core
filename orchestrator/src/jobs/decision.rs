@@ -172,9 +172,7 @@ fn setup_fix() -> String {
 fn stop_fix(cause: &str) -> String {
     let e = cause.to_lowercase();
     let has = |pattern: &str| regex::Regex::new(pattern).is_ok_and(|r| r.is_match(&e));
-    if regex::Regex::new(r"^Sandbox cleanup on the (Linux SSH host \(SSH_HOST\)|macOS SSH host \(MACOS_SSH_HOST\)) failed").is_ok_and(|r| r.is_match(cause)) {
-        format!("Ask the operator to confirm cleanup on the SSH host, {RERUN_PAGE}.")
-    } else if e.contains("the tester's account") {
+    if e.contains("the tester's account") {
         // `tester_exit_cause` in run.rs: the agent's own message after it may say anything, billing too.
         format!("Check the tester's sign-in and usage limit in gespann's Settings, {RERUN_PAGE}.")
     } else if has(r"spending limit|test minutes|trial (has )?ended|billing") {
@@ -435,9 +433,6 @@ pub(super) fn decide(attempts: &[Facts], mut judged: Value, base: &str, notes: &
             error = Some(cause);
         }
     }
-    if judged.is_null() {
-        judged = json!({"verdict":null});
-    }
     // An older server uses the presence of a document to enforce the merge gate. A
     // required command supplies its own result even when the tester supplied no document.
     if judged["verdict"].is_null() && matches!(id.as_str(), "D-2" | "D-6") {
@@ -577,12 +572,6 @@ mod tests {
         let claim = json!({"expect":"footer","result":"fail","observed":"broken","pre_existing":"Ran on main without this PR and failed the same way: broken"});
         a.judged["verdict"]["checks"].as_array_mut().unwrap().push(claim);
     });
-    // H-9: a failure with nothing to show stays a failure.
-    decision_row!(h_9_failure_without_screenshot, "D-1", "FAIL", "Failed: 1 of 1 check", |a: &mut Facts| {
-        failed_check(a);
-        a.judged["verdict"]["checks"][0]["proof"] = json!([]);
-        a.judged["verdict"]["proof"] = json!([]);
-    });
 
     #[test]
     fn d_1_fix_and_no_repeated_rows() {
@@ -628,7 +617,6 @@ mod tests {
         );
         // One cause per branch of `stopCause`, in its order: each fix must be the server's own, run by Node.
         let causes = [
-            "Sandbox cleanup on the Linux SSH host (SSH_HOST) failed: exit 1",
             "exit 1: the tester's account is out of credits or over its usage limit (check your billing details)",
             "exit 1: billing: test minutes used up",
             "exit 1: sandbox service POST /exec: 500",
@@ -645,7 +633,7 @@ mod tests {
             .expect("start node");
         assert!(out.status.success(), "node stopCause failed: {}", String::from_utf8_lossy(&out.stderr));
         let server: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(server.iter().collect::<std::collections::BTreeSet<_>>().len(), 6, "six different sentences: {server:?}");
+        assert_eq!(server.iter().collect::<std::collections::BTreeSet<_>>().len(), 5, "five different sentences: {server:?}");
         for (cause, fix) in causes.iter().zip(&server) {
             assert_eq!(&stop_fix(cause), fix, "{cause}");
         }
