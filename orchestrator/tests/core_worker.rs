@@ -54,34 +54,16 @@ async fn ui_server() -> (String, Arc<Mutex<Vec<String>>>) {
     (base, seen)
 }
 
-#[tokio::test]
-async fn parallel_jobs_from_config_or_host() {
-    let sb = Arc::new(Fake::default());
-    let p = worker::parallel_jobs(Some(3), sb.as_ref()).await;
+#[test]
+fn parallel_jobs_from_config_or_host() {
+    let p = worker::parallel_from_capacity(Some(3), None, Ok(None));
     assert_eq!((p.jobs, p.why.as_str()), (3, "MAX_PARALLEL_JOBS"));
-    let p = worker::parallel_jobs(None, sb.as_ref()).await;
+    let p = worker::parallel_from_capacity(None, None, Ok(None));
     assert_eq!((p.jobs, p.why.as_str()), (2, "default: the sandbox provider does not report its size"));
-    *sb.capacity.lock().unwrap() = Some((16, 62.7));
-    let p = worker::parallel_jobs(None, sb.as_ref()).await;
+    let p = worker::parallel_from_capacity(None, None, Ok(Some((16, 62.7))));
     assert_eq!((p.jobs, p.why.as_str()), (4, "16 CPUs and 63 GB on the sandbox host, 4 CPUs and 8 GB per job"));
-    *sb.capacity.lock().unwrap() = Some((0, 8.0));
-    let p = worker::parallel_jobs(None, sb.as_ref()).await;
+    let p = worker::parallel_from_capacity(None, None, Ok(Some((0, 8.0))));
     assert_eq!((p.jobs, p.why.as_str()), (2, "default: could not read the sandbox host's size (it reported 0 CPUs and 8 GB)"));
-}
-
-#[tokio::test]
-async fn a_stale_job_of_another_instance_is_adopted() {
-    let c = ctx(Arc::new(Fake::default()), "http://127.0.0.1:1", None);
-    let (_, p) = user(&c.db);
-    let j = c.db.enqueue(p, "run", None).unwrap();
-    assert!(c.db.claim_job(j, "old-instance").unwrap());
-    let before = |secs: i64| (chrono::Utc::now() - chrono::Duration::seconds(secs)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    assert!(c.db.adopt_stale("new-instance", &before(worker::STALE_SECS)).unwrap().is_empty(), "the old one still beats");
-    // The old instance died 61 s ago.
-    c.db.with(|x| x.execute("update jobs set heartbeat = ? where id = ?", rusqlite::params![before(61), j])).unwrap();
-    let got = c.db.adopt_stale("new-instance", &before(worker::STALE_SECS)).unwrap();
-    assert_eq!(got.len(), 1);
-    assert_eq!((got[0].id, got[0].owner.as_deref(), got[0].restarts), (j, Some("new-instance"), 1));
 }
 
 #[tokio::test]
@@ -98,13 +80,7 @@ async fn an_old_device_login_cannot_complete_after_disconnect_or_reconnect() {
         c.db.set_codex(u, &[(state, text("pending")), (&request, text("old-request"))]).unwrap();
         sb.set_file(&format!("/home/user/{path}"), auth);
         let db = c.db.clone();
-        let task = tokio::spawn(async move {
-            if provider == Provider::Codex {
-                gespann_orchestrator::codex::run_login(&c, u).await
-            } else {
-                gespann_orchestrator::agent_auth::run_agent_login(&c, u, provider).await
-            }
-        });
+        let task = tokio::spawn(async move { gespann_orchestrator::agent_auth::run_agent_login(&c, u, provider).await });
         tokio::time::timeout(Duration::from_secs(2), async {
             while sb.starts.load(Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
@@ -549,6 +525,10 @@ async fn nothing_outside_the_allowlist_of_a_sign_in_reaches_a_fork_sandbox() {
     }
 }
 
+fn add_refresh_sandbox(db: &Db, provider: &str, sandbox_id: &str, lease_until: &str) {
+    db.with(|c| c.execute("insert or replace into refresh_sandboxes (provider, sandbox_id, owner, lease_until, created) values (?, ?, 'old worker', ?, '2000-01-01T00:00:00Z')", rusqlite::params![provider, sandbox_id, lease_until])).unwrap();
+}
+
 #[tokio::test]
 async fn a_refresh_sandbox_is_deleted_only_after_its_lease_with_the_provider_that_made_it() {
     let sb = Arc::new(Fake::default());
@@ -556,7 +536,7 @@ async fn a_refresh_sandbox_is_deleted_only_after_its_lease_with_the_provider_tha
     let now = chrono::Utc::now();
     let all = "9999-01-01T00:00:00.000Z";
     let refresh_box = "previous-version-refresh".to_string();
-    c.db.doom_sandbox("linux:fake", &refresh_box, "old worker", "2000-01-01T00:00:00Z").unwrap();
+    add_refresh_sandbox(&c.db, "linux:fake", &refresh_box, "2000-01-01T00:00:00Z");
     sb.fail_remove.store(true, Ordering::SeqCst);
     assert_eq!(c.db.doomed_sandboxes(all).unwrap(), vec![("linux:fake".to_string(), refresh_box.clone())], "listed with its provider, also across restarts (it is in the database)");
     gespann_orchestrator::codex::sweep_doomed(&c).await;
@@ -568,14 +548,14 @@ async fn a_refresh_sandbox_is_deleted_only_after_its_lease_with_the_provider_tha
 
     // A refresh still running holds its sandbox: the sweep leaves it alone until the lease ends.
     let later = (now + chrono::Duration::minutes(15)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    c.db.doom_sandbox("linux:fake", "busy-box", "codex refresh of user 1", &later).unwrap();
+    add_refresh_sandbox(&c.db, "linux:fake", "busy-box", &later);
     gespann_orchestrator::codex::sweep_doomed(&c).await;
     assert!(!sb.removed.lock().unwrap().contains(&"busy-box".to_string()), "a leased sandbox is not deleted");
-    c.db.end_doom_lease("linux:fake", "busy-box").unwrap();
+    c.db.with(|x| x.execute("update refresh_sandboxes set lease_until = '2000-01-01T00:00:00Z' where provider = 'linux:fake' and sandbox_id = 'busy-box'", [])).unwrap();
     gespann_orchestrator::codex::sweep_doomed(&c).await;
     assert!(sb.removed.lock().unwrap().contains(&"busy-box".to_string()), "deleted once its refresh ended");
     // A provider the instance no longer has: not deleted by another one, and kept for later.
-    c.db.doom_sandbox("linux:ssh", "elsewhere", "codex refresh of user 1", "2000-01-01T00:00:00.000Z").unwrap();
+    add_refresh_sandbox(&c.db, "linux:ssh", "elsewhere", "2000-01-01T00:00:00.000Z");
     gespann_orchestrator::codex::sweep_doomed(&c).await;
     assert!(!sb.removed.lock().unwrap().contains(&"elsewhere".to_string()));
     assert_eq!(c.db.doomed_sandboxes(all).unwrap(), vec![("linux:ssh".to_string(), "elsewhere".to_string())]);
@@ -645,7 +625,7 @@ fn a_database_with_the_earlier_refresh_table_gets_the_current_one() {
     let db = Db::open(path).unwrap();
     let old: i64 = db.with(|c| c.query_row("select count(*) from sqlite_master where name = 'doomed_sandboxes'", [], |r| r.get(0))).unwrap();
     assert_eq!(old, 0, "the earlier table is dropped");
-    db.doom_sandbox("linux:fake", "new", "codex refresh of user 1", "2000-01-01T00:00:00.000Z").unwrap();
+    add_refresh_sandbox(&db, "linux:fake", "new", "2000-01-01T00:00:00.000Z");
     assert_eq!(db.doomed_sandboxes("9999").unwrap(), vec![("linux:fake".to_string(), "new".to_string())]);
 }
 

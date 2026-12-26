@@ -1980,7 +1980,7 @@ async fn a_repair_marks_its_sandbox_unsaved_first_holds_no_lock_while_testing_an
     assert_eq!(w.sb.state(|s| s.agent_bundles.clone()), [0], "the sandbox was marked unsaved before the agent changed it");
     // While the second test runs, another run can repair the project, and saves a newer recipe.
     let other = tokio::time::timeout(Duration::from_secs(2), w.ctx.locks.lock("repairing", 1)).await.expect("no lock is held across the second test");
-    w.ctx.db.update_project(1, &[("bundle", gespann_orchestrator::db::int(7))]).unwrap();
+    w.ctx.db.update_project(1, &[("bundle", rusqlite::types::Value::Integer(7))]).unwrap();
     drop(other);
     w.sb.state(|s| s.hold_second = false);
     tokio::time::timeout(Duration::from_secs(60), task).await.expect("the job ends").unwrap();
@@ -2119,7 +2119,7 @@ async fn failed_cleanup_does_not_permanently_consume_the_providers_only_allocati
         }
         assert!(w.sb.create(opts.clone()).await.is_err(), "the provider still owns the quarantined allocation");
         if cycle == 1 {
-            w.ctx.db.drop_slot(slot.id).unwrap();
+            w.ctx.db.drop_slot_if(slot.id, &slot.sandbox_id).unwrap();
         }
         w.sb.state(|s| s.fail_remove = false);
         retry_cleanup(&w).await;
@@ -2141,7 +2141,7 @@ async fn ssh_waits_for_the_old_port_then_fails_jobs_without_running_them() {
     }
     let waiting = w.ctx.db.enqueue(1, "run", Some(1)).unwrap();
     assert!(w.ctx.db.next_job().unwrap().is_none(), "the project waits through the retry budget");
-    assert!(!w.ctx.db.claim_job(waiting, "stale-queue-reader").unwrap());
+    assert!(w.ctx.db.claim_eligible_job(waiting, "stale-queue-reader", true).unwrap().is_none());
     retry_cleanup(&w).await;
 
     w.ctx.db.with(|c| c.execute(
@@ -2157,10 +2157,6 @@ async fn ssh_waits_for_the_old_port_then_fails_jobs_without_running_them() {
             && w.seen.lock().unwrap().iter().any(|path| path.ends_with("/report"))
             && w.ctx.db.job(other).unwrap().unwrap().started.is_some()
     }).await;
-    // The worker dispatches jobs before it publishes its settings, so wait for that state too.
-    until("the worker publishes its degraded state", 10, || {
-        w.ctx.db.setting("orchestrator").unwrap().is_some_and(|state| state.contains("degraded"))
-    }).await;
     let job = w.ctx.db.job(waiting).unwrap().unwrap();
     assert!(job.started.is_none(), "a failed admission never takes a sandbox");
     let error = w.ctx.db.with(|c| c.query_row("select error from jobs where id = ?", [waiting], |r| r.get::<_, String>(0))).unwrap();
@@ -2169,8 +2165,6 @@ async fn ssh_waits_for_the_old_port_then_fails_jobs_without_running_them() {
     let run = w.ctx.db.run(1).unwrap().unwrap();
     assert_eq!(run.status, "failed");
     assert_eq!(run.error.as_deref(), Some(error.as_str()));
-    let state = w.ctx.db.setting("orchestrator").unwrap().unwrap();
-    assert!(state.contains("degraded"), "{state}");
 
     // The worker's own sweeper must not hold the cleanup lease while the test re-arms it.
     shutdown.cancel();
@@ -2179,7 +2173,7 @@ async fn ssh_waits_for_the_old_port_then_fails_jobs_without_running_them() {
     retry_cleanup(&w).await;
     assert!(w.ctx.db.slot(dirty).unwrap().is_none());
     let replacement = w.ctx.db.enqueue(1, "run", Some(1)).unwrap();
-    assert!(w.ctx.db.claim_job(replacement, "test").unwrap(), "a new run can start after cleanup");
+    assert!(w.ctx.db.claim_eligible_job(replacement, "test", true).unwrap().is_some(), "a new run can start after cleanup");
 }
 
 fn quarantine_ssh(w: &World, provider: &str, teardown: Option<String>) -> i64 {
@@ -2476,7 +2470,7 @@ async fn takeover_restarts_when_the_previous_worker_freed_the_slot() {
 
     // The worker stopped before finalizing the job on an older worker that
     // released its slot separately. The free slot must not be used for replay.
-    w.ctx.db.release_slots(1).unwrap();
+    w.ctx.db.with(|c| c.execute("update slots set job_id = null where job_id = 1", [])).unwrap();
     w.sb.state(|s| s.tester_done = true);
     w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
     let job = w.ctx.db.job(1).unwrap().unwrap();

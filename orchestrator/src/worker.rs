@@ -12,7 +12,7 @@ use anyhow::Context as _;
 use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::task::{Id, JoinSet};
 
-use crate::sandbox::{Platform, Sandboxes};
+use crate::sandbox::Platform;
 use crate::Ctx;
 
 /// A running job whose orchestrator has not beaten for this long is taken over.
@@ -47,13 +47,7 @@ pub fn jobs_for(cpus: u32, memory_gb: f64) -> u32 {
 
 /// How many jobs one provider runs at once: MAX_PARALLEL_JOBS, else what a sandbox service allows,
 /// else 4 CPUs and 8 GB per job of the host, else 2.
-pub async fn parallel_jobs(max_parallel: Option<u32>, sb: &dyn Sandboxes) -> Parallel {
-    let quota = sb.max_jobs();
-    let capacity = if max_parallel.is_some() || quota.is_some() { Ok(None) } else { sb.capacity().await };
-    parallel_from_capacity(max_parallel, quota, capacity)
-}
-
-pub(crate) fn parallel_from_capacity(max_parallel: Option<u32>, quota: Option<u32>, capacity: anyhow::Result<Option<(u32, f64)>>) -> Parallel {
+pub fn parallel_from_capacity(max_parallel: Option<u32>, quota: Option<u32>, capacity: anyhow::Result<Option<(u32, f64)>>) -> Parallel {
     if let Some(max) = max_parallel {
         return Parallel { jobs: max, why: "MAX_PARALLEL_JOBS".into() };
     }
@@ -76,8 +70,27 @@ fn default_because(why: &str) -> Parallel {
     Parallel { jobs: DEFAULT_PARALLEL, why: format!("default: could not read the sandbox host's size ({why})") }
 }
 
-fn ago(secs: i64) -> String {
-    (chrono::Utc::now() - chrono::Duration::seconds(secs)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+fn spawn_periodic<F, Fut>(ctx: &Arc<Ctx>, shutdown: &tokio_util::sync::CancellationToken, wake_on_connect: bool, mut work: F) -> tokio::task::JoinHandle<()>
+where
+    F: FnMut(Arc<Ctx>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let (ctx, shutdown) = (ctx.clone(), shutdown.clone());
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_secs(60));
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = every.tick() => {}
+                _ = ctx.pool.provider_connected(), if wake_on_connect => {}
+            }
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = work(ctx.clone()) => {}
+            }
+        }
+    })
 }
 
 /// The jobs this instance runs, by task, and the provider each one holds a place on.
@@ -164,30 +177,13 @@ pub async fn run_with_readiness(ctx: Arc<Ctx>, instance: String, shutdown: tokio
     // nor read the late stop replies it waited for.
     ctx.db.retire_abandoned_logins()?;
     ctx.db.forget_late_stops()?;
-    let allocation_cleanup = tokio::spawn({
-        let (ctx, shutdown) = (ctx.clone(), shutdown.clone());
-        async move {
-            let mut every = tokio::time::interval(Duration::from_secs(60));
-            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = every.tick() => {}
-                }
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = ctx.sweep_sandbox_creates() => {}
-                }
-            }
-        }
-    });
+    let allocation_cleanup = spawn_periodic(&ctx, &shutdown, false, |c| async move { c.sweep_sandbox_creates().await });
     let probes = tokio::spawn({
         let (ctx, shutdown) = (ctx.clone(), shutdown.clone());
         async move { ctx.pool.connect(&ctx.cfg, &shutdown).await }
     });
     let mut running = Running { tasks: JoinSet::new(), jobs: HashMap::new(), provider: HashMap::new() };
     let mut logins: JoinSet<()> = JoinSet::new();
-    let mut signing_in: HashMap<Id, i64> = HashMap::new();
     let mut agent_signing_in: HashMap<Id, (i64, crate::codex::Provider)> = HashMap::new();
     let mut last_publish: Option<Instant> = None;
     let mut last_available = 0;
@@ -196,39 +192,8 @@ pub async fn run_with_readiness(ctx: Arc<Ctx>, instance: String, shutdown: tokio
         async move { deliver_outbox(&ctx, &shutdown).await }
     });
     // A slow provider delete must not delay billing or checks, and vice versa.
-    let sweep = tokio::spawn({
-        let (ctx, shutdown) = (ctx.clone(), shutdown.clone());
-        async move {
-            let mut every = tokio::time::interval(Duration::from_secs(60));
-            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = every.tick() => {}
-                }
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = crate::codex::sweep_doomed(&ctx) => {}
-                }
-            }
-        }
-    });
-    let sandbox_cleanup = tokio::spawn({
-        let ctx = ctx.clone();
-        let shutdown = shutdown.clone();
-        async move {
-            let mut every = tokio::time::interval(Duration::from_secs(60));
-            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = every.tick() => {}
-                    _ = ctx.pool.provider_connected() => {}
-                }
-                crate::jobs::sweep_sandboxes(&ctx).await;
-            }
-        }
-    });
+    let sweep = spawn_periodic(&ctx, &shutdown, false, |c| async move { crate::codex::sweep_doomed(&c).await });
+    let sandbox_cleanup = spawn_periodic(&ctx, &shutdown, true, |c| async move { crate::jobs::sweep_sandboxes(&c).await });
     let mut timer = tokio::time::interval(TICK);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -249,7 +214,6 @@ pub async fn run_with_readiness(ctx: Arc<Ctx>, instance: String, shutdown: tokio
                 Ok((task, ())) => task,
                 Err(e) => e.id(),
             };
-            signing_in.remove(&task);
             agent_signing_in.remove(&task);
         }
         let available = ctx.pool.providers().count();
@@ -261,26 +225,7 @@ pub async fn run_with_readiness(ctx: Arc<Ctx>, instance: String, shutdown: tokio
             }
         };
         ready.store(queue_ok && available > 0, Ordering::Relaxed);
-        // Codex sign-ins the UI started: one per user at a time.
-        match ctx.db.pending_logins() {
-            Ok(users) => {
-                let busy: HashSet<i64> = signing_in.values().copied().collect();
-                for user in users.into_iter().filter(|u| !busy.contains(u)) {
-                    if ctx.sign_in_waiting_for_provider(user) {
-                        continue;
-                    }
-                    let c = ctx.clone();
-                    let handle = logins.spawn(async move {
-                        if let Err(e) = crate::codex::run_login(&c, user).await {
-                            crate::log("warn", &format!("Codex sign-in of user {user} failed: {e:#}"));
-                        }
-                    });
-                    signing_in.insert(handle.id(), user);
-                }
-            }
-            Err(e) => crate::log("error", &format!("pending Codex sign-ins: {e:#}")),
-        }
-        // Copilot and Grok sign-ins the UI started: one per user and agent at a time.
+        // Agent device-code sign-ins the UI started: one per user and agent at a time.
         match ctx.db.pending_agent_logins() {
             Ok(pending) => {
                 let busy: HashSet<(i64, crate::codex::Provider)> = agent_signing_in.values().copied().collect();
@@ -316,8 +261,6 @@ pub async fn run_with_readiness(ctx: Arc<Ctx>, instance: String, shutdown: tokio
     running.tasks.shutdown().await;
     logins.shutdown().await;
     outbox.abort();
-    sandbox_cleanup.abort();
-    allocation_cleanup.abort();
     let _ = sandbox_cleanup.await;
     let _ = allocation_cleanup.await;
     let _ = outbox.await;
@@ -384,7 +327,7 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running, periodic: bool) -
     };
     let preflight_count = |running: &Running| running.provider.values().filter(|p| p.is_none()).count();
     let mut reserved_preflight = 0;
-    let before = ago(STALE_SECS);
+    let before = crate::db::ts(chrono::Utc::now() - chrono::Duration::seconds(STALE_SECS));
     let mut reserved = HashMap::new();
     let mut recoverable = Vec::new();
     // Account for fresh leases before assigning slots to recoveries, regardless of job order.
@@ -451,7 +394,7 @@ fn tick(ctx: &Arc<Ctx>, instance: &str, running: &mut Running, periodic: bool) -
                 break 'claim;
             }
             skip += CANDIDATES;
-            for (job, _owner, preflight) in page {
+            for (job, preflight) in page {
                 if running.has(job.id) {
                     continue;
                 }
@@ -482,13 +425,9 @@ fn published(ctx: &Ctx, instance: &str) -> serde_json::Value {
     let all = ctx.pool.routes();
     let linux = |p: &&crate::sandbox::pool::Route| p.platform == crate::sandbox::Platform::Linux;
     let main = all.iter().find(|p| linux(p) && p.default).or(all.iter().find(linux)).or(all.first()).and_then(|p| p.provider());
-    let degraded = ctx.db.degraded_ssh_providers(crate::jobs::SLOT_CLEANUP_ATTEMPTS).unwrap_or_else(|e| {
-        crate::log("error", &format!("could not read SSH cleanup health: {e:#}"));
-        Vec::new()
-    });
     let providers: Vec<serde_json::Value> = all.iter().map(|p| {
         let provider = p.provider();
-        let mut state = serde_json::json!({
+        serde_json::json!({
             "spec": p.spec, "platform": p.platform.as_str(), "kind": provider.map_or(p.spec.as_str(), |p| p.sb.kind()),
             "parallel": provider.map_or(0, |p| p.parallel.jobs),
             "why": provider.map_or("Waiting for the sandbox provider to respond", |p| p.parallel.why.as_str()),
@@ -496,11 +435,7 @@ fn published(ctx: &Ctx, instance: &str) -> serde_json::Value {
             // Configuration: the API keys of its sandboxes' testers stay outside them (model_relay.rs
             // `address`). Read with `relayVersion`.
             "relay": crate::model_relay::address(&ctx.cfg, &p.spec).is_some(),
-        });
-        if provider.is_some_and(|p| degraded.iter().any(|key| p.matches_cleanup_key(key))) {
-            state["degraded"] = "SSH cleanup is unconfirmed. Affected jobs fail until cleanup is confirmed.".into();
-        }
-        state
+        })
     }).collect();
     serde_json::json!({
         "kind": main.map(|p| p.sb.kind().to_string()),

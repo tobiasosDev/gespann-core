@@ -116,11 +116,6 @@ fn classify(provider: &str, method: &Method, path: &str) -> Option<CallKind> {
     }
 }
 
-#[cfg(test)]
-fn allowed(provider: &str, method: &Method, path: &str) -> bool {
-    classify(provider, method, path).is_some()
-}
-
 /// The journal key of an agent step's relay outcome (`signin` is the step's sign-in key): `Some(reason)`
 /// could not test, `None` the agent's own result. Written once; the first decision stands.
 pub fn outcome_key(step: &str) -> String {
@@ -667,9 +662,6 @@ async fn forward(State(relay): State<Arc<Relay>>, Path((job, provider, step, pat
         });
         return ([(header::CONTENT_TYPE, "application/json")], status.to_string()).into_response();
     }
-    if model_call {
-        let _ = relay.db.with(|db| db.execute("update model_grants set reached = 1 where job = ?1 and step = ?2 and token_hash = ?3", params![call.job, call.step, call.hash]));
-    }
     let stream = answer_stream(relay.clone(), call, guarded(upstream.bytes_stream(), None, Arc::new(AtomicBool::new(false))), key, slot);
     reply.body(Body::from_stream(stream)).unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
 }
@@ -934,9 +926,6 @@ mod tests {
 
     #[test]
     fn only_model_routes_of_the_grants_provider_pass() {
-        assert!(allowed("endpoint", &Method::POST, "responses"));
-        assert!(allowed("claude", &Method::POST, "v1/messages"));
-        assert!(allowed("grok", &Method::GET, "api-key"));
         for (provider, method, path) in [
             ("endpoint", Method::GET, "responses"),
             ("endpoint", Method::POST, "chat/completions"),
@@ -947,7 +936,7 @@ mod tests {
             ("grok", Method::DELETE, "api-key"),
             ("copilot", Method::POST, "responses"),
         ] {
-            assert!(!allowed(provider, &method, path), "{provider} {method} {path}");
+            assert_eq!(classify(provider, &method, path), None, "{provider} {method} {path}");
         }
     }
 

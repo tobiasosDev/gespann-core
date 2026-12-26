@@ -126,8 +126,6 @@ impl std::error::Error for PolicyError {}
 /// The key protocol this worker speaks (`ACCESS_FORMAT` in src/verify/access.ts): it asks the server for
 /// the approved key policy and writes `{ policy, keys }` for the sandbox runner. Sent with every call, so
 /// the server can tell an older worker, which hands keys out the old way, from this one.
-pub const ACCESS_FORMAT: &str = "2";
-/// `ACCESS_FORMAT` as a number, to compare with what the server and the sandbox runner announce.
 pub const ACCESS_FORMAT_NUMBER: u32 = 2;
 const ACCESS_FORMAT_HEADER: &str = "x-gespann-access-format";
 
@@ -156,7 +154,6 @@ impl Ui {
         self
     }
 
-    /// For tests: give up sooner.
     pub fn with_patience(mut self, patience: std::time::Duration) -> Ui {
         self.patience = patience;
         self
@@ -173,7 +170,7 @@ impl Ui {
         let req = if self.checkout_token.is_some() {
             req.header("x-gespann-assignment", crate::authority::proof(&self.signing_secret, token, if post { "POST" } else { "GET" }, path, &bytes))
         } else { req };
-        let res = req.bearer_auth(token).header(ACCESS_FORMAT_HEADER, ACCESS_FORMAT).send().await.map_err(|e| Failure::Retry(anyhow!("{} {path}: {e}", if post { "POST" } else { "GET" })))?;
+        let res = req.bearer_auth(token).header(ACCESS_FORMAT_HEADER, ACCESS_FORMAT_NUMBER).send().await.map_err(|e| Failure::Retry(anyhow!("{} {path}: {e}", if post { "POST" } else { "GET" })))?;
         let status = res.status();
         let text = res.text().await.map_err(|e| Failure::Retry(anyhow!("{path}: reading the answer: {e}")))?;
         if status.is_success() {
@@ -330,7 +327,7 @@ impl Ui {
         let req = if self.checkout_token.is_some() {
             req.header("x-gespann-assignment", crate::authority::proof(&self.signing_secret, &self.token, "GET", &path, &[]))
         } else { req };
-        let res = req.bearer_auth(&self.token).header(ACCESS_FORMAT_HEADER, ACCESS_FORMAT).send().await?;
+        let res = req.bearer_auth(&self.token).header(ACCESS_FORMAT_HEADER, ACCESS_FORMAT_NUMBER).send().await?;
         // A previous server's catch-all GET serves the web app (or its build notice).
         // Its authenticated context must still confirm the previous protocol.
         let html = res.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/html"));

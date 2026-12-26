@@ -249,14 +249,7 @@ mod tests {
             insert into jobs (id, project_id, kind, status, created) values (1, 1, 'run', 'running', 'now');
         ")).unwrap();
         let sb = Arc::new(Remote::connect(&url, "fixture-token").await.unwrap());
-        let ctx = Ctx {
-            db,
-            pool: Pool::single(sb.clone(), Parallel { jobs: 2, why: "test".into() }),
-            cfg: Config::default(),
-            ui: Ui::new(&url, "fixture-secret"),
-            locks: Default::default(),
-            refresh_backoff: Default::default(),
-        };
+        let ctx = cleanup_ctx(db, Pool::single(sb.clone(), Parallel { jobs: 2, why: "test".into() }));
         let scope = ctx.sandbox_scope_of(sb.as_ref()).unwrap();
         // The previous worker reserved a key but stopped before saving the remote's receipt.
         let (previous, _) = ctx.db.reserve_create(&scope, Some(1)).unwrap();
@@ -307,6 +300,19 @@ mod tests {
         Arc::new(Remote::connect(&url, "fixture-token").await.unwrap())
     }
 
+    async fn deleting_adapter(info: &'static str) -> (Arc<Remote>, Arc<std::sync::Mutex<Vec<String>>>) {
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = deleted.clone();
+        let sb = cleanup_adapter_with_info(info, move |request| {
+            if request.starts_with("DELETE ") {
+                recorded.lock().unwrap().push(request.to_string());
+            }
+            "200 OK"
+        })
+        .await;
+        (sb, deleted)
+    }
+
     fn cleanup_ctx(db: Db, pool: Pool) -> Ctx {
         Ctx {
             db,
@@ -342,16 +348,7 @@ mod tests {
         let db = Db::open(path.to_str().unwrap()).unwrap();
         assert!(db.slot(1).unwrap().unwrap().provider.is_none());
 
-        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let owner = cleanup_adapter({
-            let deleted = deleted.clone();
-            move |request| {
-                if request.starts_with("DELETE ") {
-                    deleted.lock().unwrap().push(request.to_string());
-                }
-                "200 OK"
-            }
-        }).await;
+        let (owner, deleted) = deleting_adapter(r#"{"kind":"remote","home":"/home/fixture"}"#).await;
         let other = cleanup_adapter(|request| {
             if request.starts_with("GET /sandboxes/gespann-fork-ambiguous ") {
                 "200 OK"
@@ -408,16 +405,7 @@ mod tests {
 
     #[tokio::test]
     async fn sweep_deletes_existing_idle_extra_slots_and_keeps_the_primary() {
-        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sb = cleanup_adapter({
-            let deleted = deleted.clone();
-            move |request| {
-                if request.starts_with("DELETE ") {
-                    deleted.lock().unwrap().push(request.to_string());
-                }
-                "200 OK"
-            }
-        }).await;
+        let (sb, deleted) = deleting_adapter(r#"{"kind":"remote","home":"/home/fixture"}"#).await;
         let db = Db::memory().unwrap();
         db.with(|c| c.execute_batch("
             insert into users (id, github_id, login, created) values (1, 1, 'tobi', '2026-01-01');
@@ -435,7 +423,6 @@ mod tests {
         for s in [&s1, &s2, &s3] {
             ctx.db.bind_legacy_slot(s.id, &scope).unwrap();
         }
-        ctx.db.release_slots(done).unwrap();
 
         ctx.sweep_sandbox_creates().await;
 
@@ -453,34 +440,10 @@ mod tests {
 
     #[tokio::test]
     async fn sweep_retains_at_most_two_idle_slots_on_hosted_linux_and_keeps_macos_at_one() {
-        let linux_deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
         // Advertises 5 to prove the orchestrator clamps to at most 2.
-        let linux = cleanup_adapter_with_info(
-            r#"{"kind":"cloud","home":"/home/fixture","retainedProjectSlots":5}"#,
-            {
-                let linux_deleted = linux_deleted.clone();
-                move |request| {
-                    if request.starts_with("DELETE ") {
-                        linux_deleted.lock().unwrap().push(request.to_string());
-                    }
-                    "200 OK"
-                }
-            },
-        ).await;
-        let mac_deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (linux, linux_deleted) = deleting_adapter(r#"{"kind":"cloud","home":"/home/fixture","retainedProjectSlots":5}"#).await;
         // Even if a macOS adapter advertises 2, macOS stays capped at 1.
-        let mac = cleanup_adapter_with_info(
-            r#"{"kind":"cloud mac","home":"/tmp/gespann","retainedProjectSlots":2}"#,
-            {
-                let mac_deleted = mac_deleted.clone();
-                move |request| {
-                    if request.starts_with("DELETE ") {
-                        mac_deleted.lock().unwrap().push(request.to_string());
-                    }
-                    "200 OK"
-                }
-            },
-        ).await;
+        let (mac, mac_deleted) = deleting_adapter(r#"{"kind":"cloud mac","home":"/tmp/gespann","retainedProjectSlots":2}"#).await;
         let db = Db::memory().unwrap();
         db.with(|c| c.execute_batch("
             insert into users (id, github_id, login, created) values (1, 1, 'tobi', '2026-01-01');
@@ -508,8 +471,6 @@ mod tests {
             let s = ctx.db.add_slot_as(2, id, done_mac, false).unwrap();
             ctx.db.bind_legacy_slot(s.id, &mac_scope).unwrap();
         }
-        ctx.db.release_slots(done_linux).unwrap();
-        ctx.db.release_slots(done_mac).unwrap();
 
         ctx.sweep_sandbox_creates().await;
 

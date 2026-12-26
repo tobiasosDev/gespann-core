@@ -280,10 +280,7 @@ pub fn merge_tester(p: &Progress, raw: Option<&str>, at: &str) -> Progress {
             let before = p.checks.iter().find(|b| b.expect == expect);
             let observed = if result.is_some() { text(c.get("observed")) } else { None };
             let active = result.is_none() && raw_result == Some("running");
-            let seen = result.as_ref().map(|r| match before {
-                Some(b) if b.result.as_ref() == Some(r) && b.at.is_some() => b.at.clone().unwrap_or_default(),
-                _ => at.to_string(),
-            });
+            let seen = result.as_ref().map(|r| before.filter(|b| b.result.as_ref() == Some(r)).and_then(|b| b.at.clone()).unwrap_or_else(|| at.to_string()));
             let started = before.and_then(|b| b.started.clone()).or_else(|| active.then(|| at.to_string()));
             // Fast checks may start and finish between polls. Use the batch clock only
             // inside the observed recording interval, otherwise retain the poll times.
@@ -546,9 +543,6 @@ pub fn parse_thumbs(stdout: &str) -> BTreeMap<String, Vec<u8>> {
     for line in stdout.split('\n') {
         let mut parts = line.trim().split(' ');
         let (Some(name), Some(b64)) = (parts.next(), parts.next()) else { continue };
-        if name.is_empty() || b64.is_empty() {
-            continue;
-        }
         let Ok(buf) = base64::engine::general_purpose::STANDARD.decode(b64) else { continue };
         if buf.len() == THUMB * THUMB {
             out.insert(name.to_string(), buf);
@@ -649,6 +643,22 @@ pub fn copy_gaps(j: Option<&Value>) -> Vec<Value> {
 /// Prefix of the first test's proof files that the combined result keeps.
 pub const FIRST: &str = "first-";
 
+fn strings(e: &Value, key: &str) -> Vec<String> {
+    e.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()
+}
+
+fn push_unique(out: &mut Vec<String>, names: &[String]) {
+    for f in names {
+        if !out.contains(f) {
+            out.push(f.clone());
+        }
+    }
+}
+
+fn prefixed(prefix: &str, names: &[String]) -> Value {
+    names.iter().map(|f| Value::String(format!("{prefix}{f}"))).collect()
+}
+
 /// The result after the copy was fixed and the PR tested again. The second test judges the PR on the
 /// fixed copy. A failure the first test found is a fault in the change, not in the copy: when the
 /// second test did not fail, the first test's failed checks, missed goals and missed target images stay in the result and it
@@ -660,18 +670,13 @@ pub fn combine(first: &Value, second: &Value) -> Option<(Value, Vec<String>)> {
     }
     let (v1, v2) = (&first["verdict"], &second["verdict"]);
     let mut carried: Vec<String> = vec![];
-    let note = "In the first test, before the copy was fixed: ";
     let mut moved = |e: &Value| {
         let mut e = e.clone();
-        e["observed"] = Value::String(format!("{note}{}", e["observed"].as_str().unwrap_or("")));
-        if let Some(proof) = e.get("proof").and_then(Value::as_array).cloned() {
-            let names: Vec<String> = proof.iter().filter_map(Value::as_str).map(String::from).collect();
-            for f in &names {
-                if !carried.contains(f) {
-                    carried.push(f.clone());
-                }
-            }
-            e["proof"] = names.iter().map(|f| Value::String(format!("{FIRST}{f}"))).collect();
+        e["observed"] = Value::String(format!("{BEFORE_FIX}{}", e["observed"].as_str().unwrap_or("")));
+        if e.get("proof").is_some_and(Value::is_array) {
+            let names = strings(&e, "proof");
+            push_unique(&mut carried, &names);
+            e["proof"] = prefixed(FIRST, &names);
         }
         e
     };
@@ -692,7 +697,6 @@ pub fn combine(first: &Value, second: &Value) -> Option<(Value, Vec<String>)> {
         .collect();
     let missed: Vec<Value> = list(v1, "goals").iter().filter(|g| g["result"] == "missed").map(&mut moved).collect();
     let unmatched: Vec<Value> = list(v1, "references").iter().filter(|r| r["target"] == true && r["result"] == "missed").map(&mut moved).collect();
-    let same = |a: &Value, b: &Value| a.as_str().unwrap_or("").trim().to_lowercase() == b.as_str().unwrap_or("").trim().to_lowercase();
     let mut verdict = v2.clone();
     verdict["verdict"] = "FAIL".into();
     let mut checks = second_checks.clone();
@@ -709,7 +713,7 @@ pub fn combine(first: &Value, second: &Value) -> Option<(Value, Vec<String>)> {
         verdict["flags"] = Value::Array(flags);
     }
     if let Some(goals) = v2.get("goals").and_then(Value::as_array) {
-        verdict["goals"] = goals.iter().map(|g| missed.iter().find(|m| same(&m["issue"], &g["issue"])).unwrap_or(g).clone()).collect();
+        verdict["goals"] = goals.iter().map(|g| missed.iter().find(|m| same_ref(&m["issue"], &g["issue"])).unwrap_or(g).clone()).collect();
     }
     if let Some(refs) = v2.get("references").and_then(Value::as_array) {
         verdict["references"] = refs.iter().map(|r| unmatched.iter().find(|m| m["image"] == r["image"]).unwrap_or(r).clone()).collect();
@@ -797,30 +801,21 @@ pub fn settle(first: &Value) -> Option<Settled> {
         return None;
     }
     let mut files: Vec<String> = vec![];
-    let mut add = |names: &[String]| {
-        for f in names {
-            if !files.contains(f) {
-                files.push(f.clone());
-            }
-        }
-    };
-    let names = |e: &Value, key: &str| -> Vec<String> { e.get(key).and_then(Value::as_array).map(|p| p.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default() };
-    let renamed = |names: &[String]| -> Value { names.iter().map(|f| Value::String(format!("{FIRST}{f}"))).collect() };
-    let moved = |e: &Value, add: &mut dyn FnMut(&[String])| {
+    let mut moved = |e: &Value| {
         let mut e = e.clone();
         if e.get("proof").is_some_and(Value::is_array) {
-            let n = names(&e, "proof");
-            add(&n);
-            e["proof"] = renamed(&n);
+            let n = strings(&e, "proof");
+            push_unique(&mut files, &n);
+            e["proof"] = prefixed(FIRST, &n);
         }
         e
     };
-    let kept_checks: Vec<Value> = checks.iter().map(|c| moved(&if c["result"] == "fail" { noted(c, BEFORE_FIX) } else { c.clone() }, &mut add)).collect();
-    let kept_goals: Vec<Value> = goals.iter().map(|g| moved(g, &mut add)).collect();
-    let kept_refs: Vec<Value> = refs.iter().map(|r| moved(r, &mut add)).collect();
+    let kept_checks: Vec<Value> = checks.iter().map(|c| moved(&if c["result"] == "fail" { noted(c, BEFORE_FIX) } else { c.clone() })).collect();
+    let kept_goals: Vec<Value> = goals.iter().map(&mut moved).collect();
+    let kept_refs: Vec<Value> = refs.iter().map(&mut moved).collect();
     // A screenshot only the top-level proof names comes along too.
-    add(&names(v, "proof"));
-    let mut verdict = serde_json::json!({ "summary": v["summary"].as_str().unwrap_or(""), "checks": kept_checks, "proof": renamed(&files) });
+    push_unique(&mut files, &strings(v, "proof"));
+    let mut verdict = serde_json::json!({ "summary": v["summary"].as_str().unwrap_or(""), "checks": kept_checks, "proof": prefixed(FIRST, &files) });
     for key in ["headline", "lead", "changes"] {
         if let Some(x) = v.get(key).filter(|x| !x.is_null()) {
             verdict[key] = x.clone();
@@ -837,7 +832,7 @@ pub fn settle(first: &Value) -> Option<Settled> {
     }
     let short = |c: &Value| serde_json::json!({ "expect": c["expect"], "result": c["result"] });
     let retest = serde_json::json!({
-        "checks": open_checks.iter().map(|c| serde_json::json!({ "expect": c["expect"], "observed": c["observed"], "fix": c.get("fix").cloned().unwrap_or(Value::Null), "flag": c.get("flag").cloned().unwrap_or(Value::Null), "state": c.get("state").cloned().unwrap_or(Value::Null) })).collect::<Vec<_>>(),
+        "checks": open_checks.iter().map(|c| serde_json::json!({ "expect": c["expect"], "observed": c["observed"], "fix": c["fix"], "flag": c["flag"], "state": c["state"] })).collect::<Vec<_>>(),
         "settled": checks.iter().filter(|c| !is_blocked(c)).map(short).collect::<Vec<_>>(),
         "goals": goals.iter().filter(|g| is_blocked(g)).map(|g| g["issue"].clone()).collect::<Vec<_>>(),
         "references": refs.iter().filter(|r| open_reference(r)).map(|r| r["image"].clone()).collect::<Vec<_>>(),
@@ -869,10 +864,8 @@ fn merge_by(first: &[Value], next: &[Value], id: &str, open: fn(&Value) -> bool,
         .iter()
         .map(|f| match next.iter().find(|n| same_ref(&n[id], &f[id])) {
             Some(n) if fits(n) && (open(f) || n["result"] == "missed") => n.clone(),
-            Some(_) if open(f) => noted(f, NOT_AGAIN),
-            Some(_) => f.clone(),
-            None if open(f) => noted(f, NOT_AGAIN),
-            None => f.clone(),
+            _ if open(f) => noted(f, NOT_AGAIN),
+            _ => f.clone(),
         })
         .collect();
     out.extend(next.iter().filter(|n| !first.iter().any(|f| same_ref(&f[id], &n[id]))).cloned());
@@ -988,18 +981,10 @@ pub fn merge_settled(settled: &Value, second: &Value) -> Value {
     let failed = checks.iter().any(|c| c["result"] == "fail" && c.get("pre_existing").and_then(Value::as_str).is_none_or(|p| p.trim().is_empty()));
     let mut problems: Vec<Value> = list(second, "problems");
     let mut outcome = if missed || failed { "FAIL" } else if blocked || unshown(&checks) { "BLOCKED" } else { "PASS" };
-    if outcome == "PASS" {
-        let image = |f: &Value| f.as_str().is_some_and(|f| [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| f.to_ascii_lowercase().ends_with(e)));
-        let mut problem = |p: &str| {
-            if !problems.iter().any(|x| x == p) {
-                problems.push(Value::String(p.into()));
-            }
-        };
-        if checks.is_empty() {
-            problem("PASS without checks");
-        }
-        if !proof.iter().any(image) {
-            problem("PASS without a screenshot in proof");
+    if outcome == "PASS" && !proof.iter().any(|f| f.as_str().is_some_and(|f| [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| f.to_ascii_lowercase().ends_with(e)))) {
+        let p = Value::String("PASS without a screenshot in proof".into());
+        if !problems.contains(&p) {
+            problems.push(p);
         }
     }
     if !problems.is_empty() {
@@ -1086,7 +1071,7 @@ fn untested_flags(flags: &[Value]) -> Vec<Value> {
 /// first test's notes say they are from it; each note appears once.
 pub fn with_flag_notes(first: Option<&Value>, second: Option<&Value>, mut result: Value) -> Value {
     let notes = |j: Option<&Value>| -> Vec<String> { j.and_then(|j| j["flagNotes"].as_array()).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect() };
-    let mut all: Vec<String> = notes(first).into_iter().map(|n| format!("In the first test, before the copy was fixed: {n}")).collect();
+    let mut all: Vec<String> = notes(first).into_iter().map(|n| format!("{BEFORE_FIX}{n}")).collect();
     for n in notes(second).into_iter().chain(notes(Some(&result))) {
         if !all.contains(&n) {
             all.push(n);
@@ -1186,12 +1171,8 @@ pub fn resolve_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
                 &base_checks[j]
             });
             let seen = found.and_then(|b| b["observed"].as_str()).unwrap_or("").trim().to_string();
-            let proof: Vec<String> = found.and_then(|b| b["proof"].as_array()).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
-            for f in &proof {
-                if !carried.contains(f) {
-                    carried.push(f.clone());
-                }
-            }
+            let proof = found.map(|b| strings(b, "proof")).unwrap_or_default();
+            push_unique(&mut carried, &proof);
             if let Some(list) = c.get_mut("proof").and_then(Value::as_array_mut) {
                 list.extend(proof.iter().map(|f| Value::String(format!("{BASE}{f}"))));
             } else if !proof.is_empty() {
@@ -1237,16 +1218,12 @@ pub fn resolve_on_base(judged: &Value, base: Option<&Value>, on: &str, why: &str
             let Some(j) = base_checks.iter().enumerate().position(|(j, b)| !used[j] && same_check(&b["expect"], &c["expect"])) else { continue };
             used[j] = true;
             let b = &base_checks[j];
-            let proof: Vec<String> = b["proof"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+            let proof = strings(b, "proof");
             // The base lacks the change, so its tester may call that a failure: a picture is a picture.
             if !matches!(b["result"].as_str(), Some("pass" | "fail")) || proof.is_empty() {
                 continue;
             }
-            for f in &proof {
-                if !carried.contains(f) {
-                    carried.push(f.clone());
-                }
-            }
+            push_unique(&mut carried, &proof);
             let seen = b["observed"].as_str().unwrap_or("").trim();
             c["before"] = serde_json::json!({ "observed": seen, "proof": proof.iter().map(|f| format!("{BASE}{f}")).collect::<Vec<_>>() });
         }
@@ -1419,7 +1396,7 @@ pub fn compact_notes(text: &str, file_path: &str) -> String {
         return trimmed.to_string();
     }
     let lines: Vec<&str> = text.lines().collect();
-    let mut headings: Vec<(usize, String, usize)> = vec![];
+    let mut headings: Vec<(usize, &str, usize)> = vec![];
     let mut in_fence = false;
     for (i, line) in lines.iter().enumerate() {
         if line.trim_start().starts_with("```") {
@@ -1429,15 +1406,10 @@ pub fn compact_notes(text: &str, file_path: &str) -> String {
         if in_fence {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("### ") {
+        if let Some((level, rest)) = line.strip_prefix("### ").map(|r| (3, r)).or_else(|| line.strip_prefix("## ").map(|r| (2, r))) {
             let t = rest.trim();
             if !t.is_empty() {
-                headings.push((3, t.to_string(), i + 1));
-            }
-        } else if let Some(rest) = line.strip_prefix("## ") {
-            let t = rest.trim();
-            if !t.is_empty() {
-                headings.push((2, t.to_string(), i + 1));
+                headings.push((level, t, i + 1));
             }
         }
     }
@@ -1449,10 +1421,7 @@ pub fn compact_notes(text: &str, file_path: &str) -> String {
         if preamble.len() <= MAX_PREAMBLE {
             parts.push(preamble.to_string());
         } else {
-            let mut end = MAX_PREAMBLE;
-            while end > 0 && !preamble.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = preamble.floor_char_boundary(MAX_PREAMBLE);
             parts.push(format!("{}\n…", preamble[..end].trim_end()));
         }
     }

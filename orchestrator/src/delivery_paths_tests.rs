@@ -276,18 +276,8 @@ pub fn pairs(sites: &[Site], keep: impl Fn(&Site) -> bool) -> BTreeSet<(String, 
     sites.iter().filter(|s| keep(s)).map(|s| (s.at.clone(), s.what.clone())).collect()
 }
 
-/// Every function's sites, for messages.
-pub fn by_function(sites: &[Site]) -> BTreeMap<String, Vec<String>> {
-    let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for s in sites {
-        m.entry(s.at.clone()).or_default().push(s.what.clone());
-    }
-    m
-}
-
 /// Where a credential or secret is read, and why that read puts no long-lived tester credential into a
-/// sandbox other than through `deliver`. The review's list of every secret-to-sandbox path is the checklist:
-/// docs/self-host.md#tester-model-relay names it for operators.
+/// sandbox other than through `deliver`.
 const READS: &[(&str, &str, &str)] = &[
     // Tester API keys (OpenRouter, Anthropic, GitHub for Copilot, xAI) and the instance's endpoint key: read
     // once for the decision; `decide` keeps a relayed one on the worker (sealed into the grant), otherwise
@@ -377,43 +367,28 @@ fn listed(list: &[(&str, &str, &str)]) -> BTreeSet<(String, String)> {
     list.iter().map(|(a, w, _)| (a.to_string(), w.to_string())).collect()
 }
 
-/// `(function, what)`.
-type Pair = (String, String);
-
-/// Sites that differ from the list: (missing, unexpected).
-fn differ(found: BTreeSet<Pair>, expected: BTreeSet<Pair>) -> (Vec<Pair>, Vec<Pair>) {
-    (expected.difference(&found).cloned().collect(), found.difference(&expected).cloned().collect())
-}
-
 /// The checks on a crate's sites; Err says what differs.
 pub fn check(sites: &[Site]) -> Result<(), String> {
     let mut problems = Vec::new();
-    let (missing, extra) = differ(pairs(sites, |s| s.what.starts_with("reads ")), listed(READS));
-    if !missing.is_empty() || !extra.is_empty() {
-        problems.push(format!("credential reads differ from the list: gone {missing:#?}, new {extra:#?}"));
-    }
-    let (missing, extra) = differ(pairs(sites, |s| s.what.starts_with("sends write_file ")), listed(WRITES));
-    if !missing.is_empty() || !extra.is_empty() {
-        problems.push(format!("sandbox writes differ from the list: gone {missing:#?}, new {extra:#?}"));
-    }
+    let diff = |label: &str, found: BTreeSet<(String, String)>, expected: BTreeSet<(String, String)>| {
+        let missing: Vec<_> = expected.difference(&found).cloned().collect();
+        let extra: Vec<_> = found.difference(&expected).cloned().collect();
+        (!missing.is_empty() || !extra.is_empty()).then(|| format!("{label} differ from the list: gone {missing:#?}, new {extra:#?}"))
+    };
+    problems.extend(diff("credential reads", pairs(sites, |s| s.what.starts_with("reads ")), listed(READS)));
+    problems.extend(diff("sandbox writes", pairs(sites, |s| s.what.starts_with("sends write_file ")), listed(WRITES)));
     let delivers: BTreeSet<(String, String)> = DELIVERS.iter().map(|a| (a.to_string(), "delivers".to_string())).collect();
-    let (missing, extra) = differ(pairs(sites, |s| s.what == "delivers"), delivers);
-    if !missing.is_empty() || !extra.is_empty() {
-        problems.push(format!("callers of deliver differ from the list: gone {missing:#?}, new {extra:#?}"));
-    }
+    problems.extend(diff("callers of deliver", pairs(sites, |s| s.what == "delivers"), delivers));
     let makers: Vec<&String> = sites.iter().filter(|s| s.what == "makes Direct").map(|s| &s.at).collect();
     if makers != ["delivery::decide"] {
         problems.push(format!("a Direct is made outside delivery::decide: {makers:?}"));
     }
     let readers: BTreeSet<&String> = sites.iter().filter(|s| s.what.starts_with("reads ")).map(|s| &s.at).collect();
-    let (missing, extra) = differ(pairs(sites, |s| readers.contains(&s.at) && s.what.starts_with("sends ")), listed(READ_AND_SEND));
-    if !missing.is_empty() || !extra.is_empty() {
-        problems.push(format!("functions that read a credential and send into a sandbox differ from the list: gone {missing:#?}, new {extra:#?}"));
-    }
+    problems.extend(diff("functions that read a credential and send into a sandbox", pairs(sites, |s| readers.contains(&s.at) && s.what.starts_with("sends ")), listed(READ_AND_SEND)));
     if problems.is_empty() {
         Ok(())
     } else {
-        Err(format!("{}\nevery site of those functions: {:#?}", problems.join("\n"), by_function(sites)))
+        Err(problems.join("\n"))
     }
 }
 

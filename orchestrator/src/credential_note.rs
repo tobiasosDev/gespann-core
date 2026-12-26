@@ -146,7 +146,7 @@ pub fn record_lease(db: &Db, job: i64, restarts: i64) -> Result<()> {
     Ok(())
 }
 
-/// Run by `Db::finish_job_and` in the transaction that ends job `?1`. Over every job of its run that
+/// Run by `Db::finish_job_after` in the transaction that ends job `?1`. Over every job of its run that
 /// started: the run's record is 1 only when each was run by recording workers alone (a lease row for each
 /// of its `restarts` counts, 0 to now), every credential step in its journal has a settled attempt, and no
 /// attempt is pending; otherwise unknown.

@@ -26,7 +26,6 @@ pub struct Fake {
     pub writes: Mutex<Vec<String>>,
     pub removed: Mutex<Vec<String>>,
     pub files: Mutex<HashMap<String, String>>,
-    pub capacity: Mutex<Option<(u32, f64)>>,
     /// An `exec` whose command contains the key writes this (path, text): e.g. Codex refreshing its sign-in.
     pub exec_writes: Mutex<HashMap<String, (String, String)>>,
     /// The sandbox of each `exec`.
@@ -135,7 +134,7 @@ impl Sandboxes for Fake {
         Ok(vec![])
     }
     async fn capacity(&self) -> Result<Option<(u32, f64)>> {
-        Ok(*self.capacity.lock().unwrap())
+        Ok(None)
     }
     async fn start_recording(&self, _: &str, _: &str) -> Result<()> {
         Ok(())

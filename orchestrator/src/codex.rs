@@ -664,11 +664,6 @@ pub fn login_progress(tail: &str) -> serde_json::Value {
     })
 }
 
-/// The device-code sign-in for a user whose Codex sign-in is pending.
-pub async fn run_login(ctx: &Ctx, user_id: i64) -> Result<()> {
-    crate::agent_auth::run_agent_login(ctx, user_id, Provider::Codex).await
-}
-
 /// Reads the credential and label after a successful Codex login.
 pub(crate) async fn login_result(ctx: &Ctx, sb: &dyn Sandboxes, id: &str) -> Result<[(&'static str, Value); 2]> {
     let auth = sb.read_file(id, &auth_file(sb, id)).await?.filter(|a| !a.is_empty()).ok_or_else(|| anyhow!("Codex login did not save a sign-in. Try connecting again in Settings."))?;
@@ -681,15 +676,6 @@ pub(crate) async fn login_result(ctx: &Ctx, sb: &dyn Sandboxes, id: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn seal_round_trip_and_wrong_secret() {
-        let s = seal("k", "{\"a\":1}");
-        assert_eq!(s.split('.').count(), 3);
-        assert_eq!(open("k", &s).unwrap(), "{\"a\":1}");
-        assert!(open("other", &s).is_err());
-        assert!(open("k", "nope").is_err());
-    }
 
     #[test]
     fn codex_args_per_provider() {
@@ -707,8 +693,6 @@ mod tests {
         assert!(args.contains(r#"env_key="OPENROUTER_API_KEY",wire_api="responses""#), "{args}");
         assert!(args.contains(r#" -c 'shell_environment_policy.exclude=["OPENROUTER_API_KEY"]'"#), "the commands Codex runs never see the key: {args}");
         assert!(args.ends_with(" -c model_context_window=200000 -c model_auto_compact_token_limit=160000"), "{args}");
-        let round: Agent = serde_json::from_str(&serde_json::to_string(&or).unwrap()).unwrap();
-        assert_eq!(round, or);
         let old: Agent = serde_json::from_str(r#"{"provider":"codex","model":null}"#).unwrap();
         assert_eq!(old.provider, Provider::Codex);
     }

@@ -92,12 +92,6 @@ impl Locks {
         };
         m.lock_owned().await
     }
-
-    /// True while someone holds `(name, key)`.
-    pub fn held(&self, name: &str, key: i64) -> bool {
-        let map = self.map.lock().expect("locks");
-        map.get(&(name.to_string(), key)).is_some_and(|m| m.try_lock().is_err())
-    }
 }
 
 /// One JSON log line to stdout, as the TypeScript server logs.

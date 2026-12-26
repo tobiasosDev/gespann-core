@@ -316,6 +316,7 @@ mod tests {
         assert!(model_relay::is_fault(&err), "{err:#}");
         // A decision for another kind of sandbox does not hold for this one.
         let Decision::Direct(d) = decide(&cfg(false, 3741, true), "ssh", Secret::AgentKey(Provider::Grok, "xai-fixture".into())) else { panic!("ssh is not relayed") };
-        assert!(deliver(&cfg(false, 3741, true), &sb, "never-created", Delivery::Direct(&d), None).await.is_err());
+        let err = deliver(&cfg(false, 3741, true), &sb, "never-created", Delivery::Direct(&d), None).await.expect_err("wrong sandbox kind");
+        assert!(err.to_string().contains("decided for ssh sandboxes"), "{err:#}");
     }
 }
