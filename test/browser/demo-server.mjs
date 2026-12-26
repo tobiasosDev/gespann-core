@@ -62,6 +62,7 @@ export async function startDemoServer({ role = "manage", extraProjects = 0, seed
       if (server.listening) {
         const closed = once(server, "close");
         server.close();
+        server.closeAllConnections();
         await closed;
       }
     } finally {
