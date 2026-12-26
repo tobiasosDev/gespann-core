@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { adapterFor } from "./adapters/index.ts";
-import type { HookInput } from "./adapters/types.ts";
+import { type HookInput, parseStop } from "./adapters/types.ts";
 import { gate, type HookReply, type StopCheck } from "./gate.ts";
 import { dataDir, gitOk, now } from "./util.ts";
 
@@ -22,7 +22,7 @@ export function runHook(agentName: string, eventArg: string): void {
   try {
     const rawText = readFileSync(0, "utf8");
     const raw = (rawText.trim() ? JSON.parse(rawText) : {}) as Record<string, unknown>;
-    const input = adapterFor(agentName).parse(raw, eventArg);
+    const input = parseStop(adapterFor(agentName).agent, raw, eventArg);
     cwd = input.cwd;
     reply = handle(input);
   } catch (err) {

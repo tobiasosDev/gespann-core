@@ -365,14 +365,12 @@ export async function main(argv: string[]): Promise<void> {
     const raw = file ? readFileSync(file, "utf8") : await readStdin();
     if (!raw.trim()) throw new Error("batch plan JSON is required on stdin or via --file");
     const { runBatch } = await import("./verify/batch.ts");
-    const url = str(args, "url");
-    const viewport = str(args, "viewport");
     const report = await runBatch(JSON.parse(raw), {
       work,
       out,
-      ...(url ? { url } : {}),
-      ...(viewport ? { viewport } : {}),
-      ...(args.flags.headless === true ? { headless: true } : {}),
+      url: str(args, "url"),
+      viewport: str(args, "viewport") || undefined,
+      headless: args.flags.headless === true || undefined,
     });
     say(JSON.stringify(report, null, 2));
     if (!report.ok) process.exitCode = 1;
@@ -427,7 +425,7 @@ export async function main(argv: string[]): Promise<void> {
   if (cmd === "agent") {
     const agent = need(args._[1], `agent (${TESTER_AGENTS.join(", ")})`);
     if (!isTesterAgent(agent)) throw new Error(`unknown agent "${agent}" (${TESTER_AGENTS.join(", ")})`);
-    process.exitCode = await runAgent({
+    await runAgent({
       agent,
       model: str(args, "model"),
       effort: str(args, "effort"),

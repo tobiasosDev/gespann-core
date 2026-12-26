@@ -455,13 +455,12 @@ const pendingId = "b".repeat(64);
 const backup = `${CONTAINER}-previous-${oldId.slice(0, 12)}`;
 const candidateName = `${CONTAINER}-next`;
 
-for (const { phase, current, pending, previous, restore, legacy } of [
+for (const { phase, current, pending, previous, restore } of [
   { phase: "candidate created", current: "running", pending: "created" },
   { phase: "old stopped", current: "exited", pending: "created", restore: true },
   { phase: "candidate started", current: "exited", pending: "running", restore: true },
   { phase: "restart policy enabled", current: "exited", pending: "restarting", restore: true },
   { phase: "old renamed", pending: "running", previous: true, restore: true },
-  { phase: "old launcher renamed the previous container", pending: "running", previous: true, restore: true, legacy: true },
   { phase: "rollback stopped the candidate", pending: "exited", previous: true, restore: true },
   { phase: "rollback renamed the old container back", current: "exited", pending: "exited", restore: true },
   { phase: "rollback restarted the old container", current: "running", pending: "exited" },
@@ -477,7 +476,7 @@ for (const { phase, current, pending, previous, restore, legacy } of [
     if (pending) old.set(candidateName, {
       id: pendingId,
       state: pending,
-      previous: legacy ? undefined : phase === "cold start interrupted" ? "none" : `${oldId}:${phase !== "previously stopped"}`,
+      previous: phase === "cold start interrupted" ? "none" : `${oldId}:${phase !== "previously stopped"}`,
     });
 
     const fake: Docker = (args) => {

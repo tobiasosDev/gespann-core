@@ -519,7 +519,7 @@ export interface AgentRun {
 }
 
 /** Runs one agent step. Provider failures raise TesterError and leave no answer. */
-export async function runAgent(r: AgentRun): Promise<number> {
+export async function runAgent(r: AgentRun): Promise<void> {
   // The key leaves its file before anything else runs.
   let key = "";
   if (r.keyFile) {
@@ -595,5 +595,4 @@ export async function runAgent(r: AgentRun): Promise<number> {
   const error = last.error(code);
   if (error) throw error;
   writeFileSync(r.lastFile, last.text);
-  return code;
 }

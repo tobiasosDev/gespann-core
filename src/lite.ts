@@ -215,9 +215,8 @@ function reconcile(run: Docker): LiteContainer | undefined {
     for (const { id } of backups) must(run(["rm", id], quiet), "removing the previous Lite container");
     return current;
   }
-  // Older launchers left the same names without the label. Restore the old instance if it exists.
   const [previousId, wasRunning] = next?.previous?.split(":") ?? [];
-  const old = previousId ? all.find(({ id }) => id === previousId) : (current ?? backups[0]);
+  const old = previousId ? all.find(({ id }) => id === previousId) : backups[0];
   if (next) must(run(["stop", next.id], quiet), "stopping the interrupted Lite replacement");
   if (old) {
     if (old.name !== CONTAINER) must(run(["rename", old.id, CONTAINER], quiet), "restoring the previous Lite container name");

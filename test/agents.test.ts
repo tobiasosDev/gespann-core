@@ -334,8 +334,7 @@ exit \${FAKE_EXIT:-0}
   const saved = { HOME: process.env.HOME, PATH: process.env.PATH, CODEX_HOME: process.env.CODEX_HOME, DISPLAY: process.env.DISPLAY };
   Object.assign(process.env, { HOME: home, PATH: `${bin}:${process.env.PATH}`, CODEX_HOME: join(home, ".codex"), DISPLAY: ":77" });
   try {
-    const code = await runAgent({ agent: "claude", model: "claude-sonnet-5-5", effort: "medium", promptFile, lastFile: join(dir, "last.txt"), logFile: join(dir, "claude.jsonl"), keyFile });
-    assert.equal(code, 0, "the agent's exit code");
+    await runAgent({ agent: "claude", model: "claude-sonnet-5-5", effort: "medium", promptFile, lastFile: join(dir, "last.txt"), logFile: join(dir, "claude.jsonl"), keyFile });
     assert.equal(readFileSync(join(dir, "last.txt"), "utf8"), "token=sk-ant-oat01-secret-token-0123456789abcdef api=none file=no");
     // A failed step leaves no answer, as codex exec -o does.
     writeFileSync(keyFile, "sk-ant-oat01-secret-token-0123456789abcdef\n");
@@ -351,7 +350,7 @@ echo 'Warning: failed to connect to MCP server docs' >&2
 echo '{"type":"system","subtype":"init","mcp_servers":[{"name":"browser","status":"connected"},{"name":"docs","status":"failed"}]}'
 echo '{"type":"result","subtype":"success","result":"tested"}'
 `);
-    assert.equal(await runAgent(base), 0);
+    await runAgent(base);
     assert.equal(readFileSync(base.lastFile, "utf8"), "tested");
     assert.match(readFileSync(base.logFile, "utf8"), /Optional MCP server "docs" could not load/);
     // Provider startup can fail while the CLI still returns 0 and prints a successful result.

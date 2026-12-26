@@ -10,17 +10,10 @@ export interface HookInput {
   stopHookActive?: boolean;
 }
 
-export interface HookSpec {
-  event: string;
-  command: string;
-  timeout?: number;
-}
-
 export interface Adapter {
   agent: Agent;
-  parse(raw: Record<string, unknown>, eventArg: string): HookInput;
   configPath: string;
-  hooks: HookSpec[];
+  stopCommand: string;
   /** Commands earlier versions installed. `init` and `uninstall` remove them. */
   legacy: string[];
 }

@@ -1,8 +1,16 @@
-import { claude } from "./claude.ts";
-import { codex } from "./codex.ts";
-import type { Adapter, Agent } from "./types.ts";
+import { type Adapter, type Agent, hookCommand } from "./types.ts";
 
-export const adapters: Record<Agent, Adapter> = { claude, codex };
+const make = (agent: Agent, configPath: string, legacy: string[]): Adapter => ({
+  agent,
+  configPath,
+  stopCommand: hookCommand(agent, "stop"),
+  legacy: legacy.map((e) => hookCommand(agent, e)),
+});
+
+export const adapters: Record<Agent, Adapter> = {
+  claude: make("claude", ".claude/settings.json", ["session-start", "post-tool", "post-tool-failure", "session-end"]),
+  codex: make("codex", ".codex/hooks.json", ["session-start", "post-tool", "session-end"]),
+};
 
 export function adapterFor(name: string): Adapter {
   const a = adapters[name as Agent];
