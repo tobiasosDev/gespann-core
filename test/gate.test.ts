@@ -12,7 +12,7 @@ import { loadConfig } from "../src/server/config.ts";
 import { Db, type Project } from "../src/server/db.ts";
 import { applyGate, gateLine, withPrLock } from "../src/server/gate.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
-import { drainRunPublications, checkConclusion, report } from "../src/server/jobs.ts";
+import { drainRunPublications, checkConclusion, publishRun } from "../src/server/jobs.ts";
 
 const RECIPE = `
 version: 1
@@ -580,6 +580,8 @@ for (const late of [false, true]) {
     seedFailedCheck(db, p, gh.current);
     const judged = judge(JSON.stringify({ verdict: "FAIL", summary: "Wrong total.", checks: [{ expect: "10", observed: "9", result: "fail", proof: ["a.png"] }], proof: ["a.png"] }), () => true);
     const run = db.runsOfPr(p.id, 7)[0]!;
+    db.updateRun(run.id, { verdict: JSON.stringify(judged), files: JSON.stringify(["a.png"]) });
+    db.republishRun(run.id);
     let entered!: () => void, release!: () => void;
     const started = new Promise<void>((r) => { entered = r; });
     const blocked = new Promise<void>((r) => { release = r; });
@@ -588,13 +590,14 @@ for (const late of [false, true]) {
       if (args[3].conclusion === "failure") { entered(); await blocked; }
       await patch(...args);
     };
-    const reporting = report({ db, github, config }, p, run, judged, ["a.png"], () => {});
+    const reporting = publishRun({ db, github, config }, run.id);
     await started;
     second.setProjectGate(p.id, false);
     const deps = { db: second, github, baseUrl: config.baseUrl };
     if (late) await gate.reconcileGateReleases(deps);
     release();
     await reporting;
+    await drainRunPublications({ db: second, github, config });
     await gate.reconcileGateReleases(deps);
     assert.equal(gh.checks.at(-1)?.conclusion, "neutral");
     assert.deepEqual(second.gateReleaseRequests(), []);

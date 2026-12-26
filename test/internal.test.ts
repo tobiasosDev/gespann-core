@@ -12,7 +12,7 @@ import { bodyHash, workerAssignment } from "../src/server/assignment.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { ModuleJobEnd, ServerModule } from "../src/server/extension.ts";
-import { Github, GithubCiPageLimit, GithubError, type LinkedIssue, type PullRequest } from "../src/server/github.ts";
+import { Github, GithubCiPageLimit, GithubError, type LinkedIssue, type OtherChecks, otherChecks, type PullRequest } from "../src/server/github.ts";
 import { hostSizeFor, internalToken, type OrchestratorState, unservedBy } from "../src/server/internal.ts";
 import { endJob, startJob } from "./jobs.ts";
 import { issuesText } from "../src/server/jobs.ts";
@@ -41,6 +41,13 @@ function pull(over: Partial<PullRequest> = {}): PullRequest {
   };
 }
 
+const ci = (o: { pending?: string[]; failed?: string[]; passed?: string[] }): OtherChecks =>
+  otherChecks([
+    ...(o.pending ?? []).map((name) => ({ name, status: "in_progress", conclusion: null })),
+    ...(o.failed ?? []).map((name) => ({ name, status: "completed", conclusion: "failure" })),
+    ...(o.passed ?? []).map((name) => ({ name, status: "completed", conclusion: "success" })),
+  ], []);
+
 /** Records what the internal API asks of GitHub. */
 class FakeGithub {
   current: PullRequest | null = pull();
@@ -49,9 +56,12 @@ class FakeGithub {
   comments: string[] = [];
   tokens: [number, number][] = [];
   revoked: string[] = [];
-  other = { pending: [] as string[], failed: [] as string[], passed: ["ci"], statuses: true };
+  other: OtherChecks = ci({ passed: ["ci"] });
   async otherChecks() {
     return this.other;
+  }
+  async matchChangedFiles() {
+    return "match" as const;
   }
   async pull() {
     if (!this.current) throw new Error("GitHub is down");
@@ -119,7 +129,7 @@ test("checkout token failures log the cause and retry only transient failures", 
   const log = t.mock.method(console, "error", () => {});
   const cases = [
     ...[401, 403, 404, 422].map(status => [new GithubError(status, "fixture GitHub refusal"), 409] as const),
-    [new GithubError(403, "fixture rate limit", undefined, true), 502],
+    [new GithubError(403, "fixture rate limit"), 502],
     [new GithubError(429, "fixture rate limit"), 502],
     [new DOMException("fixture timed out", "TimeoutError"), 502],
     [new GithubError(503, "fixture GitHub outage"), 502],
@@ -222,15 +232,19 @@ test("internal API: CI returns a decision without changing the job or verdict", 
   db.updateRun(run, { check_run_id: 31 });
   const path = `/internal/runs/${run}/ci-decision`;
   assert.deepEqual((await call("POST", path, { jobId, protocol: 2 })).body, { kind: "go" });
-  gh.other = { pending: ["ci"], failed: [], passed: [], statuses: true };
+  gh.other = ci({ pending: ["ci"] });
   const wait = (await call("POST", path, { jobId, protocol: 2 })).body;
   assert.equal(wait.kind, "wait");
   assert.equal(wait.line, "waiting for the PR's other checks: ci");
   assert.ok(typeof wait.ms === "number" && wait.ms >= 30_000 && wait.ms < 32_000);
   assert.equal(gh.checks.at(-1)?.title, "Waiting for the other checks");
   assert.match(gh.checks.at(-1)?.summary ?? "", /Waiting for the PR's other checks: ci/);
-  gh.other = { pending: [], failed: ["ci"], passed: [], statuses: true };
-  assert.deepEqual((await call("POST", path, { jobId, protocol: 2 })).body, { kind: "skip", reason: "the PR's other checks failed first (ci); gespann tests once they pass", failed: ["ci"] });
+  gh.other = ci({ failed: ["ci"] });
+  assert.deepEqual((await call("POST", path, { jobId, protocol: 2 })).body, {
+    kind: "skip",
+    reason: "the PR's other checks failed first (ci); gespann tests once they pass",
+    failed: [{ source: "check", name: "ci", producer: null }],
+  });
   assert.equal(db.job(jobId)?.status, "running");
   assert.equal(db.job(jobId)?.not_before, null);
   assert.equal(db.run_(run)?.outcome, null);
@@ -272,26 +286,27 @@ test("internal API: a worker without the CI protocol gets a durable SKIP with th
     const jobId = db.enqueue(p, "run", run);
     db.updateRun(run, { check_run_id: 31 });
     startJob(db, jobId);
-    gh.other = { pending: [], failed: ["build", "lint"], passed: [], statuses: true };
+    gh.other = ci({ failed: ["build", "lint"] });
     const path = `/internal/runs/${run}/${route}`;
     assert.deepEqual((await call("POST", path, { jobId })).body, { step: "skipped" }, route);
     const saved = db.run_(run);
     assert.equal(saved?.status, "done");
     assert.equal(saved?.outcome, "SKIP");
-    assert.deepEqual(JSON.parse(saved?.ci_failed ?? "null"), ["build", "lint"]);
+    const wantFailed = [{ source: "check", name: "build", producer: null }, { source: "check", name: "lint", producer: null }];
+    assert.deepEqual(JSON.parse(saved?.ci_failed ?? "null"), wantFailed);
     assert.equal(gh.checks.at(-1)?.conclusion, "skipped");
-    gh.other = { pending: ["build"], failed: [], passed: [], statuses: true };
+    gh.other = ci({ pending: ["build"] });
     assert.deepEqual((await call("POST", path, { jobId })).body, { step: "skipped" }, "replay keeps the terminal result");
-    assert.deepEqual(JSON.parse(db.run_(run)?.ci_failed ?? "null"), ["build", "lint"]);
+    assert.deepEqual(JSON.parse(db.run_(run)?.ci_failed ?? "null"), wantFailed);
   }
 
   const { db, p, run, gh, call } = setup();
   const jobId = db.enqueue(p, "run", run);
   startJob(db, jobId);
-  gh.other = { pending: [], failed: ["build", "lint"], passed: [], statuses: true };
+  gh.other = ci({ failed: ["build", "lint"] });
   const upgraded = (await call("POST", `/internal/runs/${run}/ci-decision`, { jobId, protocol: 2 })).body;
   assert.equal(upgraded.kind, "skip");
-  assert.deepEqual(upgraded.failed, ["build", "lint"]);
+  assert.deepEqual(upgraded.failed, [{ source: "check", name: "build", producer: null }, { source: "check", name: "lint", producer: null }]);
   assert.equal(db.run_(run)?.ci_failed, null);
 });
 
@@ -299,7 +314,7 @@ test("internal API: a worker without the CI protocol has its wait applied by the
   const { db, p, run, gh, call } = setup();
   const jobId = db.enqueue(p, "run", run);
   startJob(db, jobId);
-  gh.other = { pending: ["ci"], failed: [], passed: [], statuses: true };
+  gh.other = ci({ pending: ["ci"] });
   assert.deepEqual((await call("POST", `/internal/runs/${run}/ci-decision`, { jobId })).body, { step: "later" });
   assert.equal(db.job(jobId)?.status, "queued");
   assert.ok(db.job(jobId)?.not_before);
@@ -876,14 +891,14 @@ test("internal API: an older worker can still wait for CI and skip a run", async
   startJob(db, jobId);
   const path = `/internal/runs/${run}/await-checks`;
   assert.deepEqual((await call("POST", path, { jobId })).body, { step: "go" });
-  gh.other = { pending: ["ci"], failed: [], passed: [], statuses: true };
+  gh.other = ci({ pending: ["ci"] });
   assert.deepEqual((await call("POST", path, { jobId })).body, { step: "later" });
   assert.equal(db.job(jobId)?.status, "queued");
   assert.ok(db.job(jobId)?.not_before);
   assert.equal(gh.checks.at(-1)?.title, "Waiting for the other checks");
 
   startJob(db, jobId);
-  gh.other = { pending: [], failed: ["ci"], passed: [], statuses: true };
+  gh.other = ci({ failed: ["ci"] });
   assert.deepEqual((await call("POST", path, { jobId })).body, { step: "skipped" });
   assert.equal(db.run_(run)?.outcome, "SKIP");
   assert.equal(gh.checks.at(-1)?.conclusion, "skipped");
@@ -898,7 +913,7 @@ test("a CI skip queues its check write only under the worker's job lease", async
   // Another worker takes the job over while GitHub answers: the stale skip is neither saved nor written.
   gh.otherChecks = async () => {
     db.sql.prepare("update jobs set restarts = restarts + 1 where id = ?").run(jobId);
-    return { pending: [], failed: ["ci"], passed: [], statuses: true };
+    return ci({ failed: ["ci"] });
   };
   assert.deepEqual((await call("POST", `/internal/runs/${run}/await-checks`, { jobId })).body, { step: "go" });
   assert.equal(db.run_(run)?.status, "queued");
@@ -919,7 +934,7 @@ test("a legacy CI response cannot defer a job adopted while GitHub answered", as
   startJob(db, jobId);
   gh.otherChecks = async () => {
     db.sql.prepare("update jobs set restarts = restarts + 1 where id = ?").run(jobId);
-    return { pending: ["ci"], failed: [], passed: [], statuses: true };
+    return ci({ pending: ["ci"] });
   };
   const result = await call("POST", `/internal/runs/${run}/await-checks`, { jobId });
   assert.deepEqual(result.body, { step: "go" });

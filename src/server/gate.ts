@@ -106,7 +106,7 @@ export async function applyGate(d: GateDeps, p: Project, pr: PullRequest): Promi
     return current ? gateState(d.db, current, pr) : "off";
   };
   const holds = (s: GateState) => s === "testing" || s === "failed" || s === "skipped";
-  const plan = d.db.writeRunChange(() => {
+  const plan = d.db.write(() => {
     const state = currentState();
     const hold = holds(state);
     const held = d.db.hold(p.id, pr.number)?.held === 1;
@@ -122,7 +122,7 @@ export async function applyGate(d: GateDeps, p: Project, pr: PullRequest): Promi
       d.db.setHold(p.id, pr.number, { held: 0 });
       throw err;
     }
-    state = d.db.writeRunChange(() => {
+    state = d.db.write(() => {
       const next = currentState();
       if (!holds(next)) {
         // Another process may have finished releasing this PR before the draft mutation landed.
@@ -301,7 +301,7 @@ export async function publishFailedCheck(d: GateDeps, p: Project, run: Run, chec
     const blocks = (mode === 1 || (mode === 2 && confirmedFailure(stored ?? run))) && !stored?.obsolete && stored?.status !== "cancelled";
     return { ...output, status: "completed" as const, conclusion: blocks ? "failure" as const : "neutral" as const };
   };
-  const write = d.db.writeRunChange(() => {
+  const write = d.db.write(() => {
     if (respectPublication && d.db.hasPendingRunPublication(run.id)) return;
     if (publication && (!publication.owns() || d.db.run_(run.id)?.check_run_id !== checkId)) return;
     if (observed) checkRunSnapshot(d.db, p.id, observed);
@@ -310,7 +310,7 @@ export async function publishFailedCheck(d: GateDeps, p: Project, run: Run, chec
   if (!write) return false;
   const { token, fields } = write;
   await d.github().updateCheck(p.installation_id, p.repo, checkId, fields);
-  d.db.writeRunChange(() => {
+  d.db.write(() => {
     const current = desired();
     const settled = current.conclusion === fields.conclusion && current.title === fields.title;
     if (settled) {

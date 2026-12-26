@@ -1792,7 +1792,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, deliv
       await approve(deps, p, pr, sender.login);
       return;
     }
-    const { retargeted, obsolete } = d.db.writeRunChange(() => {
+    const { retargeted, obsolete } = d.db.write(() => {
       checkRunSnapshot(d.db, p.id, pr);
       checkTriggerSettings(d.db, p);
       const latest = d.db.runsOfPr(p.id, pr.number, 1)[0];
@@ -1875,7 +1875,7 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, deliv
 async function waitForMaintainer(d: AppDeps, p: Project, pr: RunSnapshot, fork: ForkGate, force: boolean): Promise<void> {
   const hold = d.db.hold(p.id, pr.number);
   if (!force && hold?.wait_head === pr.head.sha && hold.wait_check) return;
-  const { superseded, generation } = d.db.writeRunChange(() => {
+  const { superseded, generation } = d.db.write(() => {
     checkRunSnapshot(d.db, p.id, pr);
     if (!force) checkTriggerSettings(d.db, p);
     d.db.advanceRunGeneration(p.id, pr.number);
@@ -1886,7 +1886,7 @@ async function waitForMaintainer(d: AppDeps, p: Project, pr: RunSnapshot, fork: 
   const gh = d.github();
   const existing = hold?.wait_head === pr.head.sha ? hold.wait_check : null;
   const check = existing ?? (await gh.createCheck(p.installation_id, p.repo, pr.head.sha, `${d.config.baseUrl}/projects/${p.id}`).catch((err: Error) => (logError("wait-check", err), null)));
-  d.db.writeRunChange(() => {
+  d.db.write(() => {
     if (d.db.runGeneration(p.id, pr.number) === generation) {
       d.db.setHold(p.id, pr.number, { wait_head: pr.head.sha, wait_check: check });
     }
@@ -1984,7 +1984,7 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, deli
         await d.github().comment(p.installation_id, p.repo, pr.number, "Access approval requires a project manager and the current full commit SHA.");
         return;
       }
-      d.db.writeRunChange(() => {
+      d.db.write(() => {
         checkRunSnapshot(d.db, p.id, pr);
         d.db.setHold(p.id, pr.number, { test_head: pr.head.sha, test_by: sender.login, access_owner: manager.id });
       });
@@ -2044,7 +2044,7 @@ async function testOnRequest(d: AppDeps, p: Project, pr: RunSnapshot, login: str
         await reply("gespann did not start: the pull request changed. Review its current state and comment again to test it.");
         return;
       }
-      d.db.writeRunChange(() => {
+      d.db.write(() => {
         checkRunSnapshot(d.db, p.id, current);
         d.db.setHold(p.id, pr.number, { test_head: sha, test_by: login });
       });
@@ -2140,8 +2140,7 @@ function failedCiChecks(run: Run): (string | CheckIdentity)[] {
 }
 
 function recovered(checks: OtherChecks, failed: string | CheckIdentity): boolean {
-  if (typeof failed === "string" && !(checks.complete ?? checks.statuses)) return false;
-  if (!checks.observations) return typeof failed === "string" && checks.successful?.includes(failed) === true;
+  if (typeof failed === "string" && !checks.complete) return false;
   if (typeof failed !== "string" && failed.proof !== undefined) {
     if (checks.checkRuns === false || !failed.app) return false;
     const [m, ...more] = checks.observations.filter((obs) => obs.check.source === "check" && obs.check.name === failed.name && obs.app === failed.app);

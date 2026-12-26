@@ -7,7 +7,7 @@ import type { Env } from "./app.ts";
 import type { Config } from "./config.ts";
 import type { Db, User, UserRepo } from "./db.ts";
 import type { SignInMethod } from "./extension.ts";
-import { type Github, GithubError, githubUnavailable, type UserToken } from "./github.ts";
+import { type Github, GithubError, githubUnavailable, isRateLimit, type UserToken } from "./github.ts";
 import { afterSignIn } from "./oauth.ts";
 import { seal } from "./openrouter.ts";
 
@@ -55,7 +55,7 @@ export async function syncRepos(db: Db, gh: Github, token: string, userId: numbe
     try {
       visible = await gh.userRepos(token, i.id, signal);
     } catch (err) {
-      if (!(err instanceof GithubError) || err.throttled || (err.status !== 403 && err.status !== 404)) throw err;
+      if (!(err instanceof GithubError) || isRateLimit(err) || (err.status !== 403 && err.status !== 404)) throw err;
       if (db.user(userId)?.repos_dirty !== dirty || !user) throw new Error("Repository access changed during the check. Try again.");
       // A later installation may time out. Its grace must never restore this denied grant.
       db.removeMember(user.github_id, { installation: i.id });
@@ -195,7 +195,7 @@ export function mountSignIn(app: Hono<Env>, d: SignInDeps) {
       const refused = err instanceof GithubError && (err.status === 400 || err.status === 401);
       console.error(JSON.stringify({ level: "warn", at: "sign-in github token", userId, refused, message: err instanceof Error ? err.message : String(err) }));
       // A refusal of a token a GitHub sign-in has since replaced: the newer one may work, try again.
-      if (err instanceof GithubError && (err.status === 429 || err.throttled)) {
+      if (err instanceof GithubError && isRateLimit(err)) {
         const invalidated = db.sql.prepare("update users set repos_synced = null, repos_outage = 0 where id = ? and github_token = ?").run(userId, sealed);
         const user = db.user(userId);
         let ok = false;

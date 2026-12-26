@@ -9,7 +9,7 @@ import { BRANCH_RE, projectBranches, storeBranches, targetBranches } from "../sr
 import { gateState } from "../src/server/gate.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
-import { report } from "../src/server/jobs.ts";
+import { publishRun } from "../src/server/jobs.ts";
 import { judge } from "../src/verify/verdict.ts";
 import { Github, GithubError, type PullRequest } from "../src/server/github.ts";
 
@@ -245,8 +245,7 @@ test("retargeting out of scope cancels the old test and its late result cannot u
   assert.equal(db.run_(run.id)?.status, "cancelled");
   assert.equal(gh.conclusions.at(-1), "neutral");
 
-  const judged = judge(JSON.stringify({ verdict: "PASS", summary: "Works.", checks: [{ expect: "Works", observed: "Works", result: "pass", proof: ["a.png"] }], proof: ["a.png"] }), () => true);
-  await report({ db, config, github: () => gh as unknown as Github }, db.project(id)!, { ...run, status: "done", outcome: "PASS" }, judged, ["a.png"], () => {});
+  await publishRun({ db, config, github: () => gh as unknown as Github }, run.id);
   assert.deepEqual(gh.comments, []);
   assert.equal(gh.conclusions.at(-1), "neutral");
 });
@@ -254,9 +253,9 @@ test("retargeting out of scope cancels the old test and its late result cannot u
 async function finishPassingTest(t: ReturnType<typeof setup>) {
   await t.send({ action: "opened", pull_request: t.gh.current });
   const run = t.db.runs(t.id)[0]!;
-  t.db.updateRun(run.id, { status: "done", outcome: "PASS" });
   const judged = judge(JSON.stringify({ verdict: "PASS", summary: "Works.", checks: [{ expect: "Works", observed: "Works", result: "pass", proof: ["a.png"] }], proof: ["a.png"] }), () => true);
-  await report({ db: t.db, config: t.config, github: () => t.gh as unknown as Github }, t.db.project(t.id)!, t.db.run_(run.id)!, judged, ["a.png"], () => {});
+  t.db.updateRun(run.id, { status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify(["a.png"]) });
+  await publishRun({ db: t.db, config: t.config, github: () => t.gh as unknown as Github }, run.id);
   assert.match(t.gh.comments.at(-1) ?? "", /Works/);
   return run;
 }
@@ -383,7 +382,7 @@ test("an interrupted file listing still starts an eligible PR and keeps branch a
     providers: [{ spec: "docker", kind: "docker", parallel: 1, why: "", logins: [], default: true, platform: "linux", forks: true }],
   }));
   gh.current = pr("main", {
-    number: 9, changed_files: 101, author_association: "CONTRIBUTOR",
+    number: 9, changed_files: 101,
     head: { ...gh.current.head, repo: { full_name: "fork/r" } },
   });
   await send({ action: "opened", pull_request: gh.current });

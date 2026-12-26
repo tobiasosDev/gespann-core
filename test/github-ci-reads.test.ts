@@ -64,12 +64,11 @@ test("throttling a check read prevents partial green and pauses all CI reads on 
   assert.equal(paths.length, 2, "another installation still makes its own request");
 });
 
-test("CI reads for a commit share one request in flight and one fresh result", async (t) => {
+test("CI reads for a commit share one request in flight", async (t) => {
   const { gh, paths, db } = fakeGithub(t, (url) =>
     Response.json(url.pathname.endsWith("/check-runs") ? { total_count: 0, check_runs: [] } : { total_count: 0, statuses: [] }),
   );
   await Promise.all([gh.otherChecks(9, "example/repo", "abc", db), gh.otherChecks(9, "Example/repo", "abc", db)]);
-  await gh.otherChecks(9, "example/repo", "abc", db);
   assert.equal(paths.length, 2);
 });
 

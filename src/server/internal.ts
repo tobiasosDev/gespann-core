@@ -13,10 +13,10 @@ import { join } from "node:path";
 import type { Context, Hono } from "hono";
 import type { AppDeps, Env } from "./app.ts";
 import { isLoopbackHostname } from "./config.ts";
-import type { Db, Job, OrchestratorBeat, Project, Run } from "./db.ts";
+import type { Db, OrchestratorBeat, Project, Run } from "./db.ts";
 import { automaticTestAllowed, matchesPull, neutralizeObsoleteCheck, withPrLock } from "./gate.ts";
 import { sameRepository } from "./fork.ts";
-import { GithubError, type LinkedIssue } from "./github.ts";
+import { GithubError, isRateLimit, type LinkedIssue } from "./github.ts";
 import { isWait, priorityFor } from "./extension.ts";
 import { awaitChecks, CI_DECISION_PROTOCOL, ciDecision, ended, issuesText, pendingCheck, prContext, publishCiWait, publishRun, refusal } from "./jobs.ts";
 import { type JiraAccess, jiraAuth, jiraIssues, type JiraNet, onJira } from "./jira.ts";
@@ -487,7 +487,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
       if (!current || current.status === "cancelled") return skip();
       if (!result) return go();
       const { pr } = result;
-      const obsolete = db.writeRunChange(() => {
+      const obsolete = db.write(() => {
         if (!owns()) return null;
         checkRunSnapshot(db, p.id, pr);
         const project = db.project(p.id) ?? p;
@@ -539,7 +539,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
       const safe = run ? db.evidence(Number(run.run_id))(message) : outputFilter()(message);
       console.error(JSON.stringify({ level: "error", at: "checkout token", project: p.id, message: safe }));
       if (err instanceof GithubError) {
-        if (err.status >= 500 || [408, 429].includes(err.status) || err.rateLimited) {
+        if (err.status >= 500 || err.status === 408 || isRateLimit(err)) {
           return c.json({ error: "GitHub is temporarily unable to issue a checkout token." }, 502);
         }
         const action = err.status === 401
@@ -631,5 +631,3 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     }
   });
 }
-
-/** Another delivery of the same end queued the automatic rerun first. */

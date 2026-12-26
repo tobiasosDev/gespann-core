@@ -460,11 +460,6 @@ create index if not exists sandbox_intervals_job on sandbox_intervals(job_id);
 create table if not exists slots (
   id integer primary key, project_id integer not null references projects(id), sandbox_id text not null,
   job_id integer, bundle integer not null default 0, fork integer not null default 0);
--- ratings: from the removed Rate checks page; kept so existing ratings stay.
-create table if not exists ratings (
-  user_id integer not null references users(id), run_id integer not null references runs(id), item text not null,
-  rating text, note text, updated text not null,
-  primary key (user_id, run_id, item));
 create table if not exists api_tokens (
   id integer primary key, user_id integer not null references users(id), name text not null,
   hash text not null unique, hint text not null, created text not null, last_used text);
@@ -654,8 +649,12 @@ export class Db {
         alter table user_repos drop column old_role`);
     }
     // Columns added after the first deploy.
-    const cols = new Set((this.sql.prepare("pragma table_info(users)").all() as { name: string }[]).map((c) => c.name));
-    for (const [name, def] of [
+    const addColumns = (table: string, defs: readonly (readonly [string, string])[]): Set<string> => {
+      const existing = new Set(this.all<{ name: string }>(`pragma table_info(${table})`).map((c) => c.name));
+      for (const [name, def] of defs) if (!existing.has(name)) this.sql.exec(`alter table ${table} add column ${name} ${def}`);
+      return existing;
+    };
+    addColumns("users", [
       ["codex_state", "text not null default 'none'"],
       ["codex_login", "text"],
       ["codex_login_request", "text"],
@@ -686,21 +685,21 @@ export class Db {
       ["jira_user", "text"],
       ["jira_token", "text"],
       ["jira_site", "text"],
-    ] as const) {
-      if (!cols.has(name)) this.sql.exec(`alter table users add column ${name} ${def}`);
-    }
-    const pcols = new Set((this.sql.prepare("pragma table_info(projects)").all() as { name: string }[]).map((c) => c.name));
-    if (!pcols.has("suggestion")) this.sql.exec("alter table projects add column suggestion text");
-    if (!pcols.has("bundle")) this.sql.exec("alter table projects add column bundle integer not null default 0");
-    if (!pcols.has("source")) this.sql.exec("alter table projects add column source text");
-    if (!pcols.has("viewports")) this.sql.exec("alter table projects add column viewports text not null default ''");
-    if (!pcols.has("platform")) this.sql.exec("alter table projects add column platform text not null default 'linux'");
-    // Existing projects start private: stored repository lists may be old. The next job's live check, sign-in or webhook sets the real value.
-    if (!pcols.has("private")) this.sql.exec("alter table projects add column private integer not null default 1");
-    if (!pcols.has("branches")) this.sql.exec("alter table projects add column branches text");
-    // Which manager started a setup (Job.access_by).
-    const setupCols = new Set((this.sql.prepare("pragma table_info(jobs)").all() as { name: string }[]).map((c) => c.name));
-    if (!setupCols.has("access_by")) this.sql.exec("alter table jobs add column access_by integer");
+    ]);
+    const pcols = addColumns("projects", [
+      ["suggestion", "text"],
+      ["bundle", "integer not null default 0"],
+      ["source", "text"],
+      ["viewports", "text not null default ''"],
+      ["platform", "text not null default 'linux'"],
+      // Existing projects start private: stored repository lists may be old. The next job's live check, sign-in or webhook sets the real value.
+      ["private", "integer not null default 1"],
+      ["branches", "text"],
+      ["setup_request_by", "integer"],
+      ["target_images", "integer not null default 1"],
+      ["tracker_policy", "text"],
+      ["kits", "text not null default ''"],
+    ]);
     if (!pcols.has("access_recipe")) {
       this.sql.exec("alter table projects add column access_recipe text");
       this.sql.exec("alter table projects add column access_origin text");
@@ -708,7 +707,6 @@ export class Db {
       this.sql.exec("alter table projects add column access_at text");
       this.carryAccessOver();
     }
-    if (!pcols.has("setup_request_by")) this.sql.exec("alter table projects add column setup_request_by integer");
     // Any first recipe write consumes Lite's one-time setup request, including an older worker's.
     // Only the current setup writer can bind its own bytes to that request in the same transaction.
     this.sql.exec(`create trigger if not exists consume_lite_setup after update of recipe on projects
@@ -719,11 +717,7 @@ export class Db {
       this.sql.exec("alter table projects add column gate integer not null default 0");
       this.sql.exec("update projects set gate = 1");
     }
-    if (!pcols.has("target_images")) this.sql.exec("alter table projects add column target_images integer not null default 1");
-    if (!pcols.has("tracker_policy")) this.sql.exec("alter table projects add column tracker_policy text");
-    if (!pcols.has("kits")) this.sql.exec("alter table projects add column kits text not null default ''");
-    const tcols = new Set((this.sql.prepare("pragma table_info(api_tokens)").all() as { name: string }[]).map((c) => c.name));
-    for (const [name, def] of [
+    addColumns("api_tokens", [
       ["client", "text"],
       ["refresh_hash", "text"],
       ["expires", "text"],
@@ -732,36 +726,36 @@ export class Db {
       ["setup", "integer not null default 0"],
       // A null scope keeps the permissions of personal tokens and OAuth grants issued before scopes.
       ["oauth_scope", "text"],
-    ] as const) {
-      if (!tcols.has(name)) this.sql.exec(`alter table api_tokens add column ${name} ${def}`);
-    }
+    ]);
     this.sql.exec("create unique index if not exists api_tokens_refresh on api_tokens(refresh_hash)");
-    const rcols = new Set((this.sql.prepare("pragma table_info(runs)").all() as { name: string }[]).map((c) => c.name));
-    if (!rcols.has("tracker_context")) this.sql.exec("alter table runs add column tracker_context text");
-    if (!rcols.has("tracker_notice")) this.sql.exec("alter table runs add column tracker_notice text");
-    if (!rcols.has("ci_failed")) this.sql.exec("alter table runs add column ci_failed text");
-    if (!rcols.has("progress")) this.sql.exec("alter table runs add column progress text");
-    if (!rcols.has("media_cleared")) this.sql.exec("alter table runs add column media_cleared text");
-    if (!rcols.has("media_cleared_reason")) this.sql.exec("alter table runs add column media_cleared_reason text");
-    if (!rcols.has("conflict")) this.sql.exec("alter table runs add column conflict text");
-    if (!rcols.has("automatic")) this.sql.exec("alter table runs add column automatic integer not null default 0");
-    if (!rcols.has("obsolete")) this.sql.exec("alter table runs add column obsolete integer not null default 0");
-    if (!rcols.has("fork")) this.sql.exec("alter table runs add column fork integer not null default 0");
-    if (!rcols.has("access_mode")) this.sql.exec("alter table runs add column access_mode text");
-    if (!rcols.has("access_base")) this.sql.exec("alter table runs add column access_base text");
+    addColumns("runs", [
+      ["tracker_context", "text"],
+      ["tracker_notice", "text"],
+      ["ci_failed", "text"],
+      ["progress", "text"],
+      ["media_cleared", "text"],
+      ["media_cleared_reason", "text"],
+      ["conflict", "text"],
+      ["automatic", "integer not null default 0"],
+      ["obsolete", "integer not null default 0"],
+      ["fork", "integer not null default 0"],
+      ["access_mode", "text"],
+      ["access_base", "text"],
+      ["branch", "text"],
+      ["summary", "text"],
+      ["goal", "text"],
+    ]);
     if (!pcols.has("jira_legacy_scope")) this.migrateJiraScope();
-    const scols = new Set((this.sql.prepare("pragma table_info(slots)").all() as { name: string }[]).map((c) => c.name));
-    if (!scols.has("fork")) this.sql.exec("alter table slots add column fork integer not null default 0");
-    const ucols = new Set((this.sql.prepare("pragma table_info(pulls)").all() as { name: string }[]).map((c) => c.name));
-    if (!ucols.has("title")) this.sql.exec("alter table pulls add column title text");
-    if (!ucols.has("merged_head")) this.sql.exec("alter table pulls add column merged_head text");
-    if (!ucols.has("merged_base_ref")) this.sql.exec("alter table pulls add column merged_base_ref text");
-    if (!rcols.has("branch")) this.sql.exec("alter table runs add column branch text");
-    if (!rcols.has("summary")) this.sql.exec("alter table runs add column summary text");
-    if (!rcols.has("goal")) this.sql.exec("alter table runs add column goal text");
-    const pubCols = this.all<{ name: string }>("pragma table_info(run_publications)");
-    if (!pubCols.some((c) => c.name === "revision")) this.sql.exec("alter table run_publications add column revision integer not null default 0");
-    if (!pubCols.some((c) => c.name === "evidence_only")) this.sql.exec("alter table run_publications add column evidence_only integer not null default 0");
+    addColumns("slots", [["fork", "integer not null default 0"]]);
+    addColumns("pulls", [
+      ["title", "text"],
+      ["merged_head", "text"],
+      ["merged_base_ref", "text"],
+    ]);
+    addColumns("run_publications", [
+      ["revision", "integer not null default 0"],
+      ["evidence_only", "integer not null default 0"],
+    ]);
     // Both the Rust worker and the web process write terminal states. The publication intent
     // commits in the same SQLite transaction as the verdict, even if the worker dies before HTTP.
     // Replace the existing trigger atomically so older databases get the new retry behavior.
@@ -798,10 +792,9 @@ export class Db {
       begin
         insert into run_check_writes (run_id, check_id) values (new.id, new.check_run_id) on conflict do nothing;
       end`);
-    const hcols = new Set((this.sql.prepare("pragma table_info(holds)").all() as { name: string }[]).map((c) => c.name));
-    if (!hcols.has("target_branch")) this.sql.exec("alter table holds add column target_branch text");
-    if (!hcols.has("comment_id")) this.sql.exec("alter table holds add column comment_id integer");
-    for (const [name, def] of [
+    addColumns("holds", [
+      ["target_branch", "text"],
+      ["comment_id", "integer"],
       ["test_head", "text"],
       ["test_by", "text"],
       ["access_owner", "integer"],
@@ -809,12 +802,11 @@ export class Db {
       ["wait_check", "integer"],
       ["scan_head", "text"],
       ["scan", "text"],
-    ] as const) {
-      if (!hcols.has(name)) this.sql.exec(`alter table holds add column ${name} ${def}`);
-    }
+    ]);
     this.hashSessions();
-    const jcols = new Set((this.sql.prepare("pragma table_info(jobs)").all() as { name: string }[]).map((c) => c.name));
-    for (const [name, def] of [
+    addColumns("jobs", [
+      // Which manager started a setup (Job.access_by).
+      ["access_by", "integer"],
       ["restarts", "integer not null default 0"],
       ["heartbeat", "text"],
       ["procs", "text not null default '[]'"],
@@ -822,9 +814,7 @@ export class Db {
       ["ended_noted", "text"],
       ["waiting", "text"],
       ["waiting_priority", "integer"],
-    ] as const) {
-      if (!jcols.has(name)) this.sql.exec(`alter table jobs add column ${name} ${def}`);
-    }
+    ]);
   }
 
   private migrateJiraScope(): void {
@@ -857,9 +847,7 @@ export class Db {
   }
 
   setCodex(userId: number, fields: Partial<{ codex_state: CodexState; codex_login: string | null; codex_login_request: string | null; codex_auth: string | null; codex_account: string | null; codex_model: string | null }>): void {
-    const keys = Object.keys(fields);
-    if (!keys.length) return;
-    this.run(`update users set ${keys.map((k) => `${k} = ?`).join(", ")} where id = ?`, ...keys.map((k) => (fields as Record<string, string | null>)[k] ?? null), userId);
+    this.updateRow("users", userId, fields);
   }
 
   /** The user's agent provider and their connections, without the keys. */
@@ -894,19 +882,13 @@ export class Db {
   }
 
   setAgent(userId: number, fields: Partial<{ agent: AgentProvider; openrouter_key: string | null; openrouter_label: string | null; openrouter_model: string | null; openrouter_context: number | null }>): void {
-    const keys = Object.keys(fields);
-    if (!keys.length) return;
-    this.run(`update users set ${keys.map((k) => `${k} = ?`).join(", ")} where id = ?`, ...keys.map((k) => (fields as Record<string, string | number | null>)[k] ?? null), userId);
+    this.updateRow("users", userId, fields);
   }
 
-  /** Sets a key agent's sealed key, its label or its model. */
   setKeyAgent(userId: number, agent: KeyAgent, fields: Partial<{ key: string | null; label: string | null; model: string | null; login_state: string | null; login: string | null; login_request: string | null; auth: string | null }>): void {
-    const keys = Object.keys(fields) as (keyof typeof fields)[];
-    if (!keys.length) return;
-    this.run(`update users set ${keys.map((k) => `${agent}_${k} = ?`).join(", ")} where id = ?`, ...keys.map((k) => fields[k] ?? null), userId);
+    this.updateRow("users", userId, fields, `${agent}_`);
   }
 
-  /** Atomically start a device sign-in, or leave the same request waiting for its code. */
   /**
    * Asks the orchestrator for a device-code sign-in. One already waiting keeps its sign-in and counts nothing.
    * A new one counts against `limits` across agents; over a limit nothing starts, and the answer says when the
@@ -924,19 +906,13 @@ export class Db {
         const nth = this.one<{ at: string }>("select at from sign_in_starts where user_id = ? and at > ? order by at desc limit 1 offset ?", userId, new Date(at - ms).toISOString(), limit - 1);
         if (nth) return { ok: false as const, window, limit, retryAt: new Date(Date.parse(nth.at) + ms).toISOString() };
       }
-      this.run(
-        `update users set ${state} = 'pending', ${agent}_login = null, ${agent}_login_request = ?
-         where id = ? and (${state} is not 'pending' or ${agent}_login_request is null)`,
-        randomBytes(16).toString("hex"),
-        userId,
-      );
+      this.run(`update users set ${state} = 'pending', ${agent}_login = null, ${agent}_login_request = ? where id = ?`, randomBytes(16).toString("hex"), userId);
       this.run("delete from sign_in_starts where user_id = ? and at < ?", userId, new Date(at - 86_400_000).toISOString());
       this.run("insert into sign_in_starts (user_id, agent, at) values (?, ?, ?)", userId, agent, new Date(at).toISOString());
       return { ok: true as const };
     });
   }
 
-  /** The agent of the user's projects can run: Codex connected, or an OpenRouter key and model. */
   agentReady(userId: number): boolean {
     return this.agent(userId)?.ready ?? false;
   }
@@ -971,6 +947,18 @@ export class Db {
     return Number(this.sql.prepare(q).run(...p).lastInsertRowid);
   }
 
+  private updateRow(table: string, id: number, fields: Record<string, string | number | null | undefined>, prefix = "", withUpdated = false): void {
+    const keys = Object.keys(fields);
+    if (!keys.length) return;
+    const sets = keys.map((k) => `${prefix}${k} = ?`);
+    const vals: (string | number | null)[] = keys.map((k) => fields[k] ?? null);
+    if (withUpdated) {
+      sets.push("updated = ?");
+      vals.push(now());
+    }
+    this.run(`update ${table} set ${sets.join(", ")} where id = ?`, ...vals, id);
+  }
+
   /** The gespann user of a GitHub account, e.g. a comment's signed sender; undefined without an account. */
   userByGithubId(githubId: number): User | undefined {
     return this.one<User>("select * from users where github_id = ?", githubId);
@@ -1001,8 +989,7 @@ export class Db {
 
   /** Keep the latest cooldown even when responses arrive at different server processes. */
   deferCiReads(installationId: number, now: number, advertised: number, throttled: boolean): number {
-    this.sql.exec("begin immediate");
-    try {
+    return this.write(() => {
       const prior = this.one<{ retry_at: number; failures: number }>("select retry_at, failures from github_ci_backoff where installation_id = ?", installationId);
       const failures = throttled ? (prior?.failures ?? 0) + (prior && prior.retry_at > now ? 0 : 1) : 0;
       const until = throttled && advertised <= now ? now + 60_000 * 2 ** Math.min(Math.max(0, failures - 1), 4) : advertised;
@@ -1013,12 +1000,8 @@ export class Db {
           installationId, latest, failures,
         );
       }
-      this.sql.exec("commit");
       return latest;
-    } catch (err) {
-      this.sql.exec("rollback");
-      throw err;
-    }
+    });
   }
 
   clearExpiredCiBackoff(installationId: number, now: number): void {
@@ -1087,9 +1070,9 @@ export class Db {
     this.run("insert into project_access (project_id, name, sealed, hint, updated) values (?, ?, ?, ?, ?) on conflict(project_id, name) do update set sealed = excluded.sealed, hint = excluded.hint, updated = excluded.updated", projectId, name, sealed, hint, now());
   }
 
-  /** Forgets one key; true when there was one. */
-  deleteAccessKey(projectId: number, name: string): boolean {
-    return this.run("delete from project_access where project_id = ? and name = ?", projectId, name) > 0;
+  /** Forgets one key. */
+  deleteAccessKey(projectId: number, name: string): void {
+    this.run("delete from project_access where project_id = ? and name = ?", projectId, name);
   }
 
   /** The project's outgoing webhook (webhooks.ts): URL and secret sealed, outcomes and the last delivery as JSON. */
@@ -1105,8 +1088,8 @@ export class Db {
     );
   }
 
-  deleteWebhook(projectId: number): boolean {
-    return this.run("delete from project_webhooks where project_id = ?", projectId) > 0;
+  deleteWebhook(projectId: number): void {
+    this.run("delete from project_webhooks where project_id = ?", projectId);
   }
 
   noteWebhookDelivery(projectId: number, last: string): void {
@@ -1185,8 +1168,7 @@ export class Db {
 
   /** Atomically replace the complete grant list after a successful GitHub read. */
   setRepos(userId: number, list: UserRepo[], snapshot?: { revision?: string; previous?: string | null; dirty?: string | null; started: number }): void {
-    this.sql.exec("begin immediate");
-    try {
+    this.write(() => {
       const user = this.user(userId);
       if (snapshot && (snapshot.dirty !== user?.repos_dirty || snapshot.revision !== this.setting("access_revision") || snapshot.previous !== user?.repos_synced || Date.now() - snapshot.started >= REPO_MAX_AGE)) {
         throw new Error("Repository access changed during the check. Try again.");
@@ -1207,11 +1189,7 @@ export class Db {
         );
         this.reconcileRepo(r);
       }
-      this.sql.exec("commit");
-    } catch (err) {
-      this.sql.exec("rollback");
-      throw err;
-    }
+    });
   }
 
   invalidateAccess(): void {
@@ -1222,29 +1200,19 @@ export class Db {
   removeMember(githubId: number, scope?: { repoId?: number; installation?: number; account?: string }): void {
     const user = this.one<User>("select * from users where github_id = ?", githubId);
     if (!user) return;
-    this.sql.exec("begin immediate");
-    try {
+    this.write(() => {
       this.run("update users set repos_dirty = ? where id = ?", randomBytes(16).toString("hex"), user.id);
       this.run("delete from user_repos where user_id = ? and (? is null or repo_id = ?) and (? is null or installation_id = ?) and (? is null or account = ? collate nocase)",
         user.id, scope?.repoId ?? null, scope?.repoId ?? null, scope?.installation ?? null, scope?.installation ?? null, scope?.account ?? null, scope?.account ?? null);
-      this.sql.exec("commit");
-    } catch (err) {
-      this.sql.exec("rollback");
-      throw err;
-    }
+    });
   }
 
   privatizeRepo(repoId: number): void {
-    this.sql.exec("begin immediate");
-    try {
+    this.write(() => {
       this.invalidateAccess();
       this.run("update users set repos_dirty = ? where id in (select user_id from user_repos where repo_id = ?)", randomBytes(16).toString("hex"), repoId);
       this.run("delete from user_repos where repo_id = ?", repoId);
-      this.sql.exec("commit");
-    } catch (err) {
-      this.sql.exec("rollback");
-      throw err;
-    }
+    });
   }
 
   revokeUserAccess(githubId: number): void {
@@ -1391,18 +1359,13 @@ export class Db {
 
   /** A gate-off setting and its GitHub reconciliation must survive a restart together. */
   setProjectGate(id: number, gate: boolean | "confirmed"): void {
-    this.sql.exec("begin immediate");
-    try {
+    this.write(() => {
       const previous = this.project(id)?.gate;
       const mode = gate === "confirmed" ? 2 : Number(gate);
       this.updateProject(id, { gate: mode });
       this.run("update pr_run_generations set generation = generation + 1 where project_id = ?", id);
       if (!gate || previous !== mode) this.requestGateRelease(id);
-      this.sql.exec("commit");
-    } catch (err) {
-      this.sql.exec("rollback");
-      throw err;
-    }
+    });
   }
 
   // Each outstanding PATCH owns a row. Another server completing a newer PATCH cannot
@@ -1441,10 +1404,7 @@ export class Db {
   }
 
   updateProject(id: number, fields: Partial<Omit<Project, "id">>): void {
-    const keys = Object.keys(fields);
-    if (!keys.length) return;
-    const values = keys.map((k) => (fields as Record<string, string | number | null>)[k] ?? null);
-    this.run(`update projects set ${keys.map((k) => `${k} = ?`).join(", ")} where id = ?`, ...values, id);
+    this.updateRow("projects", id, fields);
   }
 
   /** Queues the one-time setup for projects that never had one: it needs nothing from the user but a ready agent. */
@@ -1471,9 +1431,7 @@ export class Db {
   }
 
   enqueue(projectId: number, kind: JobKind, runId: number | null = null): number {
-    const id = this.run("insert into jobs (project_id, kind, status, run_id, created) values (?, ?, 'queued', ?, ?)", projectId, kind, runId, now());
-    if (kind === "run" && runId !== null) return this.one<{ id: number }>("select id from jobs where run_id = ? and kind = 'run' order by id limit 1", runId)?.id ?? id;
-    return id;
+    return this.run("insert into jobs (project_id, kind, status, run_id, created) values (?, ?, 'queued', ?, ?)", projectId, kind, runId, now());
   }
 
   /** How many jobs of the user's projects may run at once; null leaves it to the sandbox host. */
@@ -1481,7 +1439,7 @@ export class Db {
     return this.one<{ max_jobs: number | null }>("select max_jobs from users where id = ?", userId)?.max_jobs ?? null;
   }
 
-  setMaxJobs(userId: number, max: number | null): void {
+  setMaxJobs(userId: number, max: number): void {
     this.run("update users set max_jobs = ? where id = ?", max, userId);
   }
 
@@ -1712,8 +1670,7 @@ export class Db {
   changedChecks(repoId: number, head: string, settled: boolean): void {
     const at = now();
     const headRuns = "select r.id from runs r join projects p on p.id = r.project_id where p.repo_id = ? and r.head = ? and r.status = 'queued'";
-    this.sql.exec("begin immediate");
-    try {
+    this.write(() => {
       this.run(
         `insert into ci_check_changes (repo_id, head, revision)
          select ?, ?, 1 where exists (select 1 from jobs where kind = 'run' and status in ('queued', 'running') and run_id in (${headRuns}))
@@ -1725,11 +1682,7 @@ export class Db {
            and run_id in (${headRuns})`,
         at, at, repoId, head,
       );
-      this.sql.exec("commit");
-    } catch (err) {
-      this.sql.exec("rollback");
-      throw err;
-    }
+    });
   }
 
   /** Marks the job's end as told to the server module; false when it already was. */
@@ -1743,7 +1696,7 @@ export class Db {
     this.run("update jobs set log = substr(log || ?, -200000) where id = ?", `${now().slice(11, 19)} ${filter(line)}\n`, id);
   }
 
-  private write<T>(fn: () => T): T {
+  write<T>(fn: () => T): T {
     if (this.sql.isTransaction) return fn();
     this.sql.exec("begin immediate");
     try {
@@ -2041,7 +1994,6 @@ export class Db {
     return this.one<Run>("select * from runs where id = ?", id);
   }
 
-  /** How often this PR head was tested or queued, superseded runs not counted. */
   /** Minutes from queued to finished of the project's last `limit` finished runs, newest first. */
   runMinutes(projectId: number, limit = 20): number[] {
     return this.all<{ m: number }>(
@@ -2168,7 +2120,6 @@ export class Db {
     );
   }
 
-  /** Consumes the grant and issues tokens together under the SQLite write lock. */
   oauthGrantUser(code: string, client: string, challenge: string): User | undefined {
     const grant = this.one<{ user_id: number }>(
       "select user_id from oauth_grants where hash = ? and client = ? and challenge = ? and expires > ?",
@@ -2178,7 +2129,7 @@ export class Db {
   }
 
   exchangeOAuthGrant(code: string, client: string, redirect: string, challenge: string | null, requested: OAuthScope | undefined, allowedUserId: number | undefined): OAuthTokens | "unknown" | "redirect" | "verifier" | "scope" | "access" {
-    return this.oauthWrite(() => {
+    return this.write(() => {
       const grant = this.one<{ user_id: number; client: string; name: string; redirect: string; challenge: string; expires: number; scope: OAuthScope }>(
         "delete from oauth_grants where hash = ? returning user_id, client, name, redirect, challenge, expires, scope",
         tokenHash(code),
@@ -2190,18 +2141,6 @@ export class Db {
       if (grant.user_id !== allowedUserId) return "access";
       return this.createOAuthToken(grant.user_id, client, grant.name, grant.scope);
     });
-  }
-
-  private oauthWrite<T>(write: () => T): T {
-    this.sql.exec("begin immediate");
-    try {
-      const result = write();
-      this.sql.exec("commit");
-      return result;
-    } catch (err) {
-      this.sql.exec("rollback");
-      throw err;
-    }
   }
 
   /** Starts an agent's OAuth sign-in: an access token and a refresh token, returned once. */
@@ -2240,7 +2179,7 @@ export class Db {
     // A refresh token names its sign-in, so an old one is recognised however many renewals ago it was spent.
     const [, id, family] = /^gsr_(\d+)_([0-9a-f]{32})_[0-9a-f]{48}$/.exec(refresh) ?? [];
     if (!id || !family) return "unknown";
-    return this.oauthWrite(() => {
+    return this.write(() => {
       const row = this.one<{ id: number; user_id: number; expires: string; refresh_hash: string; family: string; oauth_scope: OAuthScope | null }>("select id, user_id, expires, refresh_hash, family, oauth_scope from api_tokens where id = ? and client = ?", Number(id), client);
       if (!row || row.family !== tokenHash(family)) return "unknown";
       if (row.refresh_hash !== tokenHash(refresh)) {
@@ -2475,10 +2414,7 @@ export class Db {
   }
 
   updateRelease(id: number, fields: Partial<Pick<Release, "content" | "instructions" | "job_id" | "published">>): void {
-    const keys = Object.keys(fields);
-    if (!keys.length) return;
-    const values = keys.map((k) => (fields as Record<string, string | number | null>)[k] ?? null);
-    this.run(`update releases set ${keys.map((k) => `${k} = ?`).join(", ")}, updated = ? where id = ?`, ...values, now(), id);
+    this.updateRow("releases", id, fields, "", true);
   }
 
   runGeneration(projectId: number, pr: number): number {
@@ -2500,20 +2436,9 @@ export class Db {
     return true;
   }
 
-  writeRunChange<T>(fn: () => T): T {
-    return this.write(fn);
-  }
-
   /** Queues the agent that writes the notes and links it to them in one step, so the orchestrator never takes a job without its notes. */
   enqueueRelease(projectId: number, releaseId: number): void {
-    this.sql.exec("begin immediate");
-    try {
-      this.updateRelease(releaseId, { job_id: this.enqueue(projectId, "release") });
-      this.sql.exec("commit");
-    } catch (err) {
-      this.sql.exec("rollback");
-      throw err;
-    }
+    this.write(() => this.updateRelease(releaseId, { job_id: this.enqueue(projectId, "release") }));
   }
 
   /** Cancels a job that has not started; a running one ends by itself. */
@@ -2597,10 +2522,7 @@ export class Db {
   }
 
   updateRun(id: number, fields: Partial<Omit<Run, "id">>): void {
-    const keys = Object.keys(fields);
-    if (!keys.length) return;
-    const values = keys.map((k) => (fields as Record<string, string | number | null>)[k] ?? null);
-    this.run(`update runs set ${keys.map((k) => `${k} = ?`).join(", ")} where id = ?`, ...values, id);
+    this.updateRow("runs", id, fields);
   }
 }
 

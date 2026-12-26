@@ -16,15 +16,6 @@ function owner(db: Db, id: number, login: string) {
   return { u, a, b };
 }
 
-test("an owner's own job limit is kept per user; null leaves it to the host", () => {
-  const db = new Db(":memory:");
-  const t = owner(db, 1, "tobi");
-  db.setMaxJobs(t.u.id, 1);
-  assert.equal(db.maxJobs(t.u.id), 1);
-  db.setMaxJobs(t.u.id, null);
-  assert.equal(db.maxJobs(t.u.id), null);
-});
-
 test("box time sums job durations per UTC day of this month; a running job counts up to now", () => {
   const db = new Db(":memory:");
   const t = owner(db, 1, "tobi");

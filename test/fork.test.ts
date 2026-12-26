@@ -35,7 +35,7 @@ const HEAD = "a".repeat(40);
 const NEWER = "c".repeat(40);
 
 /** A PR from the fork `someone/r` into `o/r`. */
-function forkPr(author_association: string, sha = HEAD, over: Partial<PullRequest> = {}): PullRequest {
+function forkPr(_author_association: string, sha = HEAD, over: Partial<PullRequest> = {}): PullRequest {
   return {
     number: 7,
     node_id: "PR_7",
@@ -47,7 +47,6 @@ function forkPr(author_association: string, sha = HEAD, over: Partial<PullReques
     base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "o/r", id: 42 } },
     labels: [],
     html_url: "",
-    author_association,
     ...over,
   };
 }
@@ -1023,22 +1022,11 @@ test("the target commit the worker merged onto never decides which keys a run ge
   for (const [upstream, limited, status, reason] of [
     [502, false, 503, "repository unavailable"], [408, false, 504, "timeout"], [403, true, 429, "rate limit"], [403, false, 403, "permission denied"],
   ] as const) {
-    gh.asInstallation = async () => { throw new GithubError(upstream, "fixture", undefined, limited); };
+    gh.asInstallation = async () => { throw new GithubError(upstream, "fixture", limited ? new Headers({ "retry-after": "60" }) : undefined); };
     const down = await internal(path);
     assert.equal(down.status, status);
     assert.deepEqual(await down.json(), { error: reason });
   }
-});
-
-test("a blocked run ends once even if the worker redelivers its end", async () => {
-  const { gh, db, say, runs, internal } = setup();
-  gh.current.head.repo = { full_name: "o/r" };
-  await say("/gespann test", "MEMBER");
-  const run = runs()[0]!;
-  db.updateRun(run.id, { status: "done", outcome: "BLOCKED", access_mode: "withheld" });
-  const job = db.jobOfRun(run.id)!;
-  for (let i = 0; i < 2; i++) assert.equal((await internal(`/internal/jobs/${job.id}/ended`, {}, "POST")).status, 200);
-  assert.equal(runs().length, 1);
 });
 
 test("a run keeps its keys when the target branch moves on after the merge", async () => {
