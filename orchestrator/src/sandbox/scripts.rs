@@ -1,5 +1,4 @@
-//! Shell scripts the providers run, byte-compatible with the ones the former TypeScript worker wrote.
-//! orchestrator/tests/sandbox_scripts.rs compares them with its output (fixtures/scripts.json).
+//! Shell scripts the providers run, tested against fixtures/scripts.json in orchestrator/tests/sandbox_scripts.rs.
 
 /// Shell-quotes one argument (`q` in TypeScript).
 pub fn q(s: &str) -> String {
@@ -116,7 +115,7 @@ pub struct SizeCut {
 /// its index in front. veryfast, because ultrafast makes the files about twice as large at that spacing.
 ///
 /// Speed (the hosted recorder writes 30 frames a second at up to 4K, and six videos of one run took
-/// 464 s): the videos keep at most `MAX_FPS` frames a second (`CAP`), black is looked for in the first
+/// 464 s): the videos keep at most 10 frames a second (`CAP`), black is looked for in the first
 /// `BLACK_SCAN` seconds only, and the clip of the change and every size cut out of it come from one
 /// decode (`encs`). Encodes do not run side by side: each already uses every core, and four at once
 /// took longer than one after the other.
@@ -133,13 +132,8 @@ pub struct SizeCut {
 /// `plan_script` runs first: it narrows each clip to the moments where the app is on the screen and something
 /// happens, and starts the whole recording at the app's first page. The windows and `gaps` given here are what a
 /// clip keeps when the plan has no line for it.
-#[allow(clippy::too_many_arguments)]
-pub fn videos_script(out: &str, work: &str, intro: &str, outro: &str, change: Option<&Cut>, flags: &[Cut], sizes: &[SizeCut], whole: bool, keep_whole_if_clipped: bool) -> String {
-    videos_script_with_gaps(out, work, intro, outro, change, flags, sizes, whole, keep_whole_if_clipped, &[])
-}
-
-// Drop gaps after viewport tracking, which must still use the recording clock.
-// Retiming by elapsed gap duration preserves variable frame rates and real waits inside checks.
+/// Drop gaps after viewport tracking, which must still use the recording clock.
+/// Retiming by elapsed gap duration preserves variable frame rates and real waits inside checks.
 #[allow(clippy::too_many_arguments)]
 pub fn videos_script_with_gaps(out: &str, work: &str, intro: &str, outro: &str, change: Option<&Cut>, flags: &[Cut], sizes: &[SizeCut], whole: bool, keep_whole_if_clipped: bool, gaps: &[(f64, f64)]) -> String {
     let mut skip = String::new();
@@ -193,7 +187,7 @@ fi"#)
         r#"  case "$f" in change*.mp4) pre="$pre$edits";; esac"#.to_string(),
         r#"  if [ "$brand" = 1 ] && [ -n "$w" ] && [ -n "$h" ]; then"#.to_string(),
         r#"    iw=$((w * 6 / 10)); ih=$((h * 3 / 10)); ow=$((w * 9 / 10)); oh=$((h * 6 / 10))"#.to_string(),
-        // Variable frame rate: the recording has its own frames a second (at most `MAX_FPS` kept), the cards
+        // Variable frame rate: the recording has its own frames a second (at most 10 kept), the cards
         // 25, and neither is resampled. -fps_mode is ffmpeg 5.1 and later, -vsync the same option before it.
         format!(
             r#"    printf '%s\n' "{filter}" > "$graph" || return 1; e=; for m in {MODES}; do r="$(ffmpeg -nostdin -loglevel error -y -ss "$ss" $len -i "$raw" -loop 1 -t {INTRO_SECS} -framerate 25 -i {i} -loop 1 -t 2.8 -framerate 25 -i {o} "$graph_opt" "$graph" -map '[v]' -an $m {x264} -metadata comment={BRANDED} "$f.part" 2>&1)" && test -s "$f.part" && mv "$f.part" "$f" && {{ echo "branded $f"; return 0; }}; e="$e${{e:+ / }}$m: $(printf '%s\n' "$r" | tail -n 1 | cut -c1-150)"; done"#
@@ -240,7 +234,6 @@ track() {{
 }"#.to_string());
     }
     let track = |ss: &str, len: &str| if tracked.is_empty() { String::new() } else { format!("track {ss} {len}; ") };
-    let mut sized = false;
     if let Some(c) = change {
         let found = format!("changed=1; {}", gif_from(c));
         lines.push(plan(c, &skip, removed));
@@ -251,7 +244,6 @@ track() {{
             // fails, each on its own as before.
             let outs: Vec<Out> = std::iter::once(Out { file: c.name.clone(), w: "${W}".into(), h: "${H}".into(), viewport: None, crf: 26 }).chain(sizes.iter().map(|z| size_out(&z.change, z))).collect();
             lines.push(format!("if within \"$cs\"; then {}if {}; then sized=1; {found}; else {}; fi; fi", track("\"$cs\"", "\"$cl\""), encs("\"$cs\"", "\"$cl\"", &outs, &i, &o, "${edits}"), clip(c, &format!(" && {{ {found}; }}"))));
-            sized = true;
         }
     }
     for c in flags {
@@ -271,13 +263,9 @@ track() {{
             lines.push(plan(c, &skip, removed));
         }
         lines.push("if [ -n \"${changed:-}\" ]; then".to_string());
-        if sized {
-            lines.push("  if [ -z \"${sized:-}\" ]; then".to_string());
-            lines.extend(sizes.iter().map(|z| format!("  {}", change_size(z))));
-            lines.push("  fi".to_string());
-        } else {
-            lines.extend(sizes.iter().map(change_size));
-        }
+        lines.push("  if [ -z \"${sized:-}\" ]; then".to_string());
+        lines.extend(sizes.iter().map(|z| format!("  {}", change_size(z))));
+        lines.push("  fi".to_string());
         lines.extend(sizes.iter().map(|z| notice(&z.change, &z.id)));
         if whole {
             lines.push("else".to_string());
@@ -298,14 +286,14 @@ track() {{
     }
     // From the raw recording before it is encoded: the GIF has no cards.
     lines.push(r#"if [ -n "${g:-}" ]; then gif $g; else gif recording.mp4 "$s" -; fi"#.to_string());
+    let fallback = [
+        r#"enc recording.mp4 "$s" - "$W" "$H" - 26 || { ffmpeg -nostdin -loglevel error -y -i "$raw" -c copy -movflags +faststart -f mp4 recording.mp4.part && test -s recording.mp4.part && mv recording.mp4.part recording.mp4; } || mv -f "$raw" recording.mp4"#,
+        r#"rm -f recording.mp4.part "$graph"; [ -s recording.mp4 ] && rm -f "$raw"; : > "$done""#,
+    ];
     if keep_whole_if_clipped {
-        lines.extend([
-            // Last, from the black start. When ffmpeg cannot encode it, its index still goes to the front, or
-            // it stays as it was recorded.
-            r#"enc recording.mp4 "$s" - "$W" "$H" - 26 || { ffmpeg -nostdin -loglevel error -y -i "$raw" -c copy -movflags +faststart -f mp4 recording.mp4.part && test -s recording.mp4.part && mv recording.mp4.part recording.mp4; } || mv -f "$raw" recording.mp4"#.to_string(),
-            r#"rm -f recording.mp4.part "$graph"; [ -s recording.mp4 ] && rm -f "$raw"; : > "$done""#.to_string(),
-            "true".to_string(),
-        ]);
+        // Last, from the black start. When ffmpeg cannot encode it, its index still goes to the front, or
+        // it stays as it was recorded.
+        lines.extend(fallback.into_iter().map(String::from));
     } else {
         // On a passing run that already has a clip of the change (or flag clips), skip encoding and
         // storing the full recording: change.mp4 + GIF carry the proof at a fraction of the time and disk.
@@ -313,12 +301,11 @@ track() {{
             r#"if [ -n "${changed:-}" ] || [ -s change-flag-on.mp4 ]; then"#.to_string(),
             r#"  rm -f "$raw" "$graph" recording.mp4; : > "$done""#.to_string(),
             r#"else"#.to_string(),
-            r#"  enc recording.mp4 "$s" - "$W" "$H" - 26 || { ffmpeg -nostdin -loglevel error -y -i "$raw" -c copy -movflags +faststart -f mp4 recording.mp4.part && test -s recording.mp4.part && mv recording.mp4.part recording.mp4; } || mv -f "$raw" recording.mp4"#.to_string(),
-            r#"  rm -f recording.mp4.part "$graph"; [ -s recording.mp4 ] && rm -f "$raw"; : > "$done""#.to_string(),
-            r#"fi"#.to_string(),
-            "true".to_string(),
         ]);
+        lines.extend(fallback.into_iter().map(|l| format!("  {l}")));
+        lines.push("fi".to_string());
     }
+    lines.push("true".to_string());
     lines.join("\n")
 }
 
@@ -386,12 +373,10 @@ const STILL: f64 = 2.2;
 /// How long the intro card runs in front of a video that has the cards.
 pub const INTRO_SECS: f64 = 1.6;
 
-/// The most frames a second a video keeps. The hosted recorder writes 30, and encoding scales with the
-/// frames: at 10 a 2176x2160 recording of 10 minutes took 32 s instead of 59 s, with files about as large.
-/// A screen that mostly stands still loses nothing to see; the self-hosted recorder writes 5.
-pub const MAX_FPS: u32 = 10;
-/// Drops frames closer than 1/`MAX_FPS` s to the last one kept, and never repeats one (the `fps` filter
+/// Drops frames closer than 1/10 s to the last one kept, and never repeats one (the `fps` filter
 /// would double each frame of a 5-frame recording). The output must then be written with variable frame rate.
+/// The hosted recorder writes 30 fps, and encoding scales with frames; at 10 fps a 2176x2160 recording
+/// takes nearly half the time with similar size while a mostly-static screen loses nothing.
 const CAP: &str = "select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.099)'";
 const BLACK: &str = "blackdetect=d=1:pix_th=0.02:pic_th=0.999";
 /// `-fps_mode vfr` is ffmpeg 5.1 and later, `-vsync vfr` the same option before it.
@@ -582,8 +567,9 @@ pub fn install_script(git_ref: &str, core: &str, url: &str, bin: &str) -> String
         format!(r#"mkdir -p "$(dirname "$bin")"; rm -f "$bin"; printf '{launcher}' > "$bin"; chmod +x "$bin"; [ "$old" = "$new" ] || "$bin" --version; echo "$new" > {core}/.gespann-installed"#),
     ]
     .join("\n");
+    let parent = core.rsplit_once('/').map_or(".", |(d, _)| if d.is_empty() { "/" } else { d });
     [
-        format!("set -e; mkdir -p {}", q(&dirname(core))),
+        format!("set -e; mkdir -p {}", q(parent)),
         format!("if [ ! -d {core}/.git ]; then git clone --quiet {} {core}; fi", q(url)),
         // The commit of the last complete install; removed before a checkout, written after npm ci succeeded.
         format!(r#"old="$(cat {core}/.gespann-installed 2>/dev/null || true)""#),
@@ -593,41 +579,7 @@ pub fn install_script(git_ref: &str, core: &str, url: &str, bin: &str) -> String
     .join("\n")
 }
 
-/// Node's `path.posix.dirname`, which `installScript` uses (its algorithm, so odd slashes match too).
-fn dirname(p: &str) -> String {
-    let b = p.as_bytes();
-    if b.is_empty() {
-        return ".".into();
-    }
-    let rooted = b[0] == b'/';
-    let mut end = None;
-    let mut matched_slash = true;
-    for i in (1..b.len()).rev() {
-        if b[i] == b'/' {
-            if !matched_slash {
-                end = Some(i);
-                break;
-            }
-        } else {
-            matched_slash = false;
-        }
-    }
-    match end {
-        None => if rooted { "/" } else { "." }.into(),
-        Some(1) if rooted => "//".into(),
-        Some(e) => p[..e].to_string(),
-    }
-}
-
-/// JavaScript's `\s`, which `words` splits on (Rust's `char::is_whitespace` differs at U+0085 and U+FEFF).
-fn js_space(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'
-    )
-}
-
-/// `words` from TypeScript: splits `SANDBOX_DOCKER_ARGS`-style text; single and double quotes group.
+/// Splits `SANDBOX_DOCKER_ARGS`-style text; single and double quotes group.
 pub fn words(text: &str) -> anyhow::Result<Vec<String>> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -643,7 +595,7 @@ pub fn words(text: &str) -> anyhow::Result<Vec<String>> {
         } else if ch == '\'' || ch == '"' {
             quote = Some(ch);
             has = true;
-        } else if js_space(ch) {
+        } else if ch.is_whitespace() {
             if has || !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
             }
@@ -659,16 +611,4 @@ pub fn words(text: &str) -> anyhow::Result<Vec<String>> {
         out.push(cur);
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::dirname;
-
-    #[test]
-    fn dirname_as_node() {
-        for (p, d) in [("/a/b/c", "/a/b"), ("/a/b/", "/a"), ("/a", "/"), ("/", "/"), ("a", "."), ("a/b", "a"), ("", "."), ("//a", "//"), ("/a//b", "/a/"), ("//", "/"), ("a//b/", "a/")] {
-            assert_eq!(dirname(p), d, "{p}");
-        }
-    }
 }

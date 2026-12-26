@@ -409,7 +409,7 @@ impl Sandboxes for Remote {
         let _ = self.exec(id, &format!("date +%s.%N > {}", q(path)), 10).await;
     }
 
-    fn job_script(&self, _home: &str) -> Option<String> {
+    fn job_script(&self) -> Option<String> {
         self.info.job_script.clone().filter(|s| !s.trim().is_empty())
     }
 

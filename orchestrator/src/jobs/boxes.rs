@@ -365,7 +365,6 @@ async fn host_blocks(cx: &Cx<'_>, b: &Sbx) -> Result<String> {
 async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
     let cfg = &cx.ctx.cfg;
     let runner = runner_of(cx, key).await?;
-    let home = cx.sb().home(&b.id);
     let lite = cfg.lite && cfg.gespann_ref.is_empty();
     let bundled = "/usr/local/bin/gespann-lite-runner";
     let step_complete = cx.jr.step_done(&format!("{key}.checked"))?;
@@ -383,7 +382,7 @@ async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
     if !step_complete {
         script.push(host_blocks(cx, b).await?);
     }
-    if let Some(extra) = cx.sb().job_script(&home) {
+    if let Some(extra) = cx.sb().job_script() {
         script.push(format!("(\n{extra}\n)"));
     }
     // Journaled under its own key next to `{key}.runner`, so the runner the job records is the one it installed:

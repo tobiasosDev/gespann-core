@@ -29,7 +29,7 @@ use axum::{
     Router,
 };
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -478,7 +478,6 @@ async fn a_relay_that_cannot_serve_its_sandboxes_stops_the_worker_at_start() -> 
 struct HomeBox {
     _dir: tempfile::TempDir,
     home: String,
-    seq: AtomicU64,
     /// The worker cannot ask the sandbox whether it reaches the relay: its check fails to run.
     probe_fails: AtomicBool,
     /// The provider starts the next process and then loses its acknowledgement.
@@ -495,7 +494,7 @@ impl HomeBox {
         let home = dir.path().display().to_string();
         std::fs::create_dir_all(format!("{home}/repo"))?;
         std::fs::create_dir_all(format!("{home}/.npm-global/bin"))?;
-        Ok(HomeBox { _dir: dir, home, seq: AtomicU64::new(0), probe_fails: AtomicBool::new(false), ack_lost: AtomicBool::new(false), fail_writes: AtomicBool::new(false), fail_reads: AtomicBool::new(false) })
+        Ok(HomeBox { _dir: dir, home, probe_fails: AtomicBool::new(false), ack_lost: AtomicBool::new(false), fail_writes: AtomicBool::new(false), fail_reads: AtomicBool::new(false) })
     }
 
     /// Every file under the home that holds `secret`.
@@ -520,10 +519,6 @@ impl HomeBox {
 impl crate::sandbox::shell::ShellSandboxes for HomeBox {
     async fn shell(&self, _id: &str, script: &str, input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
         spawn_collect("bash", &["-c".to_owned(), format!("{}\n{script}", prelude(&self.home))], input, timeout).await
-    }
-
-    fn seq(&self) -> &AtomicU64 {
-        &self.seq
     }
 }
 

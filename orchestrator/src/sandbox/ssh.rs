@@ -1,7 +1,6 @@
 //! A host you already run, reached over SSH. Each sandbox uses its own directory as `HOME`.
 //! All sandboxes run as the same OS user and share the host's processes, network and devices.
 
-use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
@@ -38,12 +37,11 @@ pub struct SshOptions {
 pub struct Ssh {
     o: SshOptions,
     bin: String,
-    seq: AtomicU64,
 }
 
 impl Ssh {
     pub fn new(o: SshOptions) -> Ssh {
-        Ssh { o, bin: "ssh".into(), seq: AtomicU64::new(0) }
+        Ssh { o, bin: "ssh".into() }
     }
 
     fn args(&self) -> Vec<String> {
@@ -217,10 +215,6 @@ fn removable(id: &str) -> bool {
 impl ShellSandboxes for Ssh {
     async fn shell(&self, id: &str, script: &str, input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
         self.raw(&format!("{}\n{script}", prelude(id)), input, timeout).await
-    }
-
-    fn seq(&self) -> &AtomicU64 {
-        &self.seq
     }
 
     fn shared_screen(&self) -> bool {
@@ -473,9 +467,6 @@ fn replace_name(text: &str, h: &str) -> String {
     let mut out = String::new();
     let mut last = 0;
     for (i, _) in text.match_indices(h) {
-        if i < last {
-            continue;
-        }
         let before = text[..i].chars().next_back();
         let mut after = text[i + h.len()..].chars();
         let next = after.next();

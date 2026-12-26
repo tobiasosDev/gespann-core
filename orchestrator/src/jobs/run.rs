@@ -2757,7 +2757,7 @@ mod tests {
         }
         assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size=320x240:rate=10:d=12 -pix_fmt yuv420p {}", q(&format!("{first_out}/recording.mp4")))).status.success());
         let change = Cut { name: CLIP.into(), start: 2.0, length: 5.0 };
-        let script = crate::sandbox::scripts::videos_script(&first_out, &first_work, "/no/intro.png", "/no/outro.png", Some(&change), &[], &[], false, false);
+        let script = crate::sandbox::scripts::videos_script_with_gaps(&first_out, &first_work, "/no/intro.png", "/no/outro.png", Some(&change), &[], &[], false, false, &[]);
         assert!(sh(&script).status.success());
         assert!(!std::path::Path::new(&format!("{first_work}/recording.raw.mp4")).exists(), "the raw recording is gone from work");
         assert!(sh(&first_videos_command(&first_out, &again_out)).status.success());

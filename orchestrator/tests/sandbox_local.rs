@@ -1,7 +1,6 @@
 //! The shell scripts of the SSH provider on the machine the tests run on: Linux in CI, macOS on a Mac.
 //! A Mac reached over SSH (`SANDBOX_PROVIDER_MACOS=ssh`) runs the same scripts with BSD tools and no setsid.
 
-use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -10,17 +9,12 @@ use gespann_orchestrator::sandbox::scripts::prelude;
 use gespann_orchestrator::sandbox::shell::{spawn_collect, Ran, ShellSandboxes};
 use gespann_orchestrator::sandbox::ProcState;
 
-struct Local {
-    seq: AtomicU64,
-}
+struct Local;
 
 #[async_trait]
 impl ShellSandboxes for Local {
     async fn shell(&self, id: &str, script: &str, input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
         spawn_collect("bash", &["-c".to_string(), format!("{}\n{script}", prelude(id))], input, timeout).await
-    }
-    fn seq(&self) -> &AtomicU64 {
-        &self.seq
     }
 }
 
@@ -32,7 +26,7 @@ fn alive(marker: &str) -> bool {
 async fn a_background_command_runs_reports_and_is_killed_with_everything_it_started() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_string_lossy().into_owned();
-    let sb = Local { seq: AtomicU64::new(0) };
+    let sb = Local;
 
     let pid = ShellSandboxes::start(&sb, &home, "echo hello; echo oops >&2; exit 3").await.unwrap();
     let mut s = ShellSandboxes::status(&sb, &home, pid, 1000).await.unwrap();

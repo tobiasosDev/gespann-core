@@ -1,5 +1,4 @@
 //! Where PR code runs: one directory (SSH) or container (Docker) per project sandbox, kept between jobs.
-//! The shell scripts stay byte-compatible with the former TypeScript worker's, so sandboxes it made keep working.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -76,13 +75,6 @@ impl Platform {
             Platform::Macos => "macos",
         }
     }
-    /// For users: "Linux", "macOS".
-    pub fn name(self) -> &'static str {
-        match self {
-            Platform::Linux => "Linux",
-            Platform::Macos => "macOS",
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -100,7 +92,6 @@ pub struct RelayRoute {
     pub bind: std::net::IpAddr,
 }
 
-/// A sandbox provider: Docker, SSH, or a sandbox service over HTTP (`remote`).
 /// Recovery of a quarantined directory on a shared host.
 #[derive(Clone, Copy)]
 pub enum SharedCleanup {
@@ -197,7 +188,7 @@ pub trait Sandboxes: Send + Sync {
     /// Remote providers may lack a first-frame timestamp. Sample their clock around recording.
     async fn mark_recording_time(&self, _id: &str, _path: &str) {}
     /// A provider's script that runs before every job, after gespann is installed.
-    fn job_script(&self, _home: &str) -> Option<String> {
+    fn job_script(&self) -> Option<String> {
         None
     }
     /// How to drive this sandbox's browser, for the prompts.
@@ -329,7 +320,6 @@ pub struct WaitOpts<'a> {
     pub cancelled: &'a (dyn Fn() -> bool + Send + Sync),
     /// Called with the output tail after every poll.
     pub on_tick: Option<Tick<'a>>,
-    /// Default 2 s.
     pub poll: Duration,
     /// True for an output tail that already holds the command's result: the wait ends there although the
     /// process still runs (it is left alone, never killed: what it started may be the copy itself).
@@ -372,7 +362,7 @@ async fn poll_long(sb: &dyn Sandboxes, id: &str, pid: u64, opts: &WaitOpts<'_>, 
     // A short command may have finished by the time its start is acknowledged.
     // Read at the provider's minimum, then back off up to the configured interval.
     let mut wait = sb.min_poll();
-    let poll = if opts.poll.is_zero() { Duration::from_secs(2) } else { opts.poll }.max(wait);
+    let poll = opts.poll.max(wait);
     loop {
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;

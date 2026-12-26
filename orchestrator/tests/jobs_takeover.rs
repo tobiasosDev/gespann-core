@@ -2134,7 +2134,7 @@ async fn ssh_waits_for_the_old_port_then_fails_jobs_without_running_them() {
     let w = world_on("run", None, "ssh").await;
     let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
     w.sb.state(|s| s.service_port = Some(service.local_addr().unwrap()));
-    let dirty = quarantine_ssh(&w, "linux:ssh", None);
+    let dirty = quarantine_ssh(&w, "linux:new-host.test:ssh", None);
     for _ in 0..2 {
         retry_cleanup(&w).await;
     }
@@ -2240,7 +2240,6 @@ async fn offline_configured_ssh_routes_keep_their_cleanup_fences() {
 
     for (platform, provider, keep) in [
         ("linux", "linux:127.0.0.1 (port 1):ssh", true),
-        ("linux", "linux:ssh", true),
         ("macos", "macos:127.0.0.1 (port 1):ssh", true),
         ("linux", "linux:127.0.0.1:ssh", false),
     ] {

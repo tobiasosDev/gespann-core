@@ -1,7 +1,6 @@
 //! One container per sandbox, from one image. The engine can be
 //! local or a CI server (`DOCKER_HOST=ssh://ci@ci.example.com`). Stopping keeps the container's disk.
 
-use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -37,7 +36,6 @@ pub struct Docker {
     o: DockerConfig,
     /// The docker binary; `DOCKER_HOST` and `DOCKER_CONTEXT` in the environment pick the engine.
     bin: String,
-    seq: AtomicU64,
     isolated: bool,
     lite: bool,
 }
@@ -49,7 +47,7 @@ impl Docker {
 
     pub fn with_bin(o: DockerConfig, bin: &str) -> Docker {
         let isolated = has_isolated_args(&o.args);
-        Docker { o, bin: bin.to_string(), seq: AtomicU64::new(0), isolated, lite: false }
+        Docker { o, bin: bin.to_string(), isolated, lite: false }
     }
 
     pub(crate) fn trusted_code(mut self) -> Self {
@@ -209,16 +207,10 @@ impl Docker {
     }
 
     async fn create_container(&self, name: &str, opts: CreateOpts, key: Option<&str>, network_id: Option<String>) -> Result<String> {
-        let mut labels: Vec<(String, String)> = vec![("gespann".into(), "1".into())];
-        for (k, v) in opts.labels {
-            match labels.iter_mut().find(|(lk, _)| *lk == k) {
-                Some(l) => l.1 = v,
-                None => labels.push((k, v)),
-            }
-        }
+        let mut labels = vec![("gespann".into(), "1".into())];
+        labels.extend(opts.labels.into_iter().filter(|(k, _)| k != "gespann" && (key.is_none() || k != "gespann_create")));
         if let Some(key) = key {
-            labels.retain(|(k, _)| k != "gespann" && k != "gespann_create");
-            labels.extend([("gespann".into(), "1".into()), ("gespann_create".into(), key.into())]);
+            labels.push(("gespann_create".into(), key.into()));
         }
         let mut a = args(&["run", "-d", "--init", "--name", name]);
         for (k, v) in labels {
@@ -302,10 +294,6 @@ impl ShellSandboxes for Docker {
             bail!("docker exec: {}", head(err.trim(), 300));
         }
         Ok(r)
-    }
-
-    fn seq(&self) -> &AtomicU64 {
-        &self.seq
     }
 }
 

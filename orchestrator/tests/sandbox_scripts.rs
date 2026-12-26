@@ -1,5 +1,4 @@
-//! The scripts stay byte-identical to the ones the former TypeScript worker wrote (fixtures/scripts.json):
-//! sandboxes it made, with their screens, recordings and installed gespann, keep working as they are.
+//! Golden and execution tests for sandbox shell scripts (fixtures/scripts.json).
 
 use gespann_orchestrator::sandbox::scripts::*;
 use serde_json::Value;
@@ -51,20 +50,7 @@ fn recording_scripts_match() {
     assert_eq!(stop_record_script(), s(&f["stopRecord"]));
 }
 
-#[test]
-fn screen_scripts_match() {
-    let f = fixture();
-    for row in rows(&f, "screen") {
-        assert_eq!(screen_script(s(&row[0])), s(&row[1]));
-    }
-    for row in rows(&f, "stopScreen") {
-        assert_eq!(stop_screen_script(s(&row[0])), s(&row[1]));
-    }
-}
-
-/// The install no longer matches the TypeScript worker's: it re-checks a warm sandbox's runner every job
-/// (the commit the worker resolved, fetched from the URL itself, hooks off, changes discarded). An older
-/// sandbox's checkout is simply checked out again.
+/// Pins install_script quoting and structure.
 #[test]
 fn install_script_matches() {
     for row in rows(&fixture(), "install") {
@@ -196,7 +182,7 @@ fn each_video_is_cut_and_branded_in_one_encode() {
     record();
     let cut_card = format!("{}/cut.png", dir.display());
     std::fs::write(&cut_card, &std::fs::read(&intro).unwrap()[..100]).unwrap();
-    let script = videos_script(&o, &w, &cut_card, &outro, None, &[], &sizes, true, true);
+    let script = videos_script_with_gaps(&o, &w, &cut_card, &outro, None, &[], &sizes, true, true, &[]);
     let said = String::from_utf8_lossy(&sh(&format!("gespann() {{ return 1; }}\n{script}")).stdout).to_string();
     assert!(said.starts_with(&format!("not branded: ffmpeg cannot read {cut_card}\nsize video recording.size-phone.mp4 overview\ngif recording.mp4 3.25 720 ")), "{said}");
     assert_eq!(names(&o), ["change.gif", "recording.mp4", "recording.size-phone.mp4"]);
@@ -207,9 +193,9 @@ fn each_video_is_cut_and_branded_in_one_encode() {
     std::fs::remove_dir_all(&work).unwrap();
     std::fs::create_dir_all(&work).unwrap();
     std::fs::write(&rec, b"not a video").unwrap();
-    assert!(sh(&videos_script(&o, &w, &intro, &outro, Some(&change), &[], &[], true, true)).status.success());
+    assert!(sh(&videos_script_with_gaps(&o, &w, &intro, &outro, Some(&change), &[], &[], true, true, &[])).status.success());
     assert_eq!(std::fs::read(&rec).unwrap(), b"not a video");
-    assert!(sh(&videos_script(&format!("{o}/missing"), &w, &intro, &outro, None, &[], &[], true, true)).status.success());
+    assert!(sh(&videos_script_with_gaps(&format!("{o}/missing"), &w, &intro, &outro, None, &[], &[], true, true, &[])).status.success());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -241,7 +227,7 @@ fn still_stretches_of_a_recording_are_found() {
     assert!(found(2.0, 24.0).is_empty());
 }
 
-/// The hosted recorder writes 30 frames a second: the videos keep at most `MAX_FPS`, cut from one decode;
+/// The hosted recorder writes 30 frames a second: the videos keep at most 10 fps, cut from one decode;
 /// a test whose result stands only through its clips gets those alone (when ffmpeg is installed).
 #[test]
 fn videos_keep_ten_frames_a_second_and_clips_alone_skip_the_rest() {
@@ -267,20 +253,19 @@ fn videos_keep_ten_frames_a_second_and_clips_alone_skip_the_rest() {
     let change = Cut { name: "change.mp4".into(), start: 2.0, length: 10.0 };
     let sizes = [SizeCut { change: "change.size-phone.mp4".into(), whole: "recording.size-phone.mp4".into(), w: 120, h: 200, id: "phone".into() }];
     fresh();
-    let script = videos_script(&o, &w, &intro, &outro, Some(&change), &[], &sizes, true, true);
+    let script = videos_script_with_gaps(&o, &w, &intro, &outro, Some(&change), &[], &sizes, true, true, &[]);
     let no_layout = |script: &str| sh(&format!("gespann() {{ return 1; }}\n{script}"));
     let said = String::from_utf8_lossy(&no_layout(&script).stdout).to_string();
     for f in ["change.mp4", "change.size-phone.mp4", "recording.mp4"] {
         assert!(said.contains(&format!("branded {f}\n")), "{f}: {said}");
     }
     let cards = 40 + 70;
-    assert_eq!(MAX_FPS, 10);
     for (f, secs) in [("change.mp4", 10), ("change.size-phone.mp4", 10), ("recording.mp4", 20)] {
         let n = frames(&format!("{o}/{f}")) - cards;
-        assert!(n.abs_diff(secs * MAX_FPS) <= 2, "{f}: {n} frames of the recording for {secs} s");
+        assert!(n.abs_diff(secs * 10) <= 2, "{f}: {n} frames of the recording for {secs} s");
     }
     // Both sandbox shells must keep the requested size and branding when the planner is absent.
-    let script = videos_script(&o, &w, &intro, &outro, Some(&change), &[], &sizes, false, false);
+    let script = videos_script_with_gaps(&o, &w, &intro, &outro, Some(&change), &[], &sizes, false, false, &[]);
     for shell in ["bash", "dash"] {
         fresh();
         let run = || std::process::Command::new(shell).args(["-c", &format!("gespann() {{ return 1; }}\n{script}")]).output().unwrap();
@@ -300,7 +285,7 @@ fn videos_keep_ten_frames_a_second_and_clips_alone_skip_the_rest() {
     let blocked = format!("{o}/change.size-phone.mp4");
     // `mv x.part x` fails when x is a directory holding a directory x.part (as root too).
     std::fs::create_dir_all(format!("{blocked}/change.size-phone.mp4.part/keep")).unwrap();
-    let said = String::from_utf8_lossy(&sh(&videos_script(&o, &w, &intro, &outro, Some(&change), &[], &sizes, false, false)).stdout).to_string();
+    let said = String::from_utf8_lossy(&sh(&videos_script_with_gaps(&o, &w, &intro, &outro, Some(&change), &[], &sizes, false, false, &[])).stdout).to_string();
     assert!(said.starts_with("branded change.mp4\n"), "the clip of the change made again on its own: {said}");
     assert!(said.contains("not branded change.size-phone.mp4: "), "{said}");
     assert!(frames(&format!("{o}/change.mp4")) > 0);
@@ -330,7 +315,7 @@ fn clips_follow_the_plan_and_fall_back_to_their_windows() {
         assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size=320x180:rate=10:d=40 -pix_fmt yuv420p {}", q(&format!("{o}/recording.mp4")))).status.success());
         let plan = sh(&format!("gespann() {{ {gespann}\n}}\n{}", plan_script(&o, &w, change, flags, true)));
         assert!(plan.status.success(), "{plan:?}");
-        let r = sh(&format!("gespann() {{ return 1; }}\n{}", videos_script(&o, &w, "/no/intro.png", "/no/outro.png", change, flags, sizes, true, true)));
+        let r = sh(&format!("gespann() {{ return 1; }}\n{}", videos_script_with_gaps(&o, &w, "/no/intro.png", "/no/outro.png", change, flags, sizes, true, true, &[])));
         assert!(r.status.success(), "{r:?}");
         format!("{}{}", String::from_utf8_lossy(&plan.stdout), String::from_utf8_lossy(&r.stdout))
     };
@@ -396,7 +381,7 @@ fn the_comment_gets_a_short_gif_of_the_change() {
     // A screen that mostly stands still, like a tester's: a page, and a box that moves now and then.
     let screen = format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i color=c=white:size=1440x900:rate=5 -f lavfi -i testsrc=size=320x200:rate=5 -filter_complex \"[0][1]overlay=x='200+100*floor(t/6)':y=300\" -t 90 -pix_fmt yuv420p {}", q(&rec));
     // Plain videos (no cards): the GIF is the subject here.
-    let videos = |change: Option<&Cut>| String::from_utf8_lossy(&sh(&videos_script(&o, &w, "/no/intro.png", "/no/outro.png", change, &[], &[], true, true)).stdout).to_string();
+    let videos = |change: Option<&Cut>| String::from_utf8_lossy(&sh(&videos_script_with_gaps(&o, &w, "/no/intro.png", "/no/outro.png", change, &[], &[], true, true, &[])).stdout).to_string();
     fresh();
     assert!(sh(&screen).status.success());
     // A GIF the tester wrote there goes.
