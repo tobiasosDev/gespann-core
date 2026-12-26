@@ -35,9 +35,9 @@ env:
 const HEAD = "a".repeat(40);
 const NEWER = "c".repeat(40);
 
-/** A PR from the fork `someone/r` into `o/r`. */
-const forkPr = (_author_association: string, sha = HEAD, over: Partial<PullRequest> = {}): PullRequest =>
-  pullRequest({ head: { sha, ref: "patch-1", repo: { full_name: "someone/r" } }, ...over });
+/** A PR from the fork `someone/r` into `o/r`. Keeps raw webhook `author_association` to verify it never bypasses fork approval. */
+const forkPr = (author_association: string, sha = HEAD, over: Partial<PullRequest> = {}): PullRequest & { author_association: string } =>
+  ({ ...pullRequest({ head: { sha, ref: "patch-1", repo: { full_name: "someone/r" } }, ...over }), author_association });
 
 interface CheckUpdate {
   id: number;

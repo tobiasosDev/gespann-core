@@ -1431,7 +1431,9 @@ export class Db {
   }
 
   enqueue(projectId: number, kind: JobKind, runId: number | null = null): number {
-    return this.run("insert into jobs (project_id, kind, status, run_id, created) values (?, ?, 'queued', ?, ?)", projectId, kind, runId, now());
+    const id = this.run("insert into jobs (project_id, kind, status, run_id, created) values (?, ?, 'queued', ?, ?)", projectId, kind, runId, now());
+    if (kind === "run" && runId !== null) return this.one<{ id: number }>("select id from jobs where run_id = ? and kind = 'run' order by id limit 1", runId)?.id ?? id;
+    return id;
   }
 
   /** How many jobs of the user's projects may run at once; null leaves it to the sandbox host. */
