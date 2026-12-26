@@ -35,9 +35,7 @@ test("runBatch executes setup + multi-check plan with progress merge, proof PNGs
   await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
   const dir = mkdtempSync(join(tmpdir(), "gespann-batch-"));
   try {
-    const addr = server.address();
-    const port = typeof addr === "object" && addr ? addr.port : 0;
-    const baseUrl = `http://127.0.0.1:${port}`;
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
     const work = join(dir, "work");
     const out = join(dir, "out");
 
@@ -174,9 +172,7 @@ test("runBatch auto-waits for async SPA hydration inside the multi-viewport mirr
   });
 
   await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
-  const addr = server.address();
-  const port = typeof addr === "object" && addr ? addr.port : 0;
-  const appUrl = `http://127.0.0.1:${port}`;
+  const appUrl = `http://127.0.0.1:${server.address().port}`;
   const dir = mkdtempSync(join(tmpdir(), "gespann-batch-mirror-"));
   const work = join(dir, "work");
   const out = join(dir, "out");

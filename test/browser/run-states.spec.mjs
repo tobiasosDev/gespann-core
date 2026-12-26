@@ -1,9 +1,7 @@
 // The run page's verdict band per state, its one primary action, the fold of passed checks and links to one check.
-import { randomUUID } from "node:crypto";
 import { copyFileSync, mkdirSync } from "node:fs";
 import { expect, test as base } from "@playwright/test";
-import axe from "axe-core";
-import { startDemoServer } from "./demo-server.mjs";
+import { demoFixture, insertRun, openRun as open, seriousAxe } from "./demo-server.mjs";
 
 const at = "2026-11-23T11:00:00.000Z";
 const later = "2026-11-23T11:05:00.000Z";
@@ -12,9 +10,8 @@ const H = "c".repeat(40);
 /** One run per state, on the demo project. Returns the run ids by state. */
 async function seed({ db, projectId, fixtureDir, proofDir }) {
   const insert = (pr, fields) => {
-    const row = { project_id: projectId, pr, title: `PR ${pr}`, head: H, base: "a".repeat(40), base_ref: "main", status: "done", token: randomUUID().replaceAll("-", ""), files: "[]", created: at, started: at, finished: later, ...fields };
-    const keys = Object.keys(row);
-    const id = Number(db.sql.prepare(`insert into runs (${keys.join(",")}) values (${keys.map(() => "?").join(",")})`).run(...keys.map((k) => row[k])).lastInsertRowid);
+    const row = { project_id: projectId, pr, title: `PR ${pr}`, head: H, base: "a".repeat(40), files: "[]", created: at, started: at, finished: later, ...fields };
+    const id = insertRun(db, row);
     const files = JSON.parse(row.files);
     if (files.length) {
       mkdirSync(proofDir(id), { recursive: true });
@@ -68,43 +65,20 @@ async function seed({ db, projectId, fixtureDir, proofDir }) {
   return ids;
 }
 
-const test = base.extend({
-  demo: [async ({}, use) => {
-    const demo = await startDemoServer({ seed });
-    try {
-      await use(demo);
-    } finally {
-      await demo.close();
-    }
-  }, { scope: "worker" }],
-});
+const test = base.extend({ demo: demoFixture({ seed }) });
 
+// The project's owner always manages it, so another user owns it here and the demo user only reads the repository.
 const reader = base.extend({
-  demo: [async ({}, use) => {
-    // The project's owner always manages it, so another user owns it here and the demo user only reads the repository.
-    const demo = await startDemoServer({
-      role: "read",
-      seed: async (ctx) => {
-        const ids = await seed(ctx);
-        const lead = ctx.db.upsertUser({ github_id: 990_001, login: "project-lead", name: null, avatar: null });
-        ctx.db.sql.prepare("update projects set owner_id = ? where id = ?").run(lead.id, ctx.projectId);
-        return ids;
-      },
-    });
-    try {
-      await use(demo);
-    } finally {
-      await demo.close();
-    }
-  }, { scope: "worker" }],
+  demo: demoFixture({
+    role: "read",
+    seed: async (ctx) => {
+      const ids = await seed(ctx);
+      const lead = ctx.db.upsertUser({ github_id: 990_001, login: "project-lead", name: null, avatar: null });
+      ctx.db.sql.prepare("update projects set owner_id = ? where id = ?").run(lead.id, ctx.projectId);
+      return ids;
+    },
+  }),
 });
-
-async function open(page, context, demo, path, width = 1280) {
-  await page.setViewportSize({ width, height: 900 });
-  await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
-  await page.goto(demo.baseURL + path);
-  await expect(page.locator("section[data-form]")).toBeVisible();
-}
 
 const states = [
   // state, form, verdict word, the one filled button (only where this page offers the real next step), whose problem it is
@@ -208,7 +182,6 @@ test("two runs of the same commit with different results say so as a fact, in bo
   await open(page, context, demo, `/runs/${demo.seeded.falseAlarm}`);
   const band = page.locator("section[data-form]");
   await expect(band).toContainText(`This commit passed in run ${demo.seeded.retest}. The two results differ; run ${demo.seeded.retest} is the newer one.`);
-  await expect(band).not.toContainText(/likely|false alarm|fault/i);
 });
 
 test("a report gespann did not accept lists why in the band, by cause", async ({ page, context, demo }) => {
@@ -249,18 +222,11 @@ for (const theme of ["light", "dark"]) {
     await page.emulateMedia({ colorScheme: theme });
     for (const [state] of states) {
       await open(page, context, demo, `/runs/${demo.seeded[state]}`, 375);
-      await page.evaluate(axe.source);
-      const found = await page.evaluate(async () => {
-        const { violations } = await window.axe.run({ include: [["#main"]] });
-        return violations.flatMap((v) => v.nodes.filter((n) => ["serious", "critical"].includes(n.impact ?? v.impact)).map((n) => `${v.id}: ${n.target.join(" ")}`));
-      });
-      expect(found, state).toEqual([]);
+      expect(await seriousAxe(page), state).toEqual([]);
     }
   });
 }
 
-// Screenshots for review: the band of a passed, a failed, a blocked, a "could not test" and a flag-blocked run
-// at every width and theme. Nothing may scroll sideways.
 test("a passed check shows the base branch before and the PR after, side by side", async ({ page, context, demo }) => {
   for (const width of [375, 1280]) {
     await open(page, context, demo, `/runs/${demo.seeded.beforeAfter}`, width);

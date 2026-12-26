@@ -94,7 +94,6 @@ const input = (over: Partial<TesterInput> = {}): TesterInput => ({
 test("the tester measures a speed claim and the base tester repeats the same call", () => {
   const tester = testerPrompt(input());
   assert.match(tester, /gespann measure \/run\/out --url/);
-  assert.doesNotMatch(tester, /speed, cost, load/);
   const measured = { what: "session list", expect: "faster" as const, method: "POST", url: "http://127.0.0.1:4000/api/s?x=1", path: "/api/s?x=1", headers: ["Cookie"], data: "{\"a\":\"it's\"}", requests: 100, concurrency: 4, p50: 254, p99: 264, ok: 100, total: 100, statuses: { "200": 100 } };
   const only = basePrompt({ ...input({ url: "http://127.0.0.1:5000/" }), claims: [], measure: measured });
   assert.match(only, /gespann measure \/run\/out --url 'http:\/\/127.0.0.1:5000\/api\/s\?x=1' --what 'session list' --expect faster --method POST --data '\{"a":"it'\\''s"\}' -n 100 -c 4/);

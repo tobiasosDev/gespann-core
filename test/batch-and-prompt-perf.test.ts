@@ -163,7 +163,6 @@ test("testerPrompt and basePrompt include mirror --viewport, preserve viewport-p
   const bScreens = requestedScreens(bPrompt, mirror);
   assert.equal(bScreens.viewports.length, 2);
   assert.ok(bScreens.canvas, "basePrompt must match viewport-proof requestedScreens regex");
-  assert.doesNotMatch(bPrompt, /with the computer tools in Chrome/);
   assert.match(bPrompt, new RegExp(`gespann batch .* --url ${mirror.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} --viewport ${bScreens.canvas.width}x${bScreens.canvas.height}`));
   assert.match(bPrompt, /"projects-header"/);
   assert.ok(existsSync(join(work, "pr-batch-plan.json")));

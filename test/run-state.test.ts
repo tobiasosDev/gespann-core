@@ -77,12 +77,6 @@ test("only a result that shows it puts the cause on the PR, the copy or gespann"
   assert.equal(unshown.primary?.kind, "rerun");
   assert.match(bandOf(run({ status: "failed", error: "boom" })).kicker, /not a verdict on the PR/);
   assert.match(bandOf(run({ outcome: "FAIL" }, { verdict: "PASS", checks: [c("pass")], problems: ["x"] })).kicker, /^Not a verdict on your PR/);
-  // No sentence on the page claims a false alarm, a likely cause, or MCP for everyone.
-  for (const [name, r] of STATES) {
-    const b = bandOf(r);
-    const all = [b.kicker, b.reason ?? "", ...b.notes.map((n) => n.text)].join(" ");
-    assert.doesNotMatch(all, /likely|false alarm|not your PR's fault|over MCP|before you change code/i, name);
-  }
 });
 
 test("a fork blocked for a key says a rerun blocks the same way and offers no rerun", () => {

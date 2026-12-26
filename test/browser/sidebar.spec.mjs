@@ -1,27 +1,10 @@
 import { expect, test as base } from "@playwright/test";
-import { blockedTitle, startDemoServer } from "./demo-server.mjs";
+import { blockedTitle, demoFixture } from "./demo-server.mjs";
 
 // One demo with the seeded project alone (a solo developer), one with 120 projects more (a team lead).
 const EXTRA = 120;
 const names = Array.from({ length: EXTRA }, (_, i) => `${i % 3 === 2 ? "labs" : "acme"}/service-${String(i + 1).padStart(2, "0")}`);
-const test = base.extend({
-  solo: [async ({}, use) => {
-    const demo = await startDemoServer();
-    try {
-      await use(demo);
-    } finally {
-      await demo.close();
-    }
-  }, { scope: "worker" }],
-  lead: [async ({}, use) => {
-    const demo = await startDemoServer({ extraProjects: EXTRA });
-    try {
-      await use(demo);
-    } finally {
-      await demo.close();
-    }
-  }, { scope: "worker" }],
-});
+const test = base.extend({ solo: demoFixture(), lead: demoFixture({ extraProjects: EXTRA }) });
 
 async function open(page, context, demo, path, width = 1280) {
   await page.setViewportSize({ width, height: 800 });

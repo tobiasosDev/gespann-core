@@ -42,11 +42,10 @@ test("15 signed pushes on one installation finish through rate limits and a full
     throttles.set(trigger.head.sha, status);
     await deliver(trigger);
     // The row is written only after the server consumes the rate-limit response.
-    const untilAt = await until(() => {
+    return until(() => {
       const current = deadline();
       return current > prior && current > Date.now() && current;
     }, `the server to consume HTTP ${status}`);
-    return untilAt;
   }
 
   async function releaseProbe(probe, untilAt) {
@@ -147,7 +146,6 @@ test("15 signed pushes on one installation finish through rate limits and a full
     // The crashed tester's run is decided too (BLOCKED, D-3), but it is no verdict on the PR.
     if (run.outcome === "PASS") {
       verdicts++;
-      assert.equal(run.outcome, "PASS");
       assert.equal(terminal[0].conclusion, "success");
       assert.equal(gh.commentsByPr.get(pull.number).length, 1);
     } else {

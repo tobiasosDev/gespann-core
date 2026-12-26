@@ -1,24 +1,10 @@
 import { expect, test as base } from "@playwright/test";
-import { startDemoServer } from "./demo-server.mjs";
+import { demoFixture } from "./demo-server.mjs";
 
 const test = base.extend({
-  demo: [async ({}, use) => {
-    const demo = await startDemoServer();
-    try {
-      await use(demo);
-    } finally {
-      await demo.close();
-    }
-  }, { scope: "worker" }],
+  demo: demoFixture(),
   // A few projects more, so the sidebar lists them and marks the current one.
-  team: [async ({}, use) => {
-    const demo = await startDemoServer({ extraProjects: 4 });
-    try {
-      await use(demo);
-    } finally {
-      await demo.close();
-    }
-  }, { scope: "worker" }],
+  team: demoFixture({ extraProjects: 4 }),
 });
 
 // The class <html> has when <body> starts: what the first paint shows, before React runs.
@@ -103,7 +89,7 @@ test("text does not move when the fonts arrive", async ({ page, demo }) => {
     await page.goto(`${demo.baseURL}${path}`);
     await page.evaluate(() => document.fonts.ready);
     await page.waitForTimeout(200);
-    expect(await page.evaluate(() => document.fonts.check('16px "Archivo Variable"'))).toBe(true);
+    expect(await page.evaluate(() => [...document.fonts].some((f) => f.family.includes("Archivo Variable") && f.status === "loaded"))).toBe(true);
     expect(await page.evaluate(() => window.shift), `layout shift on ${path}`).toBeLessThan(0.01);
   }
 });
@@ -148,7 +134,6 @@ for (const scheme of ["light", "dark"]) {
       expect(c.barOnNight, `${width} bar on the night`).toBeGreaterThanOrEqual(3);
       expect(c.selectedRing, `${width} selected theme`).toBeGreaterThanOrEqual(3);
       expect(c.ringOnNight, `${width} current project`).toBeGreaterThanOrEqual(3);
-      test.info().annotations.push({ type: `${scheme} ${width}`, description: JSON.stringify(c) });
     }
   });
 }

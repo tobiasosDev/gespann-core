@@ -136,7 +136,6 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
       }
       const result = (stdout = "", exitCode = 0) => ok({ stdout, exitCode, timedOut: false });
       execs.push(command);
-      if (hostile && command.includes(".gespann-installed")) return result("gespann: installing gespann v0.2.0 in the sandbox\ngespann 0.2.0\n");
       if (hostile && /gespann (verify access-format|--version|version)/.test(command)) return result("1\n");
       if (relayProbe && command.includes("/model/healthz")) return result(...await relayProbe());
       if (command.startsWith("rm -rf ") && command.includes("/out")) {
@@ -155,8 +154,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
       }
       if (command.includes(" --startup-original ")) return result(local.startupCheck());
       if (command.includes("gespann verify recipe")) return result('{"ok":true,"timeout":30,"prompt":null}');
-      if (command.includes("curl -s -o /dev/null")) return result("200");
-      if (command.includes("git cat-file -e HEAD:.gespann/verify.yml") || command.includes("test -f .gespann/verify.yml || exit 3")) return result("", 3);
+      if (command.includes("git cat-file -e HEAD:.gespann/verify.yml")) return result("", 3);
       if (command.startsWith("test -f") && command.includes("test ! -L")) {
         const from=command.match(/^test -f '([^']+)'/)?.[1];
         const to=command.match(/cp -f '[^']+' '([^']+)'/)?.[1];

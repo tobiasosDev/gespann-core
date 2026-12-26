@@ -2,18 +2,9 @@ import { readFileSync } from "node:fs";
 import { expect, test as base } from "@playwright/test";
 import axe from "axe-core";
 import { parseAllowlist } from "./allowlist.mjs";
-import { blockedTitle, bugTitle, mergedDay, releaseTitle, releaseToken, runTitle, startDemoServer } from "./demo-server.mjs";
+import { blockedTitle, bugTitle, demoFixture, mergedDay, releaseTitle, releaseToken, runTitle, startDemoServer } from "./demo-server.mjs";
 
-const test = base.extend({
-  demo: [async ({}, use) => {
-    const demo = await startDemoServer();
-    try {
-      await use(demo);
-    } finally {
-      await demo.close();
-    }
-  }, { scope: "worker" }],
-});
+const test = base.extend({ demo: demoFixture() });
 
 test("repository reader cannot add a project", async ({ page, context }, info) => {
   const demo = await startDemoServer({ role: "read" });

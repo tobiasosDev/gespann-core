@@ -1,6 +1,6 @@
 // Drive the installed CLI with the same prepare/finish contract the worker uses.
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,9 +22,7 @@ export async function runnerProtocol(t, verdict, image, run) {
   const prepare = await invoke("prepare");
   writeFileSync(join(root, "out", verdict.proof[0]), image);
   writeFileSync(join(root, "out", "verdict.json"), JSON.stringify(verdict));
-  // A runner that announces protocol 2 in prepare is asked for its facts (`--facts`), as the worker does.
-  const facts = JSON.parse(prepare.split("\n").at(-1)).protocol === 2;
-  const finish = await invoke("finish", ...(facts ? ["--facts"] : []));
-  const receipt = join(root, "work", "facts.json");
-  return { prepare, finish, result: readFileSync(join(root, "work", "result.json")), facts: existsSync(receipt) ? readFileSync(receipt) : null };
+  // This checkout's runner announces protocol 2 and writes facts.json when asked with --facts.
+  const finish = await invoke("finish", "--facts");
+  return { prepare, finish, result: readFileSync(join(root, "work", "result.json")), facts: readFileSync(join(root, "work", "facts.json")) };
 }

@@ -27,6 +27,9 @@ test("pdd note: one fixed sentence per state, the file in code, no claims about 
   assert.equal(pddCopy(source("used"), 0).count, "no check from it");
   assert.equal(pddCopy(source("used"), 3).count, "3 checks from it");
   assert.equal(pddCopy(source("changed"), 0).count, "changed in this PR");
+  assert.equal(pddCopy(source("stale"), 0).count, "not for this commit");
+  assert.equal(pddCopy(source("missing"), 0).count, "not found");
+  assert.equal(pddCopy(source("unreadable"), 0).count, "unreadable");
 });
 
 test("pdd note: an untrusted file name cannot close its code span or inject Markdown", () => {
