@@ -316,6 +316,11 @@ const sameRef = (a: string, b: string) => a.trim().toLowerCase() === b.trim().to
 /** A check's text as progress.json and verdict.json may both write it: without a leading `[size]`, case or extra spaces. */
 export const sameCheck = (text: string) => text.replace(/^\s*\[[^\]]*\]\s*/, "").replace(/\s+/g, " ").trim().toLowerCase();
 
+function checkTag(text: string): string | null {
+  const m = /^\s*\[([^\]]*)\]\s*/.exec(text);
+  return m ? m[1]!.replace(/\s+/g, " ").trim().toLowerCase() : null;
+}
+
 /** Longest texts of the run page's top: a longer one is cut at a word, never refused. */
 const HEADLINE_MAX = 120;
 const LEAD_MAX = 220;
@@ -434,7 +439,7 @@ function readProgress(raw: string | undefined): unknown {
 
 const isPlan = (v: unknown): v is { checks: unknown[] } => object(v) && Array.isArray(v.checks);
 
-function validatePlan(attempt: { progress?: string; observedProgress?: string }, verdict: Entry, problems: string[], notes: string[]): void {
+function validatePlan(attempt: { progress?: string; observedProgress?: string }, verdict: Entry, problems: string[], notes: string[]): Set<Entry> {
   const observed = readProgress(attempt.observedProgress);
   const snapshots = listOf(observed).filter(isPlan);
   if (attempt.observedProgress !== undefined && (!Array.isArray(observed) || snapshots.length !== observed.length)) {
@@ -478,6 +483,7 @@ function validatePlan(attempt: { progress?: string; observedProgress?: string },
   }
   const legacy = !answers.size && anonymous.length > 0;
   const open: string[] = [];
+  const reconciled = new Set<Entry>();
   for (const [id, { expect, status, focus, pdd, lastSeen }] of planned) {
     const completed = RESULTS.has(status);
     if ((!status && lastSeen !== snapshots.length - 1) || (legacy && !completed)) continue;
@@ -492,6 +498,7 @@ function validatePlan(attempt: { progress?: string; observedProgress?: string },
       }
       continue;
     }
+    reconciled.add(answer);
     if (focus) answer.focus = true;
     if (pdd) answer.pdd = true;
     if (completed && answer.result !== status) {
@@ -500,6 +507,7 @@ function validatePlan(attempt: { progress?: string; observedProgress?: string },
   }
   // Only answers left over after matching recorded results can cover open checks.
   problems.push(...open.slice(anonymous.length));
+  return reconciled;
 }
 
 function validateSkip(v: Entry, problems: string[]): void {
@@ -536,7 +544,12 @@ export function adjustedKind(written: string, checks: Check[], missed: boolean, 
  * by ID before a repair merges results from the previous attempt.
  */
 export function judge(raw: string | null, proofExists: (file: string) => boolean, issues: string[] = [], flags: string[] = [], references: string[] = [], focus: string[] = [], attempt: { progress?: string; observedProgress?: string; settled?: Entry; diff?: string[]; pddUsable?: boolean } = {}): Judged {
-  const focused = new Set(focus.map(sameCheck));
+  const focused = focus.map((text) => ({ tag: checkTag(text), base: sameCheck(text) }));
+  const matchesFocus = (expect: string) => {
+    const base = sameCheck(expect);
+    const tag = checkTag(expect);
+    return focused.some((f) => f.base === base && (f.tag === null || tag === null || f.tag === tag));
+  };
   if (raw === null) return { verdict: null, outcome: "FAIL", problems: ["the tester wrote no verdict.json"] };
   let v: unknown;
   try {
@@ -550,7 +563,11 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
   validateEntries(v, problems);
   validateSkip(v, problems);
   if (!KINDS.has(string(v.verdict))) problems.push("verdict must be PASS, FAIL, BLOCKED or SKIP");
-  validatePlan(attempt, v, problems, notes);
+  const reconciled = validatePlan(attempt, v, problems, notes);
+  // Only checks that were not reconciled to a planned check by ID fall back to text matching.
+  for (const c of entriesOf(v, "checks")) {
+    if (!reconciled.has(c) && matchesFocus(string(c.expect))) c.focus = true;
+  }
   // The repair merge can substitute a result from the first test or discard an entry from the second.
   const entries = problems.length || !attempt.settled ? v : mergeSettled(attempt.settled, v);
   const written = string(entries.verdict);
@@ -563,7 +580,7 @@ export function judge(raw: string | null, proofExists: (file: string) => boolean
     const fix = result === "blocked" && typeof c.fix === "string" && c.fix.trim() ? c.fix.trim() : undefined;
     const gap = fix && c.gap !== undefined && c.gap !== null ? string(c.gap) : undefined;
     if (gap !== undefined && !GAPS.has(gap)) problems.push(`check gap ${JSON.stringify(gap)} is not setup or data`);
-    const isFocus = c.focus === true || focused.has(sameCheck(string(c.expect)));
+    const isFocus = c.focus === true;
     const base = result === "fail" && typeof c.pre_existing === "string" && c.pre_existing.trim() ? c.pre_existing.trim() : undefined;
     const cause = string(c.change_failure).trim();
     const direct = isFocus && result === "fail" && !base && proof?.some((file) => IMAGE.test(file) && proofExists(file)) && attempt.diff?.length &&

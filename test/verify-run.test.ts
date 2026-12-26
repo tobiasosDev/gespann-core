@@ -397,6 +397,52 @@ test("verdicts can reword every check and keep focus by ID", () => {
   assert.equal(judged.verdict?.checks[0]?.focus, true);
 });
 
+test("focus matching does not promote a passed non-focus [state] sibling and mask an unshown BLOCKED run", () => {
+  const planned = [
+    { id: "off", expect: "[new-cart off] The cart opens", result: "pass", flag: "new-cart", state: "off" },
+    { id: "on", expect: "[new-cart on] The cart opens", result: "fail", flag: "new-cart", state: "on", focus: true },
+  ];
+  const rawWithIds = JSON.stringify({
+    verdict: "FAIL",
+    summary: "Cart fails before reaching the new flow.",
+    proof: ["off.png", "on.png"],
+    checks: [
+      { id: "off", expect: "[new-cart off] The cart opens", observed: "Opens", result: "pass", proof: ["off.png"], flag: "new-cart", state: "off" },
+      { id: "on", expect: "[new-cart on] The cart opens", observed: "Login 500", result: "fail", pre_existing: "Same on main", proof: ["on.png"], flag: "new-cart", state: "on" },
+    ],
+    flags: [{ flag: "new-cart", tested: true, how: "toggled" }],
+  });
+  const byId = judge(rawWithIds, () => true, [], ["new-cart"], [], ["[new-cart on] The cart opens"], { progress: JSON.stringify({ checks: planned }) });
+  assert.deepEqual(byId.problems, []);
+  assert.equal(byId.verdict?.checks[0]?.focus, undefined);
+  assert.equal(byId.verdict?.checks[1]?.focus, true);
+  assert.equal(byId.outcome, "BLOCKED");
+
+  // Legacy plans without IDs also keep distinct [state]/[size] prefixes separate.
+  const rawLegacy = JSON.stringify({
+    verdict: "FAIL",
+    summary: "Cart fails before reaching the new flow.",
+    proof: ["off.png", "on.png"],
+    checks: [
+      { expect: "[new-cart off] The cart opens", observed: "Opens", result: "pass", proof: ["off.png"], flag: "new-cart", state: "off" },
+      { expect: "[new-cart on] The cart opens", observed: "Login 500", result: "fail", pre_existing: "Same on main", proof: ["on.png"], flag: "new-cart", state: "on" },
+    ],
+    flags: [{ flag: "new-cart", tested: true, how: "toggled" }],
+  });
+  const legacy = judge(rawLegacy, () => true, [], ["new-cart"], [], ["[new-cart on] The cart opens"]);
+  assert.deepEqual(legacy.problems, []);
+  assert.equal(legacy.verdict?.checks[0]?.focus, undefined);
+  assert.equal(legacy.verdict?.checks[1]?.focus, true);
+  assert.equal(legacy.outcome, "BLOCKED");
+
+  // Unprefixed legacy focus text still matches a size-prefixed verdict check.
+  const unprefixed = judge(
+    JSON.stringify({ verdict: "PASS", summary: "ok", proof: ["a.png"], checks: [{ expect: "[mobile] The cart opens", observed: "ok", result: "pass", proof: ["a.png"] }] }),
+    () => true, [], [], [], ["The cart opens"],
+  );
+  assert.equal(unprefixed.verdict?.checks[0]?.focus, true);
+});
+
 test("a newer plan can revise or drop checks that never started", () => {
   const save = { id: "save", expect: "Save invoice", result: null };
   const dropped = { id: "export", expect: "Export invoice", result: null };
