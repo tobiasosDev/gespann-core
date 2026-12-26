@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { KEY_AGENTS } from "./agentkeys.ts";
 import type { Config } from "./config.ts";
 import { Db } from "./db.ts";
@@ -122,9 +121,7 @@ export function migrateSecrets(config: Config): number {
     db.setSetting(IN_PROGRESS, "1");
     const changed = scan(config, db, true, false);
     scan({ ...config, previousSessionSecret: undefined }, db, false, false);
-    batches(db, "sessions", "id", "id not like 'sha256:%'", (v) => `sha256:${createHash("sha256").update(v).digest("hex")}`, true);
     db.sql.exec("begin immediate");
-    db.setSetting("session_hashes", "1");
     const revoke = config.browserSessionRevocationId;
     if (revoke && db.setting(REVOCATION) !== revoke) {
       db.sql.exec("delete from sessions; delete from oauth_grants; delete from api_tokens where client is not null");

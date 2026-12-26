@@ -156,8 +156,6 @@ export const liteContext = (run: Pick<Run, "title" | "summary">) => `# ${run.tit
 
 /** The lite project of this repository, created on its first verify call. */
 export function liteProject(db: Db, ownerId: number, t: Pick<Target, "source" | "baseRef">): Project {
-  const found = db.projectBySource(t.source);
-  if (found) return found;
   const id = db.createLiteProject({ owner_id: ownerId, source: t.source, name: basename(t.source), default_branch: t.baseRef });
   return db.project(id) as Project;
 }

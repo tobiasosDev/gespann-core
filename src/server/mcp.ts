@@ -1,6 +1,6 @@
 import { MAX_OVERVIEW_WEEKS, OVERVIEW_WEEKS, overview as statsOf, overviewWeeks } from "./overview.ts";
 import { filterArtifact, filterEvidence } from "../verify/output.ts";
-import { managesAccess } from "./access-policy.ts";
+import { managesAccess, savedAccess } from "./access-policy.ts";
 import { runSpans } from "./timings.ts";
 import { retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { GrantCheckError, permits, roleNeeded } from "./roles.ts";
@@ -8,11 +8,10 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { sizeOfFile } from "../verify/sizes.ts";
 import { pddNote, proofStop } from "../verify/pdd.ts";
-import { parseRecipe } from "../verify/recipe.ts";
 import { preExisting, type Before, type Judged } from "../verify/verdict.ts";
 import { conflictOf, issuesOf } from "./issues.ts";
-import { CLIP, conflictNote, FORK_FAKES, RECIPE_PATCH } from "./comment.ts";
-import { type AgentProvider, type Db, type Project, type Run, SIGN_IN_AGENTS, TESTER_NAMES } from "./db.ts";
+import { CLIP, FORK_FAKES, RECIPE_PATCH } from "./comment.ts";
+import { type Db, type Project, type Run, SIGN_IN_AGENTS, TESTER_NAMES } from "./db.ts";
 import type { SignInLimits } from "./config.ts";
 import { runComment, withPrLock } from "./gate.ts";
 import type { PullRequest } from "./github.ts";
@@ -304,12 +303,7 @@ function overview(d: McpDeps, userId: number): ToolResult {
 /** One project's environment: its state, why it failed, the end of the setup log, keys still missing, the setup screenshot. */
 function projectSetup(d: McpDeps, v: Viewer, p: Project): ToolResult {
   const job = d.db.lastJob(p.id, "setup");
-  let listed: { name: string; about: string }[] = [];
-  try {
-    listed = p.recipe ? parseRecipe(p.recipe).access : [];
-  } catch {
-    // an unreadable recipe lists none
-  }
+  const listed = savedAccess(p) ?? [];
   const stored = new Set(d.db.accessKeys(p.id).map((k) => k.name));
   const missing = listed.filter((x) => !stored.has(x.name)).map((x) => ({ name: x.name, about: x.about }));
   const owner = d.db.user(p.owner_id)?.login ?? null;
@@ -863,8 +857,6 @@ async function rerunLite(d: McpDeps, project: Project, run: Run): Promise<ToolRe
 }
 
 const offered = (d: McpDeps) => TOOLS.filter((t) => (d.lite ? !t.github : !t.lite));
-
-export const TOOL_NAMES = TOOLS.map((t) => t.name);
 
 interface RpcRequest {
   jsonrpc?: string;

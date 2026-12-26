@@ -7,6 +7,7 @@ import { unshown } from "../verify/verdict.ts";
 import { issuesOf, judgedOf } from "./issues.ts";
 import { isPrivate, type Lookup, publicFetch } from "./jira.ts";
 import { seal } from "./openrouter.ts";
+import { OUTCOMES, type Outcome } from "./report.ts";
 import { openStoredSecret } from "./rotate-secrets.ts";
 
 /**
@@ -16,9 +17,7 @@ import { openStoredSecret } from "./rotate-secrets.ts";
  */
 
 export const WEBHOOK_VERSION = 1;
-export const WEBHOOK_OUTCOMES = ["PASS", "FAIL", "BLOCKED", "SKIP"] as const;
-export type WebhookOutcome = (typeof WEBHOOK_OUTCOMES)[number];
-export const DEFAULT_OUTCOMES: WebhookOutcome[] = ["FAIL", "BLOCKED"];
+export const DEFAULT_OUTCOMES: Outcome[] = ["FAIL", "BLOCKED"];
 export type WebhookEvent = "run.finished" | "webhook.test";
 
 /** Attempts per delivery, and the waits between them. */
@@ -31,10 +30,9 @@ const MAX_TEXT = 300;
 
 export class WebhookError extends Error {}
 
-/** How deliveries go out. Tests pass a fake fetch, lookup, sleep and clock. */
+/** How deliveries go out. Tests pass a fake fetch, sleep and clock. */
 export interface WebhookNet {
   fetchImpl?: typeof fetch;
-  lookup?: Lookup;
   /** `WEBHOOK_ALLOW_PRIVATE=1`: a self-hosted gespann may deliver into its private network, also over http. */
   allowPrivate?: boolean;
   sleep?: (ms: number) => Promise<void>;
@@ -67,10 +65,10 @@ export function urlHint(url: string): string {
 }
 
 /** The outcomes that fire, from a request; at least one. */
-export function webhookOutcomes(raw: unknown): WebhookOutcome[] {
+export function webhookOutcomes(raw: unknown): Outcome[] {
   if (!Array.isArray(raw)) throw new WebhookError("outcomes: a list of PASS, FAIL, BLOCKED and SKIP");
-  const out = WEBHOOK_OUTCOMES.filter((o) => raw.includes(o));
-  if (raw.some((o) => !WEBHOOK_OUTCOMES.includes(o as WebhookOutcome))) throw new WebhookError("outcomes: only PASS, FAIL, BLOCKED and SKIP");
+  const out = OUTCOMES.filter((o) => raw.includes(o));
+  if (raw.some((o) => !OUTCOMES.includes(o as Outcome))) throw new WebhookError("outcomes: only PASS, FAIL, BLOCKED and SKIP");
   if (!out.length) throw new WebhookError("outcomes: choose at least one outcome");
   return out;
 }
@@ -78,7 +76,7 @@ export function webhookOutcomes(raw: unknown): WebhookOutcome[] {
 const systemLookup: Lookup = async (host) => (await dnsLookup(host, { all: true })).map((a) => a.address);
 
 /** Refuses an address the server may not call: on a public instance only https to public addresses. */
-export async function reachable(url: string, net: WebhookNet): Promise<void> {
+export async function reachable(url: string, net: { allowPrivate?: boolean; lookup?: Lookup }): Promise<void> {
   if (net.allowPrivate) return;
   const u = new URL(url);
   if (u.protocol !== "https:") throw new WebhookError("gespann sends webhooks over https only");
@@ -93,7 +91,7 @@ export async function reachable(url: string, net: WebhookNet): Promise<void> {
 
 /** What a finished run tells a receiver, and what a server module hears in `runEnded` (extension.ts ModuleRunEnd). */
 export interface RunSummary {
-  outcome: WebhookOutcome;
+  outcome: Outcome;
   repo: string;
   pr: { number: number; title: string | null; url: string | null };
   head: string;
@@ -237,7 +235,7 @@ export async function deliver(url: string, secret: string, event: WebhookEvent, 
 /** What the Setup page shows: never the URL's path or the secret. */
 export interface WebhookView {
   url_hint: string;
-  outcomes: WebhookOutcome[];
+  outcomes: Outcome[];
   created: string;
   last: DeliveryResult | null;
 }
@@ -246,14 +244,14 @@ export function webhookView(w: StoredWebhook | undefined): WebhookView | null {
   if (!w) return null;
   return {
     url_hint: w.url_hint,
-    outcomes: JSON.parse(w.outcomes) as WebhookOutcome[],
+    outcomes: JSON.parse(w.outcomes) as Outcome[],
     created: w.created,
     last: w.last ? (JSON.parse(w.last) as DeliveryResult) : null,
   };
 }
 
 /** Saves a project's webhook; a new one gets a new secret, returned once. Editing keeps the secret unless asked. */
-export function saveWebhook(db: Db, config: Pick<Config, "sessionSecret">, projectId: number, url: string, outcomes: WebhookOutcome[], newKey: boolean): string | null {
+export function saveWebhook(db: Db, config: Pick<Config, "sessionSecret">, projectId: number, url: string, outcomes: Outcome[], newKey: boolean): string | null {
   const existing = db.webhook(projectId);
   const secret = !existing || newKey ? newSecret() : null;
   db.setWebhook(projectId, {
@@ -269,12 +267,11 @@ export interface WebhookDeps {
   db: Db;
   config: Pick<Config, "baseUrl" | "sessionSecret" | "previousSessionSecret" | "webhookAllowPrivate">;
   fetch?: typeof fetch;
-  lookup?: Lookup;
   /** Tests: no real waits. */
   sleep?: (ms: number) => Promise<void>;
 }
 
-const netOf = (d: WebhookDeps): WebhookNet => ({ fetchImpl: d.fetch, lookup: d.lookup, allowPrivate: d.config.webhookAllowPrivate, sleep: d.sleep });
+const netOf = (d: WebhookDeps): WebhookNet => ({ fetchImpl: d.fetch, allowPrivate: d.config.webhookAllowPrivate, sleep: d.sleep });
 
 function opened(d: WebhookDeps, w: StoredWebhook): { url: string; secret: string } | null {
   try {

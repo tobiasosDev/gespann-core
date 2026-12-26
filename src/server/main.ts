@@ -47,24 +47,19 @@ export async function serve(): Promise<void> {
   db.recoverRunQueue();
   // An older worker still lets each pull request's recipe decide its keys: the log says so at every start.
   warnAtStart(db);
+  const every5s = (at: string, fn: () => Promise<unknown>) => {
+    const run = () => void fn().catch((err: unknown) => console.error(JSON.stringify({ level: "error", at, message: (err as Error).message })));
+    run();
+    setInterval(run, 5000).unref();
+  };
   if (!config.lite) {
     startPrSync({ db, github });
     startCiRecovery(deps);
-    const retry = () => void drainRunPublications({ db, github, config }).catch((err: Error) => console.error(JSON.stringify({ level: "error", at: "publish runs", message: err.message })));
-    retry();
-    setInterval(retry, 5000).unref();
-    const replay = () => void drainWebhooks(deps).catch((err: Error) => console.error(JSON.stringify({ level: "error", at: "replay webhooks", message: err.message })));
-    replay();
-    setInterval(replay, 5000).unref();
+    every5s("publish runs", () => drainRunPublications({ db, github, config }));
+    every5s("replay webhooks", () => drainWebhooks(deps));
   }
   // Runs that ended go to the project webhook and the server module (jobs.ts drainRunNotices), in lite too.
-  const announce = () => {
-    drainRunNotices({ db, config, module: serverModule }).catch((err: unknown) => {
-      console.error(JSON.stringify({ level: "error", at: "announce runs", message: (err as Error).message }));
-    });
-  };
-  announce();
-  setInterval(announce, 5000).unref();
+  every5s("announce runs", () => drainRunNotices({ db, config, module: serverModule }));
   // Dates each orchestrator heartbeat by this server's clock, for what Settings promises (internal.ts).
   watchBeats(db);
   // The orchestrator cannot ask the server module: caps and priorities go into the database (every 10 s, plans change rarely).

@@ -42,6 +42,5 @@ test("the PR comment names each verdict with the app's word", () => {
     const body = renderComment({ outcome: v, judged: { outcome: v, problems: [], verdict: { verdict: v, summary: "s", checks: [], proof: [] } }, files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "a".repeat(40), baseRef: "main" });
     const o = OUTCOMES[verdictKey(v)];
     assert.ok(body.includes(`alt="${o.word}"`), `${v}: the comment's status icon should read "${o.word}"`);
-    assert.ok(body.includes(`/badges/${o.badge}.svg`), `${v}: the comment should show /badges/${o.badge}.svg`);
   }
 });

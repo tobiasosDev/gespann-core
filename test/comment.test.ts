@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { existsSync } from "node:fs";
-import { BADGES, checkText, checkTitle, COMMENT_LIMIT, type CommentInput, renderComment, SKIPPED_FOR_CHECKS, stopCause, WORDS } from "../src/server/comment.ts";
+import { checkText, checkTitle, COMMENT_LIMIT, type CommentInput, renderComment, stopCause, WORDS } from "../src/server/comment.ts";
 import { checkConclusion } from "../src/server/jobs.ts";
 import type { Check, Judged, VerdictKind } from "../src/verify/verdict.ts";
 
@@ -46,7 +46,6 @@ test("a run skipped because the PR's other checks failed: the comment and its ch
   assert.match(body, /\n\nThe PR's other checks failed first \(lint, test\); gespann tests once they pass\.\n/);
   assert.doesNotMatch(body, /What went wrong|not a verdict/);
   assert.equal(checkTitle(c), "Skipped: other checks failed first");
-  assert.equal(SKIPPED_FOR_CHECKS, checkTitle(c), "the check src/server/jobs.ts finishes uses the same words");
 });
 
 test("verdict first: failed checks, then blocked checks, then folded passes and how the copy was set up", () => {
@@ -122,9 +121,8 @@ test("a huge run stays under GitHub's comment limit: the essentials stay, folded
 test("the comment uses the app's words and icons for each state (web/src/outcome.ts)", async (t) => {
   const app = new URL("../web/src/outcome.ts", import.meta.url);
   if (!existsSync(app)) return t.skip("the app's outcome vocabulary is not on this branch yet");
-  const { OUTCOMES } = (await import(app.href)) as { OUTCOMES: Record<string, { word: string; badge: string }> };
+  const { OUTCOMES } = (await import(app.href)) as { OUTCOMES: Record<string, { word: string }> };
   for (const [key, word] of Object.entries(WORDS)) assert.equal(word, OUTCOMES[key]?.word, `the word for ${key}`);
-  for (const [key, badge] of Object.entries(BADGES)) assert.equal(badge, OUTCOMES[key]?.badge, `the icon for ${key}`);
 });
 
 test("one word per state: a gespann error is 'Could not test', a blocked check 'Blocked', never 'Not tested'", () => {

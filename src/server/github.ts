@@ -174,7 +174,6 @@ export interface CommitStatus {
   creator?: { id?: number };
 }
 
-/** The PR head's other checks: the fast stages that must pass before an agent spends a sandbox on it. */
 export interface CheckIdentity {
   source: "check" | "status";
   name: string;
@@ -198,6 +197,7 @@ export interface CheckObservation {
   conclusion?: string | null;
 }
 
+/** The PR head's other checks: the fast stages that must pass before an agent spends a sandbox on it. */
 export interface OtherChecks {
   observations?: CheckObservation[];
   complete?: boolean;

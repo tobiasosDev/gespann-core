@@ -87,9 +87,7 @@ export function evidenceFilter(db: Db, run: number, open?: (sealed: string) => s
     if (filter(name) === name) continue;
     const extension = /\.(png|jpe?g|gif|webp|mp4|webm|jsonl?|txt|log)$/i.exec(name)?.[0] ?? "";
     const tag = createHmac("sha256", seed ?? String(run)).update(name).digest("hex").slice(0, 24);
-    let alias = `proof-${tag}${extension}`;
-    while (names.includes(alias)) alias = "proof-" + alias;
-    aliases.set(name, alias);
+    aliases.set(name, `proof-${tag}${extension}`);
   }
   return (text: string) => {
     for (const [name, alias] of aliases) text = text.replaceAll(name, alias);

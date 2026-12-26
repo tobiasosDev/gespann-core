@@ -56,11 +56,7 @@ function redirectAllowed(uri: string): boolean {
 /** Loopback redirects may use any port (RFC 8252 7.3); everything else matches exactly. */
 function redirectMatches(registered: string, asked: string): boolean {
   if (registered === asked) return true;
-  try {
-    if (!redirectAllowed(registered) || !redirectAllowed(asked) || new URL(registered).protocol !== "http:") return false;
-  } catch {
-    return false;
-  }
+  if (!redirectAllowed(registered) || !redirectAllowed(asked) || new URL(registered).protocol !== "http:") return false;
   const portless = (s: string) => s.replace(/^(http:\/\/(?:localhost|127\.0\.0\.1|\[::1\]))(?::\d{1,5})?(?=[/?]|$)/, "$1");
   return portless(registered) === portless(asked);
 }
@@ -80,12 +76,8 @@ export function mountOAuth(app: Hono<Env>, d: { config: Config; db: Db; access: 
     if (!m) return null;
     const want = Buffer.from(sign(m[1]!));
     if (!timingSafeEqual(want, Buffer.from(m[2]!))) return null;
-    try {
-      const { n, r, s } = JSON.parse(Buffer.from(m[1]!, "base64url").toString()) as { n: string; r: string[]; s?: OAuthScope };
-      return { id, name: n, redirects: r, scope: s ?? "read write" };
-    } catch {
-      return null;
-    }
+    const { n, r, s } = JSON.parse(Buffer.from(m[1]!, "base64url").toString()) as { n: string; r: string[]; s?: OAuthScope };
+    return { id, name: n, redirects: r, scope: s ?? "read write" };
   };
 
   /** RFC 8707: the resource, when given, has to be this MCP endpoint. */

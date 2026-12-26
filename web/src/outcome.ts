@@ -19,8 +19,6 @@ export interface OutcomeInfo {
   mark: "PASS" | "FAIL" | "BLOCKED" | "SKIP" | null;
   tone: OutcomeTone;
   icon: OutcomeIcon;
-  /** The PR comment's status image (`/badges/<name>.svg`, web/src/brand.ts). */
-  badge: "pass" | "fail" | "blocked" | "skip" | "untested";
   /** One plain sentence: what happened and what it means for the PR. */
   means: string;
   /** Still changing: the run waits or works. */
@@ -28,33 +26,31 @@ export interface OutcomeInfo {
 }
 
 export const OUTCOMES: Record<OutcomeKey, OutcomeInfo> = {
-  pass: { word: "Passed", mark: "PASS", tone: "ok", icon: "check", badge: "pass", live: false, means: "The tester checked the change and everything it tried worked." },
-  fail: { word: "Failed", mark: "FAIL", tone: "bad", icon: "cross", badge: "fail", live: false, means: "The tester found something in the change that does not work." },
+  pass: { word: "Passed", mark: "PASS", tone: "ok", icon: "check", live: false, means: "The tester checked the change and everything it tried worked." },
+  fail: { word: "Failed", mark: "FAIL", tone: "bad", icon: "cross", live: false, means: "The tester found something in the change that does not work." },
   blocked: {
     word: "Blocked",
     mark: "BLOCKED",
     tone: "warn",
     icon: "dash",
-    badge: "blocked",
     live: false,
     means: "The tester could not finish a check because the copy of the app was missing something, such as data, a key or a service.",
   },
-  skip: { word: "Skipped", mark: "SKIP", tone: "muted", icon: "skip", badge: "skip", live: false, means: "Nothing in this change needed a test in the app." },
+  skip: { word: "Skipped", mark: "SKIP", tone: "muted", icon: "skip", live: false, means: "Nothing in this change needed a test in the app." },
   error: {
     word: "Could not test",
     mark: null,
     tone: "muted",
     icon: "untested",
-    badge: "untested",
     live: false,
     means: "gespann broke off before the tester gave a verdict. This is not a verdict on the PR: rerun it, or open the log.",
   },
-  conflict: { word: "Merge conflict", mark: null, tone: "muted", icon: "split", badge: "skip", live: false, means: "The PR does not merge onto its base branch, so nothing was tested. Update the branch and push." },
-  running: { word: "Running", mark: null, tone: "info", icon: "live", badge: "skip", live: true, means: "The tester is working through the change now." },
-  queued: { word: "Queued", mark: null, tone: "muted", icon: "clock", badge: "skip", live: true, means: "The run waits for a free sandbox." },
-  waiting: { word: "Waiting for checks", mark: null, tone: "muted", icon: "hourglass", badge: "skip", live: true, means: "The run starts once the PR's other checks have passed." },
-  superseded: { word: "Superseded", mark: null, tone: "muted", icon: "replaced", badge: "skip", live: false, means: "A newer push replaced this run before it finished." },
-  cancelled: { word: "Cancelled", mark: null, tone: "muted", icon: "stop", badge: "skip", live: false, means: "Someone stopped this run before it finished." },
+  conflict: { word: "Merge conflict", mark: null, tone: "muted", icon: "split", live: false, means: "The PR does not merge onto its base branch, so nothing was tested. Update the branch and push." },
+  running: { word: "Running", mark: null, tone: "info", icon: "live", live: true, means: "The tester is working through the change now." },
+  queued: { word: "Queued", mark: null, tone: "muted", icon: "clock", live: true, means: "The run waits for a free sandbox." },
+  waiting: { word: "Waiting for checks", mark: null, tone: "muted", icon: "hourglass", live: true, means: "The run starts once the PR's other checks have passed." },
+  superseded: { word: "Superseded", mark: null, tone: "muted", icon: "replaced", live: false, means: "A newer push replaced this run before it finished." },
+  cancelled: { word: "Cancelled", mark: null, tone: "muted", icon: "stop", live: false, means: "Someone stopped this run before it finished." },
 };
 
 /** The four verdicts a finished test can give, in the order of their weight. */

@@ -1,4 +1,4 @@
-import type { Fetch } from "./openrouter.ts";
+import { type Fetch, OpenRouterError } from "./openrouter.ts";
 
 /**
  * Tester agents with the user's own key: Claude Code (Anthropic API key or Claude subscription token),
@@ -63,17 +63,9 @@ export const KEY_AGENT_INFO: Record<KeyAgent, KeyAgentInfo> = {
   },
 };
 
-/** Model ids of the three CLIs: letters, digits, `.`, `-`, `_`, `:` and `/`. */
 export const AGENT_MODEL_RE = /^[A-Za-z0-9._:/-]{1,100}$/;
 
-export class AgentKeyError extends Error {
-  /** 400: the key is malformed or refused; 502: the provider did not answer. */
-  readonly status: 400 | 502;
-  constructor(status: 400 | 502, message: string) {
-    super(message);
-    this.status = status;
-  }
-}
+export class AgentKeyError extends OpenRouterError {}
 
 /** The key's start and end, never the middle: enough to recognise it in Settings. */
 export function shortKey(key: string): string {

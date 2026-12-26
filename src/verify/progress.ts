@@ -6,8 +6,7 @@ import type { CheckResult } from "./verdict.ts";
  * the UI only reads it.
  */
 
-export const STAGES = ["sandbox", "copy", "read", "checks", "verdict"] as const;
-export type Stage = (typeof STAGES)[number];
+export type Stage = "sandbox" | "copy" | "read" | "checks" | "verdict";
 
 export interface LiveCheck {
   /** The tester's ID for it, which verdict.json uses too. */
@@ -36,16 +35,11 @@ export interface Progress {
   /** When the sandbox stage ended, kept when a second attempt starts the copy again. */
   sandboxDone?: string;
   checks: LiveCheck[];
-  /** What the tester said it is doing, newest last, at most `TRAIL`. */
+  /** What the tester said it is doing, newest last. */
   now: { at: string; text: string }[];
-  /** When the recording of this attempt started. */
-  recordingAt?: string;
   /** Where each check of the change starts in the clip the run shows, once it is made: the run page jumps there. */
   chapters?: { id?: string; expect: string; ms: number }[];
 }
-
-/** What the tester said it is doing: at most this many lines. */
-export const TRAIL = 3;
 
 export function parseProgress(raw: string | null | undefined): Progress | null {
   if (!raw) return null;

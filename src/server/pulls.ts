@@ -2,27 +2,12 @@ import type { Db, Project, Run } from "./db.ts";
 import { now } from "./db.ts";
 import { readRunSnapshot, retryRunSnapshot } from "./observations.ts";
 import { publishClosedChecks, withPrLock } from "./gate.ts";
-import type { Github, PullRequest } from "./github.ts";
+import type { Github } from "./github.ts";
 
 /** Often enough to catch a missed webhook the same day, one GitHub call per PR that can still change state. */
 const EVERY = 6 * 3600_000;
 
 const logError = (at: string, err: Error) => console.error(JSON.stringify({ level: "error", at, message: err.message }));
-
-/** Records whether the PR is merged, closed or open, as GitHub has it now. */
-export function recordPrState(
-  db: Db,
-  projectId: number,
-  pr: Pick<PullRequest, "number" | "state" | "merged" | "closed_at"> & { title?: string; head?: Pick<PullRequest["head"], "sha">; base?: Pick<PullRequest["base"], "ref"> },
-): boolean {
-  return db.setPrClosed(projectId, pr.number, pr.state === "open" ? null : {
-    at: pr.closed_at ?? now(),
-    merged: !!pr.merged,
-    title: pr.title ?? null,
-    head: pr.head?.sha,
-    baseRef: pr.base?.ref,
-  });
-}
 
 /** Closure and cancellation are effects of the same versioned PR read. Only HTTP runs after commit. */
 export async function readPrState(d: { db: Db; github: () => Github }, p: Project, number: number, onlyRun?: number, owns = () => true) {
@@ -30,7 +15,13 @@ export async function readPrState(d: { db: Db; github: () => Github }, p: Projec
   let skipped: Run[] = [];
   const pr = await readRunSnapshot(d, p, number, (pull) => {
     if (!owns()) return;
-    changed = recordPrState(d.db, p.id, pull);
+    changed = d.db.setPrClosed(p.id, pull.number, pull.state === "open" ? null : {
+      at: pull.closed_at ?? now(),
+      merged: !!pull.merged,
+      title: pull.title,
+      head: pull.head.sha,
+      baseRef: pull.base.ref,
+    });
     if (pull.state !== "open") skipped = d.db.cancelQueuedRuns(p.id, number, `the PR was ${pull.merged ? "merged" : "closed"} before its test started`, onlyRun);
   });
   await publishClosedChecks(d, p, pr, skipped);

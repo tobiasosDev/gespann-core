@@ -10,7 +10,7 @@ import { Db, type Run } from "../src/server/db.ts";
 import type { Github } from "../src/server/github.ts";
 import type { Mail, Mailer } from "../src/server/mail.ts";
 import { overview, overviewWeeks } from "../src/server/overview.ts";
-import { CAUSES, reportMail, sendWeeklyReports, validWeek, weeklyReport, weekOf } from "../src/server/report.ts";
+import { CAUSES, reportMail, sendWeeklyReports, weeklyReport, weekOf } from "../src/server/report.ts";
 
 const BASE = "https://gespann.example.com";
 /** Monday 2026-11-23 to Sunday 2026-11-29 (UTC). */
@@ -86,14 +86,10 @@ function seed(w: ReturnType<typeof world>) {
   return { bug };
 }
 
-test("weeks start on Monday (UTC), and a week parameter must be a real date", () => {
+test("weeks start on Monday (UTC)", () => {
   assert.equal(weekOf(Date.parse("2026-11-29T23:59:59Z")), "2026-11-23", "Sunday belongs to the week before");
   assert.equal(weekOf(Date.parse("2026-11-30T00:00:00Z")), "2026-11-30");
   assert.equal(weekOf(Date.parse("2026-12-03T10:00:00Z")), "2026-11-30");
-  assert.ok(validWeek("2026-11-23"));
-  assert.ok(!validWeek("2026-02-30"));
-  assert.ok(!validWeek("23.11.2026"));
-  assert.ok(!validWeek(undefined));
 });
 
 test("the weekly report counts every run that ended in the week once, and every FAIL and BLOCKED gets one cause", () => {

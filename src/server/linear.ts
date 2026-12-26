@@ -9,8 +9,6 @@ const API = "https://api.linear.app/graphql";
 export const MAX_REFS = 10;
 const MAX_ISSUES = 5;
 
-export class LinearError extends Error {}
-
 /** The workspace an API key belongs to, shown in Settings. */
 export interface LinearWorkspace {
   name: string;
@@ -32,10 +30,10 @@ async function gql<T>(key: string, query: string, variables: Record<string, unkn
   try {
     json = JSON.parse(text);
   } catch {
-    throw new LinearError(`Linear ${res.status}: ${text.slice(0, 200)}`);
+    throw new Error(`Linear ${res.status}: ${text.slice(0, 200)}`);
   }
   if (!res.ok || json.errors?.length || !json.data) {
-    throw new LinearError(`Linear ${res.status}: ${(json.errors?.map((e) => e.message).join("; ") || text).slice(0, 300)}`);
+    throw new Error(`Linear ${res.status}: ${(json.errors?.map((e) => e.message).join("; ") || text).slice(0, 300)}`);
   }
   return json.data;
 }

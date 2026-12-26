@@ -54,8 +54,6 @@ export interface WeeklyReport {
   healed: { tried: number; fixed: number; data: number; after: Record<Outcome | "error", number> };
   /** PRs merged in the week, as far as gespann heard. */
   merged: number;
-  /** Minutes a person tests a PR by hand: gespann does not see them, so null. */
-  acceptance: null;
   items: Classified[];
 }
 
@@ -68,11 +66,6 @@ export function weekOf(ms: number): string {
   const d = new Date(ms);
   const monday = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - ((d.getUTCDay() + 6) % 7) * DAY;
   return day(monday);
-}
-
-/** A `YYYY-MM-DD` that is a real date; its week is the week it falls in. */
-export function validWeek(s: unknown): s is string {
-  return typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(`${s}T00:00:00Z`)) && day(Date.parse(`${s}T00:00:00Z`)) === s;
 }
 
 export function judgedOf(run: Pick<Run, "verdict">): Judged | null {
@@ -186,7 +179,6 @@ export function weeklyReport(db: Db, p: Pick<Project, "id" | "repo">, week: stri
     causes,
     healed,
     merged: db.mergedPrs(p.id, new Date(from).toISOString(), new Date(to).toISOString()).length,
-    acceptance: null,
     items,
   };
 }

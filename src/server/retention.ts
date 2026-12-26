@@ -84,15 +84,9 @@ export function clearRunMedia(db: Db, dataDir: string, run: { id: number; files:
   const dir = join(dataDir, "runs", String(run.id));
   const files = JSON.parse(run.files) as string[];
   const kept = files.filter((f) => !MEDIA.test(f));
-  let onDisk: string[];
   try {
-    onDisk = mediaIn(dir);
-  } catch (err) {
-    logError(`media sweep run ${run.id}`, err as Error);
-    return false;
-  }
-  if (files.length === kept.length && !onDisk.length) return false;
-  try {
+    const onDisk = mediaIn(dir);
+    if (files.length === kept.length && !onDisk.length) return false;
     for (const f of onDisk) rmSync(join(dir, f), { force: true });
   } catch (err) {
     logError(`media sweep run ${run.id}`, err as Error);
@@ -123,7 +117,7 @@ export function sweepSupersededMedia(db: Db, dataDir: string, projectId: number,
  */
 export async function sweepMedia(d: MediaSweepDeps): Promise<number[]> {
   const at = (d.now ?? Date.now)();
-  const byPr = new Map<string, (ReturnType<Db["runsForMediaSweep"]>[number] & { dir: string; kept: string[] })[]>();
+  const byPr = new Map<string, ReturnType<Db["runsForMediaSweep"]>>();
   for (const run of d.db.runsForMediaSweep()) {
     const dir = join(d.dataDir, "runs", String(run.id));
     const files = JSON.parse(run.files) as string[];
@@ -135,10 +129,9 @@ export async function sweepMedia(d: MediaSweepDeps): Promise<number[]> {
       continue;
     }
     const key = `${run.project_id}#${run.pr}`;
-    const candidate = { ...run, dir, kept };
     const group = byPr.get(key);
-    if (group) group.push(candidate);
-    else byPr.set(key, [candidate]);
+    if (group) group.push(run);
+    else byPr.set(key, [run]);
   }
   const cleared: number[] = [];
   for (const runs of byPr.values()) {
@@ -152,15 +145,7 @@ export async function sweepMedia(d: MediaSweepDeps): Promise<number[]> {
     const closedAt = Date.parse(pr.closed_at);
     if (days === null || !Number.isFinite(closedAt) || closedAt > at - days * DAY) continue;
     for (const run of runs) {
-      // Files first: a run whose files could not all be removed is tried again by the next sweep.
-      try {
-        for (const f of mediaIn(run.dir)) rmSync(join(run.dir, f), { force: true });
-      } catch (err) {
-        logError(`media sweep run ${run.id}`, err as Error);
-        continue;
-      }
-      d.db.updateRun(run.id, { files: JSON.stringify(run.kept), media_cleared: now(), media_cleared_reason: "closed" });
-      cleared.push(run.id);
+      if (clearRunMedia(d.db, d.dataDir, run, "closed")) cleared.push(run.id);
     }
   }
   return cleared;

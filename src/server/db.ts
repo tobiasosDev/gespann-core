@@ -161,7 +161,6 @@ export interface Project {
 }
 
 export type Platform = "linux" | "macos";
-export const PLATFORMS: readonly Platform[] = ["linux", "macos"];
 
 export interface Job {
   id: number;

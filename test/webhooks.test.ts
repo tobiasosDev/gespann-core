@@ -66,7 +66,7 @@ const verdict = (outcome: "PASS" | "FAIL" | "BLOCKED" | "SKIP") =>
 
 test("a delivery is signed over timestamp and raw body, with a versioned payload", async () => {
   const r = receiver(200);
-  const result = await deliver(HOOK, "whsec_fixture", "run.finished", SUMMARY, { fetchImpl: r.fetchImpl, lookup: PUBLIC, now: () => 1_765_000_000_000 });
+  const result = await deliver(HOOK, "whsec_fixture", "run.finished", SUMMARY, { fetchImpl: r.fetchImpl, now: () => 1_765_000_000_000 });
   assert.equal(result.ok, true);
   assert.equal(result.attempts, 1);
   const [{ url, init }] = r.sent as [Sent];
@@ -96,58 +96,54 @@ test("only https to public addresses: private, loopback and metadata addresses a
   assert.throws(() => webhookUrl("not a url"), /full address/);
   assert.equal(webhookUrl("http://intranet/x", true), "http://intranet/x", "a self-hosted instance may allow its own network");
   // Literal addresses are refused before any request; a host name is checked by the guarded transport as it connects (next test).
-  for (const [url, lookup] of [
-    ["https://127.0.0.1/x", PUBLIC],
-    ["https://169.254.169.254/x", PUBLIC],
-    ["https://[::1]/x", PUBLIC],
-    ["https://[::ffff:192.168.1.1]/x", PUBLIC],
-  ] as const) {
+  for (const url of [
+    "https://127.0.0.1/x",
+    "https://169.254.169.254/x",
+    "https://[::1]/x",
+    "https://[::ffff:192.168.1.1]/x",
+  ]) {
     const r = receiver(200);
-    const result = await deliver(url, "s", "run.finished", SUMMARY, { fetchImpl: r.fetchImpl, lookup, sleep: noSleep });
+    const result = await deliver(url, "s", "run.finished", SUMMARY, { fetchImpl: r.fetchImpl, sleep: noSleep });
     assert.equal(result.ok, false, url);
     assert.match(result.error ?? "", /private network/);
     assert.equal(r.sent.length, 0, `${url}: nothing sent`);
   }
   // The guarded transport's own refusal at connect time (a name that changed its address) is not retried.
   const rebind = receiver(Object.assign(new Error("hooks.example.com resolves to a private address"), { code: "EPRIVATE" }));
-  const result = await deliver(HOOK, "s", "run.finished", SUMMARY, { fetchImpl: rebind.fetchImpl, lookup: PUBLIC, sleep: noSleep });
+  const result = await deliver(HOOK, "s", "run.finished", SUMMARY, { fetchImpl: rebind.fetchImpl, sleep: noSleep });
   assert.equal(rebind.sent.length, 1);
   assert.match(result.error ?? "", /private network/);
 });
 
 test("the guarded transport POSTs with the guard intact: a name that resolves to loopback is refused at connect", async () => {
-  // publicFetch resolves for the connection itself and refuses; no lookup happens before the attempt.
-  const result = await deliver("https://localhost:1/x", "s", "run.finished", SUMMARY, { lookup: () => Promise.reject(new Error("no lookup before the attempt")), sleep: noSleep });
+  // publicFetch resolves for the connection itself and refuses.
+  const result = await deliver("https://localhost:1/x", "s", "run.finished", SUMMARY, { sleep: noSleep });
   assert.deepEqual([result.ok, result.attempts], [false, 1]);
   assert.match(result.error ?? "", /private network/);
-  // A lookup that fails (DNS down for a moment) no longer ends the delivery before its first try.
-  const r = receiver(new TypeError("getaddrinfo EAI_AGAIN"), 200);
-  const later = await deliver(HOOK, "s", "run.finished", SUMMARY, { fetchImpl: r.fetchImpl, lookup: () => Promise.reject(new Error("EAI_AGAIN")), sleep: noSleep });
-  assert.deepEqual([later.ok, later.attempts], [true, 2]);
 });
 
 test("retries are bounded, back off, and only for a receiver that is down", async () => {
   const waits: number[] = [];
   const sleep = async (ms: number) => void waits.push(ms);
   const down = receiver(503);
-  const r1 = await deliver(HOOK, "s", "run.finished", SUMMARY, { fetchImpl: down.fetchImpl, lookup: PUBLIC, sleep });
+  const r1 = await deliver(HOOK, "s", "run.finished", SUMMARY, { fetchImpl: down.fetchImpl, sleep });
   assert.equal(down.sent.length, MAX_ATTEMPTS);
   assert.deepEqual(waits, [2000, 8000]);
   assert.deepEqual([r1.ok, r1.status, r1.attempts], [false, 503, 3]);
 
   const recovers = receiver(new TypeError("fetch failed"), 200);
-  const r2 = await deliver(HOOK, "s", "run.finished", SUMMARY, { fetchImpl: recovers.fetchImpl, lookup: PUBLIC, sleep: noSleep });
+  const r2 = await deliver(HOOK, "s", "run.finished", SUMMARY, { fetchImpl: recovers.fetchImpl, sleep: noSleep });
   assert.deepEqual([r2.ok, r2.attempts], [true, 2]);
 
   for (const status of [400, 401, 404, 301]) {
     const refuses = receiver(status);
-    const r = await deliver(HOOK, "s", "run.finished", SUMMARY, { fetchImpl: refuses.fetchImpl, lookup: PUBLIC, sleep: noSleep });
+    const r = await deliver(HOOK, "s", "run.finished", SUMMARY, { fetchImpl: refuses.fetchImpl, sleep: noSleep });
     assert.equal(refuses.sent.length, 1, `${status} is not retried`);
     assert.equal(r.status, status);
   }
 
   const once = receiver(503);
-  await deliver(HOOK, "s", "webhook.test", SUMMARY, { fetchImpl: once.fetchImpl, lookup: PUBLIC, sleep: noSleep, attempts: 1 });
+  await deliver(HOOK, "s", "webhook.test", SUMMARY, { fetchImpl: once.fetchImpl, sleep: noSleep, attempts: 1 });
   assert.equal(once.sent.length, 1, "Send test tries once");
 });
 
@@ -175,13 +171,13 @@ test("a notice survives a restart between take and send, and is delivered afterw
   const run = first.fail(4);
   // The first process takes the notice; the receiver never answers before the process dies (a deploy).
   const hung = (() => new Promise<Response>(() => {})) as unknown as typeof fetch;
-  void drainRunNotices({ db: first.db, config: first.config, fetch: hung, lookup: PUBLIC, sleep: noSleep });
+  void drainRunNotices({ db: first.db, config: first.config, fetch: hung, sleep: noSleep });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(queued(first.db).n, 1, "taken, not yet deleted");
   // The next process opens the same database, knowing nothing of the first one's deliveries, and sends it.
   const db = new Db(file);
   const r = receiver(204);
-  await drainRunNotices({ db, config: first.config, fetch: r.fetchImpl, lookup: PUBLIC, sleep: noSleep });
+  await drainRunNotices({ db, config: first.config, fetch: r.fetchImpl, sleep: noSleep });
   assert.equal(r.sent.length, 1, "delivered after the restart");
   assert.equal(JSON.parse(String(r.sent[0]!.init.body)).run_url, `https://gespann.example/runs/${run}`);
   assert.equal(queued(db).n, 0, "done: it leaves the queue");
@@ -192,7 +188,7 @@ test("a failed read or delete keeps the notice and frees its slot for the next t
   const f = noticeFixture();
   f.fail(4);
   const r = receiver(204);
-  const deps = { db: f.db, config: f.config, fetch: r.fetchImpl, lookup: PUBLIC, sleep: noSleep };
+  const deps = { db: f.db, config: f.config, fetch: r.fetchImpl, sleep: noSleep };
   const read = t.mock.method(f.db, "run_", () => {
     throw new Error("database is locked");
   });
@@ -225,7 +221,7 @@ test("a burst larger than the bound delivers every verdict, at most NOTICES_IN_F
     sent.push(JSON.parse(String(init.body)).run_url);
     return new Response(null, { status: 204 });
   }) as unknown as typeof fetch;
-  const deps = { db, config, fetch: fetchImpl, lookup: PUBLIC, sleep: noSleep };
+  const deps = { db, config, fetch: fetchImpl, sleep: noSleep };
   for (let round = 0; queued(db).n; round++) {
     assert.ok(round < 10, "the queue drains");
     const tick = drainRunNotices(deps);
@@ -248,7 +244,7 @@ test("the drain waits for the module's runEnded, up to its time limit, before th
   const module = { name: "chat", runEnded: () => new Promise<void>((r) => (finish = r)) };
   const r = receiver(204);
   let done = false;
-  const tick = drainRunNotices({ db, config, fetch: r.fetchImpl, lookup: PUBLIC, sleep: noSleep, module }).then(() => (done = true));
+  const tick = drainRunNotices({ db, config, fetch: r.fetchImpl, sleep: noSleep, module }).then(() => (done = true));
   await new Promise((res) => setTimeout(res, 20));
   assert.deepEqual([done, queued(db).n], [false, 1], "the module is still posting: the notice stays");
   finish();
@@ -256,7 +252,7 @@ test("the drain waits for the module's runEnded, up to its time limit, before th
   assert.equal(queued(db).n, 0);
 
   fail(5);
-  await drainRunNotices({ db, config, fetch: r.fetchImpl, lookup: PUBLIC, sleep: noSleep, module: { name: "chat", runEnded: () => new Promise<void>(() => {}) }, runEndedMs: 30 });
+  await drainRunNotices({ db, config, fetch: r.fetchImpl, sleep: noSleep, module: { name: "chat", runEnded: () => new Promise<void>(() => {}) }, runEndedMs: 30 });
   assert.equal(queued(db).n, 0, "a module that never answers is given up on after its limit");
   assert.ok(logged.mock.calls.some((c) => /chat runEnded.*did not finish within/.test(String(c.arguments[0]))));
 });
@@ -272,7 +268,7 @@ test("a test message over its cap is refused while verdicts still go out", async
     sent.push(event);
     return new Response(null, { status: 204 });
   }) as unknown as typeof fetch;
-  const deps = { db, config, fetch: fetchImpl, lookup: PUBLIC, sleep: noSleep };
+  const deps = { db, config, fetch: fetchImpl, sleep: noSleep };
   const project = db.project(p)!;
   const tests = Array.from({ length: MAX_TESTS }, () => testWebhook(deps, project));
   await assert.rejects(testWebhook(deps, project), (err: Error) => err instanceof WebhookBusy && /too many test messages/.test(err.message));
@@ -293,7 +289,7 @@ test("at most MAX_QUEUED_NOTICES wait: the oldest are dropped with one log line"
     insert into run_notices (run_id) with recursive n(i) as (select ${first + 1} union all select i + 1 from n where i < ${first + MAX_QUEUED_NOTICES}) select i from n;
     pragma foreign_keys = on;`);
   const r = receiver(204);
-  await drainRunNotices({ db, config, fetch: r.fetchImpl, lookup: PUBLIC, sleep: noSleep });
+  await drainRunNotices({ db, config, fetch: r.fetchImpl, sleep: noSleep });
   assert.equal(r.sent.length, 0, "the oldest, the only real run, was dropped");
   assert.equal(logged.mock.calls.filter((c) => /dropped the 1 oldest run notices/.test(String(c.arguments[0]))).length, 1);
   assert.equal(queued(db).n, MAX_QUEUED_NOTICES - NOTICES_IN_FLIGHT, "the rest stay queued");
@@ -317,7 +313,7 @@ test("outcomes: default FAIL and BLOCKED, a run fires only for a chosen one", as
   assert.equal(saveWebhook(db, config, p, HOOK, ["FAIL"], false), null, "editing keeps the secret and does not show it");
 
   const r = receiver(200);
-  const deps = { db, config, fetch: r.fetchImpl, lookup: PUBLIC, sleep: noSleep };
+  const deps = { db, config, fetch: r.fetchImpl, sleep: noSleep };
   const project = db.project(p)!;
   for (const outcome of ["PASS", "FAIL", "BLOCKED", "SKIP"] as const) {
     const run = db.createRun({ project_id: p, pr: 4, title: "Add checkout", head: "a".repeat(40), base: "b".repeat(40), base_ref: "main", token: "0".repeat(32) });
@@ -357,7 +353,7 @@ test("every run that ends with an outcome is announced once, also a CI skip or b
     return new Response("gone", { status: 410 });
   }) as unknown as typeof fetch;
   const module = { name: "fixture", runEnded: (e: ModuleRunEnd) => void ends.push(e) };
-  const deps = { db, config, fetch: fetchImpl, lookup: PUBLIC, sleep: noSleep, module };
+  const deps = { db, config, fetch: fetchImpl, sleep: noSleep, module };
   const server = createApp({ config, db, github: () => { throw new Error("no github"); }, githubReady: () => false, module });
   const newRun = (pr: number) => db.createRun({ project_id: p, pr, title: "Add checkout", head: "a".repeat(40), base: "b".repeat(40), base_ref: "main", token: String(pr).repeat(32) });
   const settle = async (n: number) => {

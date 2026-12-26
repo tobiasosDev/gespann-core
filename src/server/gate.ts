@@ -70,7 +70,7 @@ export function gateState(db: Db, p: Project, pr: Pick<PullRequest, "number" | "
  * A merged or closed PR needs no test: its queued runs are cancelled and their checks skipped, so the
  * queue moves on to PRs that are still open.
  */
-export async function publishClosedChecks(d: Pick<GateDeps, "db" | "github">, p: Project, pr: Pick<PullRequest, "merged">, runs: Run[]): Promise<Run[]> {
+export async function publishClosedChecks(d: Pick<GateDeps, "db" | "github">, p: Project, pr: Pick<PullRequest, "merged">, runs: Run[]): Promise<void> {
   const what = pr.merged ? "merged" : "closed";
   for (const r of runs) {
     const check = r.check_run_id;
@@ -78,7 +78,6 @@ export async function publishClosedChecks(d: Pick<GateDeps, "db" | "github">, p:
       .catch((err: Error) => console.error(JSON.stringify({ level: "error", at: "skip-check", message: err.message })));
     logTimings(d.db, r.id);
   }
-  return runs;
 }
 
 // eslint-disable-next-line no-restricted-syntax -- lock: serializes webhook handling inside one process; after a restart events re-read the PR
@@ -210,7 +209,6 @@ export function acceptanceHistory(db: Db, baseUrl: string, run: Run): string {
   return `\n\nAcceptance attempts on this head. First [${first.outcome}](${baseUrl}/runs/${first.id})${detail ? ` (${detail})` : ""}. Current [${run.outcome ?? "FAIL"}](${baseUrl}/runs/${run.id}).${failures.length ? ` Earlier non-passing attempts (${failures.length}) ${failureLinks}.` : ""}`;
 }
 
-/** The result comment for a finished run, with the gate as it is now. */
 export function trackerTitles(p: Project, run: Run, judged: Judged | null): TrackerIssueTitle[] | null {
   const oldRunHasTrackerGoals = !!judged?.verdict?.goals?.some((g) => !/^#\d+$/.test(g.issue));
   return restrictedTrackerReport(run.tracker_context, p.tracker_policy, p.private === 1, oldRunHasTrackerGoals);
@@ -285,11 +283,11 @@ export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest, {
   }
 }
 
-/** Only a tested FAIL follows the gate setting. Plan and acknowledge its exact check in SQLite,
- * on either side of the network call. A PATCH that lands late leaves its own durable repair. */
 export const ciPageLimitBlocked = (run: Pick<Run, "outcome" | "error">): boolean =>
   run.outcome === "BLOCKED" && !!run.error?.includes("100-page limit");
 
+/** Only a tested FAIL follows the gate setting. Plan and acknowledge its exact check in SQLite,
+ * on either side of the network call. A PATCH that lands late leaves its own durable repair. */
 export async function publishFailedCheck(d: GateDeps, p: Project, run: Run, checkId: number, output: { title?: string; summary?: string } = {}, observed?: PullRequest, publication?: { owns: () => boolean; rearm: () => void }, respectPublication = false): Promise<boolean> {
   const desired = () => {
     const hold = d.db.hold(p.id, run.pr);

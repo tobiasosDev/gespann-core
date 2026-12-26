@@ -41,10 +41,9 @@ export type TrackerIssueTitle = { ref: string; title: string };
 /** Projects seen in this repository's pre-upgrade verdicts, bound to their Jira site. */
 export function legacyJiraProjects(raw: string | null, site: string | null | undefined): string[] {
   if (!raw || !site) return [];
-  const saved = JSON.parse(raw) as { site: string; projects?: string[]; issues?: string[] };
+  const saved = JSON.parse(raw) as { site: string; projects?: string[] };
   if (saved.site !== site) return [];
-  // The earlier migration recorded issue keys instead of their projects.
-  return saved.projects ?? [...new Set(saved.issues?.map((issue) => issue.split("-")[0]!) ?? [])];
+  return saved.projects ?? [];
 }
 
 /** The public report can show issue titles, but every generated detail may incorporate tracker context. */

@@ -248,22 +248,15 @@ export const STUCK_LEASE_MS = 5 * 60_000;
 /** The server's readiness: the database answers, an orchestrator beats, and no running job has a dead lease. */
 export function serverReadiness(db: Db, now = Date.now()): { ok: boolean; database: boolean; orchestrator: boolean; jobs: boolean } {
   try {
-    db.sql.prepare("select 1").get();
-  } catch {
-    return { ok: false, database: false, orchestrator: false, jobs: false };
-  }
-  let orchestrator = false;
-  let jobs = false;
-  try {
-    orchestrator = orchestratorPresent(db, now);
+    const orchestrator = orchestratorPresent(db, now);
     // Uses the jobs_status index; only running rows are read.
     const cutoff = new Date(now - STUCK_LEASE_MS).toISOString();
     const stuck = db.sql.prepare("select count(*) as n from jobs where status = 'running' and (heartbeat is null or heartbeat < ?)").get(cutoff) as { n: number };
-    jobs = stuck.n === 0;
+    const jobs = stuck.n === 0;
+    return { ok: orchestrator && jobs, database: true, orchestrator, jobs };
   } catch {
     return { ok: false, database: false, orchestrator: false, jobs: false };
   }
-  return { ok: orchestrator && jobs, database: true, orchestrator, jobs };
 }
 
 /** The project owner's Linear key, null without one, or an Error when the stored key no longer opens. */
@@ -327,11 +320,7 @@ function imageNet(d: AppDeps, linear: string | Error | null, jira: JiraAccess | 
 
 /** A screenshot of this gespann in an earlier comment or PR text is the tester's own proof, never a reference. */
 function isOwnProof(baseUrl: string, u: URL): boolean {
-  try {
-    return u.origin === new URL(baseUrl).origin && u.pathname.startsWith("/proof/");
-  } catch {
-    return false;
-  }
+  return u.origin === new URL(baseUrl).origin && u.pathname.startsWith("/proof/");
 }
 
 export function mountInternal(app: Hono<Env>, d: AppDeps): void {

@@ -5,6 +5,7 @@ import { Readable } from "node:stream";
 import type { LinkedIssue, LinkedPage, PullRequest } from "./github.ts";
 import type { ImageLink } from "./references.ts";
 import { CLOSING, ID, MAX_REFS } from "./linear.ts";
+import { readBoundedBody } from "./request-body.ts";
 
 /**
  * Jira issues a PR resolves, read with the project owner's Jira credentials (Settings → Jira).
@@ -189,42 +190,29 @@ async function call<T>(a: JiraAccess, path: string, net: JiraNet): Promise<Answe
 
 /** The answer's text, at most MAX_BYTES. */
 async function capped(res: Response, site: string): Promise<string> {
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  const reader = res.body?.getReader();
+  let bytes: Uint8Array<ArrayBuffer> | null;
   try {
-    for (;;) {
-      const { done, value } = (await reader?.read()) ?? { done: true, value: undefined };
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_BYTES) {
-        await reader?.cancel();
-        throw new JiraError(`Jira at ${site} answered with more than ${MAX_BYTES >> 20} MB, which is no Jira API answer`);
-      }
-      chunks.push(value);
-    }
+    bytes = await readBoundedBody(res, MAX_BYTES);
   } catch (err) {
-    if (err instanceof JiraError) throw err;
     throw new JiraError(`Jira at ${site} broke off its answer (${(err as Error).message})`);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  if (!bytes) throw new JiraError(`Jira at ${site} answered with more than ${MAX_BYTES >> 20} MB, which is no Jira API answer`);
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
 }
 
 /** Jira's own error text, or what a status means for a connection. */
-function failure(r: Answer<unknown>, app = "Jira"): JiraError {
-  const j = r.json as { errorMessages?: unknown; message?: unknown; errors?: unknown } | null;
-  // Jira says `errorMessages`, Confluence's v2 API `errors: [{ title }]`.
-  const titles = Array.isArray(j?.errors) ? (j.errors as { title?: unknown }[]).map((e) => e?.title).filter((t) => typeof t === "string") : [];
-  const said = Array.isArray(j?.errorMessages) ? j.errorMessages.filter((m) => typeof m === "string").join("; ") : titles.length ? titles.join("; ") : typeof j?.message === "string" ? j.message : "";
+function failure(r: Answer<unknown>): JiraError {
+  const j = r.json as { errorMessages?: unknown; message?: unknown } | null;
+  const said = Array.isArray(j?.errorMessages) ? j.errorMessages.filter((m) => typeof m === "string").join("; ") : typeof j?.message === "string" ? j.message : "";
   const meaning =
     r.status === 401
       ? "user or token wrong"
       : r.status === 403
         ? "access refused (for Jira Cloud: a CAPTCHA after failed sign-ins, or an API token without access)"
         : r.json === null
-          ? `the answer is not ${app}'s API (a sign-in page or a proxy in front of ${app}?)`
+          ? "the answer is not Jira's API (a sign-in page or a proxy in front of Jira?)"
           : "";
-  return new JiraError(`${app} ${r.status}: ${[said.slice(0, 300), meaning].filter(Boolean).join("; ") || "unexpected answer"}`);
+  return new JiraError(`Jira ${r.status}: ${[said.slice(0, 300), meaning].filter(Boolean).join("; ") || "unexpected answer"}`);
 }
 
 /** Checks the credentials and names the Jira they open; throws when Jira refuses them. */
@@ -427,13 +415,13 @@ async function confluencePage(a: JiraAccess, ref: PageRef, net: JiraNet, spaces:
     const first = await call<Page>(a, path(ref.kind), net);
     const kind = first.status === 404 && ref.kind === "pages" ? "blogposts" : ref.kind;
     const meta = kind === ref.kind ? first : await call<Page>(a, path(kind), net);
-    if (meta.status !== 200 || !meta.json) throw failure(meta, "Confluence");
+    if (meta.status !== 200 || !meta.json) throw new Error("Confluence");
     const spaceId = meta.json.spaceId;
     if (!spaceId || !/^\d+$/.test(spaceId)) return skip();
     const space = await call<{ key?: string }>(a, `/wiki/api/v2/spaces/${spaceId}`, net);
     if (space.status !== 200 || (spaces !== "any" && !spaces.includes(space.json?.key?.toUpperCase() ?? ""))) return skip();
     const r = await call<Page>(a, `${path(kind)}?body-format=storage`, net);
-    if (r.status !== 200 || !r.json) throw failure(r, "Confluence");
+    if (r.status !== 200 || !r.json) throw new Error("Confluence");
     if (r.json.spaceId !== spaceId) return skip();
     const webui = r.json._links?.webui;
     return { title: r.json.title ?? "", url: webui?.startsWith("/") ? `${a.url}/wiki${webui}` : fallback, text: storageText(r.json.body?.storage?.value ?? "") };

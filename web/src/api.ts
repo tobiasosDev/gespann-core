@@ -43,7 +43,6 @@ export interface MailKind {
   id: string;
   label: string;
   description: string;
-  defaultAfter: number;
   /** False for a mail without a streak (the weekly report): no "after … in a row". */
   streak: boolean;
   on: boolean;
@@ -59,7 +58,6 @@ export interface OverviewCounts {
   causes: Record<Cause, number>;
   /** FAIL verdicts no later run of the PR passed yet, and their PRs. */
   still_failing: { verdicts: number; prs: number };
-  tokens: { runs: number; input: number; cached: number; output: number };
 }
 
 /** What gespann found across the user's projects over the last weeks (src/server/overview.ts). */
@@ -68,7 +66,6 @@ export interface Overview {
   from: string;
   to: string;
   projects_counted: number;
-  runs: number;
   totals: OverviewCounts;
   by_week: (OverviewCounts & { week: string })[];
   by_project: (OverviewCounts & { id: number; repo: string })[];
@@ -90,7 +87,6 @@ export interface WeeklyReport {
   causes: Record<Cause, number>;
   healed: { tried: number; fixed: number; data: number; after: Record<Outcome | "error", number> };
   merged: number;
-  acceptance: null;
   items: { run: number; pr: number; title: string | null; head: string; outcome: "FAIL" | "BLOCKED"; cause: Cause; evidence: string; by?: number }[];
 }
 
@@ -140,7 +136,6 @@ export type CodexState = "none" | "pending" | "connected" | "failed";
 export interface CodexModel {
   id: string;
   name: string;
-  description: string;
   /** OpenAI's Codex credits per 1M tokens. */
   rates: { input: number; cached: number; output: number };
   /** Benchmark result (docs/models.md): right verdicts of `of`, mean credits per test PR. */
@@ -244,7 +239,6 @@ export interface RunningBox {
   project_id: number;
   repo: string;
   pr: number | null;
-  sandbox_id: string | null;
   started: string;
 }
 
@@ -257,8 +251,6 @@ export interface Boxes {
   cap: { jobs: number; reason: string } | null;
   /** Jobs of your projects that may run at once. */
   limit: number | null;
-  /** Your own limit; null when you take what the host allows. */
-  own: number | null;
   running: RunningBox[];
   /** Jobs that wait for a free sandbox. */
   queued: number;
@@ -324,7 +316,6 @@ export interface JobRow {
   id: number;
   kind: "login" | "setup" | "run" | "suggest" | "release";
   status: "queued" | "running" | "done" | "failed" | "cancelled";
-  run_id: number | null;
   error: string | null;
   log: string;
   created: string;
@@ -385,8 +376,6 @@ export interface AccessPolicyInfo {
 export interface KitInfo {
   name: string;
   about: string;
-  /** `service`: the real software (a database); `fake`: a stand-in for an outside provider. */
-  kind: "service" | "fake";
   /** The variables it sets, with its default options. */
   provides: string[];
   options: { name: string; about: string; default?: string }[];
@@ -439,7 +428,6 @@ export interface WebhookDelivery {
 export interface WebhookInfo {
   url_hint: string;
   outcomes: WebhookOutcome[];
-  created: string;
   last: WebhookDelivery | null;
 }
 
@@ -812,7 +800,6 @@ export interface ReleaseContent {
 export interface ReleaseDetail {
   role: ProjectRole;
   id: number;
-  project_id: number;
   start_day: string;
   end_day: string;
   instructions: string;

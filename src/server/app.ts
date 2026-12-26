@@ -25,7 +25,7 @@ import { accessPending, approvedSaved, managesAccess, savedAccess } from "./acce
 import { legacyWorker, LEGACY_WORKER } from "./worker-protocol.ts";
 import { viewportsOf, VIEWPORTS } from "../verify/viewports.ts";
 import { BRANCH_RE, MAX_BRANCHES, projectBranches, recipeTrigger, storeBranches, targetBranches, targetsBase } from "./branches.ts";
-import { type Config, type GithubApp, SIGN_IN_LIMITS } from "./config.ts";
+import { type Config, type GithubApp } from "./config.ts";
 import { ALERT_KINDS, ALERT_MAX_AFTER, alertRules, confirmMail, readConfirmToken } from "./alerts.ts";
 import { AGENT_PROVIDERS, type Db, testerList, type Project, type Release, REPO_MAX_AGE, REPO_READ_GRACE, type Run, SIGN_IN_AGENTS, type User, WEBHOOK_KEEP_DAYS } from "./db.ts";
 import { attention } from "./attention.ts";
@@ -46,12 +46,12 @@ import { LiteError, queueLite, rereadTarget } from "./local.ts";
 import { MAX_RUNS_PER_HEAD, mcpRespond, type McpDeps, type Viewer } from "./mcp.ts";
 import { mountOAuth } from "./oauth.ts";
 import { AGENT_MODEL_RE, AgentKeyError, checkAgentKey, isKeyAgent, KEY_AGENT_INFO, KEY_AGENTS } from "./agentkeys.ts";
-import { DEFAULT_OUTCOMES, reachable, saveWebhook, testWebhook, WebhookBusy, WebhookError, type WebhookOutcome, webhookOutcomes, webhookUrl, webhookView } from "./webhooks.ts";
+import { DEFAULT_OUTCOMES, reachable, saveWebhook, testWebhook, WebhookBusy, WebhookError, webhookOutcomes, webhookUrl, webhookView } from "./webhooks.ts";
 import { checkKey, type Fetch, listModels, OPENROUTER_MODEL_RE, OpenRouterError, type OpenRouterModel, seal, suggestModels } from "./openrouter.ts";
 import { type Mailer, validEmail } from "./mail.ts";
 import { readPrState } from "./pulls.ts";
 import { bodyTooLarge, boundedBody, readBoundedBody } from "./request-body.ts";
-import { validWeek, weekOf, weeklyReport } from "./report.ts";
+import { type Outcome, weekOf, weeklyReport } from "./report.ts";
 import { pageCss, pageFonts } from "./page-style.ts";
 import { applyEdit, copyMedia, LIMITS, mediaOf, periodOf, planRelease, releaseDir, releaseMarkdown, releasePage, removeMedia, type ReleaseContent, validDate } from "./releases.ts";
 import { afterGithub, landingAfterSignIn, linkTag, mountSignIn, signInMethods, syncRepos } from "./signin.ts";
@@ -65,19 +65,18 @@ import { afterGithub, landingAfterSignIn, linkTag, mountSignIn, signInMethods, s
 const CODEX_MODELS: {
   id: string;
   name: string;
-  description: string;
   rates: { input: number; cached: number; output: number };
   bench?: { right: number; of: number; credits: number };
   recommended?: true;
   note?: string;
 }[] = [
-  { id: "gpt-6.1-terra", name: "GPT-6.1 Terra", description: "Strong at visual understanding and computer use", rates: { input: 25, cached: 1.25, output: 125 }, bench: { right: 14, of: 14, credits: 1.5 }, recommended: true },
-  { id: "gpt-6.2-sol", name: "GPT-6.2-Sol", description: "Fast, go-to model for coding and everyday work", rates: { input: 50, cached: 2.5, output: 250 }, bench: { right: 14, of: 14, credits: 3.6 } },
-  { id: "gpt-6.1-sol", name: "GPT-6.1-Sol", description: "Previous generation coding model", rates: { input: 50, cached: 2.5, output: 250 }, bench: { right: 14, of: 14, credits: 3.4 } },
-  { id: "gpt-6-luna", name: "GPT-6-Luna", description: "Fast and affordable for easier tasks", rates: { input: 2.5, cached: 0.25, output: 12.5 }, bench: { right: 13, of: 14, credits: 0.25 }, note: "The cheapest, but in our benchmark it passed a PR that broke a total. Not recommended for testing." },
-  { id: "gpt-6.3-astra", name: "GPT-6.3 Astra", description: "For complex coding, visual design and research", rates: { input: 200, cached: 10, output: 1000 } },
-  { id: "gpt-6.2-astra", name: "GPT-6.2-Astra", description: "Previous generation complex coding model", rates: { input: 200, cached: 10, output: 1000 } },
-  { id: "gpt-6-astra", name: "GPT-6-Astra", description: "Previous generation complex coding model", rates: { input: 250, cached: 25, output: 1250 } },
+  { id: "gpt-6.1-terra", name: "GPT-6.1 Terra", rates: { input: 25, cached: 1.25, output: 125 }, bench: { right: 14, of: 14, credits: 1.5 }, recommended: true },
+  { id: "gpt-6.2-sol", name: "GPT-6.2-Sol", rates: { input: 50, cached: 2.5, output: 250 }, bench: { right: 14, of: 14, credits: 3.6 } },
+  { id: "gpt-6.1-sol", name: "GPT-6.1-Sol", rates: { input: 50, cached: 2.5, output: 250 }, bench: { right: 14, of: 14, credits: 3.4 } },
+  { id: "gpt-6-luna", name: "GPT-6-Luna", rates: { input: 2.5, cached: 0.25, output: 12.5 }, bench: { right: 13, of: 14, credits: 0.25 }, note: "The cheapest, but in our benchmark it passed a PR that broke a total. Not recommended for testing." },
+  { id: "gpt-6.3-astra", name: "GPT-6.3 Astra", rates: { input: 200, cached: 10, output: 1000 } },
+  { id: "gpt-6.2-astra", name: "GPT-6.2-Astra", rates: { input: 200, cached: 10, output: 1000 } },
+  { id: "gpt-6-astra", name: "GPT-6-Astra", rates: { input: 250, cached: 25, output: 1250 } },
 ];
 
 /** A model slug: Codex's own (`gpt-6.2-sol`) or OpenRouter's (`anthropic/claude-x`). */
@@ -405,7 +404,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       dataDir: config.dataDir,
       baseUrl: config.baseUrl,
       orchestratorUp: () => orchestratorPresent(db),
-      ...(config.signInLimits ? { signInLimits: config.signInLimits } : {}),
+      signInLimits: config.signInLimits,
       ...(!liteUser && "userId" in viewer ? { beforeWrite: async () => {
         const u = db.user(viewer.userId);
         return !!u && await access(u, true) === "ok";
@@ -526,7 +525,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       source: u.email_source ?? null,
       pending: u.email_pending ?? null,
       maxAfter: ALERT_MAX_AFTER,
-      kinds: ALERT_KINDS.map((k) => ({ id: k.id, label: k.label, description: k.description, defaultAfter: k.after, streak: k.group !== "report", ...rules.find((r) => r.id === k.id) })),
+      kinds: ALERT_KINDS.map((k) => ({ id: k.id, label: k.label, description: k.description, streak: k.group !== "report", ...rules.find((r) => r.id === k.id) })),
     });
   });
 
@@ -644,7 +643,7 @@ export function createApp(d: AppDeps): Hono<Env> {
 
   // Each sign-in starts a short-lived sandbox: a user may start a few an hour and a day (SIGN_IN_STARTS_PER_*).
   const startSignIn = (c: Context<Env>, agent: "codex" | (typeof SIGN_IN_AGENTS)[number]) => {
-    const asked = db.requestDeviceLogin(me(c).id, agent, config.signInLimits ?? SIGN_IN_LIMITS);
+    const asked = db.requestDeviceLogin(me(c).id, agent, config.signInLimits);
     if (asked.ok) return c.json({ ok: true });
     const minutes = Math.max(1, Math.ceil((Date.parse(asked.retryAt) - Date.now()) / 60_000));
     const wait = minutes < 90 ? `about ${minutes} minute${minutes === 1 ? "" : "s"}` : `about ${Math.round(minutes / 60)} hours`;
@@ -866,12 +865,7 @@ export function createApp(d: AppDeps): Hono<Env> {
    * plus keys stored for a service the recipe no longer lists. Never a key.
    */
   const accessOf = (p: Project) => {
-    let listed: Access[] = [];
-    try {
-      listed = p.recipe ? parseRecipe(p.recipe).access : [];
-    } catch {
-      // an unreadable recipe lists none
-    }
+    const listed = savedAccess(p) ?? [];
     const stored = new Map(db.accessKeys(p.id).map((k) => [k.name, k]));
     const key = (name: string) => {
       const k = stored.get(name);
@@ -966,7 +960,6 @@ export function createApp(d: AppDeps): Hono<Env> {
       default_checks: DEFAULT_CHECKS,
       viewports: viewportsOf(p.viewports).map((v) => v.id),
       viewport_presets: VIEWPORTS,
-      platform: p.platform === "macos" ? "macos" : "linux",
       /** The instance runs macOS sandboxes (the orchestrator says so); without them a macOS project's jobs wait. */
       macos_available: servesMacos(orchestratorState(db)),
       branches: projectBranches(p),
@@ -1008,7 +1001,7 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.get("/api/projects/:id/report", async (c) => {
     const p = await project(c);
     const week = c.req.query("week") ?? weekOf(Date.now());
-    if (!validWeek(week)) throw new HttpError(400, "week must be a date (YYYY-MM-DD)");
+    if (!validDate(week)) throw new HttpError(400, "week must be a date (YYYY-MM-DD)");
     return c.json(weeklyReport(db, p, week));
   });
 
@@ -1168,10 +1161,10 @@ export function createApp(d: AppDeps): Hono<Env> {
   app.post("/api/projects/:id/webhook", async (c) => {
     const body = await c.req.json<{ url?: unknown; outcomes?: unknown; newSecret?: unknown }>();
     const p = await project(c, "manage");
-    const net = { fetchImpl: d.fetch, lookup: d.lookup, allowPrivate: config.webhookAllowPrivate };
+    const net = { lookup: d.lookup, allowPrivate: config.webhookAllowPrivate };
     const existing = db.webhook(p.id);
     try {
-      const outcomes = body.outcomes === undefined && existing ? (JSON.parse(existing.outcomes) as WebhookOutcome[]) : webhookOutcomes(body.outcomes ?? DEFAULT_OUTCOMES);
+      const outcomes = body.outcomes === undefined && existing ? (JSON.parse(existing.outcomes) as Outcome[]) : webhookOutcomes(body.outcomes ?? DEFAULT_OUTCOMES);
       let url: string;
       if (body.url === undefined || body.url === "") {
         if (!existing) throw new WebhookError("url: enter the address that receives the webhook");
@@ -1198,7 +1191,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const p = await project(c, "manage");
     if (!db.webhook(p.id)) throw new HttpError(409, "add a webhook first");
     try {
-      return c.json({ result: await testWebhook({ db, config, fetch: d.fetch, lookup: d.lookup }, p) });
+      return c.json({ result: await testWebhook({ db, config, fetch: d.fetch }, p) });
     } catch (err) {
       if (err instanceof WebhookBusy) return c.json({ error: err.message }, 429);
       throw err;
@@ -1278,7 +1271,6 @@ export function createApp(d: AppDeps): Hono<Env> {
     const job = r.job_id ? db.job(r.job_id) : undefined;
     return { writing: job?.status === "queued" || job?.status === "running", error: job?.status === "failed" ? job.error : null };
   };
-  const startWriting = (p: Project, r: Pick<Release, "id">) => db.enqueueRelease(p.id, r.id);
   const noteUrl = (r: Release) => `${config.baseUrl}/notes/${r.token}`;
   const noteFile = (r: Release) => (file: string) => `${noteUrl(r)}/${encodeURIComponent(file)}`;
 
@@ -1311,7 +1303,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       removeMedia(config.dataDir, id);
       throw err;
     }
-    if (agentReady(p.owner_id) && plan.content.features.length) startWriting(p, { id });
+    if (agentReady(p.owner_id) && plan.content.features.length) db.enqueueRelease(p.id, id);
     return c.json({ id });
   });
 
@@ -1349,7 +1341,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!agentReady(p.owner_id)) throw new HttpError(409, CONNECT_TESTER);
     if (writing(r).writing) return c.json({ ok: true });
     if (typeof body.instructions === "string") db.updateRelease(r.id, { instructions: body.instructions.trim().slice(0, LIMITS.instructions) });
-    startWriting(p, r);
+    db.enqueueRelease(p.id, r.id);
     return c.json({ ok: true });
   });
 
@@ -1455,16 +1447,16 @@ export function createApp(d: AppDeps): Hono<Env> {
     setCookie(c, setupCookie, `${expires}.${setupSignature(expires)}`, { httpOnly: true, secure, sameSite: "Lax", path: "/setup", maxAge: setupSeconds });
     return c.redirect(setupPath(c), 303);
   };
+  const setupPage = (body: ReturnType<typeof html>) =>
+    html`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>gespann setup</title><style>${raw(SETUP_CSS)}</style></head><body><main>${body}</main></body></html>`;
   const setupSignIn = (c: Context, status: 200 | 401 = 200) => {
     // Browsers send Origin: null on form submissions from a no-referrer page.
     c.header("Referrer-Policy", "same-origin");
-    return c.html(html`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>gespann setup</title>
-      <style>${raw(SETUP_CSS)}</style></head><body><main>
-      <h1 class="display">gespann setup</h1>${status === 401 ? html`<p class="error" role="alert"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5.75 5.75l4.5 4.5m0-4.5l-4.5 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>The administrator token was incorrect. Check it and try again.</p>` : ""}
+    return c.html(setupPage(html`<h1 class="display">gespann setup</h1>${status === 401 ? html`<p class="error" role="alert"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5.75 5.75l4.5 4.5m0-4.5l-4.5 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>The administrator token was incorrect. Check it and try again.</p>` : ""}
       <form method="post" action="${setupPath(c, "/setup/sign-in")}">
         <label>Administrator token <input type="password" name="token" required></label>
         <button type="submit">Sign in</button>
-      </form></main></body></html>`, status);
+      </form>`), status);
   };
 
   app.use("/setup/*", async (c, next) => {
@@ -1492,15 +1484,13 @@ export function createApp(d: AppDeps): Hono<Env> {
     const header = c.req.header("authorization") ?? "";
     if (!sameToken(header, `Bearer ${config.adminToken}`) && !hasSetupSession(c)) return setupSignIn(c);
     const ready = githubApp(config, db);
-    if (ready) return c.html(html`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>gespann setup</title><style>${raw(SETUP_CSS)}</style></head><body><main><h1 class="display">gespann setup</h1><p>GitHub App <a href="https://github.com/apps/${ready.slug}">${ready.slug}</a> is connected.</p><p><a href="/">Open gespann</a></p></main></body></html>`);
+    if (ready) return c.html(setupPage(html`<h1 class="display">gespann setup</h1><p>GitHub App <a href="https://github.com/apps/${ready.slug}">${ready.slug}</a> is connected.</p><p><a href="/">Open gespann</a></p>`));
     const state = randomBytes(16).toString("hex");
     db.setSetting("setup_state", JSON.stringify({ state, expires: Date.now() + 3600_000 }));
     const org = c.req.query("org");
     const action = `https://github.com/${org ? `organizations/${encodeURIComponent(org)}/settings/apps/new` : "settings/apps/new"}?state=${state}`;
     const manifest = JSON.stringify(appManifest(config.baseUrl, c.req.query("name") ?? "gespann"));
-    return c.html(
-      html`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>gespann setup</title><style>${raw(SETUP_CSS)}</style></head><body><main><h1 class="display">Create the GitHub App</h1><p>GitHub asks you to confirm, then sends you back here.</p><form method="post" action="${action}"><input type="hidden" name="manifest" value="${manifest}"><button type="submit">Create GitHub App</button></form></main></body></html>`,
-    );
+    return c.html(setupPage(html`<h1 class="display">Create the GitHub App</h1><p>GitHub asks you to confirm, then sends you back here.</p><form method="post" action="${action}"><input type="hidden" name="manifest" value="${manifest}"><button type="submit">Create GitHub App</button></form>`));
   });
   app.get("/setup/github/created", async (c) => {
     if (githubApp(config, db)) return c.text("This instance already has a GitHub App.", 409);
@@ -1541,8 +1531,6 @@ export function createApp(d: AppDeps): Hono<Env> {
     if (!text) return sendFile(c, path, "private, no-cache");
     if (!existsSync(path)) return c.text("Not found", 404);
     const raw = readFileSync(path, "utf8");
-    c.header("Cache-Control", "private, no-store");
-    c.header("X-Content-Type-Options", "nosniff");
     return new Response(filterArtifact(file, raw, filter), { headers: { "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", "Content-Type": file.endsWith(".json") ? "application/json" : "text/plain; charset=utf-8" } });
   });
 
@@ -1777,7 +1765,6 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, deliv
     const p = d.db.projectByRepoId(repo.id);
     // A late event for a PR reopened since must not cancel its new run: act on the PR as it is now.
     if (p) await withPrLock(p, event.number, () => retryRunSnapshot(() => readPrState(d, p, event.number)));
-    if (action === "closed") return;
   }
   if (!ACTIONS.has(action) || !event || event.state !== "open") return;
   // Of the edits, only a new target branch matters: the PR may now go into a tested branch, or out of one.
@@ -1844,19 +1831,12 @@ async function onPullRequest(d: AppDeps, payload: Record<string, unknown>, deliv
       // Held first, before anything else can take time; the label alone starts a run.
       await holdPr();
     } else {
-      const decision = triggerByMetadata(trigger, { base: pr.base.ref, labels: pr.labels.map((l) => l.name) });
-      if (decision?.run === false) {
+      const match = await matchesAutomaticTrigger(d, p, pr, trigger);
+      if (match === "no-match") {
         if (p.gate === 2 && hold?.held) await holdPr();
         return;
       }
-      if (!decision) {
-        const match = await d.github().matchChangedFiles(p.installation_id, p.repo, pr, (path) => matchesTriggerPath(trigger, path));
-        if (match === "no-match") {
-          if (p.gate === 2 && hold?.held) await holdPr();
-          return;
-        }
-        incompleteFiles = match === "incomplete";
-      }
+      incompleteFiles = match === "incomplete";
     }
     // Changed files or the draft mutation can take time. Never supersede a run using the snapshot
     // from before those calls. A new push, retarget, or eligibility change has its own delivery.
@@ -1999,7 +1979,7 @@ async function onIssueComment(d: AppDeps, payload: Record<string, unknown>, deli
     const access = /^\s*\/gespann\s+test\s+([0-9a-f]{40})\s+with access\s*$/i.exec(body);
     if (access && !isFork(pr)) {
       // The comment's signed sender, as a gespann user: only a project manager approves a commit's key access.
-      const manager = sender.id ? d.db.userByGithubId(sender.id) : undefined;
+      const manager = d.db.userByGithubId(sender.id);
       if (!manager || !managesAccess(d.db, p, manager.id) || access[1]?.toLowerCase() !== pr.head.sha) {
         await d.github().comment(p.installation_id, p.repo, pr.number, "Access approval requires a project manager and the current full commit SHA.");
         return;
@@ -2127,10 +2107,10 @@ async function proveOnRequest(d: AppDeps, p: Project, pr: RunSnapshot, body: str
   }
 }
 
-async function matchesAutomaticTrigger(d: AppDeps, p: Project, pr: PullRequest, trigger: Trigger): Promise<boolean> {
+async function matchesAutomaticTrigger(d: AppDeps, p: Project, pr: PullRequest, trigger: Trigger): Promise<"match" | "no-match" | "incomplete"> {
   const decision = triggerByMetadata(trigger, { base: pr.base.ref, labels: pr.labels.map((l) => l.name) });
-  if (decision) return decision.run;
-  return (await d.github().matchChangedFiles(p.installation_id, p.repo, pr, (path) => matchesTriggerPath(trigger, path))) !== "no-match";
+  if (decision) return decision.run ? "match" : "no-match";
+  return d.github().matchChangedFiles(p.installation_id, p.repo, pr, (path) => matchesTriggerPath(trigger, path));
 }
 
 function isValidCheckIdentity(c: unknown): c is CheckIdentity {
@@ -2197,7 +2177,7 @@ export async function recoverCiSkippedRuns(d: AppDeps, after: number): Promise<n
       if (!fromRecipe) return;
       const trigger = { ...fromRecipe, branches: targetBranches(project, fromRecipe.branches) };
       if (!targetsBase(trigger.branches, before.base.ref) || before.head.sha !== run.head || before.base.ref !== run.base_ref) return;
-      if ((project.gate === 2 || !gated(project, before)) && !await matchesAutomaticTrigger(d, project, before, trigger)) return;
+      if ((project.gate === 2 || !gated(project, before)) && (await matchesAutomaticTrigger(d, project, before, trigger)) === "no-match") return;
 
       checkRunSnapshot(d.db, p.id, before);
       const pr = await readRunSnapshot(d, p, run.pr);
@@ -2252,7 +2232,7 @@ const hostOf = (url: string) => {
 };
 
 /** Names one saved recipe text, so an approval applies to the list the page showed and no later one. */
-const recipeToken = (recipe: string | null) => createHash("sha256").update(recipe ?? "").digest("hex").slice(0, 32);
+const recipeToken = (recipe: string) => createHash("sha256").update(recipe).digest("hex").slice(0, 32);
 
 /**
  * The PR's other runs, as far as its run page needs them: the newest run when it is newer than this one (a
@@ -2263,7 +2243,7 @@ const recipeToken = (recipe: string | null) => createHash("sha256").update(recip
 export function runHistory(db: Db, p: Project, run: Run) {
   type Brief = ReturnType<Db["runBriefsOfPr"]>[number];
   const brief = (r: Brief) => ({ id: r.id, head: r.head, base: r.base, status: r.status, outcome: r.outcome, conflict: !!r.conflict });
-  const others = db.runBriefsOfPr(run.project_id, run.pr, 50).filter((r) => r.id !== run.id && (r.branch ?? null) === (run.branch ?? null));
+  const others = db.runBriefsOfPr(run.project_id, run.pr, 50).filter((r) => r.id !== run.id && r.branch === run.branch);
   const newest = others[0] && others[0].id > run.id ? brief(others[0]) : null;
   const hold = p.source ? undefined : db.hold(p.id, run.pr);
   const waits = hold?.wait_head && hold.wait_head !== hold.test_head && hold.wait_head !== run.head && !others.some((r) => r.head === hold.wait_head) ? hold.wait_head : null;
