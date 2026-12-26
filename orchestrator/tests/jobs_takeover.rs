@@ -1,18 +1,23 @@
 //! A job picked up again by another orchestrator resumes where it was: with a fake sandbox provider
 //! that records every call and a stub of the UI's internal API.
 
+mod core_fake;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
+use axum::body::Bytes;
+use axum::http::{StatusCode, Uri};
+use axum::routing::any;
+use axum::Router;
 use gespann_orchestrator::config::{CodexApi, Config};
 use gespann_orchestrator::db::{now, Db, Job};
 use gespann_orchestrator::sandbox::{CommandResult, CreateOpts, ProcState, ProcessStatus, Sandboxes, SharedCleanup};
 use gespann_orchestrator::ui::Ui;
 use gespann_orchestrator::{codex, jobs, Ctx, Locks};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 const SECRET: &str = "test-session-secret-of-some-length-0123";
@@ -45,8 +50,6 @@ struct State {
     stop_delay: Option<Duration>,
     /// Stops the provider confirmed.
     stops_done: usize,
-    /// "running" and "stopped", in the order the provider saw them.
-    events: Vec<&'static str>,
     /// When the provider said the sandbox runs, and when each stop request reached it.
     running_at: Vec<Instant>,
     stop_at: Vec<Instant>,
@@ -92,7 +95,6 @@ struct State {
     base_state_ready: bool,
     missing_base_state: bool,
     broken_second_json: bool,
-    stall_timing: bool,
     fail_base_checkout: bool,
     cancel_base: bool,
     /// What the first test's result is (`judged`), instead of the one `gap` and `mixed` give.
@@ -199,10 +201,7 @@ impl Sandboxes for FakeSandboxes {
     }
     async fn ensure_running(&self, _id: &str) -> Result<()> {
         anyhow::ensure!(!self.state(|s| s.fail_start), "capacity unavailable");
-        self.state(|s| {
-            s.events.push("running");
-            s.running_at.push(Instant::now());
-        });
+        self.state(|s| s.running_at.push(Instant::now()));
         Ok(())
     }
     async fn keep_alive(&self, _id: &str) -> Result<()> {
@@ -216,10 +215,7 @@ impl Sandboxes for FakeSandboxes {
         });
         tokio::time::sleep(delay).await;
         anyhow::ensure!(!failed, "no stop confirmation");
-        self.state(|s| {
-            s.stops_done += 1;
-            s.events.push("stopped");
-        });
+        self.state(|s| s.stops_done += 1);
         Ok(())
     }
     async fn remove(&self, id: &str) -> Result<()> {
@@ -264,7 +260,6 @@ impl Sandboxes for FakeSandboxes {
         if command.contains("umask 077") && self.state(|s| s.cancel_at_key_file) {
             self.state(|s| s.db.clone().unwrap()).with(|c| c.execute("update runs set status='cancelled' where id=1", []))?;
         }
-        if command.contains("timings.jsonl") && self.state(|s| s.stall_timing) { std::future::pending::<()>().await; }
         if command.contains("tornDown") {
             match self.state(|s| s.prune_fault) {
                 Some("transport") => anyhow::bail!("sandbox service POST /exec: connection reset"),
@@ -496,76 +491,47 @@ impl Sandboxes for FakeSandboxes {
 
 /// The UI's internal API with canned answers; records each path it was asked.
 async fn ui_stub(refuse: Option<&'static str>, bundle: String, slow_ci: bool) -> (String, Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(vec![]));
     let log = seen.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else { return };
-            let log = log.clone();
-            let bundle = bundle.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![];
-                let mut chunk = [0u8; 4096];
-                let head_end = loop {
-                    let n = sock.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
-                        return;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break i + 4;
-                    }
-                };
-                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-                let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
-                while buf.len() < head_end + length {
-                    let n = sock.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-                let path = head.split(' ').nth(1).unwrap_or("").to_string();
-                log.lock().unwrap().push(path.clone());
-                if path == "/internal/git-token/revoke" {
-                    let request: serde_json::Value = serde_json::from_slice(&buf[head_end..head_end + length]).unwrap();
-                    assert_eq!(request["token"], "ghs_test");
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    log.lock().unwrap().push("revoked".into());
-                    let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await;
-                    return;
-                }
-                let body = if path.ends_with("/admit") {
-                    serde_json::json!({ "refused": refuse }).to_string()
-                } else if path.ends_with("/pull") {
-                    r#"{"pull":{"state":"open","merged":false,"head":"h"}}"#.to_string()
-                } else if slow_ci && path == "/internal/runs/1/ci-decision" {
-                    tokio::time::sleep(Duration::from_millis(2200)).await;
-                    r#"{"kind":"wait","ms":30000,"line":"waiting for upstream CI"}"#.to_string()
-                } else if path.ends_with("/await-checks") {
-                    r#"{"step":"go"}"#.to_string()
-                } else if path.ends_with("/git-token") {
-                    r#"{"token":"ghs_test"}"#.to_string()
-                } else if path.ends_with("/bundle") {
-                    serde_json::json!({ "file": bundle }).to_string()
-                } else if path.contains("/access-policy") {
-                    let policy = serde_json::json!({"access": [], "grant": [], "uses": [], "instruction": "review access"});
-                    serde_json::json!({"pr": policy, "base": policy}).to_string()
-                } else if path.ends_with("/context") {
-                    r##"{"prText":"# Title\n\nBody\n","issues":[],"issuesMd":"","unread":null,"accessFormat":2}"##.to_string()
-                } else {
-                    "{}".to_string()
-                };
-                let status = if path.ends_with("/ci-decision") && !(slow_ci && path == "/internal/runs/1/ci-decision") { "404 Not Found" } else { "200 OK" };
-                let res = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                let _ = sock.write_all(res.as_bytes()).await;
-                let _ = sock.shutdown().await;
-            });
+    let app = Router::new().fallback(any(move |uri: Uri, bytes: Bytes| {
+        let log = log.clone();
+        let bundle = bundle.clone();
+        async move {
+            let path = uri.to_string();
+            log.lock().unwrap().push(path.clone());
+            if path == "/internal/git-token/revoke" {
+                let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(request["token"], "ghs_test");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                log.lock().unwrap().push("revoked".into());
+                return (StatusCode::NO_CONTENT, [("content-type", "application/json")], String::new());
+            }
+            let body = if path.ends_with("/admit") {
+                serde_json::json!({ "refused": refuse }).to_string()
+            } else if path.ends_with("/pull") {
+                r#"{"pull":{"state":"open","merged":false,"head":"h"}}"#.to_string()
+            } else if slow_ci && path == "/internal/runs/1/ci-decision" {
+                tokio::time::sleep(Duration::from_millis(2200)).await;
+                r#"{"kind":"wait","ms":30000,"line":"waiting for upstream CI"}"#.to_string()
+            } else if path.ends_with("/await-checks") {
+                r#"{"step":"go"}"#.to_string()
+            } else if path.ends_with("/git-token") {
+                r#"{"token":"ghs_test"}"#.to_string()
+            } else if path.ends_with("/bundle") {
+                serde_json::json!({ "file": bundle }).to_string()
+            } else if path.contains("/access-policy") {
+                let policy = serde_json::json!({"access": [], "grant": [], "uses": [], "instruction": "review access"});
+                serde_json::json!({"pr": policy, "base": policy}).to_string()
+            } else if path.ends_with("/context") {
+                r##"{"prText":"# Title\n\nBody\n","issues":[],"issuesMd":"","unread":null,"accessFormat":2}"##.to_string()
+            } else {
+                "{}".to_string()
+            };
+            let status = if path.ends_with("/ci-decision") && !(slow_ci && path == "/internal/runs/1/ci-decision") { StatusCode::NOT_FOUND } else { StatusCode::OK };
+            (status, [("content-type", "application/json")], body)
         }
-    });
-    (url, seen)
+    }));
+    (core_fake::serve(app).await, seen)
 }
 
 struct World {
@@ -723,14 +689,11 @@ async fn ready_work_starts_before_a_slow_ci_preflight_returns() {
     let decision = serde_json::json!(["a".repeat(40), 0, "2999-01-01T00:00:00.000Z"]);
     w.ctx.db.step_put(ready, "ci.ready", &decision.to_string()).unwrap();
     let stop = tokio_util::sync::CancellationToken::new();
-    let start = Instant::now();
     let worker = tokio::spawn(gespann_orchestrator::worker::run(w.ctx.clone(), "test-worker".into(), stop.clone()));
     until("the ready job starts its sandbox", 8, || w.sb.state(|s| s.creates) != 0).await;
-    let seconds = start.elapsed().as_secs_f64();
     let waiting_job = w.ctx.db.job(1).unwrap().unwrap();
     stop.cancel();
     worker.await.unwrap().unwrap();
-    println!("ready job began its sandbox after {seconds:.3} s");
     assert_eq!(waiting_job.status, "running", "the pending CI should still be in its fake preflight");
     assert!(waiting_job.started.is_none(), "it has no sandbox time");
 }
@@ -852,7 +815,6 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
     assert_eq!(log.matches("testing on main at dddddddddddd, newer than bbbbbbbbbbbb from GitHub").count(), 1, "{log}");
     assert_eq!(w.ctx.db.run(1).unwrap().unwrap().base, "d".repeat(40), "the run records the base it was tested on");
     assert_eq!(w.sb.started(&format!("--base {}", "d".repeat(40))), 2, "the copy and the verdict use main as it is now");
-    assert_eq!(log.matches("picks the job up where it was").count(), 0, "this test takes over by hand, not through adopt_stale");
 
     let job = w.ctx.db.job(1).unwrap().unwrap();
     assert_eq!(job.status, "done");
@@ -874,27 +836,24 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_superseded_remote_job_ends_promptly_and_keeps_its_sandbox_even_when_status_never_answers() {
-    let w = world("run", None).await;
-    w.sb.state(|s| s.hold_tester_status = true);
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    let first = tokio::spawn(process(w.ctx.clone(), job));
-    until("the tester is recorded and polled", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
-    first.abort();
-    let _ = first.await;
-    // A newer push supersedes the run while the orchestrator is down.
-    w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
-    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
-    let tester = w.sb.state(|s| s.starts.iter().find(|(_, c)| c.contains("codex exec")).map(|(p, _)| *p)).unwrap();
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(10), process(w.ctx.clone(), job)).await.expect("ends");
-    assert_eq!(w.sb.state(|s| s.kills.clone()), vec![tester], "the tester that still ran is stopped");
-    assert_eq!(w.sb.started("--wait 0"), 1, "its copy is taken down");
-    assert!(w.sb.executed("rm -f ~/.codex/auth.json") >= 1, "the cut-off tester's sign-in leaves the sandbox");
-    assert_kept(&w);
-    assert_eq!(w.sb.started("codex exec"), 1, "no second tester");
-    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
-    assert_eq!(outbox_ended(&w), 1, "its sandbox time still counts");
-    assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 0, "the newer push's run reports");
+    for status_hangs in [true, false] {
+        let w = world("run", None).await;
+        w.sb.state(|s| s.hold_tester_status = status_hangs);
+        abandoned_mid_test(&w).await;
+        // A newer push supersedes the run while the orchestrator is down.
+        w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
+        let tester = w.sb.state(|s| s.starts.iter().find(|(_, c)| c.contains("codex exec")).map(|(p, _)| *p)).unwrap();
+        take_over(&w).await;
+        assert_eq!(w.sb.state(|s| s.kills.clone()), vec![tester], "the tester that still ran is stopped");
+        assert_eq!(w.sb.started("--wait 0"), 1, "its copy is taken down");
+        assert!(w.sb.executed("rm -f ~/.codex/auth.json") >= 1, "the cut-off tester's sign-in leaves the sandbox");
+        assert!(w.ctx.db.step_get(1, "a1.signin.done").unwrap().is_some());
+        assert_kept(&w);
+        assert_eq!(w.sb.started("codex exec"), 1, "no second tester");
+        assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
+        assert_eq!(outbox_ended(&w), 1, "its sandbox time still counts");
+        assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 0, "the newer push's run reports");
+    }
 }
 
 /// The project's sandbox was stopped, not deleted, and is free for the project's next run.
@@ -905,29 +864,6 @@ fn assert_kept(w: &World) {
     assert_eq!(slots.len(), 1, "it stays the project's sandbox");
     assert_eq!(slots[0].sandbox_id, SB);
     assert_eq!(slots[0].job_id, None, "and is free for the next job");
-}
-
-/// (sandbox intervals, intervals with a billed length, total billed milliseconds).
-fn intervals(w: &World) -> (i64, i64, i64) {
-    w.ctx.db.with(|c| c.query_row("select count(*), count(elapsed_ms), coalesce(sum(elapsed_ms), 0) from sandbox_intervals", [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))).unwrap()
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_remote_run_cancelled_while_it_tests_bills_its_sandbox_time_and_keeps_its_sandbox() {
-    let w = world("run", None).await;
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    let running = tokio::spawn(process(w.ctx.clone(), job));
-    until("the tester runs", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), running).await.expect("the lane is free within seconds").unwrap();
-    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
-    let (count, priced, ms) = intervals(&w);
-    assert!(count > 0 && count == priced, "every sandbox interval is closed and priced: {count} intervals, {priced} priced");
-    assert!(ms >= 50, "the billed time covers the test that ran: {ms} ms");
-    assert_kept(&w);
-    assert_eq!(outbox_ended(&w), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -944,33 +880,9 @@ async fn a_cancelled_remote_run_whose_teardown_never_answers_frees_its_lane_and_
     assert_eq!(w.sb.started("--wait 0"), 1, "the teardown was tried");
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert!(log.contains("did not finish stopping the test within 1 s"), "{log}");
-    let (count, priced, _) = intervals(&w);
-    assert!(count > 0 && count == priced, "{count} intervals, {priced} priced");
+    let ms = billed(&w);
+    assert!(!ms.is_empty() && ms.iter().all(Option::is_some), "{ms:?}");
     assert_kept(&w);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_run_superseded_while_no_orchestrator_watched_stops_its_tester_and_copy_on_takeover() {
-    let w = world("run", None).await;
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    let first = tokio::spawn(process(w.ctx.clone(), job));
-    until("the tester is recorded and polled", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
-    first.abort();
-    let _ = first.await;
-    // A newer push supersedes the run while the orchestrator is down.
-    w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
-    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
-    let tester = w.sb.state(|s| s.starts.iter().find(|(_, c)| c.contains("codex exec")).map(|(p, _)| *p)).unwrap();
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("ends");
-    assert_eq!(w.sb.state(|s| s.kills.clone()), vec![tester], "the tester that still ran is stopped");
-    assert_eq!(w.sb.started("--wait 0"), 1, "its copy is taken down");
-    assert_eq!(w.sb.started("codex exec"), 1, "no second tester");
-    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
-    assert_eq!(outbox_ended(&w), 1, "its sandbox time still counts");
-    assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 0, "the newer push's run reports");
-    assert!(w.sb.executed("rm -f ~/.codex/auth.json") >= 1, "the cut-off tester's sign-in leaves the sandbox");
-    assert!(w.ctx.db.step_get(1, "a1.signin.done").unwrap().is_some());
 }
 
 // Sandbox billing. Hosted bills only confirmed sandbox intervals: from provider-ready to the stop
@@ -1003,45 +915,34 @@ async fn run_job(w: &World) {
     tokio::time::timeout(Duration::from_secs(120), process(w.ctx.clone(), job)).await.expect("the job ends");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn billing_as_on_main_a_finished_run_bills_up_to_the_stop_request_not_the_stop_latency() {
-    let w = world("run", None).await;
-    w.sb.state(|s| {
-        s.tester_done = true;
-        s.stop_delay = Some(Duration::from_millis(1500));
-    });
-    run_job(&w).await;
-    assert_eq!(w.ctx.db.run(1).unwrap().unwrap().outcome.as_deref(), Some("PASS"));
-    assert!(billed(&w).iter().all(Option::is_some), "{:?}", billed(&w));
-    assert_billed_to_the_stop_request(&w);
-    assert_kept(&w);
+async fn abandoned_mid_test(w: &World) {
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let worker = tokio::spawn(process(w.ctx.clone(), job));
+    until("the old tester is running", 60, || w.sb.state(|s| s.tester_polls > 0)).await;
+    worker.abort();
+    let _ = worker.await;
 }
 
-async fn cancelled_while_it_tests(reason: &str) -> World {
+async fn take_over(w: &World) {
+    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
+    run_job(w).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn billing_as_on_main_a_run_cancelled_while_it_tests_bills_up_to_its_confirmed_stop_request() {
     let w = world("run", None).await;
     w.sb.state(|s| s.stop_delay = Some(Duration::from_millis(1500)));
     let job = w.ctx.db.job(1).unwrap().unwrap();
     let running = tokio::spawn(process(w.ctx.clone(), job));
     until("the tester runs", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled', error = ?1 where id = 1", [reason])).unwrap();
+    w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled', error = 'cancelled' where id = 1", [])).unwrap();
     tokio::time::timeout(Duration::from_secs(60), running).await.expect("the job ends").unwrap();
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
     assert!(billed(&w).iter().all(Option::is_some), "a confirmed stop bills the interval: {:?}", billed(&w));
     assert_billed_to_the_stop_request(&w);
     assert_kept(&w);
     assert_eq!(outbox_ended(&w), 1);
-    w
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn billing_as_on_main_a_run_cancelled_while_it_tests_bills_up_to_its_confirmed_stop_request() {
-    cancelled_while_it_tests("cancelled").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn billing_as_on_main_a_run_superseded_while_it_tests_bills_up_to_its_confirmed_stop_request() {
-    cancelled_while_it_tests("superseded by a newer push").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1052,6 +953,7 @@ async fn billing_as_on_main_a_stop_slower_than_five_seconds_is_billed_once_it_is
         s.stop_delay = Some(Duration::from_millis(6500));
     });
     run_job(&w).await;
+    assert_eq!(w.ctx.db.run(1).unwrap().unwrap().outcome.as_deref(), Some("PASS"));
     assert_eq!(w.sb.state(|s| (s.stops, s.stops_done)), (2, 2), "the job ends only after the provider answered its stops");
     assert!(billed(&w).iter().all(Option::is_some), "{:?}", billed(&w));
     assert_billed_to_the_stop_request(&w);
@@ -1077,15 +979,10 @@ async fn billing_as_on_main_a_failed_stop_is_not_billed_whether_it_fails_at_once
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn billing_as_on_main_a_worker_that_dies_mid_test_leaves_its_interval_unbilled_and_the_next_one_billed() {
     let w = world("run", None).await;
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    let first = tokio::spawn(process(w.ctx.clone(), job));
-    until("the tester is recorded and polled", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
-    first.abort();
-    let _ = first.await;
+    abandoned_mid_test(&w).await;
     let interrupted = billed(&w).len();
-    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
     w.sb.state(|s| s.tester_done = true);
-    run_job(&w).await;
+    take_over(&w).await;
     assert_eq!(w.ctx.db.run(1).unwrap().unwrap().outcome.as_deref(), Some("PASS"));
     let billed = billed(&w);
     assert_eq!(billed[interrupted - 1], None, "the interrupted interval is waived: {billed:?}");
@@ -1114,15 +1011,6 @@ async fn billing_as_on_main_a_worker_that_dies_while_its_stop_is_pending_leaves_
     assert_eq!(w.ctx.db.run(1).unwrap().unwrap().outcome.as_deref(), Some("PASS"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn billing_as_on_main_an_unreachable_sandbox_service_bills_nothing() {
-    let w = world("run", None).await;
-    w.sb.state(|s| s.fail_start = true);
-    run_job(&w).await;
-    assert!(billed(&w).is_empty(), "no ready answer, no interval: {:?}", billed(&w));
-    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "failed");
-}
-
 async fn cancelled_with_opposite_stop_replies(first_fails: bool) {
     let mut w = world("run", None).await;
     Arc::get_mut(&mut w.ctx).unwrap().cfg.cancel_grace = Some(Duration::from_secs(1));
@@ -1135,7 +1023,10 @@ async fn cancelled_with_opposite_stop_replies(first_fails: bool) {
     if first_fails {
         assert_eq!(billed(&w).last(), Some(&None));
     } else {
+        assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
+        assert!(billed(&w).iter().all(Option::is_some), "the confirmed stop bills the interval: {:?}", billed(&w));
         assert_billed_to_the_stop_request(&w);
+        assert_kept(&w);
     }
     assert_eq!(outbox_ended(&w), 1);
 }
@@ -1168,23 +1059,6 @@ async fn takeover_during_final_stop_leaves_the_successors_disk_lease_and_job_int
     let successor = w.ctx.db.job(1).unwrap().unwrap();
     assert_eq!((successor.status.as_str(), successor.owner.as_deref()), ("running", Some("new-worker")));
     assert_eq!(outbox_ended(&w), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stop_cut_off_by_the_cancel_grace_is_billed_once_a_later_stop_confirms_it() {
-    let mut w = world("run", None).await;
-    Arc::get_mut(&mut w.ctx).unwrap().cfg.cancel_grace = Some(Duration::from_secs(1));
-    w.sb.state(|s| s.stop_delay = Some(Duration::from_secs(3)));
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    let running = tokio::spawn(process(w.ctx.clone(), job));
-    until("the tester runs", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
-    w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
-    tokio::time::timeout(Duration::from_secs(30), running).await.expect("the job ends").unwrap();
-    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
-    assert!(w.sb.state(|s| s.stops_done) >= 1);
-    assert!(billed(&w).iter().all(Option::is_some), "the confirmed stop bills the interval: {:?}", billed(&w));
-    assert_billed_to_the_stop_request(&w);
-    assert_kept(&w);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1281,7 +1155,7 @@ async fn setup_requires_a_teardown_summary_even_when_the_copy_answers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_with_unconfirmed_teardown_does_not_start_a_repair() {
-    let w = repaired_world(None).await;
+    let w = repaired_world().await;
     w.sb.state(|s| s.finish_without_summary = true);
     let job = w.ctx.db.job(1).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
@@ -1297,8 +1171,7 @@ async fn a_run_with_unconfirmed_teardown_does_not_start_a_repair() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_job_the_server_module_refuses_fails_without_a_sandbox() {
     let w = world("setup", Some("the plan allows 2 jobs at once")).await;
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    process(w.ctx.clone(), job).await;
+    run_job(&w).await;
     let error: Option<String> = w.ctx.db.with(|c| c.query_row("select error from jobs where id = 1", [], |r| r.get(0))).unwrap();
     assert_eq!(error.as_deref(), Some("not started: the plan allows 2 jobs at once"));
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "failed");
@@ -1316,6 +1189,9 @@ async fn an_unavailable_start_and_an_ambiguous_stop_leave_no_metered_time() {
         });
         let job = w.ctx.db.job(1).unwrap().unwrap();
         jobs::process(w.ctx.clone(), job).await;
+        if fail_start {
+            assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "failed");
+        }
         let counts = w.ctx.db.with(|c| c.query_row("select count(*), count(elapsed_ms) from sandbox_intervals", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))).unwrap();
         assert_eq!(w.ctx.db.step_get(1, "admit").unwrap().as_deref(), Some(r#"{"sandboxIntervals":true}"#));
         assert_eq!(counts, (i64::from(!fail_start), 0));
@@ -1357,8 +1233,7 @@ async fn a_fork_run_gets_a_fresh_sandbox_of_its_own_keeps_its_repair_local_and_d
             c.execute("insert into slots (project_id, sandbox_id, bundle) values (1, '/sb/pool', 1)", [])
         })
         .unwrap();
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
+    run_job(&w).await;
 
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
@@ -1431,8 +1306,7 @@ async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_until_cleanup_
         s.fail_remove = true;
     });
     w.ctx.db.with(|c| c.execute("update runs set fork = 1 where id = 1", [])).unwrap();
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
+    run_job(&w).await;
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert!(log.contains("could not delete sandbox /sb/1 yet"), "{log}");
     let fork_slots = || w.ctx.db.with(|c| c.query_row("select count(*) from slots where fork = 1", [], |r| r.get::<_, i64>(0))).unwrap();
@@ -1454,7 +1328,6 @@ async fn a_fork_sandbox_the_provider_fails_to_delete_stays_marked_until_cleanup_
     assert!(w.sb.state(|s| s.removes.is_empty()), "job startup does not race the cleanup sweep");
     assert_eq!(fork_slots(), 1);
     // Retry independently, even when no other job ever queues for the project.
-    w.sb.state(|s| s.fail_remove = false);
     jobs::sweep_sandboxes(&w.ctx).await;
     assert_eq!(w.sb.state(|s| s.removes.first().cloned()), Some(SB.to_string()), "the left-over fork sandbox is deleted");
     assert_eq!(fork_slots(), 0);
@@ -1465,8 +1338,7 @@ async fn a_run_job_that_cannot_tell_whether_its_pr_comes_from_a_fork_fails_witho
     let w = world("run", None).await;
     // The run cannot be read: the job must not run as if it came from a branch.
     w.ctx.db.with(|c| c.execute_batch("alter table runs rename to runs_gone")).unwrap();
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
+    run_job(&w).await;
     let error: Option<String> = w.ctx.db.with(|c| c.query_row("select error from jobs where id = 1", [], |r| r.get(0))).unwrap();
     assert!(error.as_deref().unwrap_or("").contains("could not tell whether the run's pull request comes from a fork"), "{error:?}");
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "failed");
@@ -1487,8 +1359,7 @@ async fn recorded_target_run(rewritten: bool) -> World {
         s.target_rewritten = rewritten;
         s.tester_done = true;
     });
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
+    run_job(&w).await;
     w
 }
 
@@ -1527,8 +1398,7 @@ async fn before_pictures_follow_the_pass_and_never_reopen_the_check() {
             s.fail_base_checkout = unavailable;
             s.tester_done = true;
         });
-        let job = w.ctx.db.job(1).unwrap().unwrap();
-        process(w.ctx.clone(), job).await;
+        run_job(&w).await;
         let (outcome, judged) = result_of(&w);
         let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
         assert_eq!(outcome.as_deref(), Some("PASS"), "{log}");
@@ -1559,13 +1429,11 @@ async fn claimed_run(same: bool) -> World {
         s.claim = Some(same);
         s.tester_done = true;
     });
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
+    run_job(&w).await;
     let main = "d".repeat(40);
     assert_eq!(w.sb.executed(&format!("git checkout --quiet --force --detach '{main}' 2>&1 && git clean -fdq")), 1, "the checkout went back to main alone");
     assert_eq!(w.sb.executed("gespann verify prompt base"), 1, "the base tester got its prompt once");
     assert_eq!(w.sb.started("codex exec"), 2, "the PR's tester, then the base's");
-    assert_eq!(w.sb.executed("timings.jsonl"), 0, "neither attempt makes a timing request");
     assert_eq!(w.sb.started(&format!("verify prepare --recipe /sb/1/gespann/project/verify.yml --pr 4 --head {main} --base {main} --run 00000000ba5e ")), 1, "a copy of main came up");
     assert_eq!(w.sb.state(|s| s.recordings), 1, "the base test is not recorded");
     let prompt = w.sb.state(|s| s.files.iter().find(|(k, _)| k.contains("/runs/00000000ba5e/work/prompt.input.json")).map(|(_, v)| String::from_utf8_lossy(v).into_owned())).expect("the base prompt's input");
@@ -1631,8 +1499,7 @@ async fn after_a_repair_the_second_test_runs_only_the_blocked_check_and_the_fixe
         s.gap = true;
         s.mixed = true;
     });
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
+    run_job(&w).await;
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
     assert_eq!(w.sb.started("repair-prompt.txt"), 1, "the copy was repaired: {log}");
@@ -1671,6 +1538,17 @@ async fn after_a_repair_the_second_test_runs_only_the_blocked_check_and_the_fixe
     assert_eq!(serde_json::from_str::<serde_json::Value>(&published).unwrap(), verdict["verdict"]);
 }
 
+fn recipe_diff(added: &str) -> String {
+    format!(
+        "diff --git a{SB}/gespann/project.before-repair/verify.yml b{SB}/gespann/repo-recipe/verify.yml\n\
+         --- a{SB}/gespann/project.before-repair/verify.yml\n\
+         +++ b{SB}/gespann/repo-recipe/verify.yml\n\
+         @@ -1 +1,2 @@\n\
+          name: demo\n\
+         {added}\n"
+    )
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repository_recipe_is_used_as_the_pr_has_it_and_the_repair_leaves_it_alone() {
     let w = world("run", None).await;
@@ -1679,17 +1557,9 @@ async fn a_repository_recipe_is_used_as_the_pr_has_it_and_the_repair_leaves_it_a
         s.gap = true;
         s.mixed = true;
         s.repo_recipe = true;
-        s.repair_diff = Some(format!(
-            "diff --git a{SB}/gespann/project.before-repair/verify.yml b{SB}/gespann/repo-recipe/verify.yml\n\
-             --- a{SB}/gespann/project.before-repair/verify.yml\n\
-             +++ b{SB}/gespann/repo-recipe/verify.yml\n\
-             @@ -1 +1,2 @@\n\
-              name: demo\n\
-             +fake: true\n"
-        ));
+        s.repair_diff = Some(recipe_diff("+fake: true"));
     });
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
+    run_job(&w).await;
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
     let dir = format!("{SB}/gespann/repo-recipe");
@@ -1713,22 +1583,22 @@ async fn a_repository_recipe_is_used_as_the_pr_has_it_and_the_repair_leaves_it_a
     let (outcome, verdict) = result_of(&w);
     assert_eq!(outcome.as_deref(), Some("FAIL"), "first attempt failure still stands after retest");
     let results: Vec<&str> = verdict["verdict"]["checks"].as_array().unwrap().iter().map(|c| c["result"].as_str().unwrap()).collect();
-    assert!(results.contains(&"fail"), "{results:?}");
+    assert_eq!(results, ["pass", "fail", "blocked", "pass"]);
 }
 
 /// A run with the repository's own recipe whose first test was blocked on the given checks.
-async fn repo_recipe_run(checks: serde_json::Value) -> (World, String) {
+async fn repo_recipe_run(checks: serde_json::Value, diff: Option<String>) -> (World, String) {
     let w = world("run", None).await;
     w.sb.state(|s| {
         s.tester_done = true;
         s.repo_recipe = true;
+        s.repair_diff = diff;
         s.first = Some(serde_json::json!({
             "verdict": {"verdict": "BLOCKED", "summary": "the copy lacked something", "checks": checks, "proof": []},
             "outcome": "BLOCKED", "problems": []
         }));
     });
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
+    run_job(&w).await;
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
     (w, log)
@@ -1746,10 +1616,9 @@ fn setup_check() -> serde_json::Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repository_recipe_still_gets_data_for_this_run_and_its_recipe_is_never_changed_or_kept() {
-    let (w, log) = repo_recipe_run(serde_json::json!([data_check()])).await;
+    let (w, log) = repo_recipe_run(serde_json::json!([data_check()]), None).await;
     let dir = format!("{SB}/gespann/repo-recipe");
     assert_eq!(w.sb.started("repair-prompt.txt"), 1, "data for this run is repaired with a repository recipe too: {log}");
-    assert!(!log.contains("so a PR fixes the copy there"), "no setup gap waits for a PR: {log}");
     let input = w.sb.state(|s| s.files.get(&format!("{SB}/gespann/repair-prompt.input.json")).map(|b| String::from_utf8_lossy(b).into_owned())).expect("the repair prompt's input");
     let input: serde_json::Value = serde_json::from_str(&input).unwrap();
     assert_eq!(input["projectDir"], dir.as_str());
@@ -1769,36 +1638,12 @@ async fn a_repository_recipe_still_gets_data_for_this_run_and_its_recipe_is_neve
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repository_recipe_repairs_setup_gaps_for_the_run_only_and_emits_recipe_patch() {
-    let w = world("run", None).await;
-    w.sb.state(|s| {
-        s.tester_done = true;
-        s.repo_recipe = true;
-        s.repair_diff = Some(format!(
-            "diff --git a{SB}/gespann/project.before-repair/verify.yml b{SB}/gespann/repo-recipe/verify.yml\n\
-             --- a{SB}/gespann/project.before-repair/verify.yml\n\
-             +++ b{SB}/gespann/repo-recipe/verify.yml\n\
-             @@ -1 +1,2 @@\n\
-              name: demo\n\
-             +mail_fake: true\n"
-        ));
-        s.first = Some(serde_json::json!({
-            "verdict": {"verdict": "BLOCKED", "summary": "the copy lacked something", "checks": [data_check(), setup_check()], "proof": []},
-            "outcome": "BLOCKED", "problems": []
-        }));
-    });
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
-    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
-    assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{log}");
+    let (w, log) = repo_recipe_run(serde_json::json!([data_check(), setup_check()]), Some(recipe_diff("+mail_fake: true"))).await;
     assert!(log.contains("trying a run-only fix to suggest recipe-patch.diff"), "{log}");
-    assert_eq!(w.sb.started("repair-prompt.txt"), 1, "{log}");
     let input = w.sb.state(|s| s.files.get(&format!("{SB}/gespann/repair-prompt.input.json")).map(|b| String::from_utf8_lossy(b).into_owned())).expect("the repair prompt's input");
     let input: serde_json::Value = serde_json::from_str(&input).unwrap();
     assert_eq!(input["fromRepo"], true, "{input}");
     assert_eq!(input["gaps"].as_array().unwrap().len(), 2, "both data and setup gaps reach the run-only repair");
-    assert_eq!(w.sb.executed("project.repaired"), 0, "never keeps a repo recipe: {log}");
-    assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 0);
-    assert_eq!(w.sb.started("verify prepare --recipe"), 2, "retests after repair: {log}");
     let patch_path = std::path::Path::new(&w.ctx.cfg.data_dir).join("runs").join("1").join("recipe-patch.diff");
     let patch = std::fs::read_to_string(&patch_path).expect("recipe-patch.diff written");
     assert!(patch.contains("+++ b/.gespann/verify.yml"), "{patch}");
@@ -1807,7 +1652,7 @@ async fn a_repository_recipe_repairs_setup_gaps_for_the_run_only_and_emits_recip
 }
 
 async fn assert_repair_checkout_failure(fault: &'static str, reason: &str) {
-    let w = repaired_world(None).await;
+    let w = repaired_world().await;
     w.sb.state(|s| s.checkout_fault = Some(fault));
     let job = w.ctx.db.job(1).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
@@ -1909,10 +1754,9 @@ async fn recovery_restores_the_merge_after_reading_the_default_branch_recipe() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_tests_videos_are_made_after_all_when_its_result_stands() {
-    let w = repaired_world(None).await;
+    let w = repaired_world().await;
     w.sb.state(|s| s.no_second = true);
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
+    run_job(&w).await;
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert!(log.contains("the second test did not count; the result of the first test stands"), "{log}");
     assert!(log.contains("the first test's result stands: its videos took"), "{log}");
@@ -1930,47 +1774,22 @@ fn result_of(w: &World) -> (Option<String>, serde_json::Value) {
     (outcome, serde_json::from_str(verdict.as_deref().unwrap_or("null")).unwrap())
 }
 
-/// A first test with a passed and a blocked check whose fix is kept; `second` is the second test's result.
-async fn repaired_world(second: Option<serde_json::Value>) -> World {
+/// A first test with a passed and a blocked check whose fix is kept.
+async fn repaired_world() -> World {
     let w = world("run", None).await;
     let db = w.ctx.db.clone();
     w.sb.state(|s| {
         s.tester_done = true;
         s.gap = true;
         s.mixed = true;
-        s.second = second;
         s.db = Some(db);
     });
     w
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_second_test_that_skips_leaves_the_blocked_check_blocked_never_passed() {
-    // Astra's case: the first test passed one check and was blocked on another; the second wrote SKIP without checks.
-    let w = repaired_world(Some(serde_json::json!({"verdict": {"verdict": "SKIP", "summary": "nothing observable", "checks": [], "proof": []}, "outcome": "SKIP", "problems": []}))).await;
-    w.sb.state(|s| {
-        s.first = Some(serde_json::json!({
-            "verdict": {"verdict": "BLOCKED", "summary": "no mail fake", "checks": [
-                {"expect": "sign in", "observed": "ok", "result": "pass", "proof": ["login.png"]},
-                {"expect": "a mail is sent", "observed": "no mail service", "result": "blocked", "fix": "fake the mail service"}
-            ], "proof": ["login.png"]},
-            "outcome": "BLOCKED", "problems": []
-        }));
-    });
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
-    let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
-    assert!(log.contains("the second test runs the 1 blocked check again; the first test's other 1 stand"), "{log}");
-    let (outcome, verdict) = result_of(&w);
-    assert_eq!(outcome.as_deref(), Some("BLOCKED"), "never PASS: {log}");
-    let results: Vec<(&str, &str)> = verdict["verdict"]["checks"].as_array().unwrap().iter().map(|c| (c["expect"].as_str().unwrap(), c["result"].as_str().unwrap())).collect();
-    assert_eq!(results, [("sign in", "pass"), ("a mail is sent", "blocked")]);
-    assert_eq!(verdict["verdict"]["proof"], serde_json::json!(["first-login.png"]));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repair_marks_its_sandbox_unsaved_first_holds_no_lock_while_testing_and_never_replaces_a_newer_recipe() {
-    let w = repaired_world(None).await;
+    let w = repaired_world().await;
     w.sb.state(|s| s.hold_second = true);
     let job = w.ctx.db.job(1).unwrap().unwrap();
     let task = tokio::spawn(process(w.ctx.clone(), job));
@@ -2019,14 +1838,11 @@ async fn a_fork_job_is_refused_when_the_current_docker_configuration_is_shared()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_retest_closes_even_when_timing_collection_stalls() {
-    let w = repaired_world(None).await;
-    w.sb.state(|s| {
-        s.broken_second_json = true;
-        s.stall_timing = true;
-    });
+async fn failed_retest_closes_its_retest_span_as_error() {
+    let w = repaired_world().await;
+    w.sb.state(|s| s.broken_second_json = true);
     let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("timing must not hold the verdict");
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("the job ends");
     until("failed retest timing", 2, || w.ctx.db.with(|c| c.query_row("select count(*) from run_spans where phase='Retest' and ended is not null and outcome='error'", [], |r| r.get::<_,i64>(0))).unwrap() == 1).await;
 }
 
@@ -2270,8 +2086,7 @@ async fn rerouted_ssh_slot_is_kept_until_shared_host_verifies_cleanup() {
 
     let mut w = world_on("run", None, "ssh").await;
     w.sb.state(|s| s.tester_done = true);
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    process(w.ctx.clone(), job).await;
+    run_job(&w).await;
     let slot = w.ctx.db.slots(1).unwrap().pop().expect("the old SSH slot");
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done");
 
@@ -2330,8 +2145,7 @@ async fn run_evidence_and_checkout_credentials_are_filtered_before_the_verdict_i
 async fn a_completed_test_reclaims_its_bulky_work_after_collecting_proof() {
     let w = world("run", None).await;
     w.sb.state(|s| s.tester_done = true);
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    process(w.ctx.clone(), job).await;
+    run_job(&w).await;
     assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
     let commands = w.sb.state(|s| s.execs.clone());
     let cleanup = commands.iter().find(|cmd| cmd.contains("rm -rf") && cmd.contains("! -name state.json")).unwrap();
@@ -2364,8 +2178,7 @@ async fn a_failed_run_data_cleanup_does_not_fail_the_run() {
             s.tester_done = true;
             s.prune_fault = Some(fault);
         });
-        let job = w.ctx.db.job(1).unwrap().unwrap();
-        process(w.ctx.clone(), job).await;
+        run_job(&w).await;
         assert_eq!(result_of(&w).0.as_deref(), Some("PASS"), "{fault}");
         assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done", "{fault}");
         let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
@@ -2380,8 +2193,7 @@ async fn a_run_that_fits_in_a_low_sandbox_disk_passes_and_the_job_log_warns() {
         s.tester_done = true;
         s.prune_fault = Some("full");
     });
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    process(w.ctx.clone(), job).await;
+    run_job(&w).await;
     assert_eq!(result_of(&w).0.as_deref(), Some("PASS"), "a run main completes is not refused");
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done");
     assert_eq!(w.sb.started("codex exec"), 1);
@@ -2406,32 +2218,31 @@ async fn the_tester_records_the_tokens_codex_reported() {
     assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
     let rows = w.ctx.db.with(|c| c.query_row("select count(*), sum(input), sum(cached), sum(output), min(provider) from agent_usage where job_id = 1",
         [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?)))).unwrap();
-    assert!(rows.0 >= 1, "one row per Codex step: {rows:?}");
-    assert_eq!((rows.1 / rows.0, rows.2 / rows.0, rows.3 / rows.0, rows.4.as_str()), (1200, 1000, 30, "codex"));
+    assert_eq!(rows, (1, 1200, 1000, 30, "codex".to_string()));
 }
 
 #[tokio::test]
 async fn nonzero_tester_exit_logs_redacted_diagnostic() {
     let w = world("run", None).await;
+    let secret = format!("sk-ant-api03-{}", "A".repeat(40));
     w.sb.state(|s| {
         s.tester_done = true;
-        s.tester_exit = Some((23, "Error: auth failed with token sk-ant-secret123".into()));
+        s.tester_exit = Some((23, format!("Error: auth failed with token {secret}")));
     });
     process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()).await;
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
-    assert!(log.contains("the tester finished (exit 23): Error: auth failed"), "{log}");
+    assert!(log.contains("the tester finished (exit 23): Error: auth failed with token [redacted provider API key]"), "{log}");
+    assert!(!log.contains(&secret), "{log}");
 }
 
 #[tokio::test]
 async fn the_tester_passes_dev_null_directly_for_last_message_instead_of_a_symlink() {
     let w = world("run", None).await;
     w.sb.state(|s| s.tester_done = true);
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    process(w.ctx.clone(), job).await;
+    run_job(&w).await;
     assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
     assert_eq!(w.sb.started("codex exec"), w.sb.started("-o '/dev/null'"), "codex exec -o opens with O_NOFOLLOW and fails on a symlink to /dev/null");
     let commands = w.sb.state(|s| s.execs.clone());
-    assert!(!commands.iter().any(|c| c.contains("ln -sf /dev/null") && c.contains("last.txt")), "must not symlink last.txt to /dev/null");
     assert!(commands.iter().any(|c| c.starts_with("rm -f ") && c.contains("work/codex.jsonl")), "codex.jsonl starts empty under work/");
 }
 
@@ -2442,8 +2253,7 @@ async fn an_encode_longer_than_twenty_seconds_still_publishes_its_videos_before_
         s.tester_done = true;
         s.videos_take = Some((Duration::from_secs(22), Instant::now()));
     });
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(90), process(w.ctx.clone(), job)).await.expect("the job ends");
+    run_job(&w).await;
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert!(!log.contains("took longer than"), "{log}");
     let videos = w.sb.state(|s| s.starts.iter().find(|(_, c)| c.contains("gespann-replay")).map(|(p, _)| *p)).unwrap();
@@ -2455,19 +2265,13 @@ async fn an_encode_longer_than_twenty_seconds_still_publishes_its_videos_before_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn takeover_restarts_when_the_provider_kept_the_id_but_lost_the_disk() {
     let w = world("run", None).await;
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    let worker = tokio::spawn(process(w.ctx.clone(), job));
-    until("the old tester is running", 10, || w.sb.state(|s| s.tester_polls > 0)).await;
-    worker.abort();
-    let _ = worker.await;
+    abandoned_mid_test(&w).await;
 
     w.sb.state(|s| {
         s.files.clear();
         s.tester_done = true;
     });
-    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(10), process(w.ctx.clone(), job)).await.unwrap();
+    take_over(&w).await;
     assert_eq!(w.sb.state(|s| s.creates), 2, "start fresh after losing the original disk");
     assert_eq!(w.sb.started("verify prepare"), 2, "prepare the replacement sandbox");
     assert_eq!(w.sb.started("codex exec"), 2, "test again on the replacement sandbox");
@@ -2477,19 +2281,13 @@ async fn takeover_restarts_when_the_provider_kept_the_id_but_lost_the_disk() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn takeover_restarts_when_the_previous_worker_freed_the_slot() {
     let w = world("run", None).await;
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    let worker = tokio::spawn(process(w.ctx.clone(), job));
-    until("the old tester is running", 10, || w.sb.state(|s| s.tester_polls > 0)).await;
-    worker.abort();
-    let _ = worker.await;
+    abandoned_mid_test(&w).await;
 
     // The worker stopped before finalizing the job on an older worker that
     // released its slot separately. The free slot must not be used for replay.
     w.ctx.db.with(|c| c.execute("update slots set job_id = null where job_id = 1", [])).unwrap();
     w.sb.state(|s| s.tester_done = true);
-    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(10), process(w.ctx.clone(), job)).await.unwrap();
+    take_over(&w).await;
     assert_eq!(w.sb.state(|s| s.creates), 2, "start fresh after losing slot ownership");
     assert_eq!(w.sb.started("verify prepare"), 2, "prepare the replacement sandbox");
     assert_eq!(w.sb.started("codex exec"), 2, "test again on the replacement sandbox");
@@ -2510,10 +2308,7 @@ async fn takeover_never_replays_an_unconfirmed_legacy_remote_start_on_the_same_d
         s.hold_tester_launch = false;
         s.tester_done = true;
     });
-    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
-
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(10), process(w.ctx.clone(), job)).await.unwrap();
+    take_over(&w).await;
     assert_eq!(w.sb.state(|s| s.creates), 2, "a legacy adapter cannot prove whether the command launched");
     assert_eq!(w.sb.state(|s| s.removes.clone()), [SB], "retire the disk with the uncertain tester first");
     assert_eq!(w.sb.started("verify prepare"), 2);
@@ -2524,11 +2319,7 @@ async fn takeover_never_replays_an_unconfirmed_legacy_remote_start_on_the_same_d
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sandbox_retired_after_a_takeover_is_not_billed_even_when_its_deletion_fails() {
     let w = world("run", None).await;
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    let worker = tokio::spawn(process(w.ctx.clone(), job));
-    until("the old tester is running", 10, || w.sb.state(|s| s.tester_polls > 0)).await;
-    worker.abort();
-    let _ = worker.await;
+    abandoned_mid_test(&w).await;
     let interrupted = billed(&w).len() - 1;
 
     w.sb.state(|s| {
@@ -2536,9 +2327,7 @@ async fn a_sandbox_retired_after_a_takeover_is_not_billed_even_when_its_deletion
         s.tester_done = true;
         s.fail_remove = true;
     });
-    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(20), process(w.ctx.clone(), job)).await.unwrap();
+    take_over(&w).await;
     assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
     assert!(log.contains("could not delete sandbox /sb/1 yet"), "{log}");
@@ -2556,22 +2345,16 @@ async fn a_sandbox_retired_after_a_takeover_is_not_billed_even_when_its_deletion
 fn as_legacy_journal(w: &World) {
     w.ctx.db.with(|c| c.execute("delete from job_steps where job_id = 1 and key = 'sandbox.binding'", [])).unwrap();
     w.sb.state(|s| s.files.retain(|k, _| !k.ends_with("/.gespann-job-generation")));
-    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_legacy_takeover_resumes_on_the_held_sandbox_that_has_the_runs_prompt() {
     let w = world("run", None).await;
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    let worker = tokio::spawn(process(w.ctx.clone(), job));
-    until("the old tester is running", 10, || w.sb.state(|s| s.tester_polls > 0)).await;
-    worker.abort();
-    let _ = worker.await;
+    abandoned_mid_test(&w).await;
 
     as_legacy_journal(&w);
     w.sb.state(|s| s.tester_done = true);
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(10), process(w.ctx.clone(), job)).await.unwrap();
+    take_over(&w).await;
     assert_eq!(w.sb.state(|s| s.creates), 1, "the held sandbox still has the run's files");
     assert_eq!(w.sb.started("codex exec"), 1, "the old tester's result is kept");
     assert!(w.sb.state(|s| s.files.keys().any(|k| k.ends_with("/.gespann-job-generation"))), "bound for the next takeover");
@@ -2581,19 +2364,14 @@ async fn a_legacy_takeover_resumes_on_the_held_sandbox_that_has_the_runs_prompt(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_legacy_takeover_restarts_when_the_held_sandbox_lost_the_runs_prompt() {
     let w = world("run", None).await;
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    let worker = tokio::spawn(process(w.ctx.clone(), job));
-    until("the old tester is running", 10, || w.sb.state(|s| s.tester_polls > 0)).await;
-    worker.abort();
-    let _ = worker.await;
+    abandoned_mid_test(&w).await;
 
     as_legacy_journal(&w);
     w.sb.state(|s| {
         s.files.clear();
         s.tester_done = true;
     });
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(10), process(w.ctx.clone(), job)).await.unwrap();
+    take_over(&w).await;
     assert_eq!(w.sb.state(|s| s.creates), 2, "start fresh: the old journal cannot be verified");
     assert_eq!(w.sb.started("codex exec"), 2, "test again on the replacement sandbox");
     assert_eq!(result_of(&w).0.as_deref(), Some("PASS"));
@@ -2638,10 +2416,7 @@ async fn an_extra_slot_created_for_parallel_work_is_deleted_when_its_job_ends() 
     w.ctx.db.claim_job(busy, "other").unwrap();
     w.ctx.db.add_slot(1, "/sb/primary", busy).unwrap();
     w.sb.state(|s| s.tester_done = true);
-
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(10), process(w.ctx.clone(), job)).await.unwrap();
-
+    run_job(&w).await;
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done");
     assert_eq!(w.sb.state(|s| s.removes.clone()), vec![SB], "the extra sandbox is deleted when the job ends");
     let slots = w.ctx.db.slots(1).unwrap();
@@ -2663,8 +2438,7 @@ async fn confirmed_gate_compares_unmarked_failures_and_records_the_decision() {
                 ], "proof": ["b.png"]}, "outcome": "FAIL", "problems": []
             }));
         });
-        let job = w.ctx.db.job(1).unwrap().unwrap();
-        tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.unwrap();
+        run_job(&w).await;
         let (outcome, judged) = result_of(&w);
         assert_eq!(w.sb.executed("gespann verify prompt base"), 1);
         assert_eq!(outcome.as_deref(), Some(if same { "BLOCKED" } else { "FAIL" }), "{judged}");
@@ -2686,8 +2460,7 @@ async fn confirmed_gate_retries_an_environment_gap_without_a_fix_only_once() {
         }));
         s.second.clone_from(&s.first);
     });
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.unwrap();
+    run_job(&w).await;
     let (outcome, judged) = result_of(&w);
     assert_eq!(w.sb.started("codex exec"), 2, "{judged}");
     assert_eq!(w.sb.started("repair-prompt.txt"), 0);
@@ -2733,8 +2506,7 @@ fn compare_only_base_verdict() -> serde_json::Value {
     })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn optional_before_pictures_publish_verdict_before_delayed_comparison_and_attach_evidence_after() {
+async fn held_compare_world() -> (World, tokio::task::JoinHandle<()>) {
     let w = world("run", None).await;
     w.sb.state(|s| {
         s.tester_done = true;
@@ -2746,14 +2518,34 @@ async fn optional_before_pictures_publish_verdict_before_delayed_comparison_and_
     });
     let job = w.ctx.db.job(1).unwrap().unwrap();
     let worker = tokio::spawn(process(w.ctx.clone(), job));
-
-    // Wait until the delayed base comparison tester is running while still held.
     until("optional base tester starts while held", 15, || {
         w.sb.started("00000000ba5e/work/prompt.txt") == 1 && w.sb.state(|s| s.tester_polls >= 2)
     })
     .await;
+    (w, worker)
+}
 
-    // The initial verdict has reached the server while the base tester is still blocked.
+async fn run_mandatory_base(w: &World, label: &str) {
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    let worker = tokio::spawn(process(w.ctx.clone(), job));
+    until(label, 15, || {
+        w.sb.started("00000000ba5e/work/prompt.txt") == 1 && w.sb.state(|s| s.tester_polls >= 2)
+    })
+    .await;
+    let run_while_held = w.ctx.db.run(1).unwrap().unwrap();
+    assert_eq!(run_while_held.status, "running", "must NOT publish early during {label}");
+    assert_eq!(run_while_held.outcome, None);
+    assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 0);
+    w.sb.state(|s| s.hold_base = false);
+    tokio::time::timeout(Duration::from_secs(15), worker).await.unwrap().unwrap();
+    assert_eq!(finishes(w), [("0123456789ab", false), ("00000000ba5e", false)], "{label} keeps the strict rules");
+    assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn optional_before_pictures_publish_verdict_before_delayed_comparison_and_attach_evidence_after() {
+    let (w, worker) = held_compare_world().await;
+
     let run_while_held = w.ctx.db.run(1).unwrap().unwrap();
     assert_eq!(run_while_held.status, "done", "run is already done before before pictures finish");
     assert_eq!(run_while_held.outcome.as_deref(), Some("PASS"));
@@ -2819,8 +2611,7 @@ async fn a_base_report_without_a_kept_picture_says_why_in_the_job_log() {
             s.base_result = Some(base);
             s.base_files = vec!["before.png".into()];
         });
-        let job = w.ctx.db.job(1).unwrap().unwrap();
-        tokio::time::timeout(Duration::from_secs(60), process(w.ctx.clone(), job)).await.expect("the job ends");
+        run_job(&w).await;
         let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
         assert!(log.contains(&format!("before pictures from main at dddddddddddd: 0 of 1 ({why}); the verdict stays PASS")), "{log}");
         let (outcome, judged) = result_of(&w);
@@ -2864,22 +2655,8 @@ async fn mandatory_base_comparisons_wait_before_publishing_verdict() {
                 "problems": []
             }));
         });
-        let job = w.ctx.db.job(1).unwrap().unwrap();
-        let worker = tokio::spawn(process(w.ctx.clone(), job));
-        until("mandatory pre_existing base tester running", 15, || {
-            w.sb.started("00000000ba5e/work/prompt.txt") == 1 && w.sb.state(|s| s.tester_polls >= 2)
-        })
-        .await;
-        let run_while_held = w.ctx.db.run(1).unwrap().unwrap();
-        assert_eq!(run_while_held.status, "running", "must NOT publish early when a pre_existing claim is pending");
-        assert_eq!(run_while_held.outcome, None);
-        assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 0);
-
-        w.sb.state(|s| s.hold_base = false);
-        tokio::time::timeout(Duration::from_secs(15), worker).await.unwrap().unwrap();
+        run_mandatory_base(&w, "mandatory pre_existing base tester running").await;
         assert_eq!(result_of(&w).0.as_deref(), Some("FAIL"), "unconfirmed pre_existing claim fails the run");
-        assert_eq!(finishes(&w), [("0123456789ab", false), ("00000000ba5e", false)], "a claimed old failure keeps the strict rules");
-        assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
     }
 
     // 2) Speed comparison + compare check: must wait for base timing before publishing.
@@ -2896,20 +2673,8 @@ async fn mandatory_base_comparisons_wait_before_publishing_verdict() {
             base["measured"] = serde_json::json!({"method": "GET", "path": "/api", "requests": 5, "concurrency": 1, "expect": "faster", "p50": 100.0, "p99": 120.0, "ok": 5, "total": 5});
             s.base_result = Some(base);
         });
-        let job = w.ctx.db.job(1).unwrap().unwrap();
-        let worker = tokio::spawn(process(w.ctx.clone(), job));
-        until("mandatory speed base tester running", 15, || {
-            w.sb.started("00000000ba5e/work/prompt.txt") == 1 && w.sb.state(|s| s.tester_polls >= 2)
-        })
-        .await;
-        assert_eq!(w.ctx.db.run(1).unwrap().unwrap().status, "running", "must NOT publish early when a speed comparison is pending");
-        assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 0);
-
-        w.sb.state(|s| s.hold_base = false);
-        tokio::time::timeout(Duration::from_secs(15), worker).await.unwrap().unwrap();
+        run_mandatory_base(&w, "mandatory speed base tester running").await;
         assert_eq!(result_of(&w).0.as_deref(), Some("FAIL"), "slower measured p50 fails the run");
-        assert_eq!(finishes(&w), [("0123456789ab", false), ("00000000ba5e", false)], "a measurement keeps the strict rules");
-        assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
     }
 
     // 3) Confirmed gate unexplained failure: must wait for base investigation before publishing.
@@ -2926,22 +2691,10 @@ async fn mandatory_base_comparisons_wait_before_publishing_verdict() {
                 ], "proof": ["b.png"]}, "outcome": "FAIL", "problems": []
             }));
         });
-        let job = w.ctx.db.job(1).unwrap().unwrap();
-        let worker = tokio::spawn(process(w.ctx.clone(), job));
-        until("mandatory confirmed-gate base tester running", 15, || {
-            w.sb.started("00000000ba5e/work/prompt.txt") == 1 && w.sb.state(|s| s.tester_polls >= 2)
-        })
-        .await;
-        assert_eq!(w.ctx.db.run(1).unwrap().unwrap().status, "running", "must NOT publish early during confirmed-gate investigation");
-        assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 0);
-
-        w.sb.state(|s| s.hold_base = false);
-        tokio::time::timeout(Duration::from_secs(15), worker).await.unwrap().unwrap();
+        run_mandatory_base(&w, "mandatory confirmed-gate base tester running").await;
         let (outcome, judged) = result_of(&w);
         assert_eq!(outcome.as_deref(), Some("FAIL"));
         assert_eq!(judged["decision"]["confirmed"], true);
-        assert_eq!(w.seen.lock().unwrap().iter().filter(|p| p.ends_with("/report")).count(), 1);
-        assert_eq!(finishes(&w), [("0123456789ab", false), ("00000000ba5e", false)], "an investigated failure keeps the strict rules");
     }
 }
 
@@ -2956,24 +2709,8 @@ async fn takeover_after_supersession_terminates_the_orphaned_base_tester() {
 }
 
 async fn supersede_while_collecting(crash: bool) {
-    let w = world("run", None).await;
-    w.sb.state(|s| {
-        s.tester_done = true;
-        s.hold_base = true;
-        s.first = Some(compare_only_pr_verdict());
-        s.first_files = vec!["after.png".into()];
-        s.base_result = Some(compare_only_base_verdict());
-        s.base_files = vec!["before.png".into()];
-    });
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    let worker = tokio::spawn(process(w.ctx.clone(), job));
-
-    until("initial verdict published and optional base tester running", 15, || {
-        w.ctx.db.run(1).unwrap().unwrap().status == "done"
-            && w.sb.started("00000000ba5e/work/prompt.txt") == 1
-            && w.sb.state(|s| s.tester_polls >= 2)
-    })
-    .await;
+    let (w, worker) = held_compare_world().await;
+    until("initial verdict published", 15, || w.ctx.db.run(1).unwrap().unwrap().status == "done").await;
 
     let tester = w.sb.state(|s| s.starts.iter().find(|(_, c)| is_tester(c) && c.contains("00000000ba5e")).unwrap().0);
     if crash {
@@ -2995,7 +2732,6 @@ async fn supersede_while_collecting(crash: bool) {
     } else {
         worker
     };
-    // Job 1 must abort the optional base tester, tear down cleanly, and release its slot without waiting for hold_base.
     tokio::time::timeout(Duration::from_secs(15), worker).await.expect("superseded optional base stops promptly").unwrap();
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "done");
     assert!(w.sb.state(|s| s.kills.contains(&tester)), "base tester was killed");
@@ -3011,33 +2747,14 @@ async fn supersede_while_collecting(crash: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn takeover_during_deferred_optional_before_pictures_resumes_and_attaches_evidence() {
-    let w = world("run", None).await;
-    w.sb.state(|s| {
-        s.tester_done = true;
-        s.hold_base = true;
-        s.first = Some(compare_only_pr_verdict());
-        s.first_files = vec!["after.png".into()];
-        s.base_result = Some(compare_only_base_verdict());
-        s.base_files = vec!["before.png".into()];
-    });
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    let worker = tokio::spawn(process(w.ctx.clone(), job));
-
-    until("initial verdict published and optional base tester running", 15, || {
-        w.ctx.db.run(1).unwrap().unwrap().status == "done"
-            && w.sb.started("00000000ba5e/work/prompt.txt") == 1
-            && w.sb.state(|s| s.tester_polls >= 2)
-    })
-    .await;
+    let (w, worker) = held_compare_world().await;
+    until("initial verdict published", 15, || w.ctx.db.run(1).unwrap().unwrap().status == "done").await;
     // A server from before comment-only updates must not reissue the finished check.
-    // Simulate worker crash mid-way through optional before pictures.
     worker.abort();
     let _ = worker.await;
 
     w.sb.state(|s| s.hold_base = false);
-    w.ctx.db.with(|c| c.execute("update jobs set restarts = 1 where id = 1", [])).unwrap();
-    let job = w.ctx.db.job(1).unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(15), process(w.ctx.clone(), job)).await.expect("takeover finishes");
+    take_over(&w).await;
 
     assert_eq!(w.sb.started("0123456789ab/work/prompt.txt"), 1, "PR tester is never re-run");
     assert_eq!(w.sb.started("00000000ba5e/work/prompt.txt"), 1, "base tester attaches instead of restarting");

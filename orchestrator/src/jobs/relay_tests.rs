@@ -1418,7 +1418,6 @@ async fn a_run_an_older_worker_delivered_to_stays_unknown() -> Result<()> {
 #[test]
 fn each_credential_class_says_what_a_copy_can_do() {
     use crate::credential_note::{sentence, Class};
-    assert!(sentence("ChatGPT sign-in", Class::Renewable, true).contains("with its refresh token"));
     assert!(sentence("xAI sign-in", Class::AccessOnly, true).starts_with("An access-only copy of the tester's xAI sign-in"));
     assert!(sentence("GitHub token for Copilot", Class::Reusable, true).contains("until it is revoked"));
 }

@@ -14,7 +14,6 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -163,41 +162,11 @@ impl Agent {
     }
 }
 
-/// Runs `f` (a Codex step) with what the job's agent needs in the sandbox: the owner's Codex sign-in
-/// (`with_codex`) or their OpenRouter key. `sb` is the provider of the project's sandbox.
-#[allow(clippy::too_many_arguments)]
-pub async fn with_agent<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, agent: &Agent, f: F) -> Result<T>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<T>>,
-{
-    with_agent_for(ctx, j, key, owner_id, sb, sandbox_id, agent, DEFAULT_STEP_MS, "", f).await
-}
-
-/// `with_agent` for a step whose time limit is `step_ms` and whose background process the journal keeps
-/// under `launch`: the access-only sign-in has to outlast the step from its (re)start, or
-/// is refreshed first, or the step does not start; a process still running after a takeover keeps its copy.
-/// How the credential goes in is `delivery::route`'s decision; a step the relay carries runs only as an
-/// agent step (`jobs::boxes::agent_step`), which gives its command the relay's address.
-#[allow(clippy::too_many_arguments)]
-pub async fn with_agent_for<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, agent: &Agent, step_ms: i64, launch: &str, f: F) -> Result<T>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<T>>,
-{
-    let route = crate::delivery::route(ctx, j, key, launch, owner_id, sb.relay_kind(), agent, Duration::from_millis(step_ms.max(0) as u64)).await?;
-    if let Route::Relay(grant) = &route {
-        grant.finish()?;
-        return Err(crate::model_relay::RelayFault("this step's credential goes through the model relay, and the step was not started on it. Retry the run.".into()).into());
-    }
-    with_route(ctx, j, key, owner_id, sb, sandbox_id, agent, step_ms, launch, &route, f).await
-}
-
 /// Runs `f` with the step's credential in the sandbox the way `route` says: a sign-in through its own step,
 /// the credential `route` read or the step's relay token through `delivery::deliver`, nothing more when it
 /// went in before.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn with_route<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, agent: &Agent, step_ms: i64, launch: &str, route: &Route, f: F) -> Result<T>
+pub async fn with_route<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, agent: &Agent, step_ms: i64, launch: &str, route: &Route, f: F) -> Result<T>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T>>,
@@ -309,8 +278,6 @@ fn auth_file(sb: &dyn Sandboxes, id: &str) -> String {
 pub const ACCESS_REFRESH_AFTER_MS: i64 = 7 * 86_400_000;
 /// The access token has to stay valid for the step's own time limit plus this, from the step's start.
 pub const ACCESS_MARGIN_MS: i64 = 2 * 3_600_000;
-/// The time limit of an agent step that does not name one (the setup's, the longest of them).
-pub const DEFAULT_STEP_MS: i64 = 2 * 3_600_000;
 
 const JWT: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::URL_SAFE, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
 
@@ -523,27 +490,6 @@ pub(crate) fn check_fork_endpoint(ctx: &Ctx, fork: bool) -> Result<()> {
     Ok(())
 }
 
-/// `with_codex_for` for a step of the default length.
-pub async fn with_codex<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, f: F) -> Result<T>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<T>>,
-{
-    with_codex_for(ctx, j, key, owner_id, sb, sandbox_id, DEFAULT_STEP_MS, "", f).await
-}
-
-/// `withCodex`: the owner's sign-in in the sandbox while `f` runs, refreshed copies shared at once, or the
-/// instance's own endpoint key (`with_api_key`). `with_agent_for` for Codex.
-#[allow(clippy::too_many_arguments)]
-pub async fn with_codex_for<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, step_ms: i64, launch: &str, f: F) -> Result<T>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<T>>,
-{
-    let codex = Agent { provider: Provider::Codex, model: None, context: None, auth: false };
-    with_agent_for(ctx, j, key, owner_id, sb, sandbox_id, &codex, step_ms, launch, f).await
-}
-
 /// Attach to an acknowledged step or prepare an access-only login valid for a fresh start.
 #[allow(clippy::too_many_arguments)]
 async fn with_codex_signin<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, step_ms: i64, launch: &str, f: F) -> Result<T>
@@ -562,7 +508,7 @@ where
     let write = || async {
         let auth = step_sign_in(ctx, owner_id, step_ms).await?;
         j.remember_output(crate::output::auth_values(&auth).iter().map(String::as_str))?;
-        let Decision::Direct(direct) = decide(&ctx.cfg, sb.relay_kind(), Secret::CodexSignin { auth, access_only: true }) else {
+        let Decision::Direct(direct) = decide(&ctx.cfg, sb.relay_kind(), Secret::CodexSignin(auth)) else {
             bail!("a ChatGPT sign-in cannot go through the model relay");
         };
         crate::delivery::deliver(&ctx.cfg, sb, sandbox_id, Delivery::Direct(&direct), Some(&note)).await?;

@@ -252,7 +252,7 @@ where
         }
         let auth = grok_access_only(&auth)?;
         j.remember_output(crate::output::auth_values(&auth).iter().map(String::as_str))?;
-        let Decision::Direct(signin) = decide(&ctx.cfg, sb.relay_kind(), Secret::GrokSignin { auth, access_only: true }) else {
+        let Decision::Direct(signin) = decide(&ctx.cfg, sb.relay_kind(), Secret::GrokSignin(auth)) else {
             bail!("an xAI sign-in cannot go through the model relay");
         };
         crate::delivery::deliver(&ctx.cfg, sb, sandbox_id, Delivery::Direct(&signin), Some(&Note { db: &ctx.db, job: j.job_id, key: &step })).await?;

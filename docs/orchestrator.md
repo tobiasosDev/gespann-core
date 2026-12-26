@@ -170,7 +170,7 @@ owner-cap behavior until they stop.
 Agent provider: `users.agent` is `codex` (the ChatGPT plan), `openrouter`, `claude`, `copilot` or `grok`. The UI checks an OpenRouter key with
 OpenRouter and stores it sealed in `users.openrouter_key` (same scheme as `codex_auth`), with `openrouter_model` and its
 `openrouter_context`. Each job decides its agent once (journal step `agent`, so a takeover keeps it) and runs every
-Codex step through `with_agent`: the Codex sign-in, or the OpenRouter key in the sandbox for the length of the step
+Codex step through `delivery::route` and `codex::with_route`: the Codex sign-in, or the OpenRouter key in the sandbox for the length of the step
 (see `orchestrator/src/codex.rs`). Claude Code, Copilot and Grok keep their sealed key, its label and an optional
 model in `users.<agent>_key`, `_label` and `_model`; their steps run `gespann agent <agent>` (src/verify/agents.ts) with the
 key in `~/.gespann-agent-key` for the start of the step. Copilot and Grok also sign in with a device code

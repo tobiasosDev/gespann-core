@@ -97,15 +97,26 @@ fn screen_script_starts_keeps_and_resizes_the_screen() {
 }
 
 
+fn bash(script: &str) -> std::process::Output {
+    std::process::Command::new("bash").arg("-c").arg(script).output().expect("bash")
+}
+
+fn has_ffmpeg() -> bool {
+    if bash("command -v ffmpeg").status.success() {
+        return true;
+    }
+    eprintln!("ffmpeg is not installed: skipped");
+    false
+}
+
 /// Makes every video of a run in one encode each, from a real 60 s recording that starts black, when
 /// ffmpeg is installed (skipped without it).
 #[test]
 fn each_video_is_cut_and_branded_in_one_encode() {
-    let sh = |script: &str| std::process::Command::new("bash").arg("-c").arg(script).output().expect("bash");
-    if !sh("command -v ffmpeg").status.success() {
-        eprintln!("ffmpeg is not installed: skipped");
+    if !has_ffmpeg() {
         return;
     }
+    let sh = bash;
     let dir = std::env::temp_dir().join(format!("gespann-videos-{}", std::process::id()));
     let (out, work) = (dir.join("out"), dir.join("work"));
     std::fs::create_dir_all(&out).unwrap();
@@ -203,11 +214,10 @@ fn each_video_is_cut_and_branded_in_one_encode() {
 /// with a caret that blinks throughout, which is no movement (skipped without ffmpeg).
 #[test]
 fn still_stretches_of_a_recording_are_found() {
-    let sh = |script: &str| std::process::Command::new("bash").arg("-c").arg(script).output().expect("bash");
-    if !sh("command -v ffmpeg").status.success() {
-        eprintln!("ffmpeg is not installed: skipped");
+    if !has_ffmpeg() {
         return;
     }
+    let sh = bash;
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().to_str().unwrap();
     let (out, work) = (format!("{d}/out"), format!("{d}/work"));
@@ -231,11 +241,10 @@ fn still_stretches_of_a_recording_are_found() {
 /// a test whose result stands only through its clips gets those alone (when ffmpeg is installed).
 #[test]
 fn videos_keep_ten_frames_a_second_and_clips_alone_skip_the_rest() {
-    let sh = |script: &str| std::process::Command::new("bash").arg("-c").arg(script).output().expect("bash");
-    if !sh("command -v ffmpeg").status.success() {
-        eprintln!("ffmpeg is not installed: skipped");
+    if !has_ffmpeg() {
         return;
     }
+    let sh = bash;
     let dir = std::env::temp_dir().join(format!("gespann-fps-{}", std::process::id()));
     let (out, work) = (dir.join("out"), dir.join("work"));
     let (o, w) = (out.to_str().unwrap().to_string(), work.to_str().unwrap().to_string());
@@ -298,11 +307,10 @@ fn videos_keep_ten_frames_a_second_and_clips_alone_skip_the_rest() {
 /// it does not name, and every clip without a plan, keeps the window it was given.
 #[test]
 fn clips_follow_the_plan_and_fall_back_to_their_windows() {
-    let sh = |script: &str| std::process::Command::new("sh").arg("-c").arg(script).output().expect("sh");
-    if !sh("command -v ffmpeg").status.success() {
-        eprintln!("ffmpeg is not installed: skipped");
+    if !has_ffmpeg() {
         return;
     }
+    let sh = |script: &str| std::process::Command::new("sh").arg("-c").arg(script).output().expect("sh");
     let dir = std::env::temp_dir().join(format!("gespann-plan-{}", std::process::id()));
     let (o, w) = (format!("{}/out", dir.display()), format!("{}/work", dir.display()));
     let cut = |name: &str, start: f64, length: f64| Cut { name: name.into(), start, length };
@@ -364,11 +372,10 @@ fn clips_follow_the_plan_and_fall_back_to_their_windows() {
 /// Makes the PR comment's GIF from a real 60 s clip when ffmpeg is installed (skipped without it).
 #[test]
 fn the_comment_gets_a_short_gif_of_the_change() {
-    let sh = |script: &str| std::process::Command::new("bash").arg("-c").arg(script).output().expect("bash");
-    if !sh("command -v ffmpeg").status.success() {
-        eprintln!("ffmpeg is not installed: skipped");
+    if !has_ffmpeg() {
         return;
     }
+    let sh = bash;
     let dir = std::env::temp_dir().join(format!("gespann-gif-{}", std::process::id()));
     let (out, work) = (dir.join("out"), dir.join("work"));
     let (o, w) = (out.to_str().unwrap().to_string(), work.to_str().unwrap().to_string());

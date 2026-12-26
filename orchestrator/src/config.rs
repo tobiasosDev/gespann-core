@@ -60,7 +60,7 @@ pub fn shown_address(raw: &str) -> String {
     }
 }
 
-/// The variable Codex reads the endpoint's key from; `with_codex` exports it in the sandbox's env.sh, so
+/// The variable Codex reads the endpoint's key from; `delivery::deliver` exports it in the sandbox's env.sh, so
 /// the key itself never appears on a command line (`ps`, the job log, the journal).
 pub const CODEX_KEY_VAR: &str = "GESPANN_CODEX_KEY";
 

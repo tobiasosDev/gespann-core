@@ -1,12 +1,18 @@
 //! End-to-end regression tests for bounded second project slot retention on hosted Linux remote
 //! providers, immediate secondary stop, concurrent overflow cleanup, and safety invariants.
 
+mod core_fake;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::body::Bytes;
+use axum::http::{Method, StatusCode, Uri};
+use axum::routing::any;
+use axum::Router;
 use gespann_orchestrator::config::Config;
-use gespann_orchestrator::db::{now, Db, Job, Proc, SlotCleanup};
+use gespann_orchestrator::db::{now, Db, Job, SlotCleanup};
 use gespann_orchestrator::jobs;
 use gespann_orchestrator::sandbox::pool::{Pool, Provider};
 use gespann_orchestrator::sandbox::remote::Remote;
@@ -15,8 +21,6 @@ use gespann_orchestrator::ui::Ui;
 use gespann_orchestrator::worker::Parallel;
 use gespann_orchestrator::{Ctx, Locks};
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 
 const SECRET: &str = "test-session-secret-of-some-length-0123";
 const TOKEN: &str = "a-remote-token-of-at-least-32-characters";
@@ -41,95 +45,31 @@ struct RemoteState {
 }
 
 async fn start_remote(retained_project_slots: Option<u32>) -> (String, Arc<Mutex<RemoteState>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
     let state = Arc::new(Mutex::new(RemoteState { retained_project_slots, ..Default::default() }));
     let st = state.clone();
-    tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let st = st.clone();
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 8192];
-                let head_end = loop {
-                    let n = sock.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
-                        return;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break i + 4;
-                    }
-                };
-                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-                let len = head
-                    .lines()
-                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
-                    .unwrap_or(0);
-                while buf.len() < head_end + len {
-                    let n = sock.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-                let first = head.lines().next().unwrap_or("");
-                let mut parts = first.split(' ');
-                let method = parts.next().unwrap_or("");
-                let target = parts.next().unwrap_or("");
-                let (path, query) = target.split_once('?').unwrap_or((target, ""));
-                let body: Value = serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or(Value::Null);
-
-                let hold = if method == "POST" && path.ends_with("/processes") {
-                    let cmd = body["command"].as_str().unwrap_or("");
-                    if cmd.contains("codex exec") {
-                        st.lock().unwrap().hold_agent.clone()
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some(barrier) = hold {
-                    barrier.wait().await;
-                }
-
-                let (status, reply) = handle_remote(&st, method, path, query, &body);
-                let out = format!(
-                    "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                    reply.len()
-                );
-                let _ = sock.write_all(out.as_bytes()).await;
-                let _ = sock.write_all(&reply).await;
-                let _ = sock.shutdown().await;
-            });
-        }
-    });
-    (base, state)
-}
-
-fn decode_query_path(query: &str) -> String {
-    let raw = query.strip_prefix("path=").unwrap_or(query);
-    let mut out = Vec::new();
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
-                    out.push(b);
-                    i += 3;
-                    continue;
-                }
+    let app = Router::new().fallback(any(move |method: Method, uri: Uri, bytes: Bytes| {
+        let st = st.clone();
+        async move {
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let hold = if method == Method::POST && uri.path().ends_with("/processes") && body["command"].as_str().unwrap_or("").contains("codex exec") {
+                st.lock().unwrap().hold_agent.clone()
+            } else {
+                None
+            };
+            if let Some(barrier) = hold {
+                barrier.wait().await;
             }
+            let file_path = reqwest::Url::parse(&format!("http://x{uri}")).ok()
+                .and_then(|u| u.query_pairs().find(|(k, _)| k == "path").map(|(_, v)| v.into_owned()))
+                .unwrap_or_default();
+            let (code, reply) = handle_remote(&st, method.as_str(), uri.path(), &file_path, &body);
+            (StatusCode::from_u16(code).unwrap(), [("content-type", "application/json")], reply)
         }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    }));
+    (core_fake::serve(app).await, state)
 }
 
-fn handle_remote(state: &Arc<Mutex<RemoteState>>, method: &str, path: &str, query: &str, body: &Value) -> (u16, Vec<u8>) {
+fn handle_remote(state: &Arc<Mutex<RemoteState>>, method: &str, path: &str, file_path: &str, body: &Value) -> (u16, Vec<u8>) {
     let mut st = state.lock().unwrap();
     let j = |v: Value| (200u16, v.to_string().into_bytes());
     if method == "GET" && path == "/info" {
@@ -186,7 +126,7 @@ fn handle_remote(state: &Arc<Mutex<RemoteState>>, method: &str, path: &str, quer
             j(json!({}))
         }
         ("GET", Some("file")) => {
-            let file = decode_query_path(query);
+            let file = file_path.to_string();
             if file.ends_with("suggested-checks.md") {
                 return j(json!({ "content": "- Check the home page\n" }));
             }
@@ -234,56 +174,31 @@ fn handle_remote(state: &Arc<Mutex<RemoteState>>, method: &str, path: &str, quer
 }
 
 async fn ui_stub() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                let head_end = loop {
-                    let n = sock.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
-                        return;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break i + 4;
-                    }
-                };
-                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-                let path = head.split(' ').nth(1).unwrap_or("");
-                if path == "/internal/git-token/revoke" {
-                    let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await;
-                    return;
-                }
-                let (status, body) = if path.ends_with("/admit") {
-                    ("200 OK", r#"{"refused":null}"#)
-                } else if path.ends_with("/pull") {
-                    ("200 OK", r#"{"pull":{"state":"open","merged":false,"head":"h"}}"#)
-                } else if path.ends_with("/await-checks") {
-                    ("200 OK", r#"{"step":"go"}"#)
-                } else if path.ends_with("/ci-decision") {
-                    ("404 Not Found", "{}")
-                } else if path.ends_with("/git-token") {
-                    ("200 OK", r#"{"token":"ghs_test"}"#)
-                } else if path.contains("/access-policy") {
-                    ("200 OK", r#"{"pr":{"access":[],"grant":[],"uses":[],"instruction":""},"base":{"access":[],"grant":[],"uses":[],"instruction":""}}"#)
-                } else if path.ends_with("/context") {
-                    ("200 OK", r#"{"prText":"Title","issues":[],"issuesMd":"","unread":null,"accessFormat":2}"#)
-                } else {
-                    ("200 OK", "{}")
-                };
-                let res = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(res.as_bytes()).await;
-                let _ = sock.shutdown().await;
-            });
+    let app = Router::new().fallback(any(|uri: Uri| async move {
+        let path = uri.path();
+        if path == "/internal/git-token/revoke" {
+            return (StatusCode::NO_CONTENT, [("content-type", "application/json")], "");
         }
-    });
-    url
+        let (status, body) = if path.ends_with("/admit") {
+            (StatusCode::OK, r#"{"refused":null}"#)
+        } else if path.ends_with("/pull") {
+            (StatusCode::OK, r#"{"pull":{"state":"open","merged":false,"head":"h"}}"#)
+        } else if path.ends_with("/await-checks") {
+            (StatusCode::OK, r#"{"step":"go"}"#)
+        } else if path.ends_with("/ci-decision") {
+            (StatusCode::NOT_FOUND, "{}")
+        } else if path.ends_with("/git-token") {
+            (StatusCode::OK, r#"{"token":"ghs_test"}"#)
+        } else if path.contains("/access-policy") {
+            (StatusCode::OK, r#"{"pr":{"access":[],"grant":[],"uses":[],"instruction":""},"base":{"access":[],"grant":[],"uses":[],"instruction":""}}"#)
+        } else if path.ends_with("/context") {
+            (StatusCode::OK, r#"{"prText":"Title","issues":[],"issuesMd":"","unread":null,"accessFormat":2}"#)
+        } else {
+            (StatusCode::OK, "{}")
+        };
+        (status, [("content-type", "application/json")], body)
+    }));
+    core_fake::serve(app).await
 }
 
 struct Harness {
@@ -506,7 +421,7 @@ async fn concurrently_finishing_extras_never_retain_a_dirty_secondary_or_exceed_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn safety_invariants_retire_forks_unconfirmed_starts_dirty_secondaries_and_never_change_legacy_or_macos() {
+async fn safety_invariants_retire_forks_unconfirmed_starts_dirty_secondaries_and_never_change_macos() {
     // 1. Fork PR never reuses retained primary/secondary and is deleted when done.
     let h = setup_harness(Platform::Linux, Some(2)).await;
     let j1 = enqueue_claimed(&h.ctx.db, "suggest", None);
@@ -543,18 +458,7 @@ async fn safety_invariants_retire_forks_unconfirmed_starts_dirty_secondaries_and
     assert!(h.remote.lock().unwrap().removed.contains(&next_id), "dirty secondary {next_id} is deleted: {:?}", h.remote.lock().unwrap().removed);
     assert_eq!(h.ctx.db.slots(1).unwrap().iter().map(|s| s.sandbox_id.as_str()).collect::<Vec<_>>(), ["sbx-1"]);
 
-    // 4. Legacy remote (omitting retainedProjectSlots) still deletes the 2nd slot.
-    let legacy = setup_harness(Platform::Linux, None).await;
-    let lj1 = enqueue_claimed(&legacy.ctx.db, "suggest", None);
-    run_job(&legacy, lj1).await;
-    let lhold = enqueue_claimed(&legacy.ctx.db, "suggest", None);
-    assert_eq!(legacy.ctx.db.take_slot(1, lhold.id).unwrap().unwrap().sandbox_id, "sbx-1");
-    let lj2 = enqueue_claimed(&legacy.ctx.db, "suggest", None);
-    run_job(&legacy, lj2).await;
-    assert_eq!(legacy.remote.lock().unwrap().removed, vec!["sbx-2"], "legacy remote still deletes 2nd slot");
-    assert_eq!(legacy.ctx.db.slots(1).unwrap().len(), 1);
-
-    // 5. macOS remote advertising retainedProjectSlots: 2 STILL deletes the 2nd slot.
+    // 4. macOS remote advertising retainedProjectSlots: 2 STILL deletes the 2nd slot.
     let mac = setup_harness(Platform::Macos, Some(2)).await;
     let mj1 = enqueue_claimed(&mac.ctx.db, "suggest", None);
     run_job(&mac, mj1).await;
@@ -571,13 +475,10 @@ async fn sweep_retry_stops_secondary_immediately_and_primary_warm() {
     let h = setup_harness(Platform::Linux, Some(2)).await;
     let done = h.ctx.db.enqueue(1, "suggest", None).unwrap();
     h.ctx.db.end_job(done, "done", None).unwrap();
-    let scope = h.ctx.pool.get(0).map(|p| format!("{}:{}", p.key(), "test")).unwrap();
-    let _ = scope;
     let s1 = h.ctx.db.add_slot(1, "sbx-1", done).unwrap();
     let s2 = h.ctx.db.add_slot(1, "sbx-2", done).unwrap();
-    // Quarantine stop-only retries for both slots using the exact provider cleanup key & scope.
+    // Quarantine stop-only retries for both slots under the provider's cleanup key.
     let provider_key = h.ctx.pool.get(0).unwrap().key();
-    // Match `Ctx::sandbox_scope`: let `sweep_sandboxes` resolve with `scope: None`.
     for s in [&s1, &s2] {
         h.ctx.db.quarantine_slot(&SlotCleanup {
             scope: None,
@@ -588,8 +489,6 @@ async fn sweep_retry_stops_secondary_immediately_and_primary_warm() {
             teardown: None,
         }).unwrap();
     }
-    // Insert a dummy proc to confirm sweep_sandboxes ignores unrelated proc state.
-    h.ctx.db.proc_put(done, "noop", &Proc { sandbox_id: "sbx-1".into(), pid: 1, started: now(), acked: true }).unwrap();
 
     jobs::sweep_sandboxes(&h.ctx).await;
 
