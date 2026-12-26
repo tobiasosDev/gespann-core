@@ -1418,7 +1418,7 @@ pub fn compact_notes(text: &str, file_path: &str) -> String {
     if trimmed.is_empty() || trimmed.len() <= MAX_INLINE || file_path.is_empty() {
         return trimmed.to_string();
     }
-    let lines: Vec<&str> = trimmed.lines().collect();
+    let lines: Vec<&str> = text.lines().collect();
     let mut headings: Vec<(usize, String, usize)> = vec![];
     let mut in_fence = false;
     for (i, line) in lines.iter().enumerate() {
@@ -1499,6 +1499,10 @@ mod tests {
         assert!(out.contains("- Alpha (L5-126)"));
         assert!(out.contains("  - Beta (L127-128)"));
         assert!(out.contains("sed -n 'START,ENDp' /p/NOTES.md"));
+        let with_blanks = format!("\n\n{raw}");
+        let out_blanks = compact_notes(&with_blanks, "/p/NOTES.md");
+        assert!(out_blanks.contains("- Alpha (L7-128)"), "{out_blanks}");
+        assert!(out_blanks.contains("  - Beta (L129-130)"), "{out_blanks}");
     }
 
     #[test]

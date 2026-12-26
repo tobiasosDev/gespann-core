@@ -16,7 +16,7 @@ export interface NotesSection {
 
 /** Extracts markdown `##` / `###` sections with 1-based inclusive line ranges. */
 export function indexNotes(text: string): { preamble: string; sections: NotesSection[]; totalLines: number } {
-  const lines = text.split("\n");
+  const lines = text.replace(/\r?\n$/, "").split(/\r?\n/);
   const headings: { level: number; title: string; line: number }[] = [];
   let inFence = false;
   for (let i = 0; i < lines.length; i++) {
@@ -55,7 +55,7 @@ export function compactNotes(text: string, filePath?: string, maxInline = MAX_IN
   if (!trimmed) return "";
   if (trimmed.length <= maxInline || !filePath) return trimmed;
 
-  const { preamble, sections, totalLines } = indexNotes(trimmed);
+  const { preamble, sections, totalLines } = indexNotes(text);
   const parts: string[] = [];
   if (preamble) {
     parts.push(preamble.length <= MAX_PREAMBLE ? preamble : `${preamble.slice(0, MAX_PREAMBLE).trimEnd()}\n…`);

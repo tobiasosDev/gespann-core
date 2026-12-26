@@ -7,7 +7,7 @@ import test from "node:test";
 import { defaultBaseUrl, imageLooksBlank, playwrightSearchDirs, resolvePlaywrightBrowsersPath, resolveStepUrl, runAssertions, safeShotName } from "../src/verify/batch.ts";
 import { buildContextPacket, DIFF_PATCH_FILE, DIFF_STAT_FILE, hasSpeedClaim } from "../src/verify/context.ts";
 import { compactNotes } from "../src/verify/notes.ts";
-import { picturePlan, promptFor, testerPrompt } from "../src/verify/prompt.ts";
+import { basePrompt, picturePlan, promptFor, testerPrompt } from "../src/verify/prompt.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
 import { requestedScreens } from "../.gespann/viewport-proof.mjs";
 
@@ -309,4 +309,70 @@ test("playwrightSearchDirs and resolvePlaywrightBrowsersPath find host-installed
   assert.ok(dirs.includes(join(hostHome, ".local", "lib", "node_modules", "@playwright", "mcp", "node_modules")));
   assert.equal(resolvePlaywrightBrowsersPath({ HOME: sandbox }, hostHome), hostBrowsers);
   assert.equal(resolvePlaywrightBrowsersPath({ HOME: sandbox, PLAYWRIGHT_BROWSERS_PATH: "/custom" }, hostHome), undefined);
+});
+
+test("compactNotes preserves real line numbers with leading blank lines and tester/base prompts keep recipe prompt intact", () => {
+  const bigBody = "Detail line about a specific fixture scenario.\n".repeat(120);
+  const leadingBlanks = `\n\n# Copy\n\nOverview.\n\n## Alpha\n${bigBody}\n### Beta\nMore details.\n`;
+  const indexed = compactNotes(leadingBlanks, "/p/NOTES.md");
+  assert.match(indexed, /- Alpha \(L7-128\)/);
+  assert.match(indexed, /  - Beta \(L129-130\)/);
+
+  const recipe = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://127.0.0.1:3000\n');
+  const shortNotes = `# Copy notes\n\n${"Notes detail line.\n".repeat(120)}`; // ~2300 chars
+  const recipePrompt = `## Tester rules\n\nNever delete customer records.\n${"Extra rule context.\n".repeat(120)}`; // ~2400 chars
+  const joinedAddendum = `${shortNotes.trim()}\n\n${recipePrompt.trim()}`; // > 4000 chars
+
+  // Joined addendum (e.g. from an older orchestrator that also passed notesFile) must not be re-compacted.
+  const promptWithJoined = testerPrompt({
+    repo: "o/r",
+    pr: 1,
+    head: "h",
+    base: "b",
+    url: "http://127.0.0.1:3000",
+    out: "/o",
+    work: "/w",
+    criteria: "",
+    recipe,
+    addendum: joinedAddendum,
+    notesFile: "/proj/NOTES.md",
+  });
+  assert.match(promptWithJoined, /Never delete customer records\./);
+  assert.doesNotMatch(promptWithJoined, /Tester rules \(L\d+-\d+\)/);
+
+  // Separate raw notes + addendum compacts only NOTES.md and preserves the full recipe prompt.
+  const promptSeparate = testerPrompt({
+    repo: "o/r",
+    pr: 1,
+    head: "h",
+    base: "b",
+    url: "http://127.0.0.1:3000",
+    out: "/o",
+    work: "/w",
+    criteria: "",
+    recipe,
+    notes: leadingBlanks,
+    notesFile: "/proj/NOTES.md",
+    addendum: recipePrompt,
+  });
+  assert.match(promptSeparate, /- Alpha \(L7-128\)/);
+  assert.match(promptSeparate, /Never delete customer records\./);
+  assert.doesNotMatch(promptSeparate, /Tester rules \(L\d+-\d+\)/);
+
+  const baseWithJoined = basePrompt({
+    repo: "o/r",
+    pr: 1,
+    head: "h",
+    base: "b",
+    url: "http://127.0.0.1:3000",
+    out: "/o",
+    work: "/w",
+    criteria: "",
+    recipe,
+    addendum: joinedAddendum,
+    notesFile: "/proj/NOTES.md",
+    claims: [{ expect: "Cart works", observed: "Failed", pre_existing: "Same on main" }],
+  });
+  assert.match(baseWithJoined, /Never delete customer records\./);
+  assert.doesNotMatch(baseWithJoined, /Tester rules \(L\d+-\d+\)/);
 });

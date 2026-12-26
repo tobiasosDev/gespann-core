@@ -2306,7 +2306,6 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
                 // The PR merged onto its base: the prompt reads the feature flags its diff touches from there.
                 "repoDir": b.repo,
                 "addendum": addendum,
-                "notesFile": notes_path,
                 "issues": issues,
                 "viewports": viewports,
             });
