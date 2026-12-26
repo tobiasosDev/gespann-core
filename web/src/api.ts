@@ -164,7 +164,7 @@ export interface KeyAgent {
   label: string | null;
   model: string | null;
   login: { state: "pending" | "connected" | "failed" | string; url: string | null; code: string | null; lines: string } | null;
-  /** Where the account is during a test, by the installation's configuration. Missing from older servers. */
+  /** Where the account is during a test, by the installation's configuration. */
   sandbox?: SandboxPlacement;
 }
 
@@ -613,19 +613,6 @@ export interface RunHistory {
   awaitingApproval: string | null;
 }
 
-/** A check the tester got through before it stopped, from a result that is not complete (newer runners). */
-export interface PartialCheck {
-  expect: string;
-  result: Check["result"] | null;
-  observed?: string;
-}
-
-/** A notice on a run that newer runners or servers may add: its kind decides where it goes; an unknown kind shows as a plain note. */
-export interface RunNotice {
-  kind: string;
-  text: string;
-}
-
 /** The run's result as gespann judged the tester's report. */
 export interface Judged {
   /** The worker's one decision about the run; absent on runs saved before it. */
@@ -633,14 +620,8 @@ export interface Judged {
   /** `headline`, `lead` and `changes` open the run page (newer runs); older runners wrote `changes` as plain lines. */
   verdict: { verdict: Outcome; summary: string; headline?: string; lead?: string; changes?: (Change | string)[]; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; untestedFlags?: string[]; proof: string[] } | null;
   problems: string[];
-  /** Screenshots that were valid in the sandbox but could not be shown later: the verdict stands. */
-  proofWarnings?: string[];
   /** Plain notes on the result, such as a feature-flag scan that failed. */
   notes?: string[];
-  notices?: RunNotice[];
-  /** false when the tester stopped before it finished; `partialChecks` holds what it got through. */
-  complete?: boolean;
-  partialChecks?: PartialCheck[];
   access?: AccessUse[];
   data?: DataState[];
   pdd?: PddSource;

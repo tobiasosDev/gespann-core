@@ -114,6 +114,4 @@ test("an account's sentence never says it goes in and that the installation has 
   // Once a promise ran out on an open page, the same whole sentence as unknown.
   const expired = withoutExpired({ codex: {}, openrouter: { sandbox: { place: "out", platforms: [], expiresIn: 10 } }, keyAgents: [] } as unknown as Settings, 0, 10);
   assert.equal(keptNote(expired.openrouter.sandbox, "this key"), "Kept encrypted. This installation has not said whether it keeps this key out of project sandboxes.");
-  // A server that says nothing about placement: the sentence from before.
-  assert.equal(keptNote(undefined, "this key"), "Kept encrypted and put into a sandbox only while a job runs.");
 });

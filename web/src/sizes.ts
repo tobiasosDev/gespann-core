@@ -30,8 +30,6 @@ export function cutsOf(files: string[], file: string | null | undefined): { size
 /** Width share of a size in a row where every size has the same height. */
 export const aspect = (s: Size) => s.width / s.height;
 
-export const sizeLabel = (s: Size) => `${s.name} ${s.width}x${s.height}`;
-
 /**
  * The sizes a check names, as the tester writes them at the start of `expect` or `observed`:
  * "[Small phone 375x667] the menu does not open", or several in one bracket. Smallest first.

@@ -41,14 +41,11 @@ import {
   Select,
   StatTile,
   Switch,
-  tabPanelId,
-  Tabs,
   Textarea,
   Toolbar,
   VerdictBand,
-  VerdictMark,
 } from "./components/ui.tsx";
-import { OUTCOMES, type OutcomeKey, VERDICTS } from "./outcome.ts";
+import { OUTCOMES, type OutcomeKey } from "./outcome.ts";
 import "./index.css";
 import { ThemeSwitch } from "./components/ThemeSwitch.tsx";
 import sample from "./assets/chariot-race.png";
@@ -98,7 +95,6 @@ const SECTIONS = [
   ["lists", "List, DataTable"],
   ["cards", "Card"],
   ["stats", "StatTile, PairTrend"],
-  ["tabs", "Tabs"],
   ["states", "States"],
   ["dialog", "Dialog"],
   ["picker", "Picker"],
@@ -115,7 +111,6 @@ function Gallery() {
   const [mail, setMail] = useState(true);
   const [gate, setGate] = useState(false);
   const [tick, setTick] = useState(true);
-  const [tab, setTab] = useState<"shots" | "video" | "log">("shots");
   const [dialog, setDialog] = useState(false);
   const [picker, setPicker] = useState(false);
   const [pick, setPick] = useState("");
@@ -180,20 +175,8 @@ function Gallery() {
           </div>
         </Spec>
 
-        <Spec id="outcomes" name="VerdictMark, OutcomeBadge, OutcomeIcon" use="How a run, PR or check stands. Words, tones and icons come from outcome.ts only.">
-          <div className="grid gap-3 sm:grid-cols-2">
-            {VERDICTS.map((k) => (
-              <VerdictMark key={k} outcome={k} />
-            ))}
-          </div>
-          <div className="mt-4 flex flex-wrap gap-3">
-            <VerdictMark outcome="error" size="sm" />
-            <VerdictMark outcome="running" size="sm" />
-            <VerdictMark outcome="fail" size="sm">
-              2 of 9 checks failed
-            </VerdictMark>
-          </div>
-          <List className="mt-6" label="Outcome vocabulary">
+        <Spec id="outcomes" name="OutcomeBadge, OutcomeIcon" use="How a run, PR or check stands. Words, tones and icons come from outcome.ts only.">
+          <List label="Outcome vocabulary">
             {ALL.map((k) => (
               <ListRow key={k} end={<OutcomeBadge outcome={k} />}>
                 <span className="flex items-start gap-2.5">
@@ -434,23 +417,6 @@ function Gallery() {
             <CardHeader title="Environment" description="A copy of your app with fakes for payments and mail." action={<Badge tone="ok">ready</Badge>} />
             <div className="px-4 py-3 text-body text-muted-foreground">Prepared 2 days ago from main at 4f2a9c1.</div>
           </Card>
-        </Spec>
-
-        <Spec id="tabs" name="Tabs" use="Switches what one area shows. For moving between pages use links.">
-          <Tabs
-            idBase="proof"
-            label="Proof"
-            value={tab}
-            onChange={setTab}
-            items={[
-              { value: "shots", label: "Screenshots", extra: <span className="text-small text-muted-foreground tabular-nums">12</span> },
-              { value: "video", label: "Video" },
-              { value: "log", label: "Log" },
-            ]}
-          />
-          <div role="tabpanel" id={tabPanelId("proof")} aria-labelledby={`proof-tab-${tab}`} className="mt-3 rounded-lg border border-border bg-card px-4 py-6 text-body text-muted-foreground">
-            {tab === "shots" ? "12 screenshots at 3 screen sizes." : tab === "video" ? "A 2-minute recording of the run." : "The tester's log, 340 lines."}
-          </div>
         </Spec>
 
         <Spec id="states" name="Notice, EmptyState, ErrorState, Loading" use="Every page and block has these three states; none of them is bare text.">

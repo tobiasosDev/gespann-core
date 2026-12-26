@@ -4,7 +4,7 @@ Read this before you change anything in `web/`. Pages compose the primitives bel
 
 ## Look: paper and night
 
-The app wears the look of gespann.app, so the landing page and the product read as one system (cloud `docs/DESIGN.md` describes the landing side). By day cool paper, after dark indigo night; the sidebar is night indigo in both. Indigo is the one accent. Archivo carries the text, Geist Pixel only the page titles gespann names ("Projects", "Settings") and verdict words ("Failed" in a run's verdict band, the mark in `VerdictMark`), Fragment Mono what users copy. A user's own words (a PR title, a repository name) stay in Archivo.
+The app wears the look of gespann.app, so the landing page and the product read as one system (cloud `docs/DESIGN.md` describes the landing side). By day cool paper, after dark indigo night; the sidebar is night indigo in both. Indigo is the one accent. Archivo carries the text, Geist Pixel only the page titles gespann names ("Projects", "Settings") and verdict words ("Failed" in a run's verdict band), Fragment Mono what users copy. A user's own words (a PR title, a repository name) stay in Archivo.
 
 The theme follows the system. The switch at the foot of the sidebar (also in the phone's drawer) picks light or dark and is remembered in this browser (`localStorage` key `gespann-theme`, `web/src/theme.ts`). `web/public/theme.js` runs in the `<head>` before the first paint and sets the `dark` class, so a reload never flashes the other theme; it is a file, not inline, because the CSP allows no inline script. Changing the theme has no transition, so it also respects reduced motion.
 
@@ -81,14 +81,13 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 |---|---|
 | `Button`, `LinkButton` | Actions. `default` for the one main action of a view, `outline` for a second, `ghost` in rows and toolbars, `danger` to delete or stop. `size`: `md`, `sm`, `icon`, `icon-sm` (give icon buttons an `aria-label`). `md` and `icon` are 44 px high on phones; `touch` and `icon-touch` up to 1023 px, for the top bar and the drawer. `size={null}` sets no height, for a button whose content sets it (two lines). |
 | `Badge` | A short state next to a name ("in the recipe"). Not for run or PR states. |
-| `OutcomeBadge` | How a run, PR or job stands, in the words of `outcome.ts`, with its glyph. `verdict` makes it the large one beside a run's title, the word in Geist Pixel. |
+| `OutcomeBadge` | How a run, PR or job stands, in the words of `outcome.ts`, with its glyph. |
 | `VerdictBand` | The top of a run page: the verdict word (the page's h1), whose problem it is, the counts, a detail (what the copy lacked, why a report was not accepted), the reason, notes and the actions. See "The run page" below. |
 | `Headline` | What a run's PR is about, in the tester's words: the one sentence in `text-display` that is not in Geist Pixel, a line under it, and the PR's own title in small. |
 | `ChapterPlayer` | The one video of a run page. It opens with a still picture closed in on what matters and one button; its bar shows a part per chapter in the tone of how that chapter went, on the `stage` in both themes. The bar is a range input (arrow keys move 5 s, space plays); full screen uses the browser's own controls. `quiet` outlines the button when the page's filled one is elsewhere. |
 | `ChapterList` | A line per change beside the video: how it went as a disc and, unless it works, in words, and its moment. The line plays from there, or leads to its check when the video has no moment for it. |
 | `FoldGroup` | Folds that belong together as one box: what a reader rarely opens. |
 | `Fold` | A part that starts closed and says what it holds ("27 passed checks"). Opens for printing; `open` and `onOpenChange` let a link open it. |
-| `VerdictMark` | A verdict in a small space (lists, the gallery). The only place capitals are used. |
 | `OutcomeIcon` | The outcome's glyph in its tone, e.g. in front of each check. |
 | `Card`, `CardHeader` | A bordered surface for one thing (a setup step, a report). Not for every block. |
 | `StatTile` | One number in a report's head, with its label and a line of context; `of` shows a share as a count with its total (`3 / 20`). |
@@ -105,7 +104,6 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 | `RadioList` | One of several options that each need a sentence (the model). Native radios underneath. In a form: `name`, `defaultValue`, `required`. |
 | `Switch` | On or off, applied at once (a mail, the merge gate). Never a "Turn on" button. A native checkbox with `role="switch"`, so it also works in a form. |
 | `Checkbox` | A box saved with its form. Takes every native input attribute (`name`, `value`, `defaultChecked`, `required`, `form`). |
-| `Tabs` | Switches what one area shows (screenshots, video, log). For moving between pages use links. |
 | `Picker` | Find one of many by typing and jump to it: a search field over a list of options in a modal (the project switcher). The caller filters and says how many match in `status`. |
 | `Drawer` | Navigation over the page below 1024 px, from the left. Every link inside closes it; `focus` names what takes focus first, scrolled so no row is cut at the top. |
 | `Dialog` | A modal question. Render it only while open; `required` stops Escape from closing it. On close, focus goes back to the element that opened it. |
@@ -114,14 +112,13 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 | `ErrorState` | Loading failed, said by its HTTP `status`: offline and server errors get Try again (amber, never red), a 401 "You are signed out" with Sign in again, a 404 or 403 the way back you pass in `back`. `what` names the thing with its article ("the run", "your settings"); `page` makes it the page's `h1`. |
 | `Loading` | Placeholder lines, invisible for the first 300 ms. Replaces "Loading…". `page` is the shape of a whole page. |
 | `Mono`, `Log` | Something to copy inline; raw output in a scrolling block. |
-| `MediaImage`, `MediaVideo` | Every customer screenshot, GIF and recording. Alone each brings its mat frame; inside a `MediaFrame` it uses that one. `className` sizes the media, `frameClassName` the frame it brings. |
+| `MediaImage`, `MediaVideo` | Every customer screenshot, GIF and recording. Alone each brings its mat frame; inside a `MediaFrame` it uses that one. `className` sizes the media. |
 | `MediaFrame` | The mat frame itself, when the frame is the control: `as="button"` (opens the viewer). `surface="stage"` only inside the full-screen viewer. |
-| `VideoLength` | Reads a recording's length without showing it (a tab label). |
 | `Artwork` | gespann's own pictures and people's avatars: no mat, because they are not customer media. |
 
 ## Outcome vocabulary
 
-One source: `web/src/outcome.ts` (`OUTCOMES`, `outcomeOf(run)`, `countText`). It has no React, so the server and tests import it too. `test/outcome.test.ts` and `test/comment.test.ts` check that the PR comment uses the same words and status icons.
+One source: `web/src/outcome.ts` (`OUTCOMES`, `outcomeOf(run)`). It has no React, so the server and tests import it too. `test/outcome.test.ts` and `test/comment.test.ts` check that the PR comment uses the same words and status icons.
 
 | Key | Word | Mark | Tone | Means |
 |---|---|---|---|---|
@@ -137,7 +134,7 @@ One source: `web/src/outcome.ts` (`OUTCOMES`, `outcomeOf(run)`, `countText`). It
 | `superseded` | Superseded | | muted | A newer push replaced this run before it finished. |
 | `cancelled` | Cancelled | | muted | Someone stopped this run before it finished. |
 
-Words are sentence case everywhere ("2 passed, 1 failed" inside a sentence). Capitals appear only as the mark inside `VerdictMark`. A gespann error is never red: red means the PR is broken. It shows the hollow dashed grey ring (`CircleDashed`, the comment's `untested` icon), never the Skipped icon, which is a verdict.
+Words are sentence case everywhere. A gespann error is never red: red means the PR is broken. It shows the hollow dashed grey ring (`CircleDashed`, the comment's `untested` icon), never the Skipped icon, which is a verdict.
 
 ## The run page
 
@@ -157,7 +154,7 @@ People land on a run from the PR's check, mostly because something failed. The p
 | Blocked, the tester named what the copy lacked | hatched edge | Blocked | the setting: "Add the Twint key" (`?access=`), "Add the test data" or "Fix the test copy" (`#environment`) |
 | Blocked, a failure the tester put down to the base branch where the comparison gave no answer | hatched edge | Blocked | Rerun |
 | Blocked, nothing named; or on a fork for a key; or a newer run of the same commit got further; or the result no longer counts | hatched edge | Blocked | none |
-| Report not accepted (rules), screenshots missing, tester stopped before it finished | dashed grey | Not judged | Rerun |
+| Report not accepted (rules), screenshots missing | dashed grey | Not judged | Rerun |
 | Could not test | dashed grey | Could not test | Rerun, or Open setup when there is no setup |
 | PR's other checks failed first, Merge conflict | dashed grey | Waiting for checks, Merge conflict | none |
 | Superseded | dashed grey | Superseded | Open run N (the run that replaced it) |
@@ -166,7 +163,6 @@ People land on a run from the PR's check, mostly because something failed. The p
 
 - A filled button appears only where this page offers the real next step. After a verdict the next step (fix and push) happens elsewhere, so the band of Failed and Passed has none; "Open pull request" and "Rerun" are outlined, and the filled button of the page is the video's. Where the band has a filled button, the video's is outlined.
 - The band names what it counts ("2 checks and 1 issue goal failed"), and the headings below use the same words ("What failed: 2 checks and 1 issue goal"). Blocked puts the first thing the copy lacked in the band; a report gespann did not accept lists why in the band, grouped by cause.
-- Notes under the band have a `kind`. A kind the page does not know (from a newer server or runner) shows as a plain note: never dropped, never given another meaning.
 - Below the story come only what failed, what was blocked and what is already broken on the base branch, each as a card with its proof. Everything else is folded in one box: the passed checks ("All 6 checks" when every one passed), other screenshots, "Test setup" (fakes, replays, data) and "Run details" (the tester's summary, commit, timing, log). The passed checks open by themselves only on a run with no video and no line per change. Six or more to look at get a short index first, grouped by Failed and Blocked (folded on phones).
 - Proof is readable where it stands: the cut of the size the check names ("[Laptop 1280x800] …"), else the smallest, at 3/4 of its own pixels or more, cropped from the top left (the proof lens in `components/ui/ui.css`). A phone-shaped shot stands beside the text, a wide one takes the card's width. The frame has its height before the image loads. The full screenshot and every size are one click away.
 - Every check, goal, target, flag and loose screenshot has its own address (`#check-5`); a link opens the fold it sits in, jumps to it (no smooth scroll, in either motion setting), holds it there while the page settles and moves focus there. The browser suite checks both motion settings. The link button on each card copies it.

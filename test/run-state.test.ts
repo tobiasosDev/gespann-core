@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { runHistory } from "../src/server/app.ts";
 import { Db, type Run } from "../src/server/db.ts";
 import type { Check, Goal, Judged, RunBrief, RunDetail, RunHistory } from "../web/src/api.ts";
-import { type BandKey, BANDS, bandKeyOf, bandOf, conflictHelp, countLine, errorKind, errorSteps, named, noticesOf, tally } from "../web/src/run-state.ts";
+import { type BandKey, BANDS, bandOf, conflictHelp, countLine, errorKind, errorSteps, named, tally } from "../web/src/run-state.ts";
 import { proofCut, sizesNamed } from "../web/src/sizes.ts";
 
 /** A finished run as the run page reads it; `v` is the tester's verdict, `judged` the rest of gespann's result, `extra` the run. */
@@ -35,7 +35,6 @@ const STATES: [string, RunDetail, BandKey, string, string, string | null][] = [
   ["rejected: flag not listed (#202)", run({ outcome: "FAIL" }, { verdict: "PASS", checks: [c("pass", { flag: "cart" })], problems: ["checks for the flag cart, which the verdict does not list as tested"] }), "rejected", "untested", "Not judged", "rerun"],
   ["proof missing in the sandbox (#212)", run({ outcome: "BLOCKED" }, { verdict: "PASS", checks: [c("pass")], problems: ["PASS without a screenshot in proof"] }), "proof", "untested", "Not judged", "rerun"],
   ["proof missing (older server)", run({ outcome: "BLOCKED" }, { verdict: "PASS", problems: ["The screenshot cart.png the verdict cites did not come over from the sandbox."] }), "proof", "untested", "Not judged", "rerun"],
-  ["tester stopped (#205)", run({ outcome: "BLOCKED", verdict: { verdict: null, problems: ["The tester ran out of time."], complete: false, partialChecks: [{ expect: "x", result: "pass" }] } }), "interrupted", "untested", "Not judged", "rerun"],
   ["blocked, a key named", run({}, { verdict: "BLOCKED", checks: [c("blocked", { fix: "A Stripe test key (STRIPE_SECRET_KEY)." })] }, { access: stripe }), "blocked", "copy", "Blocked", "setup"],
   ["blocked, data named (#202 gap)", run({}, { verdict: "BLOCKED", checks: [c("blocked", { fix: "A user with 500 points.", gap: "data" })] }), "blocked", "copy", "Blocked", "setup"],
   ["blocked, untested flag (#202)", run({}, { verdict: "BLOCKED", checks: [c("pass"), c("blocked", { fix: "add a flags.switch command to the recipe that switches cart on the copy", gap: "setup", flag: "cart", state: "on" })] }), "blocked", "copy", "Blocked", "setup"],
@@ -59,8 +58,6 @@ const STATES: [string, RunDetail, BandKey, string, string, string | null][] = [
 
 test("each state gets its band from one table: key, form, word, and a filled action only for a real next step", () => {
   for (const [name, r, key, form, word, primary] of STATES) {
-    assert.equal(bandKeyOf(r), key, name);
-    assert.deepEqual([BANDS[key].form, BANDS[key].word], [form, word], name);
     const b = bandOf(r);
     assert.deepEqual([b.key, b.form, b.word, b.primary?.kind ?? null], [key, form, word, primary], name);
   }
@@ -189,13 +186,11 @@ test("a fork's push that waits for a maintainer gives the exact command", () => 
   assert.equal(b.notes.at(-1)?.code, `/gespann test ${wait}`);
 });
 
-test("notices from newer runners and servers show; an unknown kind as a plain note", () => {
+test("verdict and credential notices appear in the band", () => {
   const r = run({ credential_note: "The tester's GitHub token was inside the sandbox during this run." }, { verdict: "PASS", checks: [c("pass")] }, {
     notes: ["gespann could not scan the PR diff for feature flags; only flags the tester found in the code were judged."],
-    notices: [{ kind: "quota-soon", text: "The tester's account is close to its limit." }, { kind: "", text: "  " }],
   });
-  assert.deepEqual(noticesOf(r).map((n) => n.kind), ["note", "quota-soon", "credential"]);
-  assert.deepEqual(bandOf(r).notes.map((n) => n.kind), ["note", "quota-soon", "credential"]);
+  assert.deepEqual(bandOf(r).notes.map((n) => n.kind), ["note", "credential"]);
 });
 
 test("a result that no longer counts leads with that and asks for no fix", () => {

@@ -90,40 +90,6 @@ export function ProofShots({ shots, files, src, label }: { shots: ProofShot[]; f
   );
 }
 
-/** The largest cut of a screenshot of the mirror, or the screenshot itself: what a thumbnail shows. */
-export function thumbOf(files: string[], file: string): string {
-  return cutsOf(files, file).at(-1)?.file ?? file;
-}
-
-/**
- * A row of thumbnails under the proof, one per item with a screenshot. The selected one is outlined and its
- * caption is in full colour; the images themselves are never dimmed or tinted, so a customer's colours stay true.
- */
-export function ProofStrip({ items, selected, onSelect }: { items: { key: string; label: string; thumb: string; icon?: ReactNode }[]; selected: string; onSelect: (key: string) => void }) {
-  return (
-    <div className="flex gap-3 overflow-x-auto border-t border-border p-3">
-      {items.map((it) => {
-        const on = it.key === selected;
-        return (
-          <button key={it.key} type="button" aria-pressed={on} onClick={() => onSelect(it.key)} className="group w-36 shrink-0 cursor-pointer text-left">
-            <MediaImage
-              src={it.thumb}
-              alt=""
-              loading="lazy"
-              className="aspect-video w-full object-cover object-left-top"
-              frameClassName={cn("p-0.5", on ? "border-info ring-2 ring-info ring-offset-1 ring-offset-card" : "group-hover:border-muted-foreground")}
-            />
-            <span className={cn("mt-1.5 flex items-center gap-1.5 text-small", on ? "font-medium text-foreground" : "text-muted-foreground")}>
-              {it.icon}
-              <span className="truncate">{it.label}</span>
-            </span>
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
 /** Every image of a list of screenshots for the full-screen viewer: each size of a mirror shot, largest first. */
 function viewerShots(shots: ProofShot[], files: string[], src: (f: string) => string): Shot[] {
   return shots.flatMap((s) => {

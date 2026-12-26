@@ -50,7 +50,7 @@ export const RULES: Record<Rule, { patterns: RegExp[]; fix: string }> = {
   },
   control: {
     patterns: [/<(?:button|input|select|textarea|dialog)\b/g, /\brole=["'](?:tab|tablist|radio|radiogroup|switch|checkbox|dialog)["']/g],
-    fix: "use Button, Input, Select, Textarea, Switch, Checkbox, Segmented, Chip, RadioList, Tabs or Dialog from components/ui.tsx",
+    fix: "use Button, Input, Select, Textarea, Switch, Checkbox, Segmented, Chip, RadioList or Dialog from components/ui.tsx",
   },
   media: {
     patterns: [/<(?:img|video)\b/g],
@@ -151,24 +151,12 @@ export function updated(m: Matched): Allow {
   return next;
 }
 
-/** The list for a fresh start: every hit. Only for bringing the check in, never to get a page through. */
-export function baseline(hits: Hit[]): Allow {
-  return updated({ allowed: hits.map((hit) => ({ hit, file: hit.file, entry: [hit.rule, hit.text, hit.source] })), fresh: [], unused: [] });
-}
-
 /** JSON with one entry per line, so a diff of the list shows exactly which violations went away. */
 export function serialise(allow: Allow): string {
   const files = Object.keys(allow).sort();
   if (!files.length) return "{}\n";
   const body = files.map((f) => `  ${JSON.stringify(f)}: [\n${(allow[f] ?? []).map((e) => `    ${JSON.stringify(e)}`).join(",\n")}\n  ]`).join(",\n");
   return `{\n${body}\n}\n`;
-}
-
-/** Allowed violations per rule, for the summary and the never-rises check. */
-export function totals(allow: Allow): Record<Rule, number> {
-  const t = { colour: 0, "font-size": 0, arbitrary: 0, control: 0, media: 0 };
-  for (const entries of Object.values(allow)) for (const [rule] of entries) t[rule]++;
-  return t;
 }
 
 function main(): void {

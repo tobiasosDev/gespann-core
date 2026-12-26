@@ -185,7 +185,7 @@ export function Run({ id }: { id: number }) {
   const live = r.status === "queued" || r.status === "running";
   const conflict = r.conflict ? (JSON.parse(r.conflict) as string[]) : null;
   /** The tester's report leads the page: what the PR is about, the video, a line per change. Not when nothing was judged. */
-  const reported = !live && !conflict && band.key !== "interrupted" && (!!v || (band.key !== "error" && r.files.length > 0));
+  const reported = !live && !conflict && (!!v || (band.key !== "error" && r.files.length > 0));
   // A report gespann did not accept is the tester's claim: its video stands, its words and marks do not.
   const story: Story = band.form === "untested" ? { headline: null, lead: null, rows: [], sizes: [] } : storyOf(r);
   const hasVideo = sourcesOf(r.files, r.base_ref).length > 0;
@@ -731,8 +731,6 @@ export function Run({ id }: { id: number }) {
     </Fold>
   );
 
-  const warnings = r.verdict?.proofWarnings ?? [];
-
   /** What a reviewer rarely needs: the tester's own summary, the commit, the timing and the log. */
   const detailsFold = (
     <Fold title="Run details" meta={
@@ -823,31 +821,6 @@ export function Run({ id }: { id: number }) {
         {r.error && (
           <Section title="What gespann saw">
             <Log text={r.error} />
-          </Section>
-        )}
-        {logFold}
-      </div>
-    );
-  } else if (band.key === "interrupted") {
-    const partial = r.verdict?.partialChecks ?? [];
-    body = (
-      <div className="flex flex-col gap-6">
-        <Section title="Where it stopped">
-          <StageStrip progress={r.progress} queued={false} stopped={r.finished} />
-        </Section>
-        {partial.length > 0 && (
-          <Section title="What the tester got through" description="Before it stopped. These are no verdict: the tester did not finish, and gespann did not judge them.">
-            <Card className="divide-y divide-border">
-              {partial.map((c, i) => (
-                <div key={`${i}-${c.expect}`} className="grid grid-cols-[1rem_minmax(0,1fr)] gap-x-2.5 px-4 py-3">
-                  <span className="flex h-6 items-center">{c.result ? RESULT_ICON[c.result] : null}</span>
-                  <div className="min-w-0">
-                    <p className="text-body break-words">{c.expect}</p>
-                    {c.observed && <p className="text-small break-words text-muted-foreground">{c.observed}</p>}
-                  </div>
-                </div>
-              ))}
-            </Card>
           </Section>
         )}
         {logFold}
@@ -980,18 +953,6 @@ export function Run({ id }: { id: number }) {
         </Notice>
       )}
       {r.verdict?.decision && <DecisionCard decision={r.verdict.decision} told={!!story.headline} />}
-      {warnings.length > 0 && (
-        <Card className="mb-6">
-          <CardHeader title="Could not show all proof" />
-          <ul className="list-disc space-y-1 py-3 pr-4 pl-9 text-body text-muted-foreground">
-            {warnings.map((w) => (
-              <li key={w} className="break-words">
-                {w}
-              </li>
-            ))}
-          </ul>
-        </Card>
-      )}
       {body}
       {/* A finished run's timing comes after its findings: it answers "why did it take so long", not "what broke". */}
       {!live && !reported && (

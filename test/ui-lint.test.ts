@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { type Allow, baseline, type Hit, match, scan, scanSource, serialise, totals, updated } from "../scripts/ui-lint.ts";
+import { type Allow, type Hit, match, type Rule, scanSource, serialise, updated } from "../scripts/ui-lint.ts";
+
+const baseline = (hits: Hit[]): Allow => updated({ allowed: hits.map((hit) => ({ hit, file: hit.file, entry: [hit.rule, hit.text, hit.source] })), fresh: [], unused: [] });
+const countByRule = (allow: Allow, rule: Rule) => Object.values(allow).flat().filter(([r]) => r === rule).length;
 
 const rules = (src: string) => scanSource("src/pages/X.tsx", src).map((h) => `${h.rule} ${h.text}`);
 
@@ -23,7 +26,7 @@ test("raw colours, off-scale sizes, arbitrary values and hand-built controls are
 
 test("raw images and videos are found, the media primitives are not", () => {
   assert.deepEqual(rules(`<img src={a} alt="" /><video src={b} controls />`), ["media <img", "media <video"]);
-  assert.deepEqual(rules(`<MediaImage src={a} alt="" /><MediaVideo src={b} /><Artwork src={c} alt="" /><VideoLength src={d} onLength={f} />`), []);
+  assert.deepEqual(rules(`<MediaImage src={a} alt="" /><MediaVideo src={b} /><Artwork src={c} alt="" />`), []);
 });
 
 test("arbitrary properties are found, with or without a variant", () => {
@@ -91,7 +94,10 @@ test("splitting a file keeps its allowance: moved lines are matched by content, 
   // --update records where the violations are now; the totals stay the same.
   const next = updated(m);
   assert.deepEqual(Object.keys(next).sort(), ["src/pages/Settings.tsx", "src/pages/settings/Agent.tsx"]);
-  assert.deepEqual(totals(next), totals(allow));
+  assert.deepEqual(
+    (["control", "arbitrary"] as const).map((r) => countByRule(next, r)),
+    (["control", "arbitrary"] as const).map((r) => countByRule(allow, r)),
+  );
   assert.deepEqual(match(hitsOf(after), next).fresh, []);
 });
 
@@ -110,7 +116,10 @@ test("a new violation fails, in a new file or an old one, and --update never tak
     ["<button"],
   );
   assert.equal(twice.fresh[0]?.line, 10, "the added line is the one reported, not the listed one");
-  for (const t of [m, twice]) assert.ok(Object.values(totals(updated(t))).every((n, i) => n <= Object.values(totals(allow))[i]!));
+  for (const t of [m, twice]) {
+    const next = updated(t);
+    for (const r of ["colour", "font-size", "arbitrary", "control", "media"] as const) assert.ok(countByRule(next, r) <= countByRule(allow, r));
+  }
 });
 
 test("editing a line around a listed violation in its file still passes; changing the violation itself does not", () => {
@@ -133,8 +142,8 @@ test("fixed violations show as unused and --update drops them; the list only shr
     m.unused.map((u) => u.entry[1]),
     ["<button"],
   );
-  assert.equal(totals(updated(m)).control, 0);
-  assert.equal(totals(updated(m)).arbitrary, 2);
+  assert.equal(countByRule(updated(m), "control"), 0);
+  assert.equal(countByRule(updated(m), "arbitrary"), 2);
 });
 
 function lintFixture(t: TestContext, file: string, source: string) {
@@ -173,17 +182,6 @@ test("the list is written one violation per line, and reads back the same", () =
   const text = serialise(allow);
   assert.deepEqual(JSON.parse(text), allow);
   assert.equal(text.split("\n").filter((l) => l.startsWith("    [")).length, 3);
-});
-
-test("the web app is within its allowance, and the primitives themselves are not scanned", () => {
-  const hits = scan("web");
-  const allow = JSON.parse(readFileSync("web/ui-lint-allow.json", "utf8")) as Allow;
-  const m = match(hits, allow);
-  assert.deepEqual(
-    m.fresh.map((h) => `web/${h.file}:${h.line} ${h.text}`),
-    [],
-  );
-  assert.ok(!hits.some((h) => h.file.startsWith("src/components/ui/")));
 });
 
 test("a new violation on a common line is reported in its own file, not charged to another file's entry", () => {

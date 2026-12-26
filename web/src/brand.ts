@@ -22,14 +22,6 @@ export const LOCKUP_VIEWBOX = "0 0 506 92";
 export const LOCKUP_MARK_TRANSFORM = "translate(-10.45 -9.45) scale(1.7414)";
 export const LOCKUP_WORDMARK_TRANSFORM = "translate(118 71.5)";
 
-export function markSvg(color = "currentColor"): string {
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${MARK_VIEWBOX}"><path d="${MARK_PATH}" fill="${color}"/></svg>`;
-}
-
-export function lockupSvg(color = "currentColor"): string {
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${LOCKUP_VIEWBOX}"><path d="${MARK_PATH}" transform="${LOCKUP_MARK_TRANSFORM}" fill="${color}"/><path d="${WORDMARK_PATH}" transform="${LOCKUP_WORDMARK_TRANSFORM}" fill="${color}"/></svg>`;
-}
-
 /** Browser favicon: black mark on a white rounded tile so it stays crisp in light and dark tab strips. */
 export function faviconSvg(): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#ffffff"/><path d="${MARK_PATH}" transform="translate(6.4 6.4) scale(0.8)" fill="#0a0a0a"/></svg>\n`;

@@ -24,7 +24,7 @@ export function withoutExpired(d: Settings, sent: number, now: number): Settings
 
 const PLATFORM = { linux: "Linux", macos: "macOS" } as const;
 
-/** What Settings says about a stored account before anything on where it goes (servers without placement). */
+/** What Settings says about a stored account before it is connected. */
 export const KEPT = "Kept encrypted and put into a sandbox only while a job runs.";
 
 /**
@@ -48,8 +48,5 @@ export function sandboxNote(s: SandboxPlacement | undefined, what: string): stri
   }
 }
 
-/**
- * The account's whole sentence: "Kept encrypted.", then `extra`, then where it is during a test. Only a
- * server that says nothing about placement gets the older `KEPT`, which says it goes into a sandbox.
- */
-export const keptNote = (s: SandboxPlacement | undefined, what: string, extra = "") => [s ? "Kept encrypted." : KEPT, extra, sandboxNote(s, what)].filter(Boolean).join(" ");
+/** The account's whole sentence: "Kept encrypted.", then `extra`, then where it is during a test. */
+export const keptNote = (s: SandboxPlacement | undefined, what: string, extra = "") => ["Kept encrypted.", extra, sandboxNote(s, what)].filter(Boolean).join(" ");

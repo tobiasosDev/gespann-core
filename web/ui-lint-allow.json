@@ -18,8 +18,7 @@
   ],
   "src/components/RunProof.tsx": [
     ["arbitrary","sm:flex-[var(--size-aspect)_1_0%]","className: cn(\"min-w-0 sm:flex-[var(--size-aspect)_1_0%]\", wide ? \"max-sm:basis-full\" : \"max-sm:basis-[calc(50%-0.375rem)]\"),"],
-    ["arbitrary","max-sm:basis-[calc(50%-0.375rem)]","className: cn(\"min-w-0 sm:flex-[var(--size-aspect)_1_0%]\", wide ? \"max-sm:basis-full\" : \"max-sm:basis-[calc(50%-0.375rem)]\"),"],
-    ["control","<button","<button key={it.key} type=\"button\" aria-pressed={on} onClick={() => onSelect(it.key)} className=\"group w-36 shrink-0 cursor-pointer text-left\">"]
+    ["arbitrary","max-sm:basis-[calc(50%-0.375rem)]","className: cn(\"min-w-0 sm:flex-[var(--size-aspect)_1_0%]\", wide ? \"max-sm:basis-full\" : \"max-sm:basis-[calc(50%-0.375rem)]\"),"]
   ],
   "src/components/Shots.tsx": [
     ["arbitrary","[overflow-wrap:anywhere]","<span className=\"min-w-0 text-muted-foreground [overflow-wrap:anywhere]\">{s.caption}</span>"],

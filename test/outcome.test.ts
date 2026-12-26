@@ -1,18 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { renderComment } from "../src/server/comment.ts";
-import { countText, OUTCOMES, type OutcomeKey, outcomeOf, VERDICTS, verdictKey } from "../web/src/outcome.ts";
+import { OUTCOMES, type OutcomeKey, outcomeOf, verdictKey } from "../web/src/outcome.ts";
 
-test("every outcome has one sentence-case word, and only the four verdicts have a capitalised mark", () => {
+test("every outcome has one sentence-case word and a full-sentence meaning", () => {
   const words = new Set<string>();
   for (const [key, o] of Object.entries(OUTCOMES)) {
     assert.match(o.word, /^[A-Z][a-z]+( [a-z]+)*$/, `${key}: "${o.word}" is not sentence case`);
     assert.ok(!words.has(o.word), `${key}: "${o.word}" is used twice`);
     words.add(o.word);
     assert.match(o.means, /\.$/, `${key}: the meaning is one full sentence`);
-    assert.equal(o.mark !== null, (VERDICTS as readonly string[]).includes(key), `${key}: only verdicts carry a mark`);
   }
-  for (const v of ["PASS", "FAIL", "BLOCKED", "SKIP"] as const) assert.equal(OUTCOMES[verdictKey(v)].mark, v);
 });
 
 test("a run maps to one outcome; a queued run that waits for CI is waiting, a failed one is not a FAIL", () => {
@@ -30,11 +28,6 @@ test("a run maps to one outcome; a queued run that waits for CI is waiting, a fa
     [run("done", "FAIL"), "fail"],
   ];
   for (const [r, want] of cases) assert.equal(outcomeOf(r), want, JSON.stringify(r));
-});
-
-test("counts read in the same words and leave out zeros", () => {
-  assert.equal(countText({ pass: 3, fail: 1, blocked: 0 }), "3 passed, 1 failed");
-  assert.equal(countText({}), "");
 });
 
 test("the PR comment names each verdict with the app's word", () => {

@@ -23,7 +23,6 @@ export type BandKey =
   | "blocked"
   | "rejected"
   | "proof"
-  | "interrupted"
   | "skip"
   | "ci"
   | "error"
@@ -47,7 +46,6 @@ export const BANDS: Record<BandKey, { form: BandForm; word: string; outcome: Out
   blocked: { form: "copy", word: "Blocked", outcome: "blocked" },
   rejected: { form: "untested", word: "Not judged", outcome: "error" },
   proof: { form: "untested", word: "Not judged", outcome: "error" },
-  interrupted: { form: "untested", word: "Not judged", outcome: "error" },
   error: { form: "untested", word: OUTCOMES.error.word, outcome: "error" },
   ci: { form: "untested", word: OUTCOMES.waiting.word, outcome: "waiting" },
   conflict: { form: "untested", word: OUTCOMES.conflict.word, outcome: "conflict" },
@@ -270,7 +268,7 @@ function failedWith(t: Tally) {
  * Order matters: a run that never finished, never merged or never ran has nothing judged, whatever its
  * outcome says; a finished run is judged by what the tester's report holds and whether gespann accepted it.
  */
-export function bandKeyOf(r: RunDetail): BandKey {
+function bandKeyOf(r: RunDetail): BandKey {
   if (r.status === "running") return "running";
   if (outcomeOf(r) === "waiting") return "waiting";
   if (r.status === "queued") return "queued";
@@ -279,7 +277,6 @@ export function bandKeyOf(r: RunDetail): BandKey {
   if (r.status === "failed") return "error";
   if (r.outcome === "SKIP") return r.ci_failed || /other checks failed first/i.test(r.error ?? "") ? "ci" : "skip";
   const j = r.verdict;
-  if (j?.complete === false) return "interrupted";
   const v = j?.verdict ?? null;
   // A finished run without the tester's report: nothing was judged.
   if (!v) return r.outcome === "PASS" ? "pass" : "rejected";
@@ -342,17 +339,15 @@ function historyNotes(r: RunDetail, key: BandKey, same: ReturnType<typeof sameCo
 }
 
 /**
- * Notices the result and the run carry, in the band's words. Verdict notes (a feature-flag scan that failed),
- * the sentence on a tester credential that was inside the sandbox, and any `notices` a newer runner adds:
- * a kind this page does not know shows as a plain note, never dropped and never dressed as something else.
+ * Notices the result and the run carry, in the band's words: verdict notes (e.g. a feature-flag scan that failed)
+ * and the sentence on a tester credential that was inside the sandbox.
  */
-export function noticesOf(r: Pick<RunDetail, "verdict" | "credential_note">): Note[] {
+function noticesOf(r: Pick<RunDetail, "verdict" | "credential_note">): Note[] {
   const j: Partial<Judged> = r.verdict ?? {};
   const out: Note[] = [];
   for (const text of j.notes ?? []) if (typeof text === "string" && text.trim()) out.push({ kind: "note", text: text.trim() });
   // Notes on feature flags that do not change the result (src/verify/verdict.ts).
   for (const text of j.flagNotes ?? []) if (typeof text === "string" && text.trim()) out.push({ kind: "flag-note", text: text.trim() });
-  for (const n of j.notices ?? []) if (n && typeof n.text === "string" && n.text.trim()) out.push({ kind: typeof n.kind === "string" && n.kind ? n.kind : "note", text: n.text.trim() });
   if (r.credential_note?.trim()) out.push({ kind: "credential", text: r.credential_note.trim() });
   return out;
 }
@@ -476,15 +471,6 @@ export function bandOf(r: RunDetail): Band {
     }
     case "skip":
       Object.assign(band, { kicker: "Nothing in this change needed a test in the app.", reason: v?.summary?.trim() || r.error || null, secondary: [...open, rerun] });
-      break;
-    case "interrupted":
-      Object.assign(band, {
-        kicker: "Not a verdict on your PR: the tester stopped before it finished.",
-        reason: r.verdict?.problems?.[0] ?? null,
-        counts: null,
-        primary: rerun,
-        secondary: open,
-      });
       break;
     case "proof":
     case "rejected":

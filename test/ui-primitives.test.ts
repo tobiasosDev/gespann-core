@@ -82,7 +82,6 @@ test("on phones every control is at least 44 px to touch: fields and buttons gro
     h(ui.Switch, { label: "x" }),
   ])
     assert.match(html(el), /\bui-hit\b/);
-  assert.match(html(h(ui.Tabs, { label: "Proof", idBase: "p", value: "a", onChange: () => {}, items: [{ value: "a", label: "A" }] })), /\bh-11 sm:h-8\b/);
 });
 
 test("OutcomeBadge takes a className like every other primitive", () => {
@@ -136,7 +135,6 @@ test("closing a Dialog leaves focus alone when an action moved it elsewhere, or 
 
 /** Classes that change how an image's own pixels look: never on customer media or the element around it. */
 const DIMS = /\b(?:opacity-(?!100\b)\d+|grayscale|sepia|saturate-\d+|brightness-\d+|contrast-\d+|hue-rotate-\d+|invert|mix-blend-[a-z-]+)\b/;
-/** Each <button>…<img> pair in `markup`: the button's and the image's class lists. */
 // A thumbnail: its button, the media frame inside it when the button is not the frame itself, and the image.
 const thumbs = (markup: string) =>
   [...markup.matchAll(/<button\b([^>]*)>\s*(?:<div\b([^>]*)>\s*)?<img\b[^>]*class="([^"]*)"/g)].map((m) => {
@@ -146,15 +144,6 @@ const thumbs = (markup: string) =>
   });
 
 test("screenshot thumbnails keep the customer's colours: the selected one is outlined, none is dimmed or tinted", async () => {
-  const { ProofStrip } = await vite.ssrLoadModule("/src/components/RunProof.tsx");
-  const items = ["a", "b", "c"].map((key) => ({ key, label: `Check ${key}`, thumb: `/p/${key}.png` }));
-  const strip = thumbs(html(h(ProofStrip, { items, selected: "b", onSelect: () => {} })));
-  assert.equal(strip.length, 3);
-  for (const t of strip) assert.doesNotMatch(`${t.button} ${t.frame} ${t.img}`, DIMS);
-  for (const t of strip) assert.equal(t.surface, "mat", "each thumbnail sits on the mat");
-  assert.match(strip[1]?.frame ?? "", /ring-2 ring-info/, "the selected thumbnail has a ring");
-  assert.doesNotMatch(strip[0]?.frame ?? "", /ring-2/);
-
   const { ShotViewer } = await vite.ssrLoadModule("/src/components/Shots.tsx");
   const shots = ["a", "b", "c"].map((k) => ({ src: `/p/${k}.png`, caption: `Shot ${k}` }));
   const film = thumbs(html(h(ShotViewer, { shots, index: 1, onIndex: () => {}, onClose: () => {} })));

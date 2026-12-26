@@ -4,7 +4,7 @@
 // The tester writes the words (`headline`, `lead`, `changes` in the verdict). How each change went is never its
 // word: it follows from the checks the change names, so the list cannot say more than gespann judged.
 
-import type { Change, Check, Chapter, Goal, Reference, RunDetail } from "./api.ts";
+import type { Change, Check, Goal, Reference, RunDetail } from "./api.ts";
 import { cutsOf, proofCut, type Size, sizeOfFile, sizesNamed } from "./sizes.ts";
 
 /** How a change went: it works, it does not, the copy could not show it, it is as broken on the base, nobody tested it. */
@@ -206,5 +206,3 @@ export const clock = (s: number) => {
   const t = Math.max(0, Math.floor(s));
   return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
 };
-
-export type { Chapter };
