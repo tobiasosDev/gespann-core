@@ -245,6 +245,7 @@ test("runAssertions checks bare selector visibility and rejects malformed or unk
     press: async () => undefined,
     hover: async () => undefined,
     upload: async () => undefined,
+    wait: async () => undefined,
     scroll: async () => undefined,
     expectDialog: () => undefined,
     evaluate: async () => undefined,
