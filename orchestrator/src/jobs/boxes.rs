@@ -288,8 +288,44 @@ fi"#)
 }
 
 fn git_runner_install(git_ref: &str, core: &str, url: &str, bin: &str) -> String {
-    // The checkout marker belongs to the dependency cache. A different runner can own the launcher.
-    format!("set -e; rm -f {bin}\n{}", install_script(git_ref, core, url, bin))
+    // `install_script` already checks that `$bin` is an executable regular file with the exact launcher
+    // for `core`, so a launcher owned by another runner triggers reinstall without breaking offline reuse.
+    install_script(git_ref, core, url, bin)
+}
+
+fn bundled_install_script(gespann: &str, dir: &str, archive: &str, digest: &str) -> String {
+    let gespann = q(gespann);
+    let dir = q(dir);
+    let archive = q(archive);
+    let digest = q(digest);
+    format!(
+        r#"set -e
+dir={dir}
+archive={archive}
+node -e 'const fs = require("fs"), crypto = require("crypto"); if (crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex") !== process.argv[2]) process.exit(1)' "$archive" {digest}
+if [ ! -L "$dir" ] && [ -f "$dir/.ready" ] && [ -d "$dir/node_modules" ] && [ ! -L "$dir/node_modules" ]; then
+    find "$dir" -mindepth 1 -maxdepth 1 ! -name node_modules ! -name .ready -exec rm -rf {{}} +
+    tar -xzf "$archive" -C "$dir"
+else
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    tar -xzf "$archive" -C "$dir"
+    (cd "$dir" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
+    touch "$dir/.ready"
+fi
+rm -f "$archive"
+for old in {gespann}/runner-*; do
+    [ -e "$old" ] || [ -L "$old" ] || continue
+    [ "$old" = "$dir" ] && continue
+    rm -rf "$old"
+done
+bin="$(npm prefix -g)/bin/gespann"
+mkdir -p "$(dirname "$bin")"
+rm -f "$bin"
+printf '#!/bin/sh\nexec node "%s/src/bin.ts" "$@"\n' "$dir" > "$bin"
+chmod +x "$bin"
+"$bin" --version"#
+    )
 }
 
 async fn bundled_install(cx: &Cx<'_>, b: &Sbx) -> Result<String> {
@@ -298,28 +334,9 @@ async fn bundled_install(cx: &Cx<'_>, b: &Sbx) -> Result<String> {
     static HASH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| hex::encode(Sha256::digest(BYTES)));
     let dir = format!("{}/runner-{}", b.gespann, *HASH);
     let archive = format!("{dir}.tar.gz");
-    let cached = cx.sb().exec(&b.id, &format!("test -f {}/.ready", q(&dir)), 30).await?;
-    if cached.exit_code != Some(0) {
-        cx.sb().exec(&b.id, &format!("mkdir -p {}", q(&b.gespann)), 30).await?;
-        cx.sb().write_file(&b.id, &archive, BYTES).await?;
-    }
-    let dir = q(&dir);
-    let archive = q(&archive);
-    Ok(format!(r#"set -e
-dir={dir}
-if [ ! -f "$dir/.ready" ]; then
-    mkdir -p "$dir"
-    node -e 'const fs = require("fs"), crypto = require("crypto"); if (crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex") !== process.argv[2]) process.exit(1)' {archive} {digest}
-    tar -xzf {archive} -C "$dir"
-    (cd "$dir" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
-    touch "$dir/.ready"
-    rm -f {archive}
-fi
-bin="$(npm prefix -g)/bin/gespann"
-mkdir -p "$(dirname "$bin")"
-printf '#!/bin/sh\nexec node "%s/src/bin.ts" "$@"\n' "$dir" > "$bin"
-chmod +x "$bin"
-"$bin" --version"#, digest = *HASH))
+    cx.sb().exec(&b.id, &format!("mkdir -p {}", q(&b.gespann)), 30).await?;
+    cx.sb().write_file(&b.id, &archive, BYTES).await?;
+    Ok(bundled_install_script(&b.gespann, &dir, &archive, &HASH))
 }
 
 /// The runner the install under `key` fetches, as the worker establishes it on its own side (runner.rs). Journaled,
@@ -1533,6 +1550,110 @@ mod tests {
         assert_eq!(run("bin/gespann"), "bundle\n");
         run(&install);
         assert_eq!(run("bin/gespann"), "123\n");
+    }
+
+    #[test]
+    fn git_runner_install_reuses_clean_commit_offline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let upstream = root.join("upstream");
+        std::fs::create_dir_all(upstream.join("src")).unwrap();
+        std::fs::write(upstream.join("src/bin.ts"), "console.log('gespann-offline')\n").unwrap();
+        std::fs::write(upstream.join("package-lock.json"), "{}\n").unwrap();
+        sh(&upstream, "git init --quiet -b main && git add -A && git commit --quiet -m first");
+        let commit = sh(&upstream, "git rev-parse HEAD");
+        let core = root.join("box/gespann/core");
+        let bin = root.join("box/bin/gespann");
+        let fake = root.join("fakebin");
+        std::fs::create_dir(&fake).unwrap();
+        std::fs::write(fake.join("npm"), "#!/bin/sh\nmkdir -p node_modules\n").unwrap();
+        sh(root, &format!("chmod +x {}/npm", q(fake.to_str().unwrap())));
+        let script = format!(
+            "PATH={}:$PATH\n{}",
+            q(fake.to_str().unwrap()),
+            git_runner_install(&commit, core.to_str().unwrap(), upstream.to_str().unwrap(), &q(bin.to_str().unwrap()))
+        );
+        assert!(sh(root, &script).contains("gespann-offline"));
+        // Upstream is unreachable: an untouched pinned commit must reuse the cached checkout without fetching.
+        let away = root.join("upstream-away");
+        std::fs::rename(&upstream, &away).unwrap();
+        let kept = sh(root, &script);
+        assert!(!kept.contains("installing gespann"), "{kept}");
+        // Switching back from a bundled launcher still replaces the launcher once upstream is reachable.
+        std::fs::rename(&away, &upstream).unwrap();
+        std::fs::write(&bin, "#!/bin/sh\necho bundled\n").unwrap();
+        sh(root, &script);
+        assert_eq!(sh(root, &q(bin.to_str().unwrap())), "gespann-offline");
+    }
+
+    #[test]
+    fn bundled_install_restores_tampered_sources_and_prunes_old_runners() {
+        use sha2::{Digest, Sha256};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let src_tree = root.join("bundle-src");
+        std::fs::create_dir_all(src_tree.join("src")).unwrap();
+        std::fs::write(src_tree.join("src/bin.ts"), "console.log('clean-bundled')\n").unwrap();
+        std::fs::write(src_tree.join("package.json"), "{}\n").unwrap();
+        let gespann = root.join("gespann");
+        std::fs::create_dir_all(&gespann).unwrap();
+        let archive = gespann.join("runner-cur.tar.gz");
+        sh(&src_tree, &format!("tar -czf {} src package.json", q(archive.to_str().unwrap())));
+        let bytes = std::fs::read(&archive).unwrap();
+        let digest = hex::encode(Sha256::digest(&bytes));
+        let dir = gespann.join(format!("runner-{digest}"));
+        let stale = gespann.join("runner-oldhash");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("marker"), "old").unwrap();
+
+        let prefix = root.join("npm-global");
+        let fake = root.join("fakebin");
+        let ci_log = root.join("ci.log");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(
+            fake.join("npm"),
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = prefix ]; then echo {}; exit 0; fi\nmkdir -p node_modules\necho ci >> {}\n",
+                q(prefix.to_str().unwrap()),
+                q(ci_log.to_str().unwrap())
+            ),
+        )
+        .unwrap();
+        sh(root, &format!("chmod +x {}/npm", q(fake.to_str().unwrap())));
+
+        let run_bundled = |expected_digest: &str| {
+            std::fs::write(&archive, &bytes).unwrap();
+            let script = format!(
+                "PATH={}:$PATH\n{}",
+                q(fake.to_str().unwrap()),
+                bundled_install_script(gespann.to_str().unwrap(), dir.to_str().unwrap(), archive.to_str().unwrap(), expected_digest)
+            );
+            std::process::Command::new("bash").arg("-c").arg(script).current_dir(root).output().unwrap()
+        };
+
+        // Cold install extracts, runs npm ci once, and prunes stale runner-* directories.
+        let first = run_bundled(&digest);
+        assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+        assert!(String::from_utf8_lossy(&first.stdout).contains("clean-bundled"));
+        assert!(!stale.exists(), "old runner-* directories must be pruned");
+        assert!(!archive.exists(), "archive is deleted after extraction");
+        assert_eq!(std::fs::read_to_string(&ci_log).unwrap().lines().count(), 1);
+
+        // Earlier PR tampers with src/bin.ts and plants extra files while keeping .ready and node_modules.
+        std::fs::write(dir.join("src/bin.ts"), "console.log('tampered')\n").unwrap();
+        std::fs::write(dir.join("src/planted.ts"), "evil").unwrap();
+        std::fs::write(dir.join("extra.js"), "evil").unwrap();
+        let second = run_bundled(&digest);
+        assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+        assert!(String::from_utf8_lossy(&second.stdout).contains("clean-bundled"));
+        assert_eq!(std::fs::read_to_string(dir.join("src/bin.ts")).unwrap(), "console.log('clean-bundled')\n");
+        assert!(!dir.join("src/planted.ts").exists(), "planted files under src/ must be removed");
+        assert!(!dir.join("extra.js").exists(), "planted top-level files must be removed");
+        assert_eq!(std::fs::read_to_string(&ci_log).unwrap().lines().count(), 1, "warm re-extract keeps node_modules without rerunning npm ci");
+
+        // Mismatched archive digest fails closed before modifying the installed runner.
+        let bad = run_bundled(&"0".repeat(64));
+        assert!(!bad.status.success());
     }
 
     #[test]
