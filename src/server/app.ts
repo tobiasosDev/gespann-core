@@ -944,9 +944,11 @@ export function createApp(d: AppDeps): Hono<Env> {
     const jira = p.source ? null : db.jira(p.owner_id);
     const legacyProjects = legacyJiraProjects(legacyScope, jira?.jira_token ? jira.jira_url : null);
     const trackerPolicy = { ...savedPolicy, jiraProjects: [...new Set([...savedPolicy.jiraProjects, ...legacyProjects])] };
+    const projectFilter = db.projectEvidence(p.id);
     return c.json({
       ...rest,
-      setup_error: rest.setup_error ? db.projectEvidence(p.id)(rest.setup_error) : rest.setup_error,
+      setup_error: rest.setup_error ? projectFilter(rest.setup_error) : rest.setup_error,
+      notes: rest.notes ? projectFilter(rest.notes) : rest.notes,
       codex: config.codexEndpoint ? "connected" : (owner?.codex_state ?? "none"),
       codex_account: config.codexEndpoint ? "own endpoint" : (owner?.codex_account ?? null),
       codex_model: owner?.codex_model ?? null,

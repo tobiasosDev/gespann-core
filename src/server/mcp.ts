@@ -295,7 +295,14 @@ function overview(d: McpDeps, userId: number): ToolResult {
   return json({
     github_app: { repositories: d.db.repos(userId).length, install_url: installOf(d) },
     tester: testerOf(d, userId),
-    projects: projects.map((p) => ({ project_id: p.id, repo: p.repo, setup: p.setup, setup_error: p.setup_error, testing_prs: !!p.active, url: projectUrl(d, p) })),
+    projects: projects.map((p) => ({
+      project_id: p.id,
+      repo: p.repo,
+      setup: p.setup,
+      setup_error: p.setup_error ? d.db.projectEvidence(p.id)(p.setup_error) : p.setup_error,
+      testing_prs: !!p.active,
+      url: projectUrl(d, p),
+    })),
     next: nextFor(d, userId),
   });
 }
@@ -303,6 +310,8 @@ function overview(d: McpDeps, userId: number): ToolResult {
 /** One project's environment: its state, why it failed, the end of the setup log, keys still missing, the setup screenshot. */
 function projectSetup(d: McpDeps, v: Viewer, p: Project): ToolResult {
   const job = d.db.lastJob(p.id, "setup");
+  const projectFilter = d.db.projectEvidence(p.id);
+  const jobFilter = job ? d.db.projectEvidence(p.id, job.id) : projectFilter;
   const listed = savedAccess(p) ?? [];
   const stored = new Set(d.db.accessKeys(p.id).map((k) => k.name));
   const missing = listed.filter((x) => !stored.has(x.name)).map((x) => ({ name: x.name, about: x.about }));
@@ -314,11 +323,17 @@ function projectSetup(d: McpDeps, v: Viewer, p: Project): ToolResult {
     owner,
     url: projectUrl(d, p),
     setup: p.setup,
-    setup_error: p.setup_error,
+    setup_error: p.setup_error ? projectFilter(p.setup_error) : p.setup_error,
     testing_prs: !!p.active,
     recipe: p.recipe ? "written (.gespann/verify.yml)" : null,
-    notes: p.notes ? p.notes.slice(0, 4000) : null,
-    setup_job: job ? { status: job.status, started: job.started, finished: job.finished, error: job.error, log_tail: job.log.split("\n").slice(-SETUP_LOG_LINES).join("\n") } : null,
+    notes: p.notes ? projectFilter(p.notes.slice(0, 4000)) : null,
+    setup_job: job ? {
+      status: job.status,
+      started: job.started,
+      finished: job.finished,
+      error: job.error ? jobFilter(job.error) : job.error,
+      log_tail: jobFilter(job.log.split("\n").slice(-SETUP_LOG_LINES).join("\n")),
+    } : null,
     ...(missing.length ? { keys_missing: { services: missing, how: `the recipe fakes these services; for real access the owner (${owner}) pastes each key on the project page (${projectUrl(d, p)}), never in the chat` } } : {}),
     next: "operator" in v ? "" : nextFor(d, v.userId, p),
   };

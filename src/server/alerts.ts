@@ -82,7 +82,9 @@ export async function alertJobEnded(d: AlertDeps, jobId: number): Promise<void> 
   const rule = alertRules(d.db, p.owner_id).find((r) => r.id === c.hit);
   if (!owner?.email || !rule?.on || streak.mailed || streak.count < rule.after) return;
   if (!d.db.claimStreakMail(p.id, c.hit, job.id, rule.after)) return;
-  const mail = alertMail(d.config.baseUrl, c.hit, streak.count, p, job, run, owner);
+  const raw = alertMail(d.config.baseUrl, c.hit, streak.count, p, job, run, owner);
+  const filter = run ? d.db.evidence(run.id) : d.db.projectEvidence(p.id, job.id);
+  const mail = { ...raw, text: filter(raw.text) };
   try {
     await d.mailer.send(mail);
   } catch (err) {
