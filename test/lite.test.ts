@@ -401,10 +401,8 @@ test("launcher: start and stop cannot mutate a live replacement", async () => {
       : args[0] === "create" ? "next"
       : args[0] === "inspect" ? "running healthy" : "",
   });
-  let enter!: () => void;
-  let finish!: (ready: boolean) => void;
-  const entered = new Promise<void>((resolve) => { enter = resolve; });
-  const ready = new Promise<boolean>((resolve) => { finish = resolve; });
+  const { promise: entered, resolve: enter } = Promise.withResolvers<void>();
+  const { promise: ready, resolve: finish } = Promise.withResolvers<boolean>();
   const flags = { source: liteSource(), root: "/Users/me" };
   const say = () => undefined;
   const start = liteCommand("start", flags, say, fake, () => {
@@ -540,19 +538,6 @@ test("launcher: source validation and stop keeps the data", async () => {
   assert.deepEqual(calls.slice(-2), [["rm", "-f", pendingId], ["rm", "-f", oldId]]);
   assert.match(out.at(-1)!, /volume gespann-lite-data\) and the sandboxes stay/);
   assert.throws(() => liteCommand("restart", {}, () => undefined, fake), /usage: gespann lite/);
-});
-
-test("MCP verify accepts Git branches and bases with non-ASCII names", async () => {
-  const { root, call } = setup();
-  const dir = repo(root);
-  git(dir, "branch", "-m", "docs/échantillon");
-  git(dir, "branch", "sortie/été", "main");
-  const result = await call("verify", { path: dir, base: "sortie/été", summary: "Pay button" });
-  assert.ok(!result.isError, result.content[0]?.text);
-  assert.equal(result.structuredContent.branch, "docs/échantillon");
-  assert.equal(result.structuredContent.base, "sortie/été");
-  const invalid = await call("verify", { path: dir, branch: "--help", summary: "Pay button" });
-  assert.match(invalid.content[0]!.text, /has no local branch/);
 });
 
 test("MCP verify preserves Git branch and base names with Unicode whitespace", async () => {

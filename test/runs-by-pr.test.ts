@@ -135,11 +135,9 @@ test("the sync marks PRs merged or closed before gespann stored it, and tracks u
   assert.deepEqual(db.closedPrs(p), [{ pr: 1, merged: true }, { pr: 2, merged: false }]);
   repoId = 1;
   // The GitHub read has to wait for any in-flight webhook work for that PR.
-  let release!: () => void;
-  const busy = new Promise<void>((resolve) => { release = resolve; });
+  const { promise: busy, resolve: release } = Promise.withResolvers<void>();
   const locked = withPrLock(db.project(p)!, 2, () => busy);
-  let reached!: () => void;
-  const atCandidate = new Promise<void>((resolve) => { reached = resolve; });
+  const { promise: atCandidate, resolve: reached } = Promise.withResolvers<void>();
   const project = db.project.bind(db);
   let candidates = 0;
   db.project = (id) => {
@@ -168,10 +166,8 @@ test("a sync snapshot cannot restore a closure another server already cleared", 
   const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/a", repo_id: 1, default_branch: "main" });
   db.createRun({ project_id: p, pr: 2, title: "t", head: "h", base: "b", base_ref: "main", token: "test" });
 
-  let entered!: () => void;
-  let release!: () => void;
-  const reading = new Promise<void>((resolve) => { entered = resolve; });
-  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  const { promise: reading, resolve: entered } = Promise.withResolvers<void>();
+  const { promise: blocked, resolve: release } = Promise.withResolvers<void>();
   const closed = { head: { sha: "h" }, number: 2, state: "closed", merged: false, closed_at: "2026-11-26T08:00:00Z", base: { repo: { id: 1 } } };
   let reads = 0;
   const github = { pull: async () => { if (++reads > 1) return { ...closed, state: "open", closed_at: null }; entered(); await blocked; return closed; } } as unknown as Github;

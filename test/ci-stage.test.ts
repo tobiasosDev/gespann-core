@@ -1,5 +1,6 @@
-import { recoverCiSkippedRuns } from "../src/server/app.ts";
+import { createApp, recoverCiSkippedRuns } from "../src/server/app.ts";
 import { internalToken } from "../src/server/internal.ts";
+import { runSpans } from "../src/server/timings.ts";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -39,8 +40,7 @@ const failedChecks = (...names: string[]): OtherChecks => otherChecks(names.map(
 
 test("a check change isolates fresh CI reads from an older green response", async () => {
   const t = setup(none);
-  let resolve!: (checks: OtherChecks) => void;
-  const oldRead = new Promise<OtherChecks>((done) => { resolve = done; });
+  const { promise: oldRead, resolve } = Promise.withResolvers<OtherChecks>();
   const github = t.deps.github();
   github.otherChecks = async () => oldRead;
   const old = t.ask();
@@ -254,7 +254,6 @@ test("timing storage failure leaves CI admission and run completion available", 
   t.db.sql.exec("drop table run_spans");
   assert.equal(await t.ask(), "go");
   t.db.updateRun(t.id, {status: "running", started: new Date().toISOString()});
-  const { runSpans } = await import("../src/server/timings.ts");
   assert.ok(runSpans(t.db,t.id).some(s => s.phase === "Timing incomplete"));
 });
 
@@ -647,7 +646,6 @@ test("dispatch skips a recovered test when its author makes the PR a draft", asy
   const jobId = t.db.jobOfRun(replacement.id)!.id;
   startJob(t.db, jobId);
   const { internalToken } = await import("../src/server/internal.ts");
-  const { createApp } = await import("../src/server/app.ts");
   const res = await createApp(t.deps).request(`/internal/runs/${replacement.id}/await-checks`, {
     method: "POST", headers: { Host: "localhost", Authorization: `Bearer ${internalToken(t.deps.config.sessionSecret)}`, "Content-Type": "application/json" },
     body: JSON.stringify({ jobId }),

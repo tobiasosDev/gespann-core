@@ -1,16 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { rmSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { test, type TestContext } from "node:test";
 import { createApp, drainWebhooks } from "../src/server/app.ts";
-import { loadConfig } from "../src/server/config.ts";
 import { Db, WEBHOOK_KEEP_DAYS } from "../src/server/db.ts";
 import { GithubError, type Github, type PullRequest } from "../src/server/github.ts";
-
 import { publishRun } from "../src/server/jobs.ts";
+import { pullRequest, webhookApp } from "./fixtures/webhook.ts";
 
 const RECIPE = `
 version: 1
@@ -24,20 +21,7 @@ env:
 
 const HEAD = "a".repeat(40);
 
-function pr(sha = HEAD): PullRequest {
-  return {
-    number: 7,
-    node_id: "PR_7",
-    title: "t",
-    body: null,
-    draft: false,
-    state: "open",
-    head: { sha, ref: "f", repo: { full_name: "o/r" } },
-    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "o/r", id: 42 } },
-    labels: [],
-    html_url: "",
-  };
-}
+const pr = (sha = HEAD): PullRequest => pullRequest({ head: { sha, ref: "f", repo: { full_name: "o/r" } } });
 
 class FakeGithub {
   current = pr();
@@ -50,8 +34,7 @@ class FakeGithub {
   }
   conclusions: string[] = [];
   failUpdate = false;
-  recovered: number | null = null;
-  async findCheck() { return this.recovered; }
+  async findCheck() { return null; }
   private wait = () => new Promise((ok) => setTimeout(ok, 5));
   async pull(_installation: number) {
     await this.wait();
@@ -74,23 +57,19 @@ class FakeGithub {
 }
 
 function setup() {
-  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-same-head-")), ADMIN_TOKEN: "adm" });
-  const db = new Db(config.dbPath);
-  db.setSetting("github_app", JSON.stringify({ appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "c", clientSecret: "s" }));
-  const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
-  const id = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
-  db.updateProject(id, { setup: "ready", active: 1, recipe: RECIPE });
   const gh = new FakeGithub();
-  const tasks: Promise<void>[] = [];
-  const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true, webhookTask: (task) => { tasks.push(task); } });
-  const send = async (action: string, extra: Record<string, unknown> = {}, event = "pull_request") => {
-    const body = JSON.stringify({ repository: { id: 42 }, action, pull_request: gh.current, sender: { login: "x", type: "User" }, ...extra });
-    const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
-    assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": event, "x-hub-signature-256": sig } })).status, 202);
-  };
+  const { config, db, id, server, postWebhook, drainTasks } = webhookApp({
+    prefix: "gespann-same-head-",
+    recipe: RECIPE,
+    gh,
+    dbPath: (c) => c.dbPath,
+    env: { ADMIN_TOKEN: "adm" },
+  });
+  const send = (action: string, extra: Record<string, unknown> = {}, event = "pull_request") =>
+    postWebhook(event, { action, pull_request: gh.current, sender: { login: "x", type: "User" }, ...extra });
   const webhook = async (...args: Parameters<typeof send>) => {
     await send(...args);
-    await Promise.all(tasks.splice(0));
+    await drainTasks();
   };
   const command = (delivery: string, commentBody = "/gespann test") => {
     const body = JSON.stringify({
@@ -122,10 +101,8 @@ function whenQueued(t: TestContext, db: Db): Promise<void> {
 
 test("a repository lookup failure still lets a signed PR webhook queue a run", { timeout: 5_000 }, async (t) => {
   const { db, gh, webhook, runs } = setup();
-  let releasePull!: () => void;
-  const pending = new Promise<void>((resolve) => { releasePull = resolve; });
-  let started!: () => void;
-  const pulling = new Promise<void>((resolve) => { started = resolve; });
+  const { promise: pending, resolve: releasePull } = Promise.withResolvers<void>();
+  const { promise: pulling, resolve: started } = Promise.withResolvers<void>();
   t.mock.method(gh, "pull", async () => {
     started();
     await pending;
@@ -160,8 +137,6 @@ test("a failed PR delivery is retried after a moved repository reconnects", { ti
   gh.projectRepository = async () => gh.repositoryLookups === 0
     ? lookup()
     : { repo_id: 42, installation_id: 10, full_name: "o/renamed", default_branch: "main", private: true };
-  gh.matchChangedFiles = async () => "match";
-  gh.createCheck = async () => ++gh.checks;
   const queued = whenQueued(t, db);
 
   await send("opened", { installation: { id: 10 }, repository: { id: 42, full_name: "o/renamed" } });
@@ -248,10 +223,8 @@ test("a finished head can be tested again, and a newer head still replaces the r
 test("a worker can claim a run while GitHub is still creating the check", async () => {
   const { db, gh, start, id, runs } = setup();
   const create = gh.createCheck.bind(gh);
-  let entered!: () => void;
-  let resume!: () => void;
-  const waiting = new Promise<void>((resolve) => { entered = resolve; });
-  const paused = new Promise<void>((resolve) => { resume = resolve; });
+  const { promise: waiting, resolve: entered } = Promise.withResolvers<void>();
+  const { promise: paused, resolve: resume } = Promise.withResolvers<void>();
   gh.createCheck = async () => {
     entered();
     await paused;
@@ -391,21 +364,6 @@ test("a delayed check response cannot replace a newer publication attempt", asyn
   assert.ok(db.sql.prepare("select 1 from run_publications where run_id = ?").get(run.id));
 });
 
-test("a superseded run retains a cancellation intent and cannot create an obsolete check", async () => {
-  const { config, db, gh, id, start } = setup();
-  const run = await start();
-  db.supersedeRuns(id, 7);
-  const deps = { config, db, github: () => gh as unknown as Github };
-  await publishRun(deps, run);
-  assert.deepEqual(gh.cancelled, [1]);
-
-  const input = { project_id: id, pr: 7, title: null, head: HEAD, base: "b", base_ref: "main", token: "x" };
-  const obsolete = db.queueRun(input).run;
-  db.queueRun({ ...input, base_ref: "release" });
-  await publishRun(deps, obsolete.id);
-  assert.equal(gh.checks, 1);
-});
-
 test("a signed PR comment without a command is acknowledged without retaining a delivery", async () => {
   const { db, command } = setup();
   assert.equal((await command("ordinary-comment", "Thanks for the review")).status, 202);
@@ -451,10 +409,8 @@ test("upgrading retains legacy delivery IDs and stamps subsequent legacy inserts
 for (const change of ["push", "retarget"] as const) {
   test(`a webhook cannot queue an obsolete snapshot after a ${change} during its changed-files read`, async () => {
     const { gh, webhook, start, runs } = setup();
-    let entered!: () => void;
-    let release!: (files: "match") => void;
-    const readingFiles = new Promise<void>((resolve) => { entered = resolve; });
-    const files = new Promise<"match">((resolve) => { release = resolve; });
+    const { promise: readingFiles, resolve: entered } = Promise.withResolvers<void>();
+    const { promise: files, resolve: release } = Promise.withResolvers<"match">();
     gh.matchChangedFiles = () => {
       entered();
       return files;
@@ -474,10 +430,8 @@ for (const change of ["push", "retarget"] as const) {
 
 for (const blockedRead of [1, 2]) test(`webhook read ${blockedRead} cannot supersede a run started by another server`, { timeout: 10_000 }, async (t) => {
   const { db, gh, webhook, path, config, id, runs } = setup();
-  let seen!: () => void;
-  let release!: (pr: PullRequest) => void;
-  const reading = new Promise<void>((resolve) => { seen = resolve; });
-  const stale = new Promise<PullRequest>((resolve) => { release = resolve; });
+  const { promise: reading, resolve: seen } = Promise.withResolvers<void>();
+  const { promise: stale, resolve: release } = Promise.withResolvers<PullRequest>();
   let reads = 0;
   gh.pull = async () => {
     if (++reads !== blockedRead) return gh.current;

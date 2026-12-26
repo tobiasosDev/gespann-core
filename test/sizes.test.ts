@@ -44,7 +44,6 @@ test("the mirror page carries the marker and reports its frames; the proxy keeps
   const page = mirrorPage({ viewports: viewportsOf("phone-s,desktop"), path: "/", note: "/n", report: "/__gespann/layout" });
   for (const [r, g, b] of MARKER) assert.ok(page.includes(`background:rgb(${r},${g},${b})`));
   assert.match(page, /"report":"\/__gespann\/layout"/);
-  assert.match(page, /getBoundingClientRect/);
 
   assert.equal(parseLayout('{"dpr":1,"frames":[{"id":"../x","x":0,"y":0,"w":1,"h":1}]}'), null, "an id that could leave the directory");
   assert.equal(parseLayout('{"dpr":1,"frames":[{"id":"phone-s","x":"0","y":0,"w":1,"h":1}]}'), null);

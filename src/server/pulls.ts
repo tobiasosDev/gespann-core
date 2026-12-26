@@ -18,9 +18,9 @@ export async function readPrState(d: { db: Db; github: () => Github }, p: Projec
     changed = d.db.setPrClosed(p.id, pull.number, pull.state === "open" ? null : {
       at: pull.closed_at ?? now(),
       merged: !!pull.merged,
-      title: pull.title,
-      head: pull.head.sha,
-      baseRef: pull.base.ref,
+      title: pull.title ?? null,
+      head: pull.head?.sha,
+      baseRef: pull.base?.ref,
     });
     if (pull.state !== "open") skipped = d.db.cancelQueuedRuns(p.id, number, `the PR was ${pull.merged ? "merged" : "closed"} before its test started`, onlyRun);
   });

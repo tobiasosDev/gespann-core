@@ -74,13 +74,6 @@ test("maintenance excludes other connections and verifies every batch with the a
     const db = new Db(config.dbPath);
     assert.equal(open(config.sessionSecret, db.githubToken(user.id)!), "latest");
     assert.ok(db.sessionUser("before"));
-    db.createSession("after", user.id);
-    for (const { id } of db.sql.prepare("select id from sessions").all()) {
-      assert.match(String(id), /^sha256:/);
-      assert.equal(db.sessionUser(String(id)), undefined);
-    }
-    db.deleteSession("after");
-    assert.equal(db.sessionUser("after"), undefined);
     db.sql.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

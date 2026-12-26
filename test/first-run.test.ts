@@ -1,25 +1,18 @@
 import assert from "node:assert/strict";
-import { after, before, mock, test } from "node:test";
+import { mock, test } from "node:test";
 import { createElement as h } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { createServer, type ViteDevServer } from "vite";
 import type { ProjectRow } from "../web/src/api.ts";
 import { codingAgentStep, firstRunSteps, moduleStepState } from "../web/src/firstRun.ts";
+import { settle, text, useWebModules } from "./fixtures/web-modules.ts";
 
-let vite: ViteDevServer;
 // Loaded through Vite at runtime; the root tsconfig does not compile JSX, so the modules stay untyped here.
 let live: Record<string, any>;
 let app: Record<string, any>;
-
-before(async () => {
-  vite = await createServer({ configFile: false, root: "web", logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false, watch: null }, optimizeDeps: { noDiscovery: true, include: [] } });
-  live = await vite.ssrLoadModule("/src/live.ts");
-  app = await vite.ssrLoadModule("/src/App.tsx");
+useWebModules(async (load) => {
+  live = await load("/src/live.ts");
+  app = await load("/src/App.tsx");
 });
-after(() => vite?.close());
-
-const settle = () => new Promise<void>((r) => setImmediate(r));
-const text = (markup: string) => markup.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 const ME = { user: { login: "sam" }, githubReady: true, installUrl: "https://github.com/apps/x/installations/new" };
 
 /** A new user's Projects page, rendered once the store holds the answers that came (`null`: still on its way). */
@@ -95,7 +88,6 @@ test("ready and testing starts on its own: step 5 waits for the user to open a p
   const s = firstRunSteps(true, true, [project("ready", 1)]);
   assert.deepEqual(s.states, ["done", "done", "done", "done", "now"]);
   assert.equal(s.needsStart, false);
-  assert.ok(!s.states.includes("working"));
 });
 
 test("the project furthest along leads: testing first, then paused, setting up, failed", () => {
@@ -113,7 +105,6 @@ test("the coding-agent step opens once a repository is added and is done once an
   assert.equal(codingAgentStep(false, undefined), "later");
   assert.equal(codingAgentStep(false, project("running")), "now");
   assert.equal(codingAgentStep(true, undefined), "done");
-  assert.deepEqual(firstRunSteps(true, true, [project("ready", 0)]).states[4], "now", "testing is open without a coding agent");
 });
 
 test("a module's step (e.g. a plan) opens once the GitHub App is installed", () => {

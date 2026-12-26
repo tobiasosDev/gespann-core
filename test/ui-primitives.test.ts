@@ -1,21 +1,17 @@
 // The shared UI primitives (web/src/components/ui/) rendered to HTML, as a plain form would submit them.
 // Vite compiles the .tsx files, so the test sees exactly what the app ships.
 import assert from "node:assert/strict";
-import { after, before, test } from "node:test";
+import { test } from "node:test";
 import { createElement as h, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { createServer, type ViteDevServer } from "vite";
 import { openModal } from "../web/src/components/ui/focus.ts";
+import { useWebModules } from "./fixtures/web-modules.ts";
 
-let vite: ViteDevServer;
 // Loaded through Vite at runtime; the root tsconfig does not compile JSX, so the components stay untyped here.
 let ui: Record<string, any>;
-
-before(async () => {
-  vite = await createServer({ configFile: false, root: "web", logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false, watch: null }, optimizeDeps: { noDiscovery: true, include: [] } });
-  ui = await vite.ssrLoadModule("/src/components/ui.tsx");
+const load = useWebModules(async (loadModule) => {
+  ui = await loadModule("/src/components/ui.tsx");
 });
-after(() => vite?.close());
 
 const html = (el: ReactElement) => renderToStaticMarkup(el);
 /** The opening tag of the first `tag` element in `markup`. */
@@ -144,7 +140,7 @@ const thumbs = (markup: string) =>
   });
 
 test("screenshot thumbnails keep the customer's colours: the selected one is outlined, none is dimmed or tinted", async () => {
-  const { ShotViewer } = await vite.ssrLoadModule("/src/components/Shots.tsx");
+  const { ShotViewer } = await load("/src/components/Shots.tsx");
   const shots = ["a", "b", "c"].map((k) => ({ src: `/p/${k}.png`, caption: `Shot ${k}` }));
   const film = thumbs(html(h(ShotViewer, { shots, index: 1, onIndex: () => {}, onClose: () => {} })));
   assert.equal(film.length, 3);

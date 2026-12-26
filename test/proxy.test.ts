@@ -512,8 +512,7 @@ test("a replay miss identifies the closest variant without storing credentials i
 
 test("simultaneous identical live calls replay in arrival order", { timeout: 5000 }, async (t) => {
   let releaseFirst: (() => void) | undefined;
-  let firstArrived: () => void;
-  const arrived = new Promise<void>((resolve) => { firstArrived = resolve; });
+  const { promise: arrived, resolve: firstArrived } = Promise.withResolvers<void>();
   const url = await serve(t, (_req, res) => {
     if (releaseFirst) return res.end("second");
     releaseFirst = () => res.end("first");

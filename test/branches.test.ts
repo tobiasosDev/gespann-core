@@ -1,17 +1,11 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { test } from "node:test";
-import { createApp } from "../src/server/app.ts";
+import { test, type TestContext } from "node:test";
 import { BRANCH_RE, projectBranches, storeBranches, targetBranches } from "../src/server/branches.ts";
 import { gateState } from "../src/server/gate.ts";
-import { loadConfig } from "../src/server/config.ts";
-import { Db } from "../src/server/db.ts";
 import { publishRun } from "../src/server/jobs.ts";
 import { judge } from "../src/verify/verdict.ts";
 import { Github, GithubError, type PullRequest } from "../src/server/github.ts";
+import { pullRequest, webhookApp } from "./fixtures/webhook.ts";
 
 const RECIPE = (branches = "") => `
 version: 1
@@ -23,21 +17,8 @@ env:
   url: http://127.0.0.1:3000
 `;
 
-function pr(base: string, over: Partial<PullRequest> = {}): PullRequest {
-  return {
-    number: 7,
-    node_id: "PR_7",
-    title: "t",
-    body: null,
-    draft: false,
-    state: "open",
-    head: { sha: "a".repeat(40), ref: "f", repo: { full_name: "o/r" } },
-    base: { sha: "b".repeat(40), ref: base, repo: { full_name: "o/r", id: 42 } },
-    labels: [],
-    html_url: "",
-    ...over,
-  };
-}
+const pr = (base: string, over: Partial<PullRequest> = {}): PullRequest =>
+  pullRequest({ base: { sha: "b".repeat(40), ref: base, repo: { full_name: "o/r", id: 42 } }, ...over });
 
 class FakeGithub {
   calls: string[] = [];
@@ -77,27 +58,18 @@ class FakeGithub {
 }
 
 function setup(recipe = RECIPE()) {
-  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-branches-")) });
-  const db = new Db(":memory:");
-  db.setSetting("github_app", JSON.stringify({ appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "c", clientSecret: "s" }));
-  const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
-  const id = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
-  db.updateProject(id, { setup: "ready", active: 1, recipe });
+  const gh = new FakeGithub();
+  const { config, db, user: u, id, server, postWebhook, drainTasks } = webhookApp({ prefix: "gespann-branches-", recipe, gh });
   db.setRepos(u.id, [{ role: "read", repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: true, default_branch: "main" }]);
   db.createSession("s".repeat(64), u.id);
-  const gh = new FakeGithub();
-  const tasks: Promise<void>[] = [];
-  const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true, webhookTask: (task) => { tasks.push(task); } });
   const headers = { Cookie: `gs=${"s".repeat(64)}`, "x-gespann": "1", "Content-Type": "application/json" };
   const api = async (path: string, body?: unknown) => {
     const res = await server.request(`/api/projects/${id}${path}`, body === undefined ? { headers } : { method: "POST", headers, body: JSON.stringify(body) });
     return { status: res.status, json: (await res.json()) as Record<string, unknown> };
   };
   const send = async (payload: Record<string, unknown>) => {
-    const body = JSON.stringify({ repository: { id: 42 }, sender: { login: "tobi", type: "User" }, ...payload });
-    const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
-    assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": "pull_request", "x-hub-signature-256": sig } })).status, 202);
-    await Promise.all(tasks.splice(0));
+    await postWebhook("pull_request", { sender: { login: "tobi", type: "User" }, ...payload });
+    await drainTasks();
   };
   const runs = () => db.runs(id).length;
   return { db, gh, api, send, runs, id, config };
@@ -331,17 +303,22 @@ test("a trigger label can start a run while the GitHub files endpoint is down", 
   assert.equal(runs(), 1);
 });
 
-test("a PR known to exceed GitHub's file listing cap runs without requesting any pages", async (t) => {
-  const { db, gh, id, send, runs } = setup();
-  gh.current = pr("main", { changed_files: 3_001 });
+function mockFiles(t: TestContext, gh: FakeGithub, answer: (page: number) => unknown): number[] {
   const pages: number[] = [];
   const real = new Github({ appId: "", slug: "", privateKey: "", webhookSecret: "", clientId: "", clientSecret: "" });
   t.mock.method(real, "asInstallation", async (_i: number, _method: string, path: string) => {
     const page = Number(new URL(path, "https://api.github.com").searchParams.get("page"));
     pages.push(page);
-    return Array.from({ length: 100 }, (_, i) => ({ filename: `docs/${page}-${i}.md` }));
+    return answer(page);
   });
   t.mock.method(gh, "matchChangedFiles", real.matchChangedFiles.bind(real));
+  return pages;
+}
+
+test("a PR known to exceed GitHub's file listing cap runs without requesting any pages", async (t) => {
+  const { db, gh, id, send, runs } = setup();
+  gh.current = pr("main", { changed_files: 3_001 });
+  const pages = mockFiles(t, gh, (page) => Array.from({ length: 100 }, (_, i) => ({ filename: `docs/${page}-${i}.md` })));
   await send({ action: "opened", pull_request: gh.current });
   assert.deepEqual(pages, []);
   assert.equal(runs(), 1);
@@ -356,15 +333,10 @@ test("a PR known to exceed GitHub's file listing cap runs without requesting any
 
 test("an interrupted file listing still starts an eligible PR and keeps branch and fork checks", async (t) => {
   const { db, gh, id, send, runs } = setup(RECIPE("main"));
-  const pages: number[] = [];
-  const real = new Github({ appId: "", slug: "", privateKey: "", webhookSecret: "", clientId: "", clientSecret: "" });
-  t.mock.method(real, "asInstallation", async (_i: number, _method: string, path: string) => {
-    const page = Number(new URL(path, "https://api.github.com").searchParams.get("page"));
-    pages.push(page);
+  const pages = mockFiles(t, gh, (page) => {
     if (page === 2) throw new GithubError(502, "bad gateway");
     return Array.from({ length: 100 }, (_, i) => ({ filename: `docs/${i}.md` }));
   });
-  t.mock.method(gh, "matchChangedFiles", real.matchChangedFiles.bind(real));
   gh.current = pr("main", { changed_files: 101 });
   await send({ action: "opened", pull_request: gh.current });
   assert.deepEqual(pages, [1, 2]);
@@ -395,15 +367,10 @@ test("an interrupted file listing still starts an eligible PR and keeps branch a
 test("a matching rename on a later page stops the files read immediately", async (t) => {
   const { gh, send, runs } = setup();
   gh.current = pr("main", { changed_files: 225 });
-  const pages: number[] = [];
-  const real = new Github({ appId: "", slug: "", privateKey: "", webhookSecret: "", clientId: "", clientSecret: "" });
-  t.mock.method(real, "asInstallation", async (_i: number, _method: string, path: string) => {
-    const page = Number(new URL(path, "https://api.github.com").searchParams.get("page"));
-    pages.push(page);
+  const pages = mockFiles(t, gh, (page) => {
     const files = Array.from({ length: 100 }, (_, i) => ({ filename: `docs/${page}-${i}.md` }));
     return page === 2 ? [{ filename: "docs/moved.md", previous_filename: "src/moved.ts" }, ...files.slice(1)] : files;
   });
-  t.mock.method(gh, "matchChangedFiles", real.matchChangedFiles.bind(real));
   await send({ action: "opened", pull_request: gh.current });
   assert.deepEqual(pages, [1, 2]);
   assert.equal(runs(), 1);

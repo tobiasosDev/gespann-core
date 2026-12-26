@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -10,35 +10,26 @@ import type { Github, LinkedIssue, PullRequest } from "../src/server/github.ts";
 import { internalToken } from "../src/server/internal.ts";
 import { type JiraAccess, jiraBaseUrl, jiraIssues as scopedJiraIssues, jiraRefs, jiraSite, type JiraNet, type Lookup } from "../src/server/jira.ts";
 import { issuesText, prContext } from "../src/server/jobs.ts";
-import { renderComment } from "../src/server/comment.ts";
 import { open as openKey, seal as sealKey } from "../src/server/openrouter.ts";
-import { parseRecipe } from "../src/verify/recipe.ts";
-import { finish, prepare } from "../src/verify/run.ts";
 import { judge } from "../src/verify/verdict.ts";
-import { setupCopyHttp } from "./fixtures/copy-http.ts";
-
-setupCopyHttp();
+import { pullRequest } from "./fixtures/webhook.ts";
 
 const CLOUD: JiraAccess = { url: "https://acme.atlassian.net", user: "tobi@acme.com", token: "ATATT3xFfGF0abc" };
 const DC: JiraAccess = { url: "https://jira.acme.com/jira", user: "", token: "NjQ2Mzk4OTc0NTY3OkPAT" };
 const PUBLIC: Lookup = async () => ["203.0.113.7"];
 
-function pull(over: Partial<PullRequest> = {}): PullRequest {
-  return {
+const pull = (over: Partial<PullRequest> = {}): PullRequest =>
+  pullRequest({
     number: 4,
     node_id: "PR_4",
     title: "Export orders",
     body: "",
-    draft: false,
-    state: "open",
     merged: false,
     head: { sha: "a".repeat(40), ref: "feature/ENG-12-export-orders", repo: { full_name: "acme/shop" } },
     base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "acme/shop" } },
-    labels: [],
     html_url: "https://github.com/acme/shop/pull/4",
     ...over,
-  };
-}
+  });
 
 const jiraIssues = (a: JiraAccess, pr: PullRequest, net?: JiraNet, unread?: string[]) =>
   scopedJiraIssues(a, pr, net, { projects: ["ENG", "OPS"], spaces: ["ENG"], unread });
@@ -288,24 +279,6 @@ test("Settings → Jira: checked against that Jira, token kept sealed, the site 
   assert.equal((await post("/api/settings/jira/disconnect", {})).status, 200);
   assert.deepEqual((await settings()).jira, { site: null });
   assert.equal(db.jira(u.id)?.jira_token, null);
-});
-
-test("a goal from a self-hosted Jira over http keeps its link on the run and in the PR comment", async () => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-jira-")));
-  writeFileSync(join(dir, "verify.yml"), "");
-  const c = { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head: "a".repeat(40), base: "b".repeat(40), run: "0123456789ab", work: join(dir, "work"), out: join(dir, "out") };
-  const r = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: $TEST_COPY_URL\n');
-  assert.ok((await prepare(c, r)).ok);
-  mkdirSync(c.out, { recursive: true });
-  writeFileSync(join(c.work, "issues.json"), JSON.stringify([{ ref: "FIX-42", url: "http://jira.internal:8080/browse/FIX-42" }, { ref: "X-1", url: "javascript:alert(1)" }]));
-  writeFileSync(join(c.out, "a.png"), Buffer.from("89504e470d0a1a0a", "hex"));
-  const goal = (issue: string) => ({ issue, goal: "it works", observed: "it works", result: "met", proof: ["a.png"] });
-  const check = { expect: "Export works", observed: "CSV downloaded", result: "pass", proof: ["a.png"] };
-  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "s", checks: [check], goals: [goal("FIX-42"), goal("X-1")], proof: ["a.png"] }));
-  const f = await finish(c, r, 1000);
-  assert.deepEqual(f.judged.verdict?.goals?.map((g) => g.url), ["http://jira.internal:8080/browse/FIX-42", undefined], "http and https links only");
-  const body = renderComment({ outcome: f.outcome, judged: f.judged, files: ["a.png"], fileUrl: (x) => `https://x/${x}`, runUrl: "u", baseUrl: "https://x", head: "abcdef1", baseRef: "main" });
-  assert.match(body, /> \[FIX-42\]\(http:\/\/jira\.internal:8080\/browse\/FIX-42\): it works \|/);
 });
 
 test("Jira requires an exact tracker link or project allow rule, and Confluence requires a verified space", async () => {

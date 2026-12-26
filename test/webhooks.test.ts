@@ -342,10 +342,7 @@ test("outcomes: default FAIL and BLOCKED, a run fires only for a chosen one", as
 test("every run that ends with an outcome is announced once, also a CI skip or block that started no job", async (t) => {
   t.mock.method(console, "error", () => {});
   const ends: ModuleRunEnd[] = [];
-  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-webhook-")), SESSION_SECRET: SECRET, BASE_URL: "https://gespann.example" });
-  const db = new Db(":memory:");
-  const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
-  const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
+  const { config, db, p } = noticeFixture();
   saveWebhook(db, config, p, HOOK, ["FAIL", "BLOCKED", "SKIP"], false);
   const sent: string[] = [];
   const fetchImpl = (async (_url: string, init: RequestInit) => {
@@ -356,10 +353,6 @@ test("every run that ends with an outcome is announced once, also a CI skip or b
   const deps = { db, config, fetch: fetchImpl, sleep: noSleep, module };
   const server = createApp({ config, db, github: () => { throw new Error("no github"); }, githubReady: () => false, module });
   const newRun = (pr: number) => db.createRun({ project_id: p, pr, title: "Add checkout", head: "a".repeat(40), base: "b".repeat(40), base_ref: "main", token: String(pr).repeat(32) });
-  const settle = async (n: number) => {
-    for (let i = 0; i < 50 && (sent.length < n || ends.length < n); i++) await new Promise((r) => setTimeout(r, 10));
-    await new Promise((r) => setTimeout(r, 30));
-  };
 
   // A tested run: its job ran and ended; the orchestrator may report that end twice.
   const tested = newRun(4);
@@ -377,7 +370,6 @@ test("every run that ends with an outcome is announced once, also a CI skip or b
   db.updateRun(newRun(7), { status: "cancelled" });
 
   await Promise.all([drainRunNotices(deps), drainRunNotices(deps)]);
-  await settle(3);
   assert.deepEqual(ends.map((e) => [e.runId, e.outcome]), [[tested, "FAIL"], [skipped, "SKIP"], [blocked, "BLOCKED"]], "each run once, in order");
   assert.deepEqual(sent, ["FAIL", "SKIP", "BLOCKED"], "the webhook gets each once too");
   const { issues, ...rest } = ends[0]!;

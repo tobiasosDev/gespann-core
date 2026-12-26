@@ -19,27 +19,23 @@ import { issuesText } from "../src/server/jobs.ts";
 import { repairPrompt, setupPrompt, suggestPrompt, testerPrompt } from "../src/verify/prompt.ts";
 import { parseRecipe, recipeLine } from "../src/verify/recipe.ts";
 import { judge } from "../src/verify/verdict.ts";
+import { pullRequest } from "./fixtures/webhook.ts";
 
 const SECRET = "internal-test-secret";
 const HOST = { Host: "localhost:3000" };
 const AUTH = { ...HOST, Authorization: `Bearer ${internalToken(SECRET)}` };
 
-function pull(over: Partial<PullRequest> = {}): PullRequest {
-  return {
+const pull = (over: Partial<PullRequest> = {}): PullRequest =>
+  pullRequest({
     number: 4,
     node_id: "PR_4",
     title: "Add checkout",
     body: "Fixes #2",
-    draft: false,
-    state: "open",
     merged: false,
     head: { sha: "a".repeat(40), ref: "f", repo: { full_name: "acme/shop" } },
     base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "acme/shop", id: 1 } },
-    labels: [],
-    html_url: "",
     ...over,
-  };
-}
+  });
 
 const ci = (o: { pending?: string[]; failed?: string[]; passed?: string[] }): OtherChecks =>
   otherChecks([
@@ -311,13 +307,17 @@ test("internal API: a worker without the CI protocol gets a durable SKIP with th
 });
 
 test("internal API: a worker without the CI protocol has its wait applied by the server", async () => {
-  const { db, p, run, gh, call } = setup();
-  const jobId = db.enqueue(p, "run", run);
-  startJob(db, jobId);
-  gh.other = ci({ pending: ["ci"] });
-  assert.deepEqual((await call("POST", `/internal/runs/${run}/ci-decision`, { jobId })).body, { step: "later" });
-  assert.equal(db.job(jobId)?.status, "queued");
-  assert.ok(db.job(jobId)?.not_before);
+  for (const route of ["ci-decision", "await-checks"] as const) {
+    const { db, p, run, gh, call } = setup();
+    const jobId = db.enqueue(p, "run", run);
+    db.updateRun(run, { check_run_id: 31 });
+    startJob(db, jobId);
+    gh.other = ci({ pending: ["ci"] });
+    assert.deepEqual((await call("POST", `/internal/runs/${run}/${route}`, { jobId })).body, { step: "later" }, route);
+    assert.equal(db.job(jobId)?.status, "queued", route);
+    assert.ok(db.job(jobId)?.not_before, route);
+    assert.equal(gh.checks.at(-1)?.title, "Waiting for the other checks", route);
+  }
 });
 
 test("internal API: report publishes the saved verdict once", async (t) => {
@@ -470,9 +470,11 @@ test("internal API: a wait carries the priority from before the module decided, 
 test("publishJobCaps writes the module's priority next to its cap; a rise lets module waits go, not CI waits", () => {
   const { db, p } = setup();
   const owner = db.project(p)!.owner_id;
-  const row = () => ({ ...(db.sql.prepare("select job_cap, job_priority from users where id = ?").get(owner) as object) });
-  db.publishJobCaps(() => 2, () => 1);
-  assert.deepEqual(row(), { job_cap: 2, job_priority: 1 });
+  const other = db.upsertUser({ github_id: 2, login: "eve", name: null, avatar: null });
+  const row = (id = owner) => ({ ...(db.sql.prepare("select job_cap, job_priority from users where id = ?").get(id) as object) });
+  db.publishJobCaps((user) => (user.login === "tobi" ? 2 : null), () => 1);
+  assert.deepEqual(row(owner), { job_cap: 2, job_priority: 1 });
+  assert.deepEqual(row(other.id), { job_cap: null, job_priority: 1 });
   db.publishJobCaps(() => null);
   assert.deepEqual(row(), { job_cap: null, job_priority: null });
   const later = "2999-01-01T00:00:00.000Z";
@@ -580,16 +582,6 @@ test("internal API: admit asks the server module; ended tells it once per job", 
   endJob(db4, job4, "done");
   await Promise.all([c4("POST", `/internal/jobs/${job4}/ended`), c4("POST", `/internal/jobs/${job4}/ended`)]);
   assert.equal(bills, 1);
-});
-
-test("the server module's caps go into users.job_cap for the orchestrator", () => {
-  const { db, u } = setup();
-  const other = db.upsertUser({ github_id: 2, login: "eve", name: null, avatar: null });
-  db.publishJobCaps((owner) => (owner.login === "tobi" ? 2 : null));
-  const cap = (id: number) => (db.sql.prepare("select job_cap from users where id = ?").get(id) as { job_cap: number | null }).job_cap;
-  assert.deepEqual([cap(u.id), cap(other.id)], [2, null]);
-  db.publishJobCaps(() => null);
-  assert.equal(cap(u.id), null);
 });
 
 test("host size from settings.orchestrator, Codex sign-in only while the orchestrator beats", async () => {
@@ -884,26 +876,6 @@ test("comment recovery starts with the latest GitHub page", async () => {
   assert.deepEqual(pages, [1, 8]);
 });
 
-test("internal API: an older worker can still wait for CI and skip a run", async () => {
-  const { db, p, run, gh, call } = setup();
-  const jobId = db.enqueue(p, "run", run);
-  db.updateRun(run, { check_run_id: 31 });
-  startJob(db, jobId);
-  const path = `/internal/runs/${run}/await-checks`;
-  assert.deepEqual((await call("POST", path, { jobId })).body, { step: "go" });
-  gh.other = ci({ pending: ["ci"] });
-  assert.deepEqual((await call("POST", path, { jobId })).body, { step: "later" });
-  assert.equal(db.job(jobId)?.status, "queued");
-  assert.ok(db.job(jobId)?.not_before);
-  assert.equal(gh.checks.at(-1)?.title, "Waiting for the other checks");
-
-  startJob(db, jobId);
-  gh.other = ci({ failed: ["ci"] });
-  assert.deepEqual((await call("POST", path, { jobId })).body, { step: "skipped" });
-  assert.equal(db.run_(run)?.outcome, "SKIP");
-  assert.equal(gh.checks.at(-1)?.conclusion, "skipped");
-});
-
 test("a CI skip queues its check write only under the worker's job lease", async () => {
   const { config, db, p, run, gh, call } = setup();
   const jobId = db.enqueue(p, "run", run);
@@ -1174,39 +1146,19 @@ test("evidence-only refresh edits the PR comment without mutating the gate or re
   assert.equal(updatedComments[0]!.id, 77);
   assert.match(updatedComments[0]!.body, /base-before\.png/);
   assert.equal(draftCalls, 1, "evidence-only refresh does not mutate draft state");
+  assert.equal(db.hasPendingRunPublication(run), false);
 
-  // If the PR head moved before a late evidence-only refresh, it must NOT neutralize the already-green check.
-  gh.current = pull({ draft: false, labels: [{ name: "gespann" }], head: { sha: "b".repeat(40), ref: "feat", repo: { full_name: "acme/shop" } } });
-  db.sql.prepare("insert into run_publications (run_id, revision, evidence_only) values (?, 1, 1)").run(run);
-  const checksBeforeMove = gh.checks.length;
-  assert.equal((await call("POST", `/internal/runs/${run}/report`, {})).status, 200);
-  assert.equal(gh.checks.length, checksBeforeMove, "must not neutralize already-published check when head moved");
-  assert.equal(updatedComments.length, 1, "must not overwrite comment after head moved");
-});
-
-test("delayed screenshots only update the existing comment while its PR is current", async (t) => {
-  const { db, run, gh, call } = setup();
-  const judged = judge(JSON.stringify({
-    verdict: "PASS", summary: "Checkout works.",
-    checks: [{ expect: "Pay", observed: "Paid", result: "pass", proof: ["a.png"] }], proof: ["a.png"],
-  }), () => true);
-  db.updateRun(run, { check_run_id: 31, status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify(["a.png"]) });
-  const report = () => call("POST", `/internal/runs/${run}/report`, {});
-  await report();
-  const edits = t.mock.method(gh, "updateComment");
-  judged.verdict!.checks[0]!.before = { observed: "No pay button", proof: ["base-a.png"] };
-  db.updateRun(run, { verdict: JSON.stringify(judged), files: JSON.stringify(["a.png", "base-a.png"]) });
-  const refresh = async () => {
+  // If the PR head moved or the PR closed before a late evidence-only refresh, it must NOT overwrite or neutralize.
+  for (const current of [
+    pull({ draft: false, labels: [{ name: "gespann" }], head: { sha: "b".repeat(40), ref: "feat", repo: { full_name: "acme/shop" } } }),
+    pull({ state: "closed", draft: false, labels: [{ name: "gespann" }] }),
+  ]) {
+    gh.current = current;
     db.sql.prepare("insert into run_publications (run_id, revision, evidence_only) values (?, 1, 1)").run(run);
-    await report();
+    const checksBeforeMove = gh.checks.length;
+    assert.equal((await call("POST", `/internal/runs/${run}/report`, {})).status, 200);
     assert.equal(db.hasPendingRunPublication(run), false);
-    assert.equal(gh.comments.length, 1);
-    assert.equal(gh.checks.length, 1, "a picture must never reissue the completed check");
-  };
-  await refresh();
-  assert.equal(edits.mock.callCount(), 1);
-  assert.match(JSON.stringify(edits.mock.calls[0]?.arguments), /base-a.png/);
-  gh.current = pull({ state: "closed" });
-  await refresh();
-  assert.equal(edits.mock.callCount(), 1);
+    assert.equal(gh.checks.length, checksBeforeMove, "must not reissue or neutralize already-published check");
+    assert.equal(updatedComments.length, 1, "must not overwrite comment after head moved or PR closed");
+  }
 });

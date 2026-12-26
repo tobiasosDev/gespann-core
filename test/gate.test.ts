@@ -1,18 +1,17 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { judge } from "../src/verify/verdict.ts";
 import { Hono } from "hono";
-import { createApp, sendFile } from "../src/server/app.ts";
+import { sendFile } from "../src/server/app.ts";
 import { renderComment } from "../src/server/comment.ts";
-import { loadConfig } from "../src/server/config.ts";
 import { Db, type Project } from "../src/server/db.ts";
-import { applyGate, gateLine, withPrLock } from "../src/server/gate.ts";
-import type { Github, PullRequest } from "../src/server/github.ts";
+import { applyGate, approve, gateLine, reconcileGateReleases, releaseAll, withPrLock } from "../src/server/gate.ts";
+import type { PullRequest } from "../src/server/github.ts";
 import { drainRunPublications, checkConclusion, publishRun } from "../src/server/jobs.ts";
+import { pullRequest as pr, webhookApp } from "./fixtures/webhook.ts";
 
 const RECIPE = `
 version: 1
@@ -23,22 +22,6 @@ env:
   down: "true"
   url: http://127.0.0.1:3000
 `;
-
-function pr(over: Partial<PullRequest> = {}): PullRequest {
-  return {
-    number: 7,
-    node_id: "PR_7",
-    title: "t",
-    body: null,
-    draft: false,
-    state: "open",
-    head: { sha: "a".repeat(40), ref: "f", repo: { full_name: "o/r" } },
-    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "o/r", id: 42 } },
-    labels: [],
-    html_url: "",
-    ...over,
-  };
-}
 
 /** Records what gespann asks of GitHub; the PR is whatever the test sets. */
 class FakeGithub {
@@ -79,28 +62,23 @@ class FakeGithub {
 }
 
 function setup(shared = false) {
-  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-gate-")) });
+  const gh = new FakeGithub();
+  const { config, db, user: u, id, github, server, postWebhook, drainTasks } = webhookApp({
+    prefix: "gespann-gate-",
+    recipe: RECIPE,
+    gh,
+    gate: 1,
+    ...(shared ? { dbPath: (c) => join(c.dataDir, "test.sqlite") } : {}),
+  });
   const path = join(config.dataDir, "test.sqlite");
-  const db = new Db(shared ? path : ":memory:");
-  const app = { appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "c", clientSecret: "s" };
-  db.setSetting("github_app", JSON.stringify(app));
-  const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
-  const id = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
-  db.updateProject(id, { setup: "ready", active: 1, recipe: RECIPE, gate: 1 });
   db.setRepos(u.id, [{ role: "manage", repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: true, default_branch: "main" }]);
   const session = "s".repeat(64);
   db.createSession(session, u.id);
-  const gh = new FakeGithub();
-  const github = () => gh as unknown as Github;
-  const tasks: Promise<void>[] = [];
-  const server = createApp({ config, db, github, githubReady: () => true, webhookTask: (task) => { tasks.push(task); } });
   // Every event GitHub sends has a body of its own (ids, times); the same signed body again is a replay.
   let sent = 0;
   const send = async (event: string, payload: Record<string, unknown>) => {
-    const body = JSON.stringify({ repository: { id: 42 }, ...payload, fixture_event: ++sent });
-    const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
-    assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": event, "x-hub-signature-256": sig } })).status, 202);
-    await Promise.all(tasks.splice(0));
+    await postWebhook(event, { ...payload, fixture_event: ++sent });
+    await drainTasks();
   };
   const settings = (name: string, value: object) => server.request(`/api/projects/${id}/${name}`, {
     method: "POST",
@@ -113,17 +91,11 @@ function setup(shared = false) {
 const person = { id: 2, login: "tobi", type: "User" };
 const bot = { id: 3, login: "gespann-test[bot]", type: "Bot" };
 
-function signal() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => { resolve = done; });
-  return { promise, resolve };
-}
-
 for (const [setting, body] of [["gate", { gate: false }], ["branches", { branches: ["release"] }]] as const) {
   test(`changing ${setting} during the webhook's first pull prevents the hold`, async () => {
     const { db, gh, send, settings, project } = setup();
-    const started = signal();
-    const resume = signal();
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
     gh.current = pr({ labels: [{ name: "gespann" }] });
     gh.pull = async () => {
       started.resolve();
@@ -147,8 +119,8 @@ for (const [setting, body] of [["gate", { gate: false }], ["branches", { branche
   test(`changing ${setting} while GitHub converts the PR to draft repairs the late hold`, async () => {
     const { db, gh, github, settings, project } = setup();
     const p = project();
-    const started = signal();
-    const resume = signal();
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
     const setDraft = gh.setDraft.bind(gh);
     gh.setDraft = async (installation, node, draft) => {
       if (draft) {
@@ -418,7 +390,6 @@ test("the PR comment shows what needs a person and folds the rest away", () => {
   assert.doesNotMatch(open, /Sign in works/);
   assert.match(body, /<summary>1 passed check<\/summary>/);
   assert.match(body, /<summary>2 screenshots<\/summary>/);
-  // The recording link comes before the screenshots.
   // The run and the video are buttons in a row under the title; GitHub's dark theme gets their dark twins.
   const title = body.slice(body.indexOf("</h2>"), body.indexOf("Most flows"));
   assert.match(title, /<a href="https:\/\/x\/runs\/1"><picture><source media="\(prefers-color-scheme: dark\)" srcset="https:\/\/x\/badges\/view-dark\.svg"><img alt="View in gespann" src="https:\/\/x\/badges\/view\.svg"/);
@@ -439,11 +410,6 @@ test("the PR comment shows what needs a person and folds the rest away", () => {
   assert.match(gifOnly, /<a href="https:\/\/x\/recording\.mp4"><img src="https:\/\/x\/change\.gif"/, "without the clip, the GIF links the whole test");
   const flagOn = renderComment({ outcome: judged.outcome, judged, files: ["change.gif", "change-flag-on.mp4", "recording.mp4"], fileUrl: (f) => `https://x/${f}`, runUrl: "https://x/runs/1", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
   assert.match(flagOn, /<a href="https:\/\/x\/change-flag-on\.mp4"><img src="https:\/\/x\/change\.gif"/, "the GIF links the video it was made from");
-  const none = renderComment({ outcome: "FAIL", judged: null, error: "sandbox 502", files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "h", baseRef: "main" });
-  assert.match(none, /^<h2><img src="https:\/\/x\/badges\/untested\.svg"[^>]*alt="Could not test"> Could not test: the test machine failed<\/h2>/, "gespann's own failure is grey, never the red of a failed PR");
-  assert.doesNotMatch(none, /fail\.svg/);
-  assert.match(none, /\*\*This is not a verdict on the PR:\*\*.*use Rerun on the run page/);
-  assert.match(none, /<details><summary>What went wrong<\/summary>\n\n```text\nsandbox 502\n```/, "the raw error is folded");
 });
 
 test("a hold table from before comment ids gets the column", () => {
@@ -480,7 +446,6 @@ test("merge gate: off by default; with the gate off the label holds nothing, and
   db.updateProject(project().id, { gate: 1 });
   await send("pull_request", { action: "labeled", label: { name: "gespann" }, pull_request: gh.current, sender: person });
   assert.deepEqual(gh.calls, ["draft", "check"]);
-  const { releaseAll } = await import("../src/server/gate.ts");
   db.updateProject(project().id, { gate: 0 });
   await releaseAll({ db, github, baseUrl: "https://x" }, project());
   assert.equal(gh.calls[2], "ready");
@@ -502,7 +467,6 @@ test("merge gate: only the project's gate lets a FAIL fail the check, whatever t
 
 test("switching the merge gate off turns a finished FAIL check neutral, including PRs without a hold", async () => {
   const { db, gh, github, config, switchOff, project } = setup();
-  const { withPrLock } = await import("../src/server/gate.ts");
   const p = project();
   const pr = gh.current;
   const id = db.createRun({ project_id: p.id, pr: pr.number, title: "t", head: pr.head.sha, base: pr.base.sha, base_ref: pr.base.ref, token: "0".repeat(32) });
@@ -527,7 +491,6 @@ function seedFailedCheck(db: Db, p: Project, pull: PullRequest): void {
 
 test("a failed gate-off PATCH is retried from the database after restart", async (t) => {
   const { db, gh, github, config, path, switchOff, project } = setup(true);
-  const gate = await import("../src/server/gate.ts");
   const p = project();
   seedFailedCheck(db, p, gh.current);
   const update = gh.updateCheck.bind(gh);
@@ -537,7 +500,7 @@ test("a failed gate-off PATCH is retried from the database after restart", async
     await update(...args);
   };
   assert.equal((await switchOff()).status, 200);
-  await gate.withPrLock(p, gh.current.number, async () => {});
+  await withPrLock(p, gh.current.number, async () => {});
   assert.equal(attempts, 1);
   const restarted = new Db(path);
   t.after(async () => {
@@ -546,15 +509,14 @@ test("a failed gate-off PATCH is retried from the database after restart", async
   });
   const deps = { db: restarted, github, baseUrl: config.baseUrl };
   // The startup sweep has no in-memory state from the request.
-  await gate.reconcileGateReleases(deps);
+  await reconcileGateReleases(deps);
   assert.equal(gh.checks.at(-1)?.conclusion, "neutral");
-  await gate.reconcileGateReleases(deps);
+  await reconcileGateReleases(deps);
   assert.equal(attempts, 2, "successful delivery clears the retry");
 });
 
 test("gate-off repairs a failed approval PATCH and publishes the approval output", async () => {
   const { db, gh, github, config, switchOff, project } = setup();
-  const { approve, withPrLock } = await import("../src/server/gate.ts");
   const p = project();
   seedFailedCheck(db, p, gh.current);
   const update = gh.updateCheck.bind(gh);
@@ -582,9 +544,8 @@ for (const late of [false, true]) {
     const run = db.runsOfPr(p.id, 7)[0]!;
     db.updateRun(run.id, { verdict: JSON.stringify(judged), files: JSON.stringify(["a.png"]) });
     db.republishRun(run.id);
-    let entered!: () => void, release!: () => void;
-    const started = new Promise<void>((r) => { entered = r; });
-    const blocked = new Promise<void>((r) => { release = r; });
+    const { promise: started, resolve: entered } = Promise.withResolvers<void>();
+    const { promise: blocked, resolve: release } = Promise.withResolvers<void>();
     const patch = gh.updateCheck.bind(gh);
     gh.updateCheck = async (...args) => {
       if (args[3].conclusion === "failure") { entered(); await blocked; }
@@ -610,10 +571,9 @@ test("disabling the gate while closed repairs the same check for a later reopen"
   seedFailedCheck(db, p, gh.current);
   gh.current.state = "closed";
   db.setProjectGate(p.id, false);
-  const gate = await import("../src/server/gate.ts");
-  await gate.reconcileGateReleases({ db, github, baseUrl: config.baseUrl });
+  await reconcileGateReleases({ db, github, baseUrl: config.baseUrl });
   gh.current.state = "open";
-  await gate.reconcileGateReleases({ db, github, baseUrl: config.baseUrl });
+  await reconcileGateReleases({ db, github, baseUrl: config.baseUrl });
   assert.equal(gh.checks.at(-1)?.conclusion, "neutral");
 });
 

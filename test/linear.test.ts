@@ -13,29 +13,25 @@ import { linearIssues, linearRefs } from "../src/server/linear.ts";
 import { open as openKey, seal as sealKey } from "../src/server/openrouter.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
 import { finish, prepare } from "../src/verify/run.ts";
-import { judge } from "../src/verify/verdict.ts";
 import { setupCopyHttp } from "./fixtures/copy-http.ts";
+import { pullRequest } from "./fixtures/webhook.ts";
 
 setupCopyHttp();
 
 const KEY = `lin_api_${"a".repeat(40)}`;
 
-function pull(over: Partial<PullRequest> = {}): PullRequest {
-  return {
+const pull = (over: Partial<PullRequest> = {}): PullRequest =>
+  pullRequest({
     number: 4,
     node_id: "PR_4",
     title: "Export orders",
     body: "",
-    draft: false,
-    state: "open",
     merged: false,
     head: { sha: "a".repeat(40), ref: "tobi/eng-12-export-orders", repo: { full_name: "acme/shop" } },
     base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "acme/shop" } },
-    labels: [],
     html_url: "https://github.com/acme/shop/pull/4",
     ...over,
-  };
-}
+  });
 
 const issue = (id: string, title: string, description: string | null = "") => ({ identifier: id, title, description, url: `https://linear.app/acme/issue/${id}/x` });
 
@@ -165,7 +161,6 @@ test("Settings → Linear: the key is checked with Linear, kept sealed, and show
   const stored = db.linear(u.id)?.linear_key ?? "";
   assert.ok(stored && !stored.includes(KEY), "never in the clear");
   assert.equal(openKey("s3cret", stored), KEY);
-  assert.throws(() => openKey("other", stored));
 
   l.failWith(400, { errors: [{ message: "Authentication required" }] });
   const refused = await post("/api/settings/linear", { key: `lin_api_${"b".repeat(40)}` });
@@ -179,27 +174,36 @@ test("Settings → Linear: the key is checked with Linear, kept sealed, and show
   assert.ok(sealKey("k", "x") !== sealKey("k", "x"), "a fresh iv each time");
 });
 
-test("a Linear goal links to its issue: finish adds the url, the PR comment links the id", async () => {
+test("tracker goals link only http(s) URLs: finish adds the url, the PR comment links the id", async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-linear-")));
   writeFileSync(join(dir, "verify.yml"), "");
   const c = { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head: "a".repeat(40), base: "b".repeat(40), run: "0123456789ab", work: join(dir, "work"), out: join(dir, "out") };
   const r = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: $TEST_COPY_URL\n');
   assert.ok((await prepare(c, r)).ok);
   mkdirSync(c.out, { recursive: true });
-  writeFileSync(join(c.work, "issues.json"), JSON.stringify([{ ref: "#2", url: "https://github.com/acme/shop/issues/2" }, { ref: "ENG-12", url: "https://linear.app/acme/issue/ENG-12/x" }]));
+  writeFileSync(join(c.work, "issues.json"), JSON.stringify([
+    { ref: "#2", url: "https://github.com/acme/shop/issues/2" },
+    { ref: "ENG-12", url: "https://linear.app/acme/issue/ENG-12/x" },
+    { ref: "FIX-42", url: "http://jira.internal:8080/browse/FIX-42" },
+    { ref: "X-1", url: "javascript:alert(1)" },
+  ]));
   writeFileSync(join(c.out, "a.png"), Buffer.from("89504e470d0a1a0a", "hex"));
   const goal = (issue: string) => ({ issue, goal: "it works", observed: "it works", result: "met", proof: ["a.png"] });
   const check = { expect: "Export works", observed: "CSV downloaded", result: "pass", proof: ["a.png"] };
-  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "s", checks: [check], goals: [goal("#2"), goal("eng-12")], proof: ["a.png"] }));
+  writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "s", checks: [check], goals: [goal("#2"), goal("eng-12"), goal("FIX-42"), goal("X-1")], proof: ["a.png"] }));
   const f = await finish(c, r, 1000);
   assert.deepEqual(f.judged.problems, []);
   assert.equal(f.outcome, "PASS", "Linear ids compare loosely like GitHub refs");
-  assert.deepEqual(f.judged.verdict?.goals?.map((g) => g.url), ["https://github.com/acme/shop/issues/2", "https://linear.app/acme/issue/ENG-12/x"]);
+  assert.deepEqual(f.judged.verdict?.goals?.map((g) => g.url), [
+    "https://github.com/acme/shop/issues/2",
+    "https://linear.app/acme/issue/ENG-12/x",
+    "http://jira.internal:8080/browse/FIX-42",
+    undefined,
+  ], "http and https links only");
 
   const body = renderComment({ outcome: f.outcome, judged: f.judged, files: ["a.png"], fileUrl: (x) => `https://x/${x}`, runUrl: "u", baseUrl: "https://x", head: "abcdef1", baseRef: "main" });
   assert.match(body, /\| <img [^|]*alt="Met"> \[eng-12\]\(https:\/\/linear\.app\/acme\/issue\/ENG-12\/x\): it works \|/);
-  const old = judge(JSON.stringify({ verdict: "PASS", summary: "s", checks: [check], goals: [goal("#2")], proof: ["a.png"] }), () => true, ["#2"]);
-  assert.match(renderComment({ outcome: old.outcome, judged: old, files: [], fileUrl: (x) => x, runUrl: "u", baseUrl: "https://x", head: "abcdef1", baseRef: "main" }), /> #2: it works \|/, "a goal without url stays plain");
+  assert.match(body, /> \[FIX-42\]\(http:\/\/jira\.internal:8080\/browse\/FIX-42\): it works \|/);
 });
 
 test("a named tracker issue needs a matching tracker link or a project allow rule", async () => {

@@ -55,8 +55,7 @@ test("access events invalidate only the affected grants, even during a repositor
   ];
   for (const [event, payload] of events) {
     db.setRepos(u.id, [repo, other]);
-    let resume!: () => void;
-    const gate = new Promise<void>((resolve) => { resume = resolve; });
+    const { promise: gate, resolve: resume } = Promise.withResolvers<void>();
     const gh = {
       userInstallations: async () => [{ id: 11, account: "org" }],
       userRepos: async () => { await gate; return [{ ...repo, id: 42 }]; },
