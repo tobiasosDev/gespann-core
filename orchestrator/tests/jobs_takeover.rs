@@ -251,6 +251,43 @@ impl Sandboxes for FakeSandboxes {
             s.execs.push(command.into());
             s.exec_ids.push(id.into());
         });
+        if let Some(rest) = command.strip_prefix("tar -czf ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 4 && parts[1] == "-C" && parts[3] == "project" {
+                let tgz_path = parts[0];
+                let base_dir = parts[2];
+                let prefix = format!("{base_dir}/project/");
+                let tmp = tempfile::tempdir()?;
+                let proj_dir = tmp.path().join("project");
+                std::fs::create_dir_all(&proj_dir)?;
+                let files: Vec<(String, Vec<u8>)> = self.state(|s| {
+                    s.files
+                        .iter()
+                        .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|rel| (rel.to_string(), v.clone())))
+                        .collect()
+                });
+                for (rel, bytes) in files {
+                    let dest = proj_dir.join(&rel);
+                    if let Some(parent) = dest.parent() { std::fs::create_dir_all(parent)?; }
+                    std::fs::write(&dest, &bytes)?;
+                }
+                let out = tmp.path().join("project.tgz");
+                let st = std::process::Command::new("tar")
+                    .env("COPYFILE_DISABLE", "1")
+                    .args(["-czf"])
+                    .arg(&out)
+                    .arg("-C")
+                    .arg(tmp.path())
+                    .arg("project")
+                    .status()?;
+                if !st.success() {
+                    return Ok(CommandResult { exit_code: Some(1), ..ok("tar failed") });
+                }
+                let data = std::fs::read(&out)?;
+                self.state(|s| { s.files.insert(tgz_path.into(), data); });
+                return Ok(ok(""));
+            }
+        }
         if command.contains("00000000ba5e") && command.contains("umask 077") {
             self.push_during_base("keys");
         }
@@ -474,8 +511,8 @@ impl Sandboxes for FakeSandboxes {
         self.state(|s| s.files.insert(path.into(), content.to_vec()));
         Ok(())
     }
-    async fn download(&self, _id: &str, _path: &str) -> Result<Vec<u8>> {
-        Ok(b"tgz".to_vec())
+    async fn download(&self, _id: &str, path: &str) -> Result<Vec<u8>> {
+        Ok(self.state(|s| s.files.get(path).cloned()).unwrap_or_else(|| b"tgz".to_vec()))
     }
     async fn capacity(&self) -> Result<Option<(u32, f64)>> {
         Ok(None)
@@ -1160,7 +1197,7 @@ async fn setup_redacts_notes_and_checks_before_job_end_deletes_output_credential
     let auth: serde_json::Value = serde_json::from_str(&codex::open(SECRET, &raw_auth).unwrap()).unwrap();
     let access = auth["tokens"]["access_token"].as_str().unwrap().to_string();
     w.sb.state(|s| {
-        s.files.insert(format!("{SB}/gespann/project/verify.yml"), format!("version: 1\n# leaked {access}\n").into_bytes());
+        s.files.insert(format!("{SB}/gespann/project/verify.yml"), b"version: 1\n".to_vec());
         s.files.insert(format!("{SB}/gespann/project/NOTES.md"), format!("notes saw {access}").into_bytes());
         s.files.insert(format!("{SB}/gespann/project/CHECKS.md"), format!("check saw {access}").into_bytes());
     });
@@ -1171,14 +1208,42 @@ async fn setup_redacts_notes_and_checks_before_job_end_deletes_output_credential
     let (notes, recipe): (String, String) = w.ctx.db.with(|c| {
         c.query_row("select coalesce(notes, ''), coalesce(recipe, '') from projects where id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
     }).unwrap();
-    let saved_recipe = w.ctx.db.step_get(1, "saved-recipe").unwrap().unwrap_or_default();
+    let saved_recipe = w.ctx.db.step_get(1, "saved-recipe").unwrap().expect("saved-recipe must exist");
     assert!(!notes.contains(&access), "projects.notes leaked setup credential: {notes}");
     assert!(notes.contains("[redacted run credential"), "projects.notes missing redaction marker: {notes}");
-    assert!(!recipe.contains(&access), "projects.recipe leaked setup credential: {recipe}");
-    assert!(recipe.contains("[redacted run credential"), "projects.recipe missing redaction marker: {recipe}");
-    assert!(!saved_recipe.contains(&access), "saved-recipe leaked setup credential: {saved_recipe}");
+    assert_eq!(recipe, "version: 1\n");
+    assert!(saved_recipe.contains("version: 1") && !saved_recipe.contains(&access), "saved-recipe unexpected: {saved_recipe}");
     assert!(!p.criteria.contains(&access), "projects.criteria leaked setup credential: {}", p.criteria);
     assert!(p.criteria.contains("[redacted run credential"), "projects.criteria missing redaction marker: {}", p.criteria);
+
+    // The archived recipe-1.tgz bundle on disk must also have NOTES.md and CHECKS.md redacted.
+    let bundle_tgz = format!("{}/projects/1/recipe-1.tgz", w.ctx.cfg.data_dir);
+    let unpack = tempfile::tempdir().unwrap();
+    assert!(std::process::Command::new("tar").args(["-xzf", &bundle_tgz, "-C"]).arg(unpack.path()).status().unwrap().success());
+    let bundled_notes = std::fs::read_to_string(unpack.path().join("project/NOTES.md")).unwrap();
+    let bundled_checks = std::fs::read_to_string(unpack.path().join("project/CHECKS.md")).unwrap();
+    assert!(!bundled_notes.contains(&access) && bundled_notes.contains("[redacted run credential"), "{bundled_notes}");
+    assert!(!bundled_checks.contains(&access) && bundled_checks.contains("[redacted run credential"), "{bundled_checks}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_rejects_generated_recipe_containing_a_credential() {
+    let w = world("setup", None).await;
+    let raw_auth: String = w.ctx.db.with(|c| c.query_row("select codex_auth from users where id = 1", [], |r| r.get(0))).unwrap();
+    let auth: serde_json::Value = serde_json::from_str(&codex::open(SECRET, &raw_auth).unwrap()).unwrap();
+    let access = auth["tokens"]["access_token"].as_str().unwrap().to_string();
+    w.sb.state(|s| {
+        s.files.insert(format!("{SB}/gespann/project/verify.yml"), format!("version: 1\naccess:\n  - name: API\n    about: {access}\n").into_bytes());
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("setup ends");
+    let p = w.ctx.db.project(1).unwrap().unwrap();
+    assert_eq!(p.setup, "failed");
+    let err = p.setup_error.unwrap_or_default();
+    assert!(err.contains("contained a credential"), "{err}");
+    assert!(!err.contains(&access), "setup_error leaked credential: {err}");
+    assert!(w.ctx.db.step_get(1, "saved-recipe").unwrap().is_none(), "credential-bearing recipe must not be saved");
+    assert!(w.ctx.db.step_get(1, "bundle").unwrap().is_none(), "credential-bearing recipe must not be bundled");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

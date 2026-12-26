@@ -1249,7 +1249,111 @@ fn tidy_bundles(data_dir: &str, project_id: i64, version: i64, job: i64, current
     }
 }
 
-/// Packs `<dir>/project` in the sandbox and downloads it.
+/// Validates and redacts a downloaded `project.tgz` recipe bundle on the orchestrator host before it is stored.
+/// Rejects path traversal, symlinks/hardlinks, and any credential embedded in `verify.yml` (so YAML is never
+/// corrupted into a sequence by `[redacted …]`), while redacting `NOTES.md`, `CHECKS.md`, and helper text files.
+fn sanitize_bundle_with(data: &[u8], redact: impl Fn(&str) -> String) -> Result<Vec<u8>> {
+    use std::path::Component;
+    let tmp = tempfile::tempdir()?;
+    let in_tgz = tmp.path().join("in.tgz");
+    let out_dir = tmp.path().join("out");
+    let clean_tgz = tmp.path().join("clean.tgz");
+    std::fs::write(&in_tgz, data)?;
+    std::fs::create_dir(&out_dir)?;
+
+    let list = std::process::Command::new("tar").args(["-tzf"]).arg(&in_tgz).output()?;
+    if !list.status.success() {
+        bail!("invalid recipe archive: {}", tail(&String::from_utf8_lossy(&list.stderr), 300));
+    }
+    let verbose = std::process::Command::new("tar").args(["-tvzf"]).arg(&in_tgz).output()?;
+    if !verbose.status.success() {
+        bail!("invalid recipe archive: {}", tail(&String::from_utf8_lossy(&verbose.stderr), 300));
+    }
+    let paths: Vec<&str> = std::str::from_utf8(&list.stdout)?.lines().filter(|l| !l.is_empty()).collect();
+    let modes: Vec<&str> = std::str::from_utf8(&verbose.stdout)?.lines().filter(|l| !l.is_empty()).collect();
+    if paths.is_empty() || paths.len() != modes.len() {
+        bail!("recipe archive listing is malformed");
+    }
+    for (raw, mode) in paths.iter().zip(modes.iter()) {
+        if !mode.starts_with('-') && !mode.starts_with('d') {
+            bail!("recipe archive contains unsupported entry type: {raw}");
+        }
+        let p = Path::new(raw);
+        if p.is_absolute() || !p.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
+            bail!("recipe archive contains unsafe path: {raw}");
+        }
+        let norm = raw.strip_prefix("./").unwrap_or(raw);
+        if norm != "project" && norm != "project/" && !norm.starts_with("project/") {
+            bail!("recipe archive contains entry outside project/: {raw}");
+        }
+    }
+
+    let extract = std::process::Command::new("tar")
+        .args(["--no-same-owner", "--no-same-permissions", "-xzf"])
+        .arg(&in_tgz)
+        .arg("-C")
+        .arg(&out_dir)
+        .output()?;
+    if !extract.status.success() {
+        bail!("could not unpack recipe archive for sanitization: {}", tail(&String::from_utf8_lossy(&extract.stderr), 300));
+    }
+
+    let root = out_dir.join("project");
+    if !root.is_dir() {
+        bail!("recipe archive is missing project/ directory");
+    }
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                bail!("recipe archive contains symlink: {}", path.display());
+            }
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !meta.is_file() {
+                bail!("recipe archive contains non-regular file: {}", path.display());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 {
+                    bail!("recipe archive contains hardlink: {}", path.display());
+                }
+            }
+            let rel = path.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
+            let bytes = std::fs::read(&path)?;
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                let clean = redact(text);
+                if clean != text {
+                    if rel == "verify.yml" {
+                        bail!("the recipe archive contained a credential in verify.yml");
+                    }
+                    std::fs::write(&path, clean.as_bytes())?;
+                }
+            }
+        }
+    }
+
+    let repack = std::process::Command::new("tar")
+        .env("COPYFILE_DISABLE", "1")
+        .args(["-czf"])
+        .arg(&clean_tgz)
+        .arg("-C")
+        .arg(&out_dir)
+        .arg("project")
+        .output()?;
+    if !repack.status.success() {
+        bail!("could not repack sanitized recipe archive: {}", tail(&String::from_utf8_lossy(&repack.stderr), 300));
+    }
+    Ok(std::fs::read(&clean_tgz)?)
+}
+
+/// Packs `<dir>/project` in the sandbox, downloads it, and sanitizes all text files before archiving.
 async fn pack(cx: &Cx<'_>, b: &Sbx, dir: &str) -> Result<Vec<u8>> {
     let sb = cx.sb();
     let tgz = format!("{}/project.tgz", b.gespann);
@@ -1259,7 +1363,7 @@ async fn pack(cx: &Cx<'_>, b: &Sbx, dir: &str) -> Result<Vec<u8>> {
     }
     let data = sb.download(&b.id, &tgz).await?;
     let _ = sb.exec(&b.id, &format!("rm -f {tgz}"), 30).await;
-    Ok(data)
+    sanitize_bundle_with(&data, |text| cx.public(text))
 }
 
 /// Keeps the sandbox's recipe dir (recipe, scripts, notes) as the project's current bundle on the
@@ -1649,6 +1753,66 @@ mod tests {
         // Mismatched archive digest fails closed before modifying the installed runner.
         let bad = run_bundled(&"0".repeat(64));
         assert!(!bad.status.success());
+    }
+
+    #[test]
+    fn sanitize_bundle_redacts_notes_and_scripts_and_rejects_recipe_credentials_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_tgz = |setup: &dyn Fn(&std::path::Path)| -> Vec<u8> {
+            let src = tempfile::tempdir_in(tmp.path()).unwrap();
+            let proj = src.path().join("project");
+            std::fs::create_dir_all(&proj).unwrap();
+            setup(&proj);
+            let out = src.path().join("out.tgz");
+            let st = std::process::Command::new("tar")
+                .env("COPYFILE_DISABLE", "1")
+                .args(["-czf"])
+                .arg(&out)
+                .arg("-C")
+                .arg(src.path())
+                .arg("project")
+                .status()
+                .unwrap();
+            assert!(st.success());
+            std::fs::read(&out).unwrap()
+        };
+
+        let secret = "fixture-bundle-secret-987654";
+        let redact = |s: &str| s.replace(secret, "[redacted run credential]");
+
+        // Clean verify.yml + leaked secret in NOTES.md and helper script: sanitized archive drops the secret.
+        let raw = make_tgz(&|proj| {
+            std::fs::write(proj.join("verify.yml"), "version: 1\n").unwrap();
+            std::fs::write(proj.join("NOTES.md"), format!("notes saw {secret}\n")).unwrap();
+            std::fs::write(proj.join("seed.sh"), format!("#!/bin/sh\necho {secret}\n")).unwrap();
+        });
+        let clean = sanitize_bundle_with(&raw, redact).unwrap();
+        let check_dir = tempfile::tempdir_in(tmp.path()).unwrap();
+        let clean_tgz = check_dir.path().join("clean.tgz");
+        std::fs::write(&clean_tgz, &clean).unwrap();
+        assert!(std::process::Command::new("tar").args(["-xzf"]).arg(&clean_tgz).arg("-C").arg(check_dir.path()).status().unwrap().success());
+        let notes = std::fs::read_to_string(check_dir.path().join("project/NOTES.md")).unwrap();
+        let script = std::fs::read_to_string(check_dir.path().join("project/seed.sh")).unwrap();
+        assert!(!notes.contains(secret) && notes.contains("[redacted run credential]"), "{notes}");
+        assert!(!script.contains(secret) && script.contains("[redacted run credential]"), "{script}");
+        assert_eq!(std::fs::read_to_string(check_dir.path().join("project/verify.yml")).unwrap(), "version: 1\n");
+
+        // Unquoted credential in verify.yml is rejected rather than turned into a broken YAML sequence.
+        let leaky_recipe = make_tgz(&|proj| {
+            std::fs::write(proj.join("verify.yml"), format!("version: 1\naccess:\n  - name: API\n    about: {secret}\n")).unwrap();
+        });
+        let err = sanitize_bundle_with(&leaky_recipe, redact).unwrap_err().to_string();
+        assert!(err.contains("verify.yml"), "{err}");
+
+        // Symlink inside archive is rejected before extraction.
+        #[cfg(unix)]
+        {
+            let linked = make_tgz(&|proj| {
+                std::os::unix::fs::symlink("/etc/hosts", proj.join("escape")).unwrap();
+            });
+            let err = sanitize_bundle_with(&linked, redact).unwrap_err().to_string();
+            assert!(err.contains("unsupported entry type"), "{err}");
+        }
     }
 
     #[test]
