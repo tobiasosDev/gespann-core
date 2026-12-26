@@ -141,17 +141,20 @@ test("one unreadable stored secret leaves the pages up, the other secrets hidden
 test("setup_error, MCP setup_status, and setup alert mails redact journaled and stored setup secrets", async (t) => {
   const { db, config, server, p, owner } = setup(t);
   const setupJournalSecret = fake("setup", "checkout", "journal", "9d8c7b6a");
-  const splitPrefix = setupJournalSecret.slice(0, 14);
-  const splitSuffix = setupJournalSecret.slice(14);
+  // Exactly 12 chars fit before both the 4000-char notes cap (3988 + 12) and the 600-char alert cap (588 + 12).
+  const splitPrefix = setupJournalSecret.slice(0, 12);
+  const splitSuffix = setupJournalSecret.slice(12);
   const at = new Date().toISOString();
-  // Put a wrapped secret across the log_tail line boundary (last 40 lines) and straddling the 600-char alert cap & 4000-char notes cap.
-  const wrappedLog = `${splitPrefix}\n${splitSuffix}\n${Array.from({ length: 39 }, (_, i) => `line ${i}`).join("\n")}`;
+  // Exactly 61 lines total so slice(-60) cuts right between splitPrefix (line 1) and splitSuffix (line 2).
+  const wrappedLog = `${splitPrefix}\n${splitSuffix}\n${Array.from({ length: 58 }, (_, i) => `line ${i}`).join("\n")}\nsetup log leaked ${PLAIN.access} and ${setupJournalSecret}`;
+  assert.equal(wrappedLog.split("\n").length, 61);
   const straddlingErr = `${"e".repeat(588)}${setupJournalSecret} after`;
   const straddlingNotes = `${"n".repeat(3988)}${setupJournalSecret} after`;
+  const validRecipeWithSecret = `version: 1\naccess:\n  - name: MAPS_API_KEY\n    about: "Maps (${PLAIN.access} / ${setupJournalSecret})"\n    paths: ["src/**"]\nenv:\n  up: "echo ${PLAIN.access}"\n  down: "true"\n  url: http://127.0.0.1:3000\n`;
   const setupJob = Number(
     db.sql.prepare("insert into jobs (project_id, kind, status, log, error, created) values (?, 'setup', 'failed', ?, ?, ?)").run(
       p,
-      `${wrappedLog}\nsetup log leaked ${PLAIN.access} and ${setupJournalSecret}`,
+      wrappedLog,
       straddlingErr,
       at,
     ).lastInsertRowid,
@@ -160,20 +163,28 @@ test("setup_error, MCP setup_status, and setup alert mails redact journaled and 
     setupJob,
     seal(config.sessionSecret, JSON.stringify([setupJournalSecret])),
   );
-  db.sql.prepare("update projects set setup='failed', setup_error=?, notes=? where id=?").run(
+  db.sql.prepare("update projects set setup='failed', setup_error=?, notes=?, recipe=?, access_recipe=? where id=?").run(
     `setup failed with ${PLAIN.access} and ${setupJournalSecret}`,
     straddlingNotes,
+    validRecipeWithSecret,
+    validRecipeWithSecret,
     p,
   );
 
-  // GET /api/projects/:id must redact journaled setup secrets in setup_error, notes, and jobs.
-  const pageRes = await server.request(`/api/projects/${p}`, { headers: { Cookie: `gs=${"o".repeat(64)}`, "x-gespann": "1" } });
-  assert.equal(pageRes.status, 200);
-  const pageBody = await pageRes.text();
-  assert.equal(pageBody.includes(setupJournalSecret), false, "GET /api/projects/:id leaked journaled setup secret");
-  assert.equal(pageBody.includes(PLAIN.access), false, "GET /api/projects/:id leaked stored secret");
+  // GET /api/projects/:id (including for a separate user with read access) must redact recipe, access_recipe, access, setup_error, notes, and jobs.
+  const reader = db.upsertUser({ github_id: 2, login: "reader", name: "R", avatar: null });
+  db.setRepos(reader.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  db.createSession("r".repeat(64), reader.id);
+  for (const [who, cookie] of [["owner", "o".repeat(64)], ["reader", "r".repeat(64)]] as const) {
+    const pageRes = await server.request(`/api/projects/${p}`, { headers: { Cookie: `gs=${cookie}`, "x-gespann": "1" } });
+    assert.equal(pageRes.status, 200);
+    const pageBody = await pageRes.text();
+    assert.equal(pageBody.includes(setupJournalSecret), false, `GET /api/projects/:id (${who}) leaked journaled setup secret`);
+    assert.equal(pageBody.includes(PLAIN.access), false, `GET /api/projects/:id (${who}) leaked stored secret`);
+    assert.match(pageBody, /\[redacted run credential/, `GET /api/projects/:id (${who}) missing redaction marker`);
+  }
 
-  // MCP setup_status (both overview and per-project detail) must redact BEFORE slicing notes (4000) and log_tail (40 lines).
+  // MCP setup_status (both overview and per-project detail) must redact BEFORE slicing notes (4000) and log_tail (60 lines).
   const { token } = db.createToken(owner.id, "mcp-check");
   const mcpCall = async (args: Record<string, unknown>) => {
     const res = await server.request("/mcp", {

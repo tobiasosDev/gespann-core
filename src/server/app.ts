@@ -945,9 +945,13 @@ export function createApp(d: AppDeps): Hono<Env> {
     const legacyProjects = legacyJiraProjects(legacyScope, jira?.jira_token ? jira.jira_url : null);
     const trackerPolicy = { ...savedPolicy, jiraProjects: [...new Set([...savedPolicy.jiraProjects, ...legacyProjects])] };
     const projectFilter = db.projectEvidence(p.id);
+    const policyView = accessPolicyOf(p);
+    const kitsView = kitsOf(p);
     return c.json({
       ...rest,
       setup_error: rest.setup_error ? projectFilter(rest.setup_error) : rest.setup_error,
+      recipe: rest.recipe ? projectFilter(rest.recipe) : rest.recipe,
+      access_recipe: rest.access_recipe ? projectFilter(rest.access_recipe) : rest.access_recipe,
       notes: rest.notes ? projectFilter(rest.notes) : rest.notes,
       criteria: rest.criteria ? projectFilter(rest.criteria) : rest.criteria,
       suggestion: rest.suggestion ? projectFilter(rest.suggestion) : rest.suggestion,
@@ -969,9 +973,13 @@ export function createApp(d: AppDeps): Hono<Env> {
       branches: projectBranches(p),
       recipe_branches: recipeTrigger(p.recipe)?.branches ?? [],
       proof: existsSync(join(config.dataDir, "projects", String(p.id), "setup-proof.png")),
-      access: accessOf(p),
-      access_policy: accessPolicyOf(p),
-      kits: kitsOf(p),
+      access: filterEvidence(accessOf(p), projectFilter, "metadata"),
+      access_policy: {
+        ...policyView,
+        entries: policyView.entries ? filterEvidence(policyView.entries, projectFilter, "metadata") : null,
+        proposed: policyView.proposed ? { ...policyView.proposed, entries: filterEvidence(policyView.proposed.entries, projectFilter, "metadata") } : null,
+      },
+      kits: { ...kitsView, used: filterEvidence(kitsView.used, projectFilter, "metadata") },
       trackerPolicy: p.owner_id === me(c).id ? trackerPolicy : null,
       trackerNotice: jira && jira.jira_url && jira.jira_token && !trackerPolicy.jiraProjects.length
         ? "Jira is connected. To read issues without a Jira remote link, add their project keys in Setup → Tracker access → Jira project keys."
