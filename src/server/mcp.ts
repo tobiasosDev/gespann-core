@@ -12,7 +12,7 @@ import { parseRecipe } from "../verify/recipe.ts";
 import { preExisting, type Before, type Judged } from "../verify/verdict.ts";
 import { conflictOf, issuesOf } from "./issues.ts";
 import { CLIP, conflictNote, FORK_FAKES, RECIPE_PATCH } from "./comment.ts";
-import { type AgentProvider, type Db, type Project, type Run, SIGN_IN_AGENTS, TESTER_NAMES } from "./db.ts";
+import { type AgentProvider, type Db, type Project, type Run, SIGN_IN_AGENTS, type SignInLimits, TESTER_NAMES } from "./db.ts";
 import { runComment, withPrLock } from "./gate.ts";
 import type { PullRequest } from "./github.ts";
 import { SKILL_ENTRY, SKILL_MD, SKILL_RESOURCE, SKILL_URI } from "./skill.ts";
@@ -47,6 +47,8 @@ export interface McpDeps {
   orchestratorUp?: () => boolean;
   /** How long connect_tester waits for the sign-in's link and code (default 20 s). */
   signInWaitMs?: number;
+  /** Per-user hourly/daily device sign-in limits (default SIGN_IN_LIMITS). */
+  signInLimits?: SignInLimits;
   /** gespann lite (docs/lite.md): local repositories, tested through verify. */
   lite?: LiteDeps;
 }
@@ -675,11 +677,13 @@ const TOOLS: Tool[] = [
         return json({ tester: who, state: "connected", in_use: d.db.agent(user)?.agent === who, next: nextFor(d, user) });
       }
       if (!d.orchestratorUp?.()) throw new ToolError("gespann's job service is not running, and the sign-in needs it; try again in a minute");
-      if (switched) d.db.setAgent(user, { agent: who });
-      if (signInOf(d, user, who).state !== "pending") {
-        if (who === "codex") d.db.setCodex(user, { codex_state: "pending", codex_login: null });
-        else d.db.setKeyAgent(user, who, { login_state: "pending", login: null });
+      const asked = d.db.requestDeviceLogin(user, who, d.signInLimits);
+      if (!asked.ok) {
+        const minutes = Math.max(1, Math.ceil((Date.parse(asked.retryAt) - Date.now()) / 60_000));
+        const wait = minutes < 90 ? `about ${minutes} minute${minutes === 1 ? "" : "s"}` : `about ${Math.round(minutes / 60)} hours`;
+        throw new ToolError(`You started ${asked.limit} sign-ins in the last ${asked.window === "hour" ? "hour" : "24 hours"}, the most this instance allows. Try again in ${wait}.`);
       }
+      if (switched) d.db.setAgent(user, { agent: who });
       // The sign-in runs in a sandbox; its link and code appear after a few seconds.
       const until = Date.now() + (d.signInWaitMs ?? 20_000);
       let s = signInOf(d, user, who);

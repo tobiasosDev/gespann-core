@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
-import { waitHint } from "../src/server/mcp.ts";
+import { mcpRespond, waitHint } from "../src/server/mcp.ts";
 import { SKILL_MD } from "../src/server/skill.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
 
@@ -890,4 +890,42 @@ test("MCP get_run summarizes finished spans under 1 s while keeping longer, unfi
   db.sql.prepare("delete from run_spans where run_id = ? and source_key = 'short'").run(id);
   const noneShort = (await call(token, "get_run", { run_id: id })).structuredContent;
   assert.equal(noneShort.spans_under_1s, undefined);
+});
+
+test("MCP connect_tester records login_request for the orchestrator and enforces sign-in limits", async () => {
+  const { db, tobi } = setup(GH);
+  db.setCodex(tobi.id, { codex_state: "none", codex_login_request: null });
+  const deps = {
+    resolveGrant: async () => undefined,
+    db,
+    dataDir: "/tmp",
+    baseUrl: "http://localhost:3000",
+    orchestratorUp: () => true,
+    signInWaitMs: 10,
+    signInLimits: { hour: 2, day: 5 },
+  };
+  const callTool = (args: Record<string, unknown>) =>
+    mcpRespond({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "connect_tester", arguments: args } }, { userId: tobi.id, setup: true }, deps) as Promise<{ result: { isError?: boolean; content: { text: string }[] } }>;
+
+  await callTool({ tester: "codex" });
+  const codexRow = db.sql.prepare("select codex_state, codex_login_request from users where id = ?").get(tobi.id) as { codex_state: string; codex_login_request: string | null };
+  assert.equal(codexRow.codex_state, "pending");
+  assert.ok(codexRow.codex_login_request, "codex_login_request must be set so the running orchestrator claims the sign-in");
+
+  // Calling again while the same request is still pending does not consume another start.
+  await callTool({ tester: "codex" });
+  const startsAfterRepeat = (db.sql.prepare("select count(*) n from sign_in_starts where user_id = ?").get(tobi.id) as { n: number }).n;
+  assert.equal(startsAfterRepeat, 1);
+
+  await callTool({ tester: "copilot" });
+  const copilotRow = db.sql.prepare("select copilot_login_state, copilot_login_request from users where id = ?").get(tobi.id) as { copilot_login_state: string; copilot_login_request: string | null };
+  assert.equal(copilotRow.copilot_login_state, "pending");
+  assert.ok(copilotRow.copilot_login_request, "copilot_login_request must be set for the orchestrator");
+
+  // Third distinct start within the hourly limit of 2 is rejected without switching active agent.
+  db.setAgent(tobi.id, { agent: "claude" });
+  const limited = await callTool({ tester: "grok" });
+  assert.equal(limited.result.isError, true);
+  assert.match(limited.result.content[0]?.text ?? "", /You started 2 sign-ins in the last hour/);
+  assert.equal(db.agent(tobi.id)?.agent, "claude", "rate-limited sign-in must not switch the active agent");
 });

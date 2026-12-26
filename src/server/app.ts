@@ -405,6 +405,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       dataDir: config.dataDir,
       baseUrl: config.baseUrl,
       orchestratorUp: () => orchestratorPresent(db),
+      ...(config.signInLimits ? { signInLimits: config.signInLimits } : {}),
       ...(!liteUser && "userId" in viewer ? { beforeWrite: async () => {
         const u = db.user(viewer.userId);
         return !!u && await access(u, true) === "ok";
