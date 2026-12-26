@@ -109,11 +109,14 @@ test("JSON-escaped PEM private keys split across chunks never leak key material"
     assert.ok(output.includes(c.expectAfter), `${c.name}: dropped trailing JSON in ${JSON.stringify(output)}`);
   }
 
-  // JSON serializers may escape `/` as `\/`, `\\/` or `\u002f`: every single byte split must stay redacted.
+  // JSON serializers may escape `/` as `\/`, `\\/` or `\u002f`, and nested JSON may repeat backslashes 32+ times: every split must stay redacted.
+  let nested6 = `${beginPem}\nMIIE/secretA+part/One=\nMIIE/secretB+part/Two=\n${endPem}`;
+  for (let depth = 0; depth < 6; depth++) nested6 = JSON.stringify(nested6);
   const slashPayloads = [
     `{"key":"${beginPem}\\nMIIE\\/secretA+part\\/One=\\nMIIE\\/secretB+part\\/Two=\\n${endPem}","after":"ok"}\n`,
     `{"nested":"\\"${beginPem}\\\\nMIIE\\\\/secretA+part\\\\/One=\\\\nMIIE\\\\/secretB+part\\\\/Two=\\\\n${endPem}\\"","after":"ok"}\n`,
     `{"key":"${beginPem}\\u000aMIIE\\u002fsecretA\\u002bpart\\u002fOne\\u003d\\u000aMIIE\\u002fsecretB\\u002bpart\\u002fTwo\\u003d\\u000a${endPem}","after":"ok"}\n`,
+    `{"deep":${nested6},"after":"ok"}\n`,
   ];
   for (const payload of slashPayloads) {
     for (let i = 1; i < payload.length; i++) {

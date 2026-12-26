@@ -45,7 +45,16 @@ export async function* filteredOutput(chunks: AsyncIterable<string>, values: str
       const newline = pending.indexOf("\n");
       if (inKey) {
         if (escapedKey === null) {
-          if (pending === "" || pending === "\r" || (partialEscape.test(pending) && pending.length < 24)) break;
+          if (pending === "" || pending === "\r") break;
+          if (partialEscape.test(pending)) {
+            if (pending.length >= retain) {
+              const drain = pending.length - 64;
+              const notice = recordKeyBytes(pending.slice(0, drain));
+              if (notice) yield notice;
+              pending = pending.slice(drain);
+            }
+            break;
+          }
           if (/^\r?\n/.test(pending)) {
             escapedKey = false;
             pending = pending.replace(/^\r?\n/, "");
@@ -88,11 +97,17 @@ export async function* filteredOutput(chunks: AsyncIterable<string>, values: str
             pending = "";
             break;
           }
-          if ((partialEscape.test(rest) && rest.length < 24) || couldBeEndPrefix(rest)) {
+          if (partialEscape.test(rest) || couldBeEndPrefix(rest)) {
             if (bodyLen > 0) {
               const notice = recordKeyBytes(pending.slice(0, bodyLen));
               if (notice) yield notice;
               pending = rest;
+            }
+            if (partialEscape.test(pending) && pending.length >= retain) {
+              const drain = pending.length - 64;
+              const notice = recordKeyBytes(pending.slice(0, drain));
+              if (notice) yield notice;
+              pending = pending.slice(drain);
             }
             break;
           }
