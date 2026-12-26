@@ -1212,11 +1212,14 @@ function resumeAccess(ctx: RunContext, r: Recipe): Recipe {
 /**
  * `facts`: also write `work/facts.json` for the worker (spec rows "finish(n)", S-1): the document facts, the required
  * checks' exits and the teardown errors. `result.json`, the summary and the exit code stay exactly the same.
+ * `pictures`: a base test that only takes before pictures. The base lacks the change, so a step recorded as failed can
+ * still have its picture, and the recorded plan is not held against the answers. Every other rule stays. Only the worker
+ * says so, never a file the tester or the PR's code could write.
  */
 /** The worker reads the facts of a finish run with `--facts` from here. */
 export const FACTS = "facts.json";
 
-export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, facts = false): Promise<Finished> {
+export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, facts = false, pictures = false): Promise<Finished> {
   const receipt = join(ctx.work, FACTS);
   if (facts) rmSync(receipt, { force: true });
   mkdirSync(ctx.work, { recursive: true });
@@ -1282,7 +1285,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
       flagKeys(ctx),
       images.map((i) => i.file),
       focusChecks(progress),
-      { progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")), settled: settledVerdict(ctx.work), diff: diffLines(ctx), pddUsable: Boolean(pdd && pdd.usable > 0) },
+      { ...(pictures ? {} : { progress, observedProgress: readIfPresent(join(ctx.work, "progress-observed.json")) }), settled: settledVerdict(ctx.work), diff: diffLines(ctx), pddUsable: Boolean(pdd && pdd.usable > 0) },
     );
     // Each goal links to its issue, on GitHub or in Linear.
     for (const g of judged.verdict?.goals ?? []) {

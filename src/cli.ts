@@ -30,7 +30,7 @@ interface Args {
   flags: Record<string, string | boolean>;
 }
 
-const BOOL = new Set(["yes", "help", "version", "fork", "build", "follow", "validate-copy", "headless"]);
+const BOOL = new Set(["yes", "help", "version", "fork", "build", "follow", "validate-copy", "headless", "pictures"]);
 
 export function parseArgs(argv: string[]): Args {
   const out: Args = { _: [], flags: Object.create(null) };
@@ -265,7 +265,7 @@ async function cmdVerify(root: string, args: Args) {
     const facts = args.flags.facts === true;
     // An earlier finish's facts must never stand for this one, also when the recipe does not load.
     if (facts) rmSync(join(ctx.work, FACTS), { force: true });
-    const f = await finish(ctx, loadRecipe(ctx.recipeFile), wait * 1000, facts);
+    const f = await finish(ctx, loadRecipe(ctx.recipeFile), wait * 1000, facts, args.flags.pictures === true);
     say(JSON.stringify({ outcome: f.outcome, problems: f.judged.problems, notes: f.judged.notes, alongside: f.alongside, teardownErrors: f.teardownErrors, ...(f.prepareFailure ? { prepareFailure: f.prepareFailure } : {}), run: ctx.run }));
     if (f.outcome === "FAIL" || f.teardownErrors.length) process.exitCode = 1;
     return;
@@ -299,8 +299,10 @@ const HELP = `gespann ${VERSION}: acceptance testing for coding agents (Claude C
                                          every outside service runs as a fake; --data: a script that sets up
                                          data for this run on the running copy, data.json next to it)
                  [--run id] [--dir d]
-  verify finish [--recipe f] [--pr n --head sha --base sha] [--run id] [--dir d] [--wait s] [--facts]
+  verify finish [--recipe f] [--pr n --head sha --base sha] [--run id] [--dir d] [--wait s] [--facts] [--pictures]
                                          wait for alongside checks, judge verdict.json, tear down
+                                         (--pictures: a base test that only takes before pictures,
+                                         judged without the plan in progress.json)
   verify recipe --recipe f               check a recipe; prints {"ok","timeout","prompt"} or {"ok":false,"error"}
   verify flag <key> on|off --work dir    switch one feature flag on the running copy (for the tester)
   verify prompt <tester|base|setup|repair|suggest|release> --input f.json

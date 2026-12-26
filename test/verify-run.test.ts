@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -456,6 +457,37 @@ test("finish reconciles the observed plan after deletion or replacement of progr
   const reproduced = await finish(c, r, 0);
   assert.equal(reproduced.outcome, "FAIL");
   assert.deepEqual(reproduced.judged.problems, []);
+});
+
+test("only `verify finish --pictures` accepts a before picture whose prepared step failed on the base", async (t) => {
+  const c = ctx();
+  t.after(() => rmSync(c.root, { recursive: true, force: true, maxRetries: 3 }));
+  const recipe = 'version: 1\ntrigger: { paths: ["**"] }\nenv: { up: "true", down: "true", url: "$TEST_COPY_URL" }';
+  writeFileSync(c.recipeFile, recipe);
+  assert.equal(spawnSync("git", ["init", "--quiet"], { cwd: c.root }).status, 0);
+  assert.ok((await prepare(c, parseRecipe(recipe))).ok);
+  // `gespann batch` recorded a step the base does not have as failed; the tester then took the picture and answers pass.
+  const plan = { checks: [{ id: "base-1", expect: "The new page opens", result: "fail" }] };
+  writeFileSync(join(c.work, "progress.json"), JSON.stringify(plan));
+  writeFileSync(join(c.work, "progress-observed.json"), JSON.stringify([plan]));
+  writeFileSync(join(c.out, "before.png"), PNG);
+  const verdict = (proof: string) => writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "The base has no such page", checks: [{ expect: "The new page opens", observed: "Not found", result: "pass", proof: [proof] }], proof: [proof] }));
+  const bin = join(import.meta.dirname, "../src/bin.ts");
+  const run = (...flags: string[]) => {
+    const { stdout } = spawnSync(process.execPath, [bin, "verify", "finish", "--facts", ...flags, "--recipe", c.recipeFile, "--run", c.run, "--dir", c.root, "--wait", "0"], { cwd: c.root, encoding: "utf8" });
+    const { outcome, problems } = JSON.parse(stdout) as { outcome: string; problems: string[] };
+    return { outcome, problems, doc: (JSON.parse(readFileSync(join(c.work, "facts.json"), "utf8")) as { doc: string }).doc };
+  };
+  verdict("before.png");
+  const strict = run();
+  assert.equal(strict.outcome, "FAIL");
+  assert.equal(strict.doc, "rejected");
+  assert.match(strict.problems.join("\n"), /planned check base-1 .* has no final result/);
+  assert.deepEqual(run("--pictures"), { outcome: "PASS", problems: [], doc: "valid" });
+  verdict("missing.png");
+  const missing = run("--pictures");
+  assert.equal(missing.doc, "rejected", "a picture that does not exist is still no picture");
+  assert.match(missing.problems.join("\n"), /missing\.png/);
 });
 
 test("finish accepts legacy demo verdict files with omitted or null unflagged state", async (t) => {
