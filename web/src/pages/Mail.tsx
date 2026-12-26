@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, type MailKind, type MailSettings } from "../api.ts";
-import { useResource } from "../live.ts";
+import { useAction, useResource } from "../live.ts";
 import { SettingsPane } from "../components/settings.tsx";
 import { PageState } from "../components/states.tsx";
 import { Badge, Button, Input, List, Notice, Section, Switch } from "../components/ui.tsx";
@@ -39,26 +39,11 @@ function KindRow({ k, max, busy, save }: { k: MailKind; max: number; busy: boole
 /** Settings → Mail: the address and which trouble is worth a mail. */
 export function MailSection() {
   const { data, reload } = useResource<MailSettings>("/settings/mail");
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState<string | null>(null);
+  const { busy, error: failed, run: act } = useAction(reload);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const params = new URLSearchParams(location.search);
   if (!data) return <PageState path="/settings/mail" what="your mail settings" inline />;
-  const act = async (f: () => Promise<unknown>) => {
-    setBusy(true);
-    setFailed(null);
-    try {
-      await f();
-      return true;
-    } catch (err) {
-      setFailed((err as Error).message);
-      return false;
-    } finally {
-      setBusy(false);
-      await reload();
-    }
-  };
   const save = (k: MailKind) => void act(() => api("/settings/alerts", { id: k.id, on: k.on, after: k.after }));
   return (
     <SettingsPane

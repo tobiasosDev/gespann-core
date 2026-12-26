@@ -159,7 +159,6 @@ export function Picker({
                   role="option"
                   aria-selected={on}
                   aria-current={item.current ? "true" : undefined}
-                  data-current={item.current ? "" : undefined}
                   onMouseMove={() => i !== at && setActive(i)}
                   onClick={() => onPick(item.id)}
                   className={cn("flex min-h-11 cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-body lg:min-h-9", on && "bg-accent", item.current && "ui-selected")}

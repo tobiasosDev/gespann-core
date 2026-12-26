@@ -6,7 +6,7 @@
 // change, a prerequisite the tester named, a comparison on the base branch, an error gespann wrote);
 // otherwise it states the fact and leaves the judgement to the reader.
 
-import { canRun, type Check, type Goal, type Judged, type ProjectRole, type Reference, type RunBrief, type RunDetail, type RunHistory } from "./api.ts";
+import { canRun, plural, type Check, type Goal, type Judged, type ProjectRole, type Reference, type RunBrief, type RunDetail, type RunHistory } from "./api.ts";
 import { OUTCOMES, outcomeOf, type OutcomeKey } from "./outcome.ts";
 import { proofCopy, proofWaitCopy } from "./pdd.ts";
 
@@ -154,8 +154,6 @@ export function tally(checks: Check[], goals: Goal[] = [], refs: Reference[] = [
     targetsMissed: targets.filter((x) => x.result === "missed").length,
   };
 }
-
-const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 /**
  * "2 checks and 1 issue goal": what is counted, named, so a count in the band and one over a list agree

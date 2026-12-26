@@ -20,7 +20,7 @@ export function useAttention(on: boolean) {
 export const KIND_WORD: Record<AttentionKind, string> = { fail: "Failed", blocked: "Blocked", error: "Could not test", approval: "Waiting for approval", setup: "Setup failed" };
 /** Each kind's colour as a status dot in the project list. */
 export const KIND_TONE: Record<AttentionKind, "bad" | "warn" | "info" | "muted"> = { fail: "bad", setup: "bad", blocked: "warn", approval: "info", error: "muted" };
-const TONE_TEXT = { bad: "text-bad", warn: "text-warn", info: "text-info", muted: "text-muted-foreground" } as const;
+export const TONE_TEXT = { bad: "text-bad", warn: "text-warn", info: "text-info", muted: "text-muted-foreground" } as const;
 /** The state's word in a row, short so the repository's name still fits in the 248 px sidebar; the full word is in the row's name. */
 const ROW_WORD: Record<AttentionKind, string> = { fail: "Failed", blocked: "Blocked", error: "Not tested", approval: "Approve", setup: "Setup failed" };
 

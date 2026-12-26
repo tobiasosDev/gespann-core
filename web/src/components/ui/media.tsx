@@ -23,10 +23,9 @@ const InFrame = createContext(false);
 
 type FrameProps =
   | ({ as?: "div" | "span" } & ComponentProps<"div">)
-  | ({ as: "button" } & ComponentProps<"button">)
-  | ({ as: "a" } & ComponentProps<"a">);
+  | ({ as: "button" } & ComponentProps<"button">);
 
-/** The frame customer media sits in. Give it `as="button"` or `as="a"` when the whole frame opens the media. */
+/** The frame customer media sits in. Give it `as="button"` when the whole frame opens the media. */
 export function MediaFrame({ surface = "mat", className, children, ...props }: FrameProps & { surface?: MediaSurface; children: ReactNode }) {
   const { as = "div", ...rest } = props as FrameProps;
   return createElement(as, { ...rest, "data-media-frame": surface, className: cn(SURFACE[surface], className) }, <InFrame.Provider value>{children}</InFrame.Provider>);

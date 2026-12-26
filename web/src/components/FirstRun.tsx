@@ -191,11 +191,9 @@ export function FirstRun({ projects, onChange }: { projects: ProjectRow[]; onCha
             ))
           }
         >
-          {s5 !== "now"
-            ? "Open or update a pull request. The verdict lands on it with screenshots and a video."
-            : needsStart
-              ? `The copy is ready, but testing is off for ${lead?.repo}. Turn it on, and every new pull request is tested.`
-              : `Open or update a pull request in ${lead?.repo}. gespann tests it on its own; the verdict lands on the pull request as the check gespann/verify and on this page, usually within a few minutes.`}
+          {needsStart
+            ? `The copy is ready, but testing is off for ${lead?.repo}. Turn it on, and every new pull request is tested.`
+            : `Open or update a pull request in ${lead?.repo}. gespann tests it on its own; the verdict lands on the pull request as the check gespann/verify and on this page, usually within a few minutes.`}
           {startError && (
             <Notice tone="warn" className="mt-2">
               {startError}

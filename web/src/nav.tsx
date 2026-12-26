@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import type { JobRow, ProjectRow, RunRow } from "./api.ts";
 import { LOCKUP_MARK_TRANSFORM, LOCKUP_VIEWBOX, LOCKUP_WORDMARK_TRANSFORM, MARK_PATH, MARK_VIEWBOX, WORDMARK_PATH } from "./brand.ts";
 import { cn } from "./cn.ts";
@@ -16,19 +16,20 @@ export function landing(p: Pick<ProjectRow, "setup" | "active">): "runs" | "setu
   return p.setup === "ready" && p.active ? "runs" : "setup";
 }
 
+/** Props for an anchor that navigates inside the app on an unmodified left-click. */
+export const internal = (to: string) => ({
+  href: to,
+  onClick: (e: MouseEvent) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+    e.preventDefault();
+    navigate(to);
+  },
+});
+
 /** Plain links that stay inside the app. */
 export function Link({ to, className, children, ...rest }: { to: string; className?: string; children: ReactNode; "aria-current"?: "page"; "aria-label"?: string; title?: string }) {
   return (
-    <a
-      href={to}
-      className={className}
-      {...rest}
-      onClick={(e) => {
-        if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
-        e.preventDefault();
-        navigate(to);
-      }}
-    >
+    <a {...internal(to)} className={className} {...rest}>
       {children}
     </a>
   );

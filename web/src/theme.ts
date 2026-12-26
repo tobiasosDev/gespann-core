@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { createSignal } from "./live.ts";
 
 /**
  * Light or dark: the system's setting unless the user picked one, which is remembered in this browser.
@@ -8,7 +9,7 @@ export type ThemeChoice = "system" | "light" | "dark";
 
 const KEY = "gespann-theme";
 const system = typeof window === "undefined" ? null : window.matchMedia("(prefers-color-scheme: dark)");
-const listeners = new Set<() => void>();
+const signal = createSignal();
 
 function read(): ThemeChoice {
   try {
@@ -25,8 +26,6 @@ function apply(): void {
   const dark = current === "system" ? !!system?.matches : current === "dark";
   const root = document.documentElement;
   root.classList.toggle("dark", dark);
-  if (current === "system") delete root.dataset.theme;
-  else root.dataset.theme = current;
   // The browser's own bars: a picked theme sets both metas to its background (index.css --background);
   // "Same as system" gives each meta back its own value for its media query (index.html, kept in data-system).
   const background = getComputedStyle(root).getPropertyValue("--background").trim();
@@ -45,16 +44,11 @@ export function setTheme(choice: ThemeChoice): void {
     // Storage blocked (private window): the choice holds until the page closes.
   }
   apply();
-  for (const l of listeners) l();
-}
-
-function subscribe(l: () => void): () => void {
-  listeners.add(l);
-  return () => listeners.delete(l);
+  signal.emit();
 }
 
 export function useTheme(): ThemeChoice {
-  return useSyncExternalStore(subscribe, () => current, () => "system");
+  return useSyncExternalStore(signal.subscribe, () => current, () => "system");
 }
 
 if (typeof window !== "undefined") {
@@ -65,6 +59,6 @@ if (typeof window !== "undefined") {
     if (e.key !== KEY && e.key !== null) return;
     current = read();
     apply();
-    for (const l of listeners) l();
+    signal.emit();
   });
 }

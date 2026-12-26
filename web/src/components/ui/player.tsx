@@ -65,8 +65,6 @@ export function ChapterPlayer({
   const controls = useRef<HTMLDivElement | null>(null);
   // Phones keep to what their browser loads by itself: they may be on mobile data.
   const [whole] = useState(() => !window.matchMedia("(pointer: coarse)").matches);
-  const speedRef = useRef<number>(speed);
-  speedRef.current = speed;
 
   const attach = useCallback((el: HTMLVideoElement | null) => {
     if (!el) return;
@@ -166,7 +164,7 @@ export function ChapterPlayer({
           whole={whole}
           preload="metadata"
           onLoadedMetadata={(e) => {
-            setRate(e.currentTarget, speedRef.current);
+            setRate(e.currentTarget, speed);
             const { duration, videoWidth: width, videoHeight: height } = e.currentTarget;
             if (Number.isFinite(duration)) setLength(duration);
             if (width && height) setOwn({ width, height });
@@ -181,7 +179,7 @@ export function ChapterPlayer({
           onDurationChange={(e) => Number.isFinite(e.currentTarget.duration) && setLength(e.currentTarget.duration)}
           onTimeUpdate={(e) => opened && moved(e.currentTarget.currentTime)}
           onPlay={(e) => {
-            setRate(e.currentTarget, speedRef.current);
+            setRate(e.currentTarget, speed);
             setOpened(true);
             setPlaying(true);
           }}

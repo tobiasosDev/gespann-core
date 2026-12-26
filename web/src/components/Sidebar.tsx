@@ -5,8 +5,8 @@ import { popLayer, pushLayer, useLayerOpen, usePath } from "../live.ts";
 import { landing, Link, Lockup, Logo } from "../nav.tsx";
 import { owner } from "../projects.ts";
 import { openSwitcher, setSwitcherEnabled, SHORTCUT, SHORTCUT_ARIA, SWITCHER_FROM, useSwitcherOpen, visitProject } from "../switcher.ts";
-import { KIND_TONE, KIND_WORD, NeedsALook, useAttention } from "./NeedsALook.tsx";
-import { ProjectSwitcher } from "./ProjectSwitcher.tsx";
+import { NeedsALook, useAttention } from "./NeedsALook.tsx";
+import { ProjectSwitcher, projectWord } from "./ProjectSwitcher.tsx";
 import { ThemeSwitch } from "./ThemeSwitch.tsx";
 import { Artwork, Button, cn, Drawer, Loading } from "./ui.tsx";
 
@@ -16,16 +16,12 @@ function logout(): void {
   }).catch(reportError);
 }
 
-type Tone = "bad" | "warn" | "info" | "muted";
-
 /** A project's dot: only when something is not as usual (needs a look, running, not testing). */
-function projectDot(p: ProjectRow, attention: Attention | null): { tone: Tone; label: string; pulse?: boolean } | null {
+function projectDot(p: ProjectRow, attention: Attention | null) {
+  const w = projectWord(p, attention);
+  if (!w) return null;
   const a = attention?.projects[p.id];
-  if (a) return { tone: KIND_TONE[a.worst], label: `${KIND_WORD[a.worst]}${a.count > 1 ? `, ${a.count} need a look` : ""}` };
-  if (p.setup === "running" || p.setup === "queued") return { tone: "info", label: "Preparing", pulse: true };
-  if (p.last?.status === "running") return { tone: "info", label: "Running", pulse: true };
-  if (!p.active) return { tone: "muted", label: p.setup === "ready" ? "Paused" : "Not set up" };
-  return null;
+  return { tone: w.tone, label: a && a.count > 1 ? `${w.word}, ${a.count} need a look` : w.word, pulse: !a && w.tone === "info" };
 }
 
 /**
@@ -64,16 +60,10 @@ function Item({ to, active, icon, children, trailing, external, server }: { to: 
       {trailing}
     </>
   );
-  if (external)
+  // External links open in a new tab; a page the server serves itself (a server module's) uses a full page load, not a client route.
+  if (external || server)
     return (
-      <a href={to} target="_blank" rel="noreferrer" className={cls}>
-        {inner}
-      </a>
-    );
-  // A page the server serves itself (a server module's), so a full page load, not a client route.
-  if (server)
-    return (
-      <a href={to} className={cls}>
+      <a href={to} {...(external && { target: "_blank", rel: "noreferrer" })} className={cls}>
         {inner}
       </a>
     );

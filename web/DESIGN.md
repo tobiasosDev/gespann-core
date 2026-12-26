@@ -98,7 +98,7 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 | `Toolbar` | The row above a list: filters left, actions right; wraps on phones. |
 | `List`, `ListRow` | A bordered list of rows of different shape. A badge in `end` stays beside the text; set `stack` when `end` holds buttons. |
 | `DataTable` | Rows with the same columns. A table where it has 40rem of its own width, labelled blocks below that. |
-| `Field` | Label, hint and error around one control; the control inside takes over its id and description. |
+| `Field` | Label and hint around one control; the control inside takes over its id and description. |
 | `Input`, `Select`, `Textarea` | Text entry and one-of-many from a long list. 44 px high on phones, 36 px from `sm`. On `Select`, `className` styles the select itself; `wrapperClassName` places it (width, flex). |
 | `Segmented` | One of two to four short options, applied at once (Web app / iOS app). Arrow keys move. In a form: `name`, `defaultValue`. |
 | `Chip` | An option that can be on together with others (branches, screen sizes). In a form: `name`, `value`, `defaultOn`. |
@@ -115,7 +115,7 @@ Import from `web/src/components/ui.tsx`. Each lives in `web/src/components/ui/<f
 | `Loading` | Placeholder lines, invisible for the first 300 ms. Replaces "Loading…". `page` is the shape of a whole page. |
 | `Mono`, `Log` | Something to copy inline; raw output in a scrolling block. |
 | `MediaImage`, `MediaVideo` | Every customer screenshot, GIF and recording. Alone each brings its mat frame; inside a `MediaFrame` it uses that one. `className` sizes the media, `frameClassName` the frame it brings. |
-| `MediaFrame` | The mat frame itself, when the frame is the control: `as="button"` (opens the viewer), `as="a"`. `surface="stage"` only inside the full-screen viewer. |
+| `MediaFrame` | The mat frame itself, when the frame is the control: `as="button"` (opens the viewer). `surface="stage"` only inside the full-screen viewer. |
 | `VideoLength` | Reads a recording's length without showing it (a tab label). |
 | `Artwork` | gespann's own pictures and people's avatars: no mat, because they are not customer media. |
 

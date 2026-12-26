@@ -1,7 +1,7 @@
 // The project switcher: whether it is open, its keyboard shortcut, the projects visited lately, and the
 // order it lists projects in. No React components here, so the tests import it.
 import { useSyncExternalStore } from "react";
-import { layerOpen, popLayer, pushLayer, subscribeLayers } from "./live.ts";
+import { createSignal, layerOpen, popLayer, pushLayer, subscribeLayers } from "./live.ts";
 
 /** From this many projects on the sidebar shows the switcher instead of the full list. */
 export const SWITCHER_FROM = 13;
@@ -9,16 +9,12 @@ export const SWITCHER_FROM = 13;
 /** At most this many rows at once; typing narrows the rest down. */
 export const SHOWN = 50;
 
-const listeners = new Set<() => void>();
+const signal = createSignal();
 let open = false;
 /** Opened below `lg`, with a history entry that Back leaves (live.ts pushLayer). */
 let backed = false;
 /** The sidebar turns the shortcut on while the user has two projects or more. */
 let enabled = false;
-
-function emit(): void {
-  for (const l of listeners) l();
-}
 
 /** Called while the sidebar renders, so it only sets the flag; the sidebar shows the switcher only while it may. */
 export function setSwitcherEnabled(on: boolean): void {
@@ -29,7 +25,7 @@ export function openSwitcher(): void {
   if (open || !enabled) return;
   open = true;
   backed = pushLayer("switcher");
-  emit();
+  signal.emit();
 }
 
 /** `leaving`: a project was picked and its page opens next, taking over the switcher's history entry. */
@@ -38,7 +34,7 @@ export function closeSwitcher(leaving = false): void {
   open = false;
   if (backed) popLayer("switcher", leaving);
   backed = false;
-  emit();
+  signal.emit();
 }
 
 // Back on a phone closes the switcher and stays on the page.
@@ -47,16 +43,11 @@ if (typeof window !== "undefined")
     if (!open || !backed || layerOpen("switcher")) return;
     open = false;
     backed = false;
-    emit();
+    signal.emit();
   });
 
-function subscribe(l: () => void): () => void {
-  listeners.add(l);
-  return () => listeners.delete(l);
-}
-
 export function useSwitcherOpen(): boolean {
-  return useSyncExternalStore(subscribe, () => open, () => false);
+  return useSyncExternalStore(signal.subscribe, () => open, () => false);
 }
 
 /** Apple devices, where ⌘ is the shortcut key and Ctrl+K deletes to the end of the line in a text field. */
@@ -134,7 +125,6 @@ const split = (repo: string) => {
  * The repository name first, then a word in it, then anywhere in owner/name, then its letters in order ("chw" → checkout-web).
  */
 export function score(repo: string, q: string): number | null {
-  if (!q) return 0;
   const full = repo.toLowerCase();
   const { name } = split(full);
   if (name.startsWith(q)) return 0;

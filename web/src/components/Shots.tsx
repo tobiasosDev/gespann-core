@@ -1,6 +1,5 @@
 import { Check, ChevronLeft, ChevronRight, ExternalLink, Maximize2, Minus, Scan, X } from "lucide-react";
 import { type ReactNode, useCallback, useRef, useState } from "react";
-import { aspect, type Size } from "../sizes.ts";
 import { cn, MediaFrame, MediaImage } from "./ui.tsx";
 
 export type ShotResult = "pass" | "fail" | "blocked" | "not_applicable";
@@ -28,6 +27,18 @@ function ResultIcon({ result }: { result?: ShotResult }) {
   );
 }
 
+/** A framed screenshot button that opens the full-screen viewer. */
+export function Zoom({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
+  return (
+    <MediaFrame as="button" type="button" onClick={onClick} aria-label={label} className="group relative w-full cursor-zoom-in transition-colors hover:border-info/60">
+      {children}
+      <span className="pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-stage-foreground/15 bg-stage/60 text-stage-foreground backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100">
+        <Maximize2 className="size-4" />
+      </span>
+    </MediaFrame>
+  );
+}
+
 /** Screenshots at the width of the page, each one opens the full-screen viewer. */
 export function ShotList({ shots, className }: { shots: Shot[]; className?: string }) {
   const [open, setOpen] = useState<number | null>(null);
@@ -36,18 +47,9 @@ export function ShotList({ shots, className }: { shots: Shot[]; className?: stri
       <div className={cn("grid grid-cols-1 gap-6", className)}>
         {shots.map((s, i) => (
           <figure key={s.src} className="min-w-0">
-            <MediaFrame
-              as="button"
-              type="button"
-              onClick={() => setOpen(i)}
-              aria-label={`View full screen: ${s.caption}`}
-              className="group relative w-full cursor-zoom-in transition-colors hover:border-info/60"
-            >
+            <Zoom label={`View full screen: ${s.caption}`} onClick={() => setOpen(i)}>
               <MediaImage src={s.src} alt={s.caption} loading="lazy" className="h-auto w-full" />
-              <span className="pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-stage-foreground/15 bg-stage/60 text-stage-foreground backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100">
-                <Maximize2 className="size-4" />
-              </span>
-            </MediaFrame>
+            </Zoom>
             <figcaption className="mt-2 flex gap-2 text-body leading-snug">
               <ResultIcon result={s.result} />
               <span className="min-w-0 text-muted-foreground [overflow-wrap:anywhere]">{s.caption}</span>
@@ -60,64 +62,6 @@ export function ShotList({ shots, className }: { shots: Shot[]; className?: stri
   );
 }
 
-export interface SizeRow {
-  caption: string;
-  result?: ShotResult;
-  /** The screenshot with every size, as the tester saw the mirror. */
-  whole: string;
-  /** The same moment cut to each size, smallest first. */
-  cuts: { size: Size; src: string }[];
-}
-
-/**
- * One row per screenshot of the mirror, its sizes next to each other at the same height, so each size
- * is large enough to judge and the sizes of one check sit side by side. Rows wrap on a narrow screen.
- */
-export function SizeShots({ rows, className }: { rows: SizeRow[]; className?: string }) {
-  const [open, setOpen] = useState<number | null>(null);
-  const flat: Shot[] = rows.flatMap((r) => r.cuts.map((c) => ({ src: c.src, caption: `${c.size.name} ${c.size.width}x${c.size.height}: ${r.caption}`, ...(r.result ? { result: r.result } : {}) })));
-  const first = rows.map((_, i) => rows.slice(0, i).reduce((n, r) => n + r.cuts.length, 0));
-  return (
-    <>
-      <div className={cn("divide-y divide-border", className)}>
-        {rows.map((r, ri) => (
-          <section key={r.whole} className="px-4 py-4">
-            <h3 className="mb-3 flex gap-2 text-body leading-snug">
-              <ResultIcon result={r.result} />
-              <span className="min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]">{r.caption}</span>
-              <a href={r.whole} target="_blank" rel="noreferrer" title="The screenshot with every size, as the tester saw it" className="inline-flex shrink-0 items-center gap-1 text-small text-muted-foreground hover:text-foreground">
-                All sizes <ExternalLink className="size-3.5" />
-              </a>
-            </h3>
-            <div className="flex flex-wrap items-start gap-3">
-              {r.cuts.map((c, ci) => (
-                <figure key={c.src} className="min-w-0" style={{ flex: `${aspect(c.size)} 1 ${Math.round(aspect(c.size) * 180)}px` }}>
-                  <figcaption className="mb-1 truncate text-small text-muted-foreground">
-                    {c.size.name} <span className="font-mono">{`${c.size.width}x${c.size.height}`}</span>
-                  </figcaption>
-                  <MediaFrame
-                    as="button"
-                    type="button"
-                    onClick={() => setOpen((first[ri] ?? 0) + ci)}
-                    aria-label={`View full screen: ${c.size.name}, ${r.caption}`}
-                    className="group relative w-full cursor-zoom-in transition-colors hover:border-info/60"
-                  >
-                    <MediaImage src={c.src} alt={`${c.size.name}: ${r.caption}`} loading="lazy" className="h-auto w-full" />
-                    <span className="pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-stage-foreground/15 bg-stage/60 text-stage-foreground backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100">
-                      <Maximize2 className="size-4" />
-                    </span>
-                  </MediaFrame>
-                </figure>
-              ))}
-            </div>
-          </section>
-        ))}
-      </div>
-      {open !== null && <ShotViewer shots={flat} index={open} onIndex={setOpen} onClose={() => setOpen(null)} />}
-    </>
-  );
-}
-
 /** Full-screen viewer: fit to screen or actual size, arrow keys and swipe between shots. */
 export function ShotViewer({ shots, index, onIndex, onClose }: { shots: Shot[]; index: number; onIndex: (i: number) => void; onClose: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -125,14 +69,11 @@ export function ShotViewer({ shots, index, onIndex, onClose }: { shots: Shot[]; 
   const swipe = useRef<{ x: number; y: number } | null>(null);
   const shot = shots[index];
   const many = shots.length > 1;
-  const go = useCallback(
-    (step: number) => {
-      if (!many) return;
-      setActual(false);
-      onIndex((index + step + shots.length) % shots.length);
-    },
-    [index, many, onIndex, shots.length],
-  );
+  const go = (step: number) => {
+    if (!many) return;
+    setActual(false);
+    onIndex((index + step + shots.length) % shots.length);
+  };
 
   const attach = useCallback((d: HTMLDialogElement | null) => {
     ref.current = d;

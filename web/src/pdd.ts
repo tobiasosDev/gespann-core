@@ -1,6 +1,5 @@
-import type { PddSource, ProofStop, ProofWait } from "./api.ts";
+import { plural, type PddSource, type ProofStop, type ProofWait } from "./api.ts";
 
-const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const AS_USUAL = " The regular checks ran as usual.";
 
 /**

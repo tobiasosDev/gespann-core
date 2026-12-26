@@ -389,7 +389,6 @@ export interface Kits {
   used: { kit: string; options: Record<string, string>; provides: string[] }[];
 }
 
-/** How a run used one outside service: the real one with the project's key, or the fake. */
 /** A record gespann's repair wrote straight into the copy for this run (docs/recipe.md). */
 export interface DataState {
   what: string;
@@ -412,8 +411,6 @@ export type ProjectRole = "read" | "run" | "manage";
 
 export const canRun = (role: ProjectRole) => role === "run" || role === "manage";
 
-export type WebhookOutcome = "PASS" | "FAIL" | "BLOCKED" | "SKIP";
-
 /** One delivery of the project webhook (src/server/webhooks.ts DeliveryResult). */
 export interface WebhookDelivery {
   at: string;
@@ -427,7 +424,7 @@ export interface WebhookDelivery {
 /** The project webhook as the server shows it: the address's origin only, never the secret. */
 export interface WebhookInfo {
   url_hint: string;
-  outcomes: WebhookOutcome[];
+  outcomes: Outcome[];
   last: WebhookDelivery | null;
 }
 
@@ -737,14 +734,17 @@ export async function attempt<T>(call: Promise<T>): Promise<{ value: T; error?: 
   }
 }
 
-export function ago(iso: string | null): string {
-  if (!iso) return "–";
+export function ago(iso: string): string {
   const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
   if (s < 60) return `${s}s ago`;
   if (s < 3600) return `${Math.round(s / 60)}m ago`;
   if (s < 86400) return `${Math.round(s / 3600)}h ago`;
   return `${Math.round(s / 86400)}d ago`;
 }
+
+export const shortDay = (isoDay: string) => new Date(`${isoDay}T00:00:00Z`).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+
+export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /** Sandbox time for people: "45 s", "12 min", "3 h 05 min". */
 export function hours(seconds: number): string {

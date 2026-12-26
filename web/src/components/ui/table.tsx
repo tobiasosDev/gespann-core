@@ -16,8 +16,7 @@ export interface Column<R> {
  * table; narrower, each row becomes a block with the primary cell on top and "header: value" lines
  * under it, so nothing scrolls sideways on a phone.
  */
-export function DataTable<R>({ label, columns, rows, rowKey, empty, className }: { label: string; columns: Column<R>[]; rows: R[]; rowKey: (row: R) => string | number; empty?: ReactNode; className?: string }) {
-  if (rows.length === 0 && empty) return <>{empty}</>;
+export function DataTable<R>({ label, columns, rows, rowKey, className }: { label: string; columns: Column<R>[]; rows: R[]; rowKey: (row: R) => string | number; className?: string }) {
   const primary = columns.find((c) => c.primary) ?? columns[0];
   const rest = columns.filter((c) => c !== primary);
   return (

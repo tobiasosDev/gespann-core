@@ -1,6 +1,6 @@
 // Dev-only gallery of every primitive in every state: http://localhost:5173/ui/ (npm run dev:web).
 // The theme switch in the header shows both themes. Never built into the app (web/ui/index.html is not a build input).
-import { GitPullRequest, Inbox, Plus, RotateCw } from "lucide-react";
+import { GitPullRequest, Plus, RotateCw } from "lucide-react";
 import { StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -251,12 +251,12 @@ function Gallery() {
           </div>
         </Spec>
 
-        <Spec id="fields" name="Field, Input, Select, Textarea" use="Field gives a control its label, hint and error; the control takes them over.">
+        <Spec id="fields" name="Field, Input, Select, Textarea" use="Field gives a control its label and hint; the control takes them over.">
           <div className="grid gap-5 sm:grid-cols-2">
             <Field label="Email" hint="gespann mails you when a project's tests keep failing.">
               <Input type="email" placeholder="you@example.com" />
             </Field>
-            <Field label="OpenRouter key" error="That key was rejected by OpenRouter. Check that it is active.">
+            <Field label="OpenRouter key">
               <Input type="password" className="font-mono" defaultValue="sk-or-v1-123" />
             </Field>
             <Field label="Target branch">
@@ -359,7 +359,6 @@ function Gallery() {
           <Card className="p-4">
             <PageHeader
               className="mb-4"
-              back={<a href="#layout">acme/checkout-web</a>}
               title="#412 Add a coupon field to checkout"
               meta="feature/coupons into main, pushed 4 minutes ago"
               actions={
@@ -465,7 +464,7 @@ function Gallery() {
           </div>
           <div className="mt-6 grid gap-4 md:grid-cols-2">
             <Card>
-              <EmptyState icon={<Inbox className="size-6" />} title="No pull requests tested yet" action={<Button>Open a test PR</Button>}>
+              <EmptyState title="No pull requests tested yet" action={<Button>Open a test PR</Button>}>
                 Open a pull request on acme/checkout-web. gespann tests it within a few minutes and comments on it.
               </EmptyState>
             </Card>

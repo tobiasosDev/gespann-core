@@ -4,7 +4,7 @@ import { cn } from "../../cn.ts";
 import { OUTCOMES, type OutcomeIcon as IconName, type OutcomeKey, type OutcomeTone } from "../../outcome.ts";
 import { Badge } from "./badge.tsx";
 
-const GLYPH: Record<Exclude<IconName, "live">, LucideIcon> = {
+export const GLYPH: Record<Exclude<IconName, "live">, LucideIcon> = {
   check: Check,
   cross: X,
   dash: Minus,

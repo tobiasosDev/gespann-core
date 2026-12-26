@@ -1,10 +1,10 @@
 import { useState } from "react";
-import { ago, api, ApiError, type WebhookDelivery, type WebhookInfo, type WebhookOutcome } from "../api.ts";
+import { ago, api, ApiError, type Outcome, type WebhookDelivery, type WebhookInfo } from "../api.ts";
 import { OUTCOMES } from "../outcome.ts";
 import { Button, Chip, Field, Fold, Input, Mono, Notice } from "./ui.tsx";
 
-const ALL: WebhookOutcome[] = ["FAIL", "BLOCKED", "PASS", "SKIP"];
-const WORD: Record<WebhookOutcome, string> = { PASS: OUTCOMES.pass.word, FAIL: OUTCOMES.fail.word, BLOCKED: OUTCOMES.blocked.word, SKIP: OUTCOMES.skip.word };
+const ALL: Outcome[] = ["FAIL", "BLOCKED", "PASS", "SKIP"];
+const WORD: Record<Outcome, string> = { PASS: OUTCOMES.pass.word, FAIL: OUTCOMES.fail.word, BLOCKED: OUTCOMES.blocked.word, SKIP: OUTCOMES.skip.word };
 const DOCS = "https://github.com/tobiasosDev/gespann-core/blob/main/docs/webhooks.md";
 
 const message = (err: unknown) => (err instanceof ApiError ? err.message : String(err));
@@ -26,7 +26,7 @@ export function WebhookCard({ projectId, webhook, own, open, onChange }: { proje
   const [busy, setBusy] = useState<null | "save" | "test" | "remove" | "secret">(null);
   const [error, setError] = useState<string | null>(null);
   const [secret, setSecret] = useState<string | null>(null);
-  const [outcomes, setOutcomes] = useState<WebhookOutcome[] | null>(null);
+  const [outcomes, setOutcomes] = useState<Outcome[] | null>(null);
   const [editing, setEditing] = useState(false);
   const chosen = outcomes ?? webhook?.outcomes ?? ["FAIL", "BLOCKED"];
   // The reload after every action brings the newest delivery, a test's too.
@@ -48,7 +48,7 @@ export function WebhookCard({ projectId, webhook, own, open, onChange }: { proje
     }
   };
 
-  const toggle = (o: WebhookOutcome, on: boolean) => {
+  const toggle = (o: Outcome, on: boolean) => {
     const next = ALL.filter((x) => (x === o ? on : chosen.includes(x)));
     if (!next.length) return setError("Choose at least one outcome.");
     setOutcomes(next);

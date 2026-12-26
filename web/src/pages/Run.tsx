@@ -1,5 +1,5 @@
 import { Check as CheckIcon, Database, ExternalLink, FileSearch, Link2, Plug, RotateCw } from "lucide-react";
-import { type MouseEvent, type ReactNode, useState } from "react";
+import { type ReactNode, useState } from "react";
 import { ago, api, attempt, changeLabel, duration, type Check, type Decision, type Goal, type Progress, type Reference, type RunDetail } from "../api.ts";
 import { LiveChecks, RESULT_ICON, StageStrip, waitingText } from "../components/Live.tsx";
 import { MissingProof, type ProofShot, ProofPreview, ProofShots } from "../components/RunProof.tsx";
@@ -9,7 +9,7 @@ import { PageState } from "../components/states.tsx";
 import { Button, Card, CardHeader, Empty, Fold, FoldGroup, LinkButton, Log, Mono, Notice, Section, VerdictBand } from "../components/ui.tsx";
 import { cn } from "../cn.ts";
 import { holdInView, navigate, setHash, useHash, useResource, useTick } from "../live.ts";
-import { Link } from "../nav.tsx";
+import { internal, Link } from "../nav.tsx";
 import { pddCopy } from "../pdd.ts";
 import { type Action, bandOf, conflictHelp, errorSteps, named as nameCount, type Note, type Span } from "../run-state.ts";
 import { proofCut, sizeOfFile, sizesNamed } from "../sizes.ts";
@@ -19,8 +19,7 @@ const STATES = ["off", "on"] as const;
 type State = (typeof STATES)[number];
 
 /** How a flag's checks in one state went: failed (the PR's fault), blocked, passed, or untested. */
-function stateResult(checks: Check[], state: State, flag?: string): Check["result"] | undefined {
-  const own = checks.filter((c) => c.state === state && (flag === undefined || c.flag === flag));
+function stateResult(own: Check[]): Check["result"] | undefined {
   if (own.some((c) => c.result === "fail" && !c.pre_existing)) return "fail";
   if (own.some((c) => c.result === "blocked")) return "blocked";
   return own.some((c) => c.result !== "not_applicable") ? "pass" : undefined;
@@ -73,7 +72,6 @@ function liveSummary(p: Progress): string {
 
 /** Where an item of the report goes, in the order a person reads them. */
 type Group = "fail" | "blocked" | "base" | "pass" | "na";
-const RANK: Record<Group, number> = { fail: 0, blocked: 1, base: 2, pass: 3, na: 4 };
 
 /** One thing the tester judged, with its own address on the page (`#check-5`). */
 interface Item {
@@ -188,9 +186,8 @@ export function Run({ id }: { id: number }) {
   const conflict = r.conflict ? (JSON.parse(r.conflict) as string[]) : null;
   /** The tester's report leads the page: what the PR is about, the video, a line per change. Not when nothing was judged. */
   const reported = !live && !conflict && band.key !== "interrupted" && (!!v || (band.key !== "error" && r.files.length > 0));
-  const whole = storyOf(r);
   // A report gespann did not accept is the tester's claim: its video stands, its words and marks do not.
-  const story: Story = band.form === "untested" ? { ...whole, headline: null, lead: null, rows: [], sizes: [] } : whole;
+  const story: Story = band.form === "untested" ? { headline: null, lead: null, rows: [], sizes: [] } : storyOf(r);
   const hasVideo = sourcesOf(r.files, r.base_ref).length > 0;
   const livePlan = r.status === "running" && r.progress?.checks.length ? r.progress : null;
   const logLines = r.log.split("\n").filter(Boolean);
@@ -202,11 +199,10 @@ export function Run({ id }: { id: number }) {
     .filter((f) => f.tested)
     .map((f) => ({
       flag: f.flag,
-      states: STATES.map((st) => ({
-        state: st,
-        result: stateResult(checks, st, f.flag),
-        files: [...new Set(checks.filter((c) => c.flag === f.flag && c.state === st).flatMap((c) => c.proof ?? []))].filter(isImage),
-      })),
+      states: STATES.map((st) => {
+        const own = checks.filter((c) => c.flag === f.flag && c.state === st);
+        return { state: st, result: stateResult(own), files: [...new Set(own.flatMap((c) => c.proof ?? []))].filter(isImage) };
+      }),
     }))
     .filter((f) => f.states.some((st) => st.files.length));
   // Screenshots no check, goal or target names still show, each on its own.
@@ -229,8 +225,7 @@ export function Run({ id }: { id: number }) {
     }),
   ];
   // Stable within a group: the tester's order, targets and goals before checks.
-  const ordered = [...items].sort((a, b) => RANK[a.group] - RANK[b.group]);
-  const of = (g: Group) => ordered.filter((it) => it.group === g);
+  const of = (g: Group) => items.filter((it) => it.group === g);
   const failed = of("fail");
   const blocked = of("blocked");
   const onBase = of("base");
@@ -269,14 +264,6 @@ export function Run({ id }: { id: number }) {
       })
       .catch(reportError);
   };
-  const internal = (to: string) => ({
-    href: to,
-    onClick: (e: MouseEvent) => {
-      if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
-      e.preventDefault();
-      navigate(to);
-    },
-  });
   const control = (a: Action, primary: boolean) => {
     const variant = primary ? "default" : "outline";
     if (a.kind === "pr")
@@ -1025,7 +1012,7 @@ function Spans({ spans }: { spans: Span[] }) {
 
 function BandNote({ note: n, primary }: { note: Note; primary: Action | null }) {
   return (
-    <p className="break-words" data-note={n.kind}>
+    <p className="break-words">
       {n.text}
       {n.code && (
         <>
