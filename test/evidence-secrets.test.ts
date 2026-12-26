@@ -188,7 +188,7 @@ test("setup_error, MCP setup_status, and setup alert mails redact journaled and 
   // Setup failure alert mail must redact stored and journaled secrets too.
   db.sql.prepare("update users set email='owner@example.test' where id=?").run(owner.id);
   const sent: { text: string }[] = [];
-  await alertJobEnded({ db, config, mailer: { configured: true, send: async (m) => { sent.push(m); } } }, setupJob);
+  await alertJobEnded({ db, config, mailer: { sends: true, send: async (m) => { sent.push(m); } } }, setupJob);
   assert.equal(sent.length, 1);
   assert.equal(sent[0]!.text.includes(setupJournalSecret), false, "alert mail leaked journaled setup secret");
   assert.equal(sent[0]!.text.includes(PLAIN.access), false, "alert mail leaked stored secret");

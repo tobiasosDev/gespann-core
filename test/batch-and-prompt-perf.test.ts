@@ -285,7 +285,7 @@ test("playwrightSearchDirs and resolvePlaywrightBrowsersPath find host-installed
 
   // Verify Playwright reads PLAYWRIGHT_BROWSERS_PATH at module load time before launch.
   const batchUrl = pathToFileURL(join(process.cwd(), "src", "verify", "batch.ts")).href;
-  const childEnv = { ...process.env, HOME: sandbox };
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, HOME: sandbox };
   delete childEnv.PLAYWRIGHT_BROWSERS_PATH;
   const exePath = execFileSync(
     process.execPath,
