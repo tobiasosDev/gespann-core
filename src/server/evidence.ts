@@ -70,7 +70,7 @@ export function projectEvidenceFilter(db: Db, projectId: number, open?: (sealed:
       db,
       jobId !== undefined
         ? "select job_id, key, result from job_steps where job_id=? and (key='output.credentials' or key glob 'output.checkout.*')"
-        : "select s.job_id, s.key, s.result from job_steps s join jobs j on j.id=s.job_id where j.project_id=? and j.run_id is null and (s.key='output.credentials' or s.key glob 'output.checkout.*')",
+        : "select s.job_id, s.key, s.result from job_steps s join jobs j on j.id=s.job_id where j.project_id=? and (s.key='output.credentials' or s.key glob 'output.checkout.*')",
       jobId ?? projectId,
       open,
     ),

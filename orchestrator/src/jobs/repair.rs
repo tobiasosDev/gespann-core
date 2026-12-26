@@ -358,7 +358,7 @@ pub(crate) async fn keep_fixed(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, bas
         // The project's other sandboxes take the fixed recipe over before their next job.
         cx.jr
             .step("repair.save", || async move {
-                let recipe = sb.read_file(&b.id, &format!("{snap}/project/verify.yml")).await?.unwrap_or_default();
+                let recipe = cx.public(&sb.read_file(&b.id, &format!("{snap}/project/verify.yml")).await?.unwrap_or_default());
                 let notes = sb.read_file(&b.id, &format!("{snap}/project/NOTES.md")).await?.map(|s| cx.public(&s));
                 let _one = cx.ctx.locks.lock("publishing", p.id).await;
                 // The recipe and notes are saved before the staged copy goes (`save_bundle_if`).

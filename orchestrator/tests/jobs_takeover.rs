@@ -1160,7 +1160,7 @@ async fn setup_redacts_notes_and_checks_before_job_end_deletes_output_credential
     let auth: serde_json::Value = serde_json::from_str(&codex::open(SECRET, &raw_auth).unwrap()).unwrap();
     let access = auth["tokens"]["access_token"].as_str().unwrap().to_string();
     w.sb.state(|s| {
-        s.files.insert(format!("{SB}/gespann/project/verify.yml"), b"version: 1".to_vec());
+        s.files.insert(format!("{SB}/gespann/project/verify.yml"), format!("version: 1\n# leaked {access}\n").into_bytes());
         s.files.insert(format!("{SB}/gespann/project/NOTES.md"), format!("notes saw {access}").into_bytes());
         s.files.insert(format!("{SB}/gespann/project/CHECKS.md"), format!("check saw {access}").into_bytes());
     });
@@ -1168,9 +1168,15 @@ async fn setup_redacts_notes_and_checks_before_job_end_deletes_output_credential
     tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("setup ends");
     assert!(w.ctx.db.step_get(1, "output.credentials").unwrap().is_none(), "finish_job deletes output.credentials");
     let p = w.ctx.db.project(1).unwrap().unwrap();
-    let notes: String = w.ctx.db.with(|c| c.query_row("select coalesce(notes, '') from projects where id = 1", [], |r| r.get(0))).unwrap();
+    let (notes, recipe): (String, String) = w.ctx.db.with(|c| {
+        c.query_row("select coalesce(notes, ''), coalesce(recipe, '') from projects where id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+    }).unwrap();
+    let saved_recipe = w.ctx.db.step_get(1, "saved-recipe").unwrap().unwrap_or_default();
     assert!(!notes.contains(&access), "projects.notes leaked setup credential: {notes}");
     assert!(notes.contains("[redacted run credential"), "projects.notes missing redaction marker: {notes}");
+    assert!(!recipe.contains(&access), "projects.recipe leaked setup credential: {recipe}");
+    assert!(recipe.contains("[redacted run credential"), "projects.recipe missing redaction marker: {recipe}");
+    assert!(!saved_recipe.contains(&access), "saved-recipe leaked setup credential: {saved_recipe}");
     assert!(!p.criteria.contains(&access), "projects.criteria leaked setup credential: {}", p.criteria);
     assert!(p.criteria.contains("[redacted run credential"), "projects.criteria missing redaction marker: {}", p.criteria);
 }

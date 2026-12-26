@@ -929,7 +929,14 @@ export function createApp(d: AppDeps): Hono<Env> {
         if (r[key]) Object.assign(safe, { [key]: JSON.stringify(filterEvidence(JSON.parse(r[key]!), filter, key === "verdict" ? "judged" : key === "progress" ? "progress" : "metadata")) });
       }
       const stop = proofStop(r);
-      return { ...safe, ...(stop ? { proof_stop: filterEvidence(stop, filter, "metadata") } : {}), publicationError: db.publicationError(r.id), waitingForChecks: ciWait.has(r.id), clip: (JSON.parse(r.files) as string[]).includes("change.mp4") };
+      const pubErr = db.publicationError(r.id);
+      return {
+        ...safe,
+        ...(stop ? { proof_stop: filterEvidence(stop, filter, "metadata") } : {}),
+        publicationError: pubErr ? filter(pubErr) : pubErr,
+        waitingForChecks: ciWait.has(r.id),
+        clip: (JSON.parse(r.files) as string[]).includes("change.mp4"),
+      };
     });
   };
 
@@ -947,6 +954,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const projectFilter = db.projectEvidence(p.id);
     const policyView = accessPolicyOf(p);
     const kitsView = kitsOf(p);
+    const rawAgentModel = agent && isKeyAgent(agent.agent) ? agent[agent.agent].model : null;
     return c.json({
       ...rest,
       setup_error: rest.setup_error ? projectFilter(rest.setup_error) : rest.setup_error,
@@ -955,14 +963,16 @@ export function createApp(d: AppDeps): Hono<Env> {
       notes: rest.notes ? projectFilter(rest.notes) : rest.notes,
       criteria: rest.criteria ? projectFilter(rest.criteria) : rest.criteria,
       suggestion: rest.suggestion ? projectFilter(rest.suggestion) : rest.suggestion,
+      model: rest.model ? projectFilter(rest.model) : rest.model,
+      sandbox_id: rest.sandbox_id ? projectFilter(rest.sandbox_id) : rest.sandbox_id,
       codex: config.codexEndpoint ? "connected" : (owner?.codex_state ?? "none"),
-      codex_account: config.codexEndpoint ? "own endpoint" : (owner?.codex_account ?? null),
-      codex_model: owner?.codex_model ?? null,
+      codex_account: config.codexEndpoint ? "own endpoint" : (owner?.codex_account ? projectFilter(owner.codex_account) : null),
+      codex_model: owner?.codex_model ? projectFilter(owner.codex_model) : null,
       agent: agent?.agent ?? "codex",
       agent_ready: agentReady(p.owner_id),
-      openrouter_model: agent?.openrouter_model ?? null,
+      openrouter_model: agent?.openrouter_model ? projectFilter(agent.openrouter_model) : null,
       /** The model of Claude Code, Copilot or Grok when the owner runs one of them; null: the CLI's default. */
-      agent_model: agent && isKeyAgent(agent.agent) ? agent[agent.agent].model : null,
+      agent_model: rawAgentModel ? projectFilter(rawAgentModel) : null,
       role: db.projectRole(me(c).id, p),
       own: p.owner_id === me(c).id,
       default_checks: DEFAULT_CHECKS,
@@ -970,8 +980,8 @@ export function createApp(d: AppDeps): Hono<Env> {
       viewport_presets: VIEWPORTS,
       /** The instance runs macOS sandboxes (the orchestrator says so); without them a macOS project's jobs wait. */
       macos_available: servesMacos(orchestratorState(db)),
-      branches: projectBranches(p),
-      recipe_branches: recipeTrigger(p.recipe)?.branches ?? [],
+      branches: filterEvidence(projectBranches(p), projectFilter, "metadata"),
+      recipe_branches: filterEvidence(recipeTrigger(p.recipe)?.branches ?? [], projectFilter, "metadata"),
       proof: existsSync(join(config.dataDir, "projects", String(p.id), "setup-proof.png")),
       access: filterEvidence(accessOf(p), projectFilter, "metadata"),
       access_policy: {
@@ -980,13 +990,13 @@ export function createApp(d: AppDeps): Hono<Env> {
         proposed: policyView.proposed ? { ...policyView.proposed, entries: filterEvidence(policyView.proposed.entries, projectFilter, "metadata") } : null,
       },
       kits: { ...kitsView, used: filterEvidence(kitsView.used, projectFilter, "metadata") },
-      trackerPolicy: p.owner_id === me(c).id ? trackerPolicy : null,
+      trackerPolicy: p.owner_id === me(c).id ? filterEvidence(trackerPolicy, projectFilter, "metadata") : null,
       trackerNotice: jira && jira.jira_url && jira.jira_token && !trackerPolicy.jiraProjects.length
         ? "Jira is connected. To read issues without a Jira remote link, add their project keys in Setup → Tracker access → Jira project keys."
         : null,
       hasLegacyJiraProjects: legacyProjects.length > 0,
       /** The outgoing webhook without its URL path or secret; null when there is none. */
-      webhook: webhookView(db.webhook(p.id)),
+      webhook: filterEvidence(webhookView(db.webhook(p.id)), projectFilter, "metadata"),
       runs: runRows(p.id, db.runs(p.id)),
       /** All of the project's runs by how they ended, so the list can say how many it does not show yet. */
       run_counts: db.runCounts(p.id),

@@ -8,6 +8,7 @@ import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import { seal } from "../src/server/openrouter.ts";
+import { parseRecipe } from "../src/verify/recipe.ts";
 
 // Every stored secret the run evidence filter opens (src/server/evidence.ts), in the shape its writer stores it.
 // Put together from parts, so the repository's secret scan does not take a fixture for a real credential.
@@ -139,7 +140,7 @@ test("one unreadable stored secret leaves the pages up, the other secrets hidden
 });
 
 test("setup_error, MCP setup_status, and setup alert mails redact journaled and stored setup secrets", async (t) => {
-  const { db, config, server, p, owner } = setup(t);
+  const { db, config, server, p, run, owner } = setup(t);
   const setupJournalSecret = fake("setup", "checkout", "journal", "9d8c7b6a");
   // Exactly 12 chars fit before both the 4000-char notes cap (3988 + 12) and the 600-char alert cap (588 + 12).
   const splitPrefix = setupJournalSecret.slice(0, 12);
@@ -150,7 +151,36 @@ test("setup_error, MCP setup_status, and setup alert mails redact journaled and 
   assert.equal(wrappedLog.split("\n").length, 61);
   const straddlingErr = `${"e".repeat(588)}${setupJournalSecret} after`;
   const straddlingNotes = `${"n".repeat(3988)}${setupJournalSecret} after`;
-  const validRecipeWithSecret = `version: 1\naccess:\n  - name: MAPS_API_KEY\n    about: "Maps (${PLAIN.access} / ${setupJournalSecret})"\n    paths: ["src/**"]\nenv:\n  up: "echo ${PLAIN.access}"\n  down: "true"\n  url: http://127.0.0.1:3000\n`;
+  const approvedRecipe = [
+    "version: 1",
+    `trigger: { branches: ["main", "approved-${PLAIN.access}"], paths: ["src/**"] }`,
+    "uses: [mail]",
+    "access:",
+    "  - name: MAPS_API_KEY",
+    `    about: "Maps approved (${PLAIN.access} / ${setupJournalSecret})"`,
+    '    paths: ["src/**"]',
+    "env:",
+    `  up: "echo ${PLAIN.access}"`,
+    '  down: "true"',
+    "  url: http://127.0.0.1:3000",
+    "",
+  ].join("\n");
+  const proposedRecipe = [
+    "version: 1",
+    `trigger: { branches: ["main", "proposed-${PLAIN.access}-${PLAIN.output}"], paths: ["src/**"] }`,
+    "uses: [mail]",
+    "access:",
+    "  - name: MAPS_API_KEY",
+    `    about: "Maps proposed (${PLAIN.access} / ${setupJournalSecret} / ${PLAIN.output})"`,
+    '    paths: ["src/**", "lib/**"]',
+    "env:",
+    `  up: "echo ${PLAIN.access} ${PLAIN.output}"`,
+    '  down: "true"',
+    "  url: http://127.0.0.1:3000",
+    "",
+  ].join("\n");
+  parseRecipe(approvedRecipe);
+  parseRecipe(proposedRecipe);
   const setupJob = Number(
     db.sql.prepare("insert into jobs (project_id, kind, status, log, error, created) values (?, 'setup', 'failed', ?, ?, ?)").run(
       p,
@@ -163,15 +193,20 @@ test("setup_error, MCP setup_status, and setup alert mails redact journaled and 
     setupJob,
     seal(config.sessionSecret, JSON.stringify([setupJournalSecret])),
   );
-  db.sql.prepare("update projects set setup='failed', setup_error=?, notes=?, recipe=?, access_recipe=? where id=?").run(
+  db.sql.prepare("insert into run_publications (run_id, tries, due, error) values (?, 12, '9999', ?)").run(
+    run,
+    `publish failed with ${PLAIN.access} and ${PLAIN.output}`,
+  );
+  db.sql.prepare("update projects set setup='failed', setup_error=?, notes=?, recipe=?, access_recipe=?, branches=? where id=?").run(
     `setup failed with ${PLAIN.access} and ${setupJournalSecret}`,
     straddlingNotes,
-    validRecipeWithSecret,
-    validRecipeWithSecret,
+    proposedRecipe,
+    approvedRecipe,
+    `main,cfg-${PLAIN.access}`,
     p,
   );
 
-  // GET /api/projects/:id (including for a separate user with read access) must redact recipe, access_recipe, access, setup_error, notes, and jobs.
+  // GET /api/projects/:id (including for a separate user with read access) must redact recipe, access_recipe, branches, access_policy, kits, publicationError, setup_error, notes, and jobs.
   const reader = db.upsertUser({ github_id: 2, login: "reader", name: "R", avatar: null });
   db.setRepos(reader.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
   db.createSession("r".repeat(64), reader.id);
@@ -179,7 +214,19 @@ test("setup_error, MCP setup_status, and setup alert mails redact journaled and 
     const pageRes = await server.request(`/api/projects/${p}`, { headers: { Cookie: `gs=${cookie}`, "x-gespann": "1" } });
     assert.equal(pageRes.status, 200);
     const pageBody = await pageRes.text();
+    const parsed = JSON.parse(pageBody) as {
+      branches: string[];
+      recipe_branches: string[];
+      access_policy: { entries: unknown[] | null; proposed: { entries: unknown[] } | null };
+      kits: { used: unknown[] };
+      runs: { publicationError: string | null }[];
+    };
+    assert.ok(parsed.branches.length > 0 && parsed.recipe_branches.length > 0, "branch lists populated");
+    assert.ok((parsed.access_policy.entries?.length ?? 0) > 0 && (parsed.access_policy.proposed?.entries.length ?? 0) > 0, "policy entries & proposed populated");
+    assert.ok(parsed.kits.used.length > 0, "kits.used populated");
+    assert.match(parsed.runs[0]?.publicationError ?? "", /\[redacted run credential/);
     assert.equal(pageBody.includes(setupJournalSecret), false, `GET /api/projects/:id (${who}) leaked journaled setup secret`);
+    assert.equal(pageBody.includes(PLAIN.output), false, `GET /api/projects/:id (${who}) leaked run journal secret`);
     assert.equal(pageBody.includes(PLAIN.access), false, `GET /api/projects/:id (${who}) leaked stored secret`);
     assert.match(pageBody, /\[redacted run credential/, `GET /api/projects/:id (${who}) missing redaction marker`);
   }
