@@ -326,7 +326,11 @@ impl Ui {
     /// One request. Only a missing route can indicate an older server; the caller verifies its context.
     pub async fn access_policy(&self, run_id: i64) -> Result<Option<Value>> {
         let path = format!("/internal/runs/{run_id}/access-policy");
-        let res = self.http.get(format!("{}{path}", self.base)).bearer_auth(&self.token).header(ACCESS_FORMAT_HEADER, ACCESS_FORMAT).send().await?;
+        let req = self.http.get(format!("{}{path}", self.base));
+        let req = if self.checkout_token.is_some() {
+            req.header("x-gespann-assignment", crate::authority::proof(&self.signing_secret, &self.token, "GET", &path, &[]))
+        } else { req };
+        let res = req.bearer_auth(&self.token).header(ACCESS_FORMAT_HEADER, ACCESS_FORMAT).send().await?;
         // A previous server's catch-all GET serves the web app (or its build notice).
         // Its authenticated context must still confirm the previous protocol.
         let html = res.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/html"));
