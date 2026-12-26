@@ -193,9 +193,6 @@ Feature flags the PR touches are tested off and on.
 
 ### Checks and results
 
-- Every started check and every check in the final plan needs a result under its original ID, even if the progress file is removed.
-- Testers can reword checks in the verdict. Older testers can omit IDs, but still need matching results for completed checks.
-- A failed check blamed on the base branch still counts against the PR if teardown prevents a test on the base branch.
 - A check of what the PR changes (a focus check) is blamed on the base branch only when it failed at a step the PR does not reach, before the change could show, and failed the same way there. When no other focus check passed, the run is BLOCKED: the change could not be shown.
 - A check that fails on a server error (HTTP 5xx) quotes the error line from the copy's server log.
 
@@ -233,8 +230,6 @@ Pick a period on a project's Release notes page.
 - Screenshots and video come from a test of the merged PR's head commit and target branch. Without verified test evidence for that merge, the notes list the PR by title.
 - Your agent rewrites the tester's notes for your users and picks the screenshots that show each change. You edit, then publish a public page or copy it as Markdown.
 - The media are copied into the notes, so they stay after [run media retention](docs/self-host.md) clears the original files.
-
-How pilots count results: [docs/measure.md](docs/measure.md).
 
 ## Agents and MCP
 
@@ -359,15 +354,6 @@ DATA_DIR=.data SANDBOX_PROVIDER=docker SANDBOX_IMAGE=… cargo run --manifest-pa
 - On first start, the UI or orchestrator creates `.session-secret` beside the database, and both reuse it. Keep this file with the database.
 - Upgrading a local checkout that used the old default? Reconnect any accounts or keys it stored before.
 - For a public URL or another interface, set `BIND_HOST` as needed and give both processes the same unique `SESSION_SECRET` of at least 32 characters.
-
-### Orchestrator behavior
-
-- One orchestrator at a time holds the queue for a database.
-- Unreachable sandbox providers are retried independently, so healthy queues can start.
-- Jobs can start in free sandbox slots while other jobs await recovery.
-- An interrupted job restarts on a fresh sandbox if its original disk or an unconfirmed process start cannot be verified.
-- Docker and SSH allocations can be recovered after an interrupted create.
-- Server modules can read each job's confirmed sandbox intervals separately from its total elapsed time.
 
 ### Contributing
 

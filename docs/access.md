@@ -165,8 +165,6 @@ gespann tests PRs from forks too, under these rules:
 - **Never a key.** Every fork run uses the fakes for all outside services, whatever keys the project stored and whatever files the PR changes. The run page, the PR comment and `get_run` say the services were faked because the PR comes from a fork.
 - **Only on isolated sandboxes.** A fork run starts only on a sandbox host that keeps projects apart (`docker` or `remote` sandboxes). An `ssh` host does not test fork PRs unless its operator allows it ([self-host.md](self-host.md#pull-requests-from-forks)).
 
-On a branch in the same repository, `/gespann test` without a SHA starts or joins a test of the current head. A merge override always requires `/gespann approve <full commit SHA>`, including on same-repository PRs. Post either command as its own comment. If an authorized command is malformed or names a stale head, gespann explains why and gives the exact command for the current head.
-
 What remains is the risk GitHub Actions has for outside contributors. A PR's code (a branch's, or an approved fork's) runs in its sandbox while the agent's credential is there for the tester, and it can read it:
 - **Codex sign-in:** the access token. Whoever copies it can use the owner's ChatGPT plan until it runs out, up to the token's lifetime, which is days. Renewing the sign-in does not revoke it. They cannot renew it: the refresh token never enters the sandbox.
 - **Grok sign-in:** the access token, for at most six hours (its whole lifetime) and usually less.

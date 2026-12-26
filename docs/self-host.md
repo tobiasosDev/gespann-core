@@ -4,8 +4,6 @@
 
 gespann is two services that share one SQLite database and its files under `DATA_DIR` (one volume, one host): the **UI** (`gespann serve`, Node: web app, MCP, GitHub webhook, everything that talks to GitHub) and the **orchestrator** (Rust: the job queue, sandboxes and every job step). A deploy of the UI leaves running tests alone. How they talk to each other: [orchestrator.md](orchestrator.md). PR code runs in sandboxes on Docker or on your own CI server over SSH ([Sandboxes](#sandboxes)); the agent runs on each user's own account (Codex on their ChatGPT plan or OpenRouter key, or Claude Code, the Copilot CLI or the Grok CLI on their key), so the instance pays no model costs.
 
-On upgrade, the server and orchestrator serialize SQLite schema changes. Projects created before the merge gate setting keep the gate enabled. New projects start with it off.
-
 ## Run
 
 Use a dedicated Docker host. You need Docker, Git, curl and OpenSSL. This quickstart runs recipes that start app processes directly, such as a Node web app with a local SQLite database. Choose a repository that can run without Docker or Compose inside its sandbox. For an existing SSH worker, [prepare the worker and install its key](#prepare-a-debian-or-ubuntu-host) before using the [SSH provider](#ssh).
@@ -76,11 +74,10 @@ If the UI probe fails, check `docker logs gespann`. If the orchestrator probes t
 For a prepared [SSH worker](#ssh), use the following command in place of the Docker orchestrator command. Replace the example GitHub owner, SSH address and key path with your own. Check the same health endpoints and omit the Docker image check.
 
 ```bash
-SECRET="$SESSION_SECRET"
 docker run -d --name gespann-orchestrator --restart unless-stopped --network gespann \
   -v gespann-data:/data \
-  -e NODE_ENV -e BASE_URL -e UI_URL=http://gespann:3000 -e GESPANN_SAME_HOST_HTTP_ORIGIN=http://gespann:3000 \
-  -e SESSION_SECRET=$SECRET \
+  -e NODE_ENV -e BASE_URL -e SESSION_SECRET \
+  -e UI_URL=http://gespann:3000 -e GESPANN_SAME_HOST_HTTP_ORIGIN=http://gespann:3000 \
   -e SANDBOX_PROVIDER=ssh -e SANDBOX_TRUSTED_OWNER=alice -e SSH_HOST=gespann@ci.example.com -e SSH_PRIVATE_KEY="$(cat gespann_ci)" \
   gespann-orchestrator
 ```
@@ -238,8 +235,6 @@ At startup gespann reads the sandbox host's size and runs as many jobs at once a
 That number is shared by everyone on the same provider; with [several providers](#several-providers) each counts its own jobs. In Settings → Sandboxes each user sees which of their jobs hold a sandbox now, can run fewer of their own jobs at once (from 1 up to their provider's number, or up to a server module's cap, see [Server module](#server-module)), and sees their sandbox time: from the start to the end of each job of their projects, counted on the UTC day and calendar month the job started.
 
 On providers with multiple slots, jobs of one project and one owner can run side by side, each in its own sandbox with its own checkout. Only a project's setup runs alone. A new sandbox takes over the project's current recipe: when setup generates a recipe or a repair fixes the copy, gespann keeps the recipe directory as `DATA_DIR/projects/<id>/recipe.tgz` and copies it into the project's other sandboxes before their next job. Its first job builds the app's images from scratch unless the host's Docker cache already has them.
-
-Every Codex step uses an access-only sign-in. When a token would expire during the step or its safety margin, the orchestrator asks the official Codex CLI to renew the login on the orchestrator host. Parallel jobs of the same owner share that refresh. If renewal fails, the step stops with the reason. Project sandboxes never write back a login.
 
 | Provider | A sandbox is | Good for |
 |---|---|---|
@@ -680,5 +675,3 @@ An operator can immediately revoke a user’s browser sessions, MCP credentials 
    revoke all browser sessions, OAuth codes, access tokens and refresh grants,
    set a fresh `BROWSER_SESSION_REVOCATION_ID` for the maintenance command.
    Personal API tokens remain valid and can be revoked individually in Settings.
-
-For image updates, review the dated Debian snapshot, Docker package revisions and signing-key hash together. The fixture and Lite builders use images built from the current checkout. Supply a manifest digest for an external image override. Run `node scripts/refresh-build-pins.mjs` to refresh the base image digests and npm integrity locks. Review a Grok update by hashing each decompressed executable for the four platforms in `src/verify/toolchain/grok.json`. When updating Playwright, use the locked CLI's `install --dry-run chromium` for Linux x64 and arm64 and update the matching directory, URL and SHA-256 for each archive in `lite/sandbox/toolchain/browser-archives.txt`. Build both Linux image architectures and launch Chromium before deployment.

@@ -10,8 +10,6 @@ The [access policy for stored keys](access.md#which-policy-a-run-uses) comes fro
 
 If the merged checkout has no `.gespann/verify.yml`, the saved project recipe applies even when `.gespann/` holds other files. If there is no saved recipe, a branch run uses the default branch's recipe when present or asks the agent to write one. Outside contributors need maintainer approval for fork runs on eligible providers. Fork runs receive no project keys and never save a recipe for the project.
 
-gespann can repair an agent-generated recipe when a test finds a gap in the copy. A recipe from the repository changes through PRs: when its copy lacks something every test needs (`setup`), gespann still tries a run-only repair on the copy to unblock the retest and attaches the diff as `recipe-patch.diff` for a PR without saving it to the project; data only this PR's test needs (`data`) is set up for the run via `data.sh`, without touching the recipe.
-
 Check a recipe and see the order it runs in:
 
 ```bash
@@ -151,8 +149,6 @@ Every step of a run has an upper bound, so no recipe holds a sandbox for long:
 | every prepare and agent step of one job together | `JOB_MAX_MINUTES` (default 360), counted from the job's first prepare or agent step |
 
 A run tests the PR at most twice (once more after a repair) and the base branch once (for failures the tester put down to the base, and for the before screenshots of up to two checks it marked `compare`), so without the job limit it could take three prepares, three testers and a repair. The job limit ends that sooner: once it is reached, a running step is stopped, no further one starts, and the run log says the job reached its time limit. Taking the copy down, collecting the results and making the videos still run after that, each with a limit of its own (up to 30 minutes to finish a test, 20 to stop a sandbox, 20 for the videos). The instance operator sets both values on the orchestrator ([self-host.md](self-host.md#run)).
-
-When the base run only collects optional before screenshots, Gespann publishes the verdict and GitHub check first. Pictures appear later on the run page and in the existing PR comment while the PR is current. The sandbox stays occupied until the comparison finishes or a newer run supersedes it. Investigating failures and measuring speed on the base still happen before the verdict.
 
 ## When the copy lacks something
 
