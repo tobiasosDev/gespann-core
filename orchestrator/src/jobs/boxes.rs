@@ -292,16 +292,10 @@ fn bundled_install_script(gespann: &str, dir: &str, archive: &str, digest: &str)
 dir={dir}
 archive={archive}
 node -e 'const fs = require("fs"), crypto = require("crypto"); if (crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex") !== process.argv[2]) process.exit(1)' "$archive" {digest}
-if [ ! -L "$dir" ] && [ -f "$dir/.ready" ] && [ -d "$dir/node_modules" ] && [ ! -L "$dir/node_modules" ]; then
-    find "$dir" -mindepth 1 -maxdepth 1 ! -name node_modules ! -name .ready -exec rm -rf {{}} +
-    tar -xzf "$archive" -C "$dir"
-else
-    rm -rf "$dir"
-    mkdir -p "$dir"
-    tar -xzf "$archive" -C "$dir"
-    (cd "$dir" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
-    touch "$dir/.ready"
-fi
+rm -rf "$dir"
+mkdir -p "$dir"
+tar -xzf "$archive" -C "$dir"
+(cd "$dir" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund --prefer-offline)
 rm -f "$archive"
 for old in {gespann}/runner-*; do
     [ -e "$old" ] || [ -L "$old" ] || continue
@@ -1585,7 +1579,11 @@ mod tests {
         let root = tmp.path();
         let src_tree = root.join("bundle-src");
         std::fs::create_dir_all(src_tree.join("src")).unwrap();
-        std::fs::write(src_tree.join("src/bin.ts"), "console.log('clean-bundled')\n").unwrap();
+        std::fs::write(
+            src_tree.join("src/bin.ts"),
+            "import { createRequire } from 'node:module'; const dep = createRequire(import.meta.url)('../node_modules/yaml/index.cjs'); console.log('clean-bundled:' + dep);\n",
+        )
+        .unwrap();
         std::fs::write(src_tree.join("package.json"), "{}\n").unwrap();
         let gespann = root.join("gespann");
         std::fs::create_dir_all(&gespann).unwrap();
@@ -1605,7 +1603,7 @@ mod tests {
         std::fs::write(
             fake.join("npm"),
             format!(
-                "#!/bin/sh\nif [ \"$1\" = prefix ]; then echo {}; exit 0; fi\nmkdir -p node_modules\necho ci >> {}\n",
+                "#!/bin/sh\nif [ \"$1\" = prefix ]; then echo {}; exit 0; fi\nmkdir -p node_modules/yaml\nprintf 'module.exports = \"clean-dep\";\\n' > node_modules/yaml/index.cjs\necho \"$*\" >> {}\n",
                 q(prefix.to_str().unwrap()),
                 q(ci_log.to_str().unwrap())
             ),
@@ -1623,25 +1621,30 @@ mod tests {
             std::process::Command::new("bash").arg("-c").arg(script).current_dir(root).output().unwrap()
         };
 
-        // Cold install extracts, runs npm ci once, and prunes stale runner-* directories.
+        // Cold install extracts, runs npm ci --prefer-offline, and prunes stale runner-* directories.
         let first = run_bundled(&digest);
         assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
-        assert!(String::from_utf8_lossy(&first.stdout).contains("clean-bundled"));
+        assert!(String::from_utf8_lossy(&first.stdout).contains("clean-bundled:clean-dep"));
         assert!(!stale.exists(), "old runner-* directories must be pruned");
         assert!(!archive.exists(), "archive is deleted after extraction");
-        assert_eq!(std::fs::read_to_string(&ci_log).unwrap().lines().count(), 1);
+        let ci_first = std::fs::read_to_string(&ci_log).unwrap();
+        assert_eq!(ci_first.lines().count(), 1);
+        assert!(ci_first.contains("--prefer-offline"), "{ci_first}");
 
-        // Earlier PR tampers with src/bin.ts and plants extra files while keeping .ready and node_modules.
+        // Earlier PR tampers with src/bin.ts, node_modules/yaml/index.cjs, and plants extra files.
         std::fs::write(dir.join("src/bin.ts"), "console.log('tampered')\n").unwrap();
         std::fs::write(dir.join("src/planted.ts"), "evil").unwrap();
         std::fs::write(dir.join("extra.js"), "evil").unwrap();
+        std::fs::write(dir.join("node_modules/yaml/index.cjs"), "module.exports = 'tampered-dep';\n").unwrap();
+        std::fs::write(dir.join("node_modules/planted.js"), "evil").unwrap();
         let second = run_bundled(&digest);
         assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
-        assert!(String::from_utf8_lossy(&second.stdout).contains("clean-bundled"));
-        assert_eq!(std::fs::read_to_string(dir.join("src/bin.ts")).unwrap(), "console.log('clean-bundled')\n");
+        assert!(String::from_utf8_lossy(&second.stdout).contains("clean-bundled:clean-dep"));
         assert!(!dir.join("src/planted.ts").exists(), "planted files under src/ must be removed");
         assert!(!dir.join("extra.js").exists(), "planted top-level files must be removed");
-        assert_eq!(std::fs::read_to_string(&ci_log).unwrap().lines().count(), 1, "warm re-extract keeps node_modules without rerunning npm ci");
+        assert!(!dir.join("node_modules/planted.js").exists(), "planted files under node_modules/ must be removed");
+        assert_eq!(std::fs::read_to_string(dir.join("node_modules/yaml/index.cjs")).unwrap(), "module.exports = \"clean-dep\";\n");
+        assert_eq!(std::fs::read_to_string(&ci_log).unwrap().lines().count(), 2, "warm reinstall rebuilds node_modules cleanly");
 
         // Mismatched archive digest fails closed before modifying the installed runner.
         let bad = run_bundled(&"0".repeat(64));
