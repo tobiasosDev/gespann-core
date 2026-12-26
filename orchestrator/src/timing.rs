@@ -24,7 +24,9 @@ impl Writer {
     pub(crate) fn file(path: String) -> Self {
         Self::start(move |rx| {
             let Ok(c) = rusqlite::Connection::open(path) else { return };
-            if c.execute_batch("pragma foreign_keys=on; pragma busy_timeout=0").is_err() {
+            // This connection runs on its own thread, so no run waits for it. Absorb other
+            // writes without dropping timing spans, while keeping the wait bounded.
+            if c.execute_batch("pragma foreign_keys=on; pragma busy_timeout=1000").is_err() {
                 return;
             }
             for task in rx {
@@ -65,8 +67,14 @@ pub fn incomplete() {
     let _ = RUN.try_with(lost);
 }
 
-fn write(f: impl FnOnce(&rusqlite::Connection, i64) -> rusqlite::Result<()> + Send + 'static) {
-    let _ = RUN.try_with(|scope| {
+/// How long a finishing job waits for the timing thread to flush earlier writes and its ack.
+const FINISH_FLUSH: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn enqueue(
+    f: impl FnOnce(&rusqlite::Connection, i64) -> rusqlite::Result<()> + Send + 'static,
+    done: Option<tokio::sync::oneshot::Sender<()>>,
+) -> bool {
+    RUN.try_with(|scope| {
         let job_scope = scope.clone();
         let task = Box::new(move |c: &rusqlite::Connection| {
             if f(c, job_scope.id).is_err() {
@@ -78,11 +86,21 @@ fn write(f: impl FnOnce(&rusqlite::Connection, i64) -> rusqlite::Result<()> + Se
                     [job_scope.id],
                 );
             }
+            if let Some(tx) = done {
+                let _ = tx.send(());
+            }
         });
         if scope.writer.0.try_send(task).is_err() {
             lost(scope);
+            return false;
         }
-    });
+        true
+    })
+    .unwrap_or(false)
+}
+
+fn write(f: impl FnOnce(&rusqlite::Connection, i64) -> rusqlite::Result<()> + Send + 'static) {
+    enqueue(f, None);
 }
 
 /// After a takeover the previous process cannot supply an end timestamp. Preserve its
@@ -98,28 +116,40 @@ pub fn takeover() {
 }
 
 /// Acknowledges a finished worker observation only after all its earlier writes have run.
-/// A missing acknowledgement makes a completely unavailable writer visible on a finished run.
-pub fn finished() {
-    let _ = RUN.try_with(|scope| {
-        let incomplete = scope.incomplete.clone();
-        write(move |c, run| {
-            c.execute(
-                "update run_spans set outcome=case
-                when r.status='cancelled' and r.error like '%superseded%' then 'superseded'
-                when r.status='cancelled' then 'cancelled' when r.status='failed' then 'error' else 'incomplete' end
-                from runs r where r.id=? and run_id=r.id and ended is null and run_spans.outcome is null
-                and (phase in ('Tester planning','Repair','Retest','Base comparison','Check') or source_key like 'cli.%')",
-                [run],
-            )?;
-            let outcome = if incomplete.load(Ordering::Relaxed) { "incomplete" } else { "ok" };
-            c.execute(
-                "insert into run_spans(run_id,attempt,source_key,phase,outcome) values(?,0,'worker-finished','Timing collection',?)
-                on conflict(run_id,attempt,source_key) do update set outcome=excluded.outcome",
-                params![run, outcome],
+/// Waits briefly so the ack is stored before the job leaves `running`, while staying bounded
+/// when the timing writer is unavailable.
+pub async fn finished() {
+    let rx = RUN
+        .try_with(|scope| {
+            let incomplete = scope.incomplete.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            enqueue(
+                move |c, run| {
+                    c.execute(
+                        "update run_spans set outcome=case
+                        when r.status='cancelled' and r.error like '%superseded%' then 'superseded'
+                        when r.status='cancelled' then 'cancelled' when r.status='failed' then 'error' else 'incomplete' end
+                        from runs r where r.id=? and run_id=r.id and ended is null and run_spans.outcome is null
+                        and (phase in ('Tester planning','Repair','Retest','Base comparison','Check') or source_key like 'cli.%')",
+                        [run],
+                    )?;
+                    let outcome = if incomplete.load(Ordering::Relaxed) { "incomplete" } else { "ok" };
+                    c.execute(
+                        "insert into run_spans(run_id,attempt,source_key,phase,outcome) values(?,0,'worker-finished','Timing collection',?)
+                        on conflict(run_id,attempt,source_key) do update set outcome=excluded.outcome",
+                        params![run, outcome],
+                    )
+                    .map(|_| ())
+                },
+                Some(tx),
             )
-            .map(|_| ())
-        });
-    });
+            .then_some(rx)
+        })
+        .ok()
+        .flatten();
+    if let Some(rx) = rx {
+        let _ = tokio::time::timeout(FINISH_FLUSH, rx).await;
+    }
 }
 
 pub fn now() -> i64 {

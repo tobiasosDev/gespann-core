@@ -100,6 +100,8 @@ try {
   assert.equal((await appApi(tokenPath(501), jwt(), "POST")).status, 201);
   assert.equal((await appApi(tokenPath(501), jwt(), "POST", { repository_ids: [demo.repo_id], permissions: { contents: "read" } })).status, 201);
   await github.revokeCheckoutToken(await github.checkoutToken(501, demo.repo_id));
+  // Every start of a run looks up the push. When that read fails, the run says "Timing incomplete".
+  assert.deepEqual(await github.asInstallation(501, "GET", `/repos/${demo.full_name}/activity`), []);
   await syncRepos(db, github, token, account.id);
   assert.ok(db.repos(account.id).some((repo) => repo.repo_id === demo.repo_id));
   await access("anonymous / private", demo.full_name, undefined, undefined, [404, 404, 401, 403, 403]);

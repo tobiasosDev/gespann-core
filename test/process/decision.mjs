@@ -105,6 +105,12 @@ async function execute(t, column, scenario, fault, outcome, row) {
   assert.equal(check.conclusion, {PASS:"success",SKIP:"neutral",FAIL:"neutral",BLOCKED:"neutral"}[outcome], JSON.stringify(check.output));
   if (!column.oldWorker && !column.oldServer) {
     const d = await checkDecision(w,run,row);
+    if (column.current && !Object.keys(scenario).length && !Object.keys(fault).length) {
+      const page = await (await fetch(`${w.origin}/api/runs/${run.id}`, { headers: { cookie: `gs=${w.session}` } })).json();
+      assert.equal(page.timingPending, false);
+      assert.equal(w.sql.prepare("select outcome from run_spans where run_id=? and source_key='worker-finished'").get(run.id)?.outcome, "ok");
+      assert.equal(w.sql.prepare("select count(*) n from run_spans where run_id=? and source_key='incomplete'").get(run.id).n, 0);
+    }
     if (fault.required?.[0]?.length === 360) {
       assert.ok(w.sb.finishes[0].summary.length > 16_000);
       assert.deepEqual(d.lines, []);
@@ -134,17 +140,27 @@ for (const [name,scenario,fault,row,expected] of rows) {
       const effective = column.runner===previousServer && fault.flag ? "D-14" : row;
       results[i] = await execute(t,column,scenario,fault,expected[i],effective);
     })));
-    if (results[2] && results[5]) assert.deepEqual(results[2],results[5],"unmodified base runner output, byte for byte");
+    const withCompleteTiming = (capture, addUntestedFlags = false) => {
+      const copy = structuredClone(capture);
+      for (const output of copy.finishes) {
+        const v = JSON.parse(output.result);
+        if (addUntestedFlags && v.judged.verdict) {
+          v.judged.verdict = Object.fromEntries(Object.entries(v.judged.verdict).flatMap(([key,value]) => key==="proof" ? [["untestedFlags",[]],[key,value]] : [[key,value]]));
+        }
+        // Older runners raced their timing worker on fast finishes and wrote complete: false.
+        if (v.timing) v.timing.complete = true;
+        output.result = JSON.stringify(v, null, 2) + "\n";
+      }
+      return copy;
+    };
+    if (results[2]) {
+      for (const output of results[2].finishes) assert.equal(JSON.parse(output.result).timing?.complete, true);
+    }
+    if (results[2] && results[5]) assert.deepEqual(results[2], withCompleteTiming(results[5]), "unmodified base runner output, byte for byte");
     if (results[2] && results[3] && !fault.flag) {
       // The base already writes untestedFlags even when empty. Verify this exact additive
       // field explicitly; the independent comparison above checks the base bytes as written.
-      const old = structuredClone(results[3]);
-      for (const output of old.finishes) {
-        const v = JSON.parse(output.result);
-        if (v.judged.verdict) v.judged.verdict = Object.fromEntries(Object.entries(v.judged.verdict).flatMap(([key,value]) => key==="proof" ? [["untestedFlags",[]],[key,value]] : [[key,value]]));
-        output.result=JSON.stringify(v,null,2)+"\n";
-      }
-      assert.deepEqual(results[2],old,"old runner differences beyond the approved base change");
+      assert.deepEqual(results[2], withCompleteTiming(results[3], true), "old runner differences beyond the approved base change");
     }
   });
 }

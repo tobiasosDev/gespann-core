@@ -471,7 +471,7 @@ impl Sandboxes for FakeSandboxes {
                 "verdict": {"verdict": "PASS", "summary": "works", "checks": [{"expect": "e", "observed": "o", "result": "pass", "proof": ["a.png"]}], "proof": ["a.png"]},
                 "outcome": "PASS", "problems": []
             });
-            return Ok(Some(serde_json::json!({ "judged": judged, "outcome": "PASS" }).to_string()));
+            return Ok(Some(serde_json::json!({ "judged": judged, "outcome": "PASS", "timing": { "events": "", "complete": true } }).to_string()));
         }
         Ok(self.state(|s| s.files.get(path).map(|b| String::from_utf8_lossy(b).into_owned())))
     }
@@ -3039,4 +3039,44 @@ async fn supersede_during_base_start(point: &'static str, missing: bool) {
     assert!(!log.contains("cleanup status unknown"), "{log}");
     assert_kept(&w);
     assert_eq!(w.ctx.db.next_job().unwrap().unwrap().id, next, "the new head can start immediately");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timing_collection_ack_is_stored_before_the_job_leaves_running() {
+    let w = world("run", None).await;
+    w.sb.state(|s| s.tester_done = true);
+    let db = w.ctx.db.clone();
+    let observed = tokio::spawn(async move {
+        loop {
+            if db.job(1).unwrap().unwrap().status != "running" {
+                let ack: Option<String> = db
+                    .with(|c| {
+                        Ok(c.query_row(
+                            "select outcome from run_spans where run_id=1 and source_key='worker-finished'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .ok())
+                    })
+                    .unwrap();
+                let open: i64 = db
+                    .with(|c| {
+                        c.query_row(
+                            "select count(*) from run_spans where run_id=1 and ended is null and outcome is null",
+                            [],
+                            |r| r.get(0),
+                        )
+                    })
+                    .unwrap();
+                return (ack, open);
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()))
+        .await
+        .expect("run finishes");
+    let (ack, open) = tokio::time::timeout(Duration::from_secs(5), observed).await.unwrap().unwrap();
+    assert_eq!(ack.as_deref(), Some("ok"), "Timing collection ack must be committed before jobs.status leaves running");
+    assert_eq!(open, 0, "all spans must be closed before jobs.status leaves running");
 }

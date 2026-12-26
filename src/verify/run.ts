@@ -1221,9 +1221,10 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
   if (facts) rmSync(receipt, { force: true });
   mkdirSync(ctx.work, { recursive: true });
   const timing = snapshotTimings(ctx.work);
-  function saveResult(result: Finished, doc: string, rule: string[]) {
+  async function saveResult(result: Finished, doc: string, rule: string[]) {
     // The facts come from the same filtered result the worker reads, so neither holds a credential.
     const safe = filterEvidence(result, scrub, "finish");
+    await timing.ready();
     writeJson(join(ctx.work, "result.json"), { ...safe, timing: timing.result() });
     if (!facts) return;
     try {
@@ -1248,7 +1249,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
     const teardownErrors = await timing.during(() => teardown(ctx, r));
     const judged: Judged = { verdict: null, outcome: "BLOCKED", problems: [prepareMessage(prepareFailure)] };
     const result: Finished = { judged, outcome: "BLOCKED", alongside: [], teardownErrors, prepareFailure };
-    saveResult(result, "none", []);
+    await saveResult(result, "none", []);
     return result;
   }
   const pdd = resolvePdd(ctx, r);
@@ -1339,7 +1340,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
     judged.measured = { ...measured, ...(other ? { otherOrigin: true } : {}) };
   }
   const result: Finished = { judged, alongside, outcome, teardownErrors };
-  saveResult(result, raw === null ? "none" : !judged.verdict ? "unreadable" : rule.length ? "rejected" : "valid", rule);
+  await saveResult(result, raw === null ? "none" : !judged.verdict ? "unreadable" : rule.length ? "rejected" : "valid", rule);
   return result;
 }
 

@@ -6,6 +6,7 @@ export class BestEffortWriter<T, R = undefined> {
   private stopping?: Promise<number | void>;
   private seq = 0;
   private pending = new Map<number, { event: T; received?: (result: R) => void }>();
+  private waiters = new Set<() => void>();
   private url: URL;
   private data: unknown;
   private failed: (event: T) => void;
@@ -18,6 +19,27 @@ export class BestEffortWriter<T, R = undefined> {
 
   get hasPending() {
     return this.pending.size > 0;
+  }
+
+  private notifyIdle() {
+    if (this.pending.size) return;
+    for (const waiter of this.waiters) waiter();
+  }
+
+  /** Wait briefly for queued telemetry to settle. Never holds the process past timeoutMs. */
+  drain(timeoutMs: number): Promise<boolean> {
+    if (!this.pending.size) return Promise.resolve(true);
+    if (this.stopping) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const done = (drained: boolean) => {
+        clearTimeout(timer);
+        this.waiters.delete(onIdle);
+        resolve(drained);
+      };
+      const onIdle = () => done(true);
+      const timer = setTimeout(() => done(false), timeoutMs);
+      this.waiters.add(onIdle);
+    });
   }
 
   /** Pending telemetry is best effort. Wait for the worker to release its handles. */
@@ -43,6 +65,7 @@ export class BestEffortWriter<T, R = undefined> {
             else this.failed(pending.event);
           }
           this.pending.delete(seq);
+          this.notifyIdle();
         });
         // Node emits exit after error. Mark each unacknowledged event once.
         worker.on("error", () => {});
@@ -50,6 +73,7 @@ export class BestEffortWriter<T, R = undefined> {
           for (const pending of this.pending.values()) this.failed(pending.event);
           this.pending.clear();
           this.worker = undefined;
+          this.notifyIdle();
         });
         worker.unref();
         this.worker = worker;
@@ -59,6 +83,7 @@ export class BestEffortWriter<T, R = undefined> {
     } catch {
       this.pending.delete(seq);
       this.failed(event);
+      this.notifyIdle();
     }
   }
 }

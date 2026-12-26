@@ -2577,6 +2577,35 @@ mod tests {
         held.join().unwrap();
     }
 
+    #[tokio::test]
+    async fn a_timed_step_keeps_its_end_while_another_connection_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.sqlite");
+        let path = path.to_str().unwrap();
+        rusqlite::Connection::open(path).unwrap().execute_batch(UI_SCHEMA).unwrap();
+        let db = Db::open(path).unwrap();
+        let (_, p, _) = owner(&db, 1, "tester");
+        let job = enqueue_run(&db, p, "head");
+        let run = db.job(job).unwrap().unwrap().run_id;
+        let spans = |sql: &str| db.with(|c| c.query_row(sql, [], |r| r.get::<_, i64>(0))).unwrap();
+        let other = rusqlite::Connection::open(path).unwrap();
+        other.execute_batch("begin immediate").unwrap();
+        crate::timing::scope(&db, run, async { crate::timing::Span::start(1, "Tester").end("ok") }).await;
+        // The run goes on at once: the lock is still held and nothing is stored yet.
+        assert_eq!(spans("select count(*) from run_spans"), 0);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        other.execute_batch("commit").unwrap();
+        let ended = "select count(*) from run_spans where phase = 'Tester' and ended is not null and outcome = 'ok'";
+        for _ in 0..200 {
+            if spans(ended) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(spans(ended), 1, "the step has its end");
+        assert_eq!(spans("select count(*) from run_spans where outcome = 'incomplete'"), 0);
+    }
+
     #[test]
     fn slots_keep_their_job_and_the_old_sandbox_becomes_the_first() {
         let db = Db::memory().unwrap();

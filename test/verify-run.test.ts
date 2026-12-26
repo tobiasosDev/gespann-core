@@ -915,3 +915,57 @@ cleanup:`);
   assert.ok(performance.now() - start < 2000, "finish waited for an optional check");
   assert.deepEqual(result.alongside, [{ name: "golden", exit: 0, required: true }, { name: "slow", exit: null, required: false }]);
 });
+
+test("fast prepare and finish subprocesses keep complete timings with no stderr warning", async (t) => {
+  const { execFile, execFileSync } = await import("node:child_process");
+  const { symlinkSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const bin = fileURLToPath(new URL("../src/bin.ts", import.meta.url));
+  const run = (args: string[], cwd: string, env = process.env) =>
+    new Promise<{ code: number; stdout: string; stderr: string }>((resolve) =>
+      execFile(process.execPath, args, { cwd, env }, (err, stdout, stderr) =>
+        resolve({ code: err ? (typeof err.code === "number" ? err.code : 1) : 0, stdout, stderr }),
+      ),
+    );
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-timing-cli-")));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q"], { cwd: dir });
+  const recipe = join(dir, "verify.yml");
+  writeFileSync(recipe, `version: 1
+trigger: { paths: ["**"] }
+setup:
+  - { name: step1, run: "true" }
+env:
+  up: "true"
+  down: "true"
+  url: ${process.env.TEST_COPY_URL}
+`);
+  const runDir = join(dir, "run");
+  const common = ["--recipe", recipe, "--pr", "7", "--head", "a".repeat(40), "--base", "b".repeat(40), "--run", "0123456789ab", "--dir", runDir];
+  const prep = await run([bin, "verify", "prepare", ...common], dir, { ...process.env, GESPANN_STREAM_TIMINGS: "1" });
+  assert.equal(prep.code, 0, prep.stderr);
+  assert.equal(prep.stderr, "", "prepare must flush its timing writes without warning");
+  writeFileSync(join(runDir, "out", "home.png"), Buffer.from("89504e470d0a1a0a0000000d", "hex"));
+  writeFileSync(join(runDir, "out", "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "ok", checks: [{ expect: "e", observed: "o", result: "pass", proof: ["home.png"] }], proof: ["home.png"] }));
+  const fin = await run([bin, "verify", "finish", ...common, "--wait", "0", "--facts"], dir);
+  assert.equal(fin.code, 0, fin.stderr);
+  assert.equal(fin.stderr, "", "finish must not warn Timing incomplete on exit");
+  const timing = JSON.parse(readFileSync(join(runDir, "work", "result.json"), "utf8")).timing;
+  assert.equal(timing.complete, true);
+  assert.match(timing.events, /"phase":"Prepare step","detail":"step1"/);
+  assert.match(timing.events, /"phase":"Teardown","detail":"environment down"/);
+
+  // Missing timings.jsonl (e.g. a recipe without prepare spans) still finishes complete.
+  unlinkSync(join(runDir, "work", "timings.jsonl"));
+  const emptyFin = await run([bin, "verify", "finish", ...common, "--wait", "0", "--facts"], dir);
+  assert.equal(emptyFin.code, 0, emptyFin.stderr);
+  assert.equal(emptyFin.stderr, "");
+  assert.equal(JSON.parse(readFileSync(join(runDir, "work", "result.json"), "utf8")).timing.complete, true);
+
+  // A symlink at timings.jsonl is still rejected and surfaces Timing incomplete.
+  symlinkSync(recipe, join(runDir, "work", "timings.jsonl"));
+  const badFin = await run([bin, "verify", "finish", ...common, "--wait", "0", "--facts"], dir);
+  assert.equal(badFin.code, 0, badFin.stderr);
+  assert.match(badFin.stderr, /^Timing incomplete$/m);
+  assert.equal(JSON.parse(readFileSync(join(runDir, "work", "result.json"), "utf8")).timing.complete, false);
+});

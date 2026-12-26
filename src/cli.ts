@@ -1,5 +1,5 @@
 import { outputFilter } from "./verify/output.ts";
-import { writeProgress } from "./verify/timings.ts";
+import { flushTimings, writeProgress } from "./verify/timings.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -253,6 +253,8 @@ async function cmdVerify(root: string, args: Args) {
     const p = await prepare(ctx, loadRecipe(ctx.recipeFile), sizes(args), str(args, "keys"), args.flags.fork === true, str(args, "data"), args.flags["validate-copy"] === true);
     // Older runners also report readiness failures but cannot build or check a startup repair.
     say(JSON.stringify({ ...p, protocol: 2, run: ctx.run, work: ctx.work, out: ctx.out, ...(p.prepareFailure && { startupRepair: true }) }));
+    // Flush pending span writes briefly before exiting, so finish sees them on fast runs.
+    await flushTimings();
     // The copy runs on without this process: a handle a recipe's daemon left open must not keep the
     // command running, or the orchestrator waits for it until its timeout.
     return exitAfterOutput(p.ok ? 0 : 1);
@@ -375,7 +377,9 @@ export async function main(argv: string[]): Promise<void> {
     return;
   }
   if (cmd === "shot") {
-    if (!screenshot(need(args._[1], "file"))) throw new Error("no screenshot tool worked (import, scrot, ffmpeg, xwd)");
+    const ok = screenshot(need(args._[1], "file"));
+    await flushTimings();
+    if (!ok) throw new Error("no screenshot tool worked (import, scrot, ffmpeg, xwd)");
     return say(resolve(args._[1] as string));
   }
   if (cmd === "repair-github-secret") {
