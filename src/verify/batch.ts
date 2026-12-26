@@ -1,7 +1,7 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { screenshot } from "./run.ts";
@@ -482,16 +482,42 @@ const OVERFLOW_JS = `(() => ({
   innerWidth: window.innerWidth,
 }))()`;
 
+function accountHomedir(): string | undefined {
+  try {
+    return userInfo().homedir || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Directories searched for Playwright packages, including the host account home when sandboxes override HOME. */
+export function playwrightSearchDirs(env: NodeJS.ProcessEnv = process.env, accountHome: string | undefined = accountHomedir()): string[] {
+  const homes = [...new Set([env.HOME ?? homedir(), accountHome].filter((h): h is string => Boolean(h)))];
+  return [
+    env.PLAYWRIGHT_PATH,
+    "/opt/gespann-tools/node_modules",
+    ...homes.flatMap((home) => [
+      join(home, ".local", "lib", "node_modules", "@playwright", "mcp", "node_modules"),
+      join(home, ".local", "lib", "node_modules"),
+      join(home, ".npm-global", "lib", "node_modules"),
+    ]),
+  ].filter((d): d is string => Boolean(d));
+}
+
+/** Falls back to the host account's ms-playwright browser cache when HOME points at a sandbox and PLAYWRIGHT_BROWSERS_PATH is unset. */
+export function resolvePlaywrightBrowsersPath(env: NodeJS.ProcessEnv = process.env, accountHome: string | undefined = accountHomedir()): string | undefined {
+  if (env.PLAYWRIGHT_BROWSERS_PATH || !accountHome) return undefined;
+  const currentHome = env.HOME ?? homedir();
+  if (currentHome === accountHome) return undefined;
+  if (existsSync(join(currentHome, ".cache", "ms-playwright"))) return undefined;
+  const hostCache = join(accountHome, ".cache", "ms-playwright");
+  return existsSync(hostCache) ? hostCache : undefined;
+}
+
 /** Attempts to require `playwright` or `playwright-core` from known sandbox locations. */
 function loadPlaywright(): any | null {
   const req = createRequire(import.meta.url);
-  const home = process.env.HOME ?? homedir();
-  const dirs = [
-    process.env.PLAYWRIGHT_PATH,
-    "/opt/gespann-tools/node_modules",
-    join(home, ".local", "lib", "node_modules", "@playwright", "mcp", "node_modules"),
-    join(home, ".npm-global", "lib", "node_modules"),
-  ].filter((d): d is string => Boolean(d));
+  const dirs = playwrightSearchDirs();
 
   for (const pkg of ["playwright", "playwright-core"]) {
     try {
@@ -519,6 +545,8 @@ async function createPlaywrightDriver(
   headless: boolean,
   kioskDisplay: { width: number; height: number } | null,
 ): Promise<BrowserDriver> {
+  const hostBrowsers = resolvePlaywrightBrowsersPath();
+  if (hostBrowsers) process.env.PLAYWRIGHT_BROWSERS_PATH = hostBrowsers;
   const launchArgs = [
     "--no-sandbox",
     "--disable-dev-shm-usage",

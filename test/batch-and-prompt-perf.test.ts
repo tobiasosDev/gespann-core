@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { defaultBaseUrl, imageLooksBlank, resolveStepUrl, runAssertions, safeShotName } from "../src/verify/batch.ts";
+import { defaultBaseUrl, imageLooksBlank, playwrightSearchDirs, resolvePlaywrightBrowsersPath, resolveStepUrl, runAssertions, safeShotName } from "../src/verify/batch.ts";
 import { buildContextPacket, DIFF_PATCH_FILE, DIFF_STAT_FILE, hasSpeedClaim } from "../src/verify/context.ts";
 import { compactNotes } from "../src/verify/notes.ts";
 import { picturePlan, promptFor, testerPrompt } from "../src/verify/prompt.ts";
@@ -294,4 +294,19 @@ test("runAssertions checks bare selector visibility and rejects malformed or unk
   const emptyAssertion = await run([{}]);
   assert.equal(emptyAssertion.results.length, 1);
   assert.equal(emptyAssertion.results[0]?.ok, false);
+});
+
+test("playwrightSearchDirs and resolvePlaywrightBrowsersPath find host-installed Playwright when HOME is a sandbox", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-pw-home-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sandbox = join(dir, "sandbox");
+  const hostHome = join(dir, "host-user");
+  const hostBrowsers = join(hostHome, ".cache", "ms-playwright");
+  mkdirSync(sandbox, { recursive: true });
+  mkdirSync(hostBrowsers, { recursive: true });
+
+  const dirs = playwrightSearchDirs({ HOME: sandbox }, hostHome);
+  assert.ok(dirs.includes(join(hostHome, ".local", "lib", "node_modules", "@playwright", "mcp", "node_modules")));
+  assert.equal(resolvePlaywrightBrowsersPath({ HOME: sandbox }, hostHome), hostBrowsers);
+  assert.equal(resolvePlaywrightBrowsersPath({ HOME: sandbox, PLAYWRIGHT_BROWSERS_PATH: "/custom" }, hostHome), undefined);
 });

@@ -26,6 +26,8 @@ pub fn prelude(home: &str) -> String {
         format!("export HOME={h} CODEX_HOME={h}/.codex NPM_CONFIG_PREFIX={h}/.npm-global"),
         r#"export PATH="$NPM_CONFIG_PREFIX/bin:$PATH""#.to_string(),
         r#"if [ "$_gespann_user_home" != "$HOME" ] && [ -f "$_gespann_user_home/.codex/config.toml" ] && [ ! -e "$CODEX_HOME/config.toml" ]; then mkdir -p "$CODEX_HOME" && ln -s "$_gespann_user_home/.codex/config.toml" "$CODEX_HOME/config.toml"; fi"#.to_string(),
+        r#"if [ "$_gespann_user_home" != "$HOME" ] && [ -z "${PLAYWRIGHT_PATH:-}" ] && [ -d "$_gespann_user_home/.local/lib/node_modules/@playwright/mcp/node_modules" ]; then export PLAYWRIGHT_PATH="$_gespann_user_home/.local/lib/node_modules/@playwright/mcp/node_modules"; fi"#.to_string(),
+        r#"if [ "$_gespann_user_home" != "$HOME" ] && [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && [ -d "$_gespann_user_home/.cache/ms-playwright" ]; then export PLAYWRIGHT_BROWSERS_PATH="$_gespann_user_home/.cache/ms-playwright"; fi"#.to_string(),
         "unset _gespann_user_home".to_string(),
         // A sandbox with its own screen (SSH hosts: see Ssh::screen) uses it instead of the machine's.
         r#"if [ -s "$HOME/.gespann-display" ]; then export DISPLAY="$(cat "$HOME/.gespann-display")"; fi"#.to_string(),

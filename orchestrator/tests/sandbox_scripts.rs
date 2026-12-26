@@ -435,3 +435,46 @@ fn the_comment_gets_a_short_gif_of_the_change() {
     assert!(!std::path::Path::new(&gif).exists() && !std::path::Path::new(&format!("{gif}.part")).exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn prelude_exports_host_playwright_paths_under_overridden_home() {
+    use std::process::Command;
+    let host_home = tempfile::tempdir().unwrap();
+    let sandbox = tempfile::tempdir().unwrap();
+    let pw = host_home.path().join(".local/lib/node_modules/@playwright/mcp/node_modules");
+    let browsers = host_home.path().join(".cache/ms-playwright");
+    std::fs::create_dir_all(&pw).unwrap();
+    std::fs::create_dir_all(&browsers).unwrap();
+
+    let script = format!(
+        "set -euo pipefail\n{}\nprintf '%s\\n%s\\n%s\\n' \"$HOME\" \"${{PLAYWRIGHT_PATH:-}}\" \"${{PLAYWRIGHT_BROWSERS_PATH:-}}\"",
+        prelude(sandbox.path().to_str().unwrap())
+    );
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(&script)
+        .env("HOME", host_home.path())
+        .env_remove("PLAYWRIGHT_PATH")
+        .env_remove("PLAYWRIGHT_BROWSERS_PATH")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect();
+    assert_eq!(lines[0], sandbox.path().to_str().unwrap());
+    assert_eq!(lines[1], pw.to_str().unwrap());
+    assert_eq!(lines[2], browsers.to_str().unwrap());
+
+    // Explicit overrides from the host environment are preserved.
+    let kept = Command::new("bash")
+        .arg("-c")
+        .arg(&script)
+        .env("HOME", host_home.path())
+        .env("PLAYWRIGHT_PATH", "/custom/pw")
+        .env("PLAYWRIGHT_BROWSERS_PATH", "/custom/browsers")
+        .output()
+        .unwrap();
+    assert!(kept.status.success(), "{}", String::from_utf8_lossy(&kept.stderr));
+    let kept_lines: Vec<String> = String::from_utf8_lossy(&kept.stdout).lines().map(String::from).collect();
+    assert_eq!(kept_lines[1], "/custom/pw");
+    assert_eq!(kept_lines[2], "/custom/browsers");
+}
