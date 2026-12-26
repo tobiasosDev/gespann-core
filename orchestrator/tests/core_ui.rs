@@ -165,32 +165,3 @@ async fn the_worker_sends_checkout_credentials_only_to_checkout_routes() {
     assert!(seen[0].contains(&format!("authorization: Bearer {control}")));
     assert!(seen[1..].iter().all(|request| request.contains(&format!("authorization: Bearer {checkout}"))));
 }
-
-#[tokio::test]
-async fn access_policy_sends_assignment_proof_with_split_tokens() {
-    use aws_lc_rs::hmac;
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    let body = r#"{"pr":{"grant":[],"access":[],"uses":[],"instruction":""},"base":{"grant":[],"access":[],"uses":[],"instruction":""}}"#;
-    let (base, _, seen) = server(vec![(200, body)]).await;
-    let control = "c".repeat(40);
-    let checkout = "x".repeat(40);
-    let ui = Ui::new(&base, "legacy").with_internal_tokens(Some(&(control.clone(), checkout)));
-    assert!(ui.access_policy(9).await.unwrap().is_some());
-    let req = seen.lock().unwrap()[0].clone();
-    assert!(req.starts_with("GET /internal/runs/9/access-policy "), "{req}");
-    assert!(req.contains(&format!("authorization: Bearer {control}")), "{req}");
-    let header = req
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("x-gespann-assignment").then(|| value.trim())
-        })
-        .expect("x-gespann-assignment header must be sent");
-    let (payload, tag) = header.split_once('.').expect("payload.tag");
-    let key = hmac::Key::new(hmac::HMAC_SHA256, b"legacy");
-    hmac::verify(&key, format!("gespann-request-v1:{control}:{payload}").as_bytes(), &hex::decode(tag).unwrap()).expect("valid HMAC");
-    let decoded: serde_json::Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
-    assert_eq!(decoded[2], "GET");
-    assert_eq!(decoded[3], "/internal/runs/9/access-policy");
-    assert_eq!(decoded[4], "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-}

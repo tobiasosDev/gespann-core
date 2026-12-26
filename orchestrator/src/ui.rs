@@ -370,3 +370,66 @@ fn clip(s: &str) -> String {
         None => s.to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_lc_rs::hmac;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn access_policy_sends_job_assignment_proof_with_split_tokens() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let body = r#"{"pr":{"grant":[],"access":[],"uses":[],"instruction":""},"base":{"grant":[],"access":[],"uses":[],"instruction":""}}"#;
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let mut got = Vec::new();
+            loop {
+                let k = s.read(&mut buf).await.unwrap_or(0);
+                if k == 0 { break; }
+                got.extend_from_slice(&buf[..k]);
+                if got.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+            }
+            let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            let _ = s.write_all(reply.as_bytes()).await;
+            let _ = s.shutdown().await;
+            String::from_utf8_lossy(&got).into_owned()
+        });
+        let control = "c".repeat(40);
+        let checkout = "x".repeat(40);
+        let ui = Ui::new(&base, "legacy").with_internal_tokens(Some(&(control.clone(), checkout)));
+        let job = crate::db::Job {
+            id: 42,
+            project_id: 7,
+            kind: "run".into(),
+            status: "running".into(),
+            run_id: Some(9),
+            owner: Some("worker-1".into()),
+            restarts: 1,
+            ..Default::default()
+        };
+        assert!(crate::authority::job(&job, ui.access_policy(9)).await.unwrap().is_some());
+        let req = srv.await.unwrap();
+        assert!(req.starts_with("GET /internal/runs/9/access-policy "), "{req}");
+        assert!(req.contains(&format!("authorization: Bearer {control}")), "{req}");
+        let header = req
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("x-gespann-assignment").then(|| value.trim())
+            })
+            .expect("x-gespann-assignment header must be sent");
+        let (payload, tag) = header.split_once('.').expect("payload.tag");
+        let key = hmac::Key::new(hmac::HMAC_SHA256, b"legacy");
+        hmac::verify(&key, format!("gespann-request-v1:{control}:{payload}").as_bytes(), &hex::decode(tag).unwrap()).expect("valid HMAC");
+        let decoded: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+        assert_eq!(decoded[0], json!(["job", 42, "worker-1", 1]));
+        assert_eq!(decoded[2], "GET");
+        assert_eq!(decoded[3], "/internal/runs/9/access-policy");
+        assert_eq!(decoded[4], "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    }
+}
