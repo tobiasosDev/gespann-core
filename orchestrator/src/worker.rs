@@ -222,8 +222,10 @@ pub async fn run_with_readiness(ctx: Arc<Ctx>, instance: String, shutdown: tokio
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
-                    _ = every.tick() => crate::jobs::sweep_sandboxes(&ctx).await,
+                    _ = every.tick() => {}
+                    _ = ctx.pool.provider_connected() => {}
                 }
+                crate::jobs::sweep_sandboxes(&ctx).await;
             }
         }
     });

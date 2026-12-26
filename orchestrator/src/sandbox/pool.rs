@@ -74,6 +74,7 @@ impl Provider {
 
 pub struct Pool {
     routes: Vec<Route>,
+    connected: tokio::sync::Notify,
 }
 
 pub(crate) struct Route {
@@ -102,7 +103,7 @@ impl Pool {
         let routes = providers.into_iter().map(|p| Route {
             spec: p.spec.clone(), platform: p.platform, logins: p.logins.clone(), default: p.default, provider: OnceLock::from(p), provisional: OnceLock::new(),
         }).collect();
-        Pool { routes }
+        Pool { routes, connected: tokio::sync::Notify::new() }
     }
 
     /// One provider for everyone (tests, and instances with a single provider).
@@ -152,7 +153,7 @@ impl Pool {
                 override_name.map_or(String::new(), |name| format!(" (UNSAFE OVERRIDE {name})")),
             ));
         }
-        Pool { routes }
+        Pool { routes, connected: tokio::sync::Notify::new() }
     }
 
     /// Probes all configured providers independently until they connect or shutdown cancels.
@@ -203,6 +204,7 @@ impl Pool {
             };
             crate::log("info", &format!("sandboxes: {} ({}), parallel jobs: {} ({})", provider.sb.kind(), provider.serves(self.named()), provider.parallel.jobs, provider.parallel.why));
             let _ = slot.set(provider);
+            self.connected.notify_one();
         };
         if let Some(parallel) = fixed_parallel(route, max, quota) {
             publish(&route.provider, parallel);
@@ -227,6 +229,11 @@ impl Pool {
 
     pub(crate) fn routes(&self) -> &[Route] {
         &self.routes
+    }
+
+    /// Completes once a provider publishes its connection (or immediately if one already did since the last check).
+    pub(crate) fn provider_connected(&self) -> tokio::sync::futures::Notified<'_> {
+        self.connected.notified()
     }
 
     /// True while the configured route that owns `cleanup_key` still waits for its first probe answer.

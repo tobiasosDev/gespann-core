@@ -554,8 +554,8 @@ for (const scenario of lateStops) {
     if (scenario.restart) {
       await worker.stop("SIGKILL");
       worker = await w.worker();
-      // The first sweep can run before the provider answered its probe; the retry follows a minute later.
-      await until(slot, "the successor's sweep stops the held disk and keeps it", 100_000);
+      // The first sweep can run before the provider answered its probe; connecting wakes the next sweep right away.
+      await until(slot, "the successor's sweep stops the held disk and keeps it", 25_000);
       await until(() => ended()[0]?.done, "ended delivered");
       gate.resolve();
       const interval = w.sql.prepare("select elapsed_ms from sandbox_intervals where job_id=? order by id desc limit 1").get(job);
