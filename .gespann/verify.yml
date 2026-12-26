@@ -1,5 +1,4 @@
 version: 1
-mode: gate
 timeout: 25
 trigger:
   paths: ["**"]
@@ -23,8 +22,6 @@ access:
     about: Jira and Confluence Cloud account
     paths: ["src/server/jira.ts", "src/server/jobs.ts", "src/server/app.ts", "src/server/internal.ts", "src/server/references.ts"]
 setup:
-  - name: Restore the original Projects header reference when present
-    run: 'node "$GESPANN_PROJECT/restore-projects-reference.mjs"'
   - name: Detect built-in screen recording
     run: |
       profiles=0

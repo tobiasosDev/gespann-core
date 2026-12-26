@@ -16,33 +16,18 @@ for repo in gespann-demo extra-demo gespann-core; do
 done
 
 origin=https://github.com
-git_options=()
-curl_options=()
-if [[ -n "${ACCEPTANCE_GIT_HTTPS_PORT:-}" ]]; then
-  # Host probe. Keep name resolution and trust scoped to these commands.
-  export ACCEPTANCE_GIT_TLS_DIR="$ACCEPTANCE_STATE_DIR"
-  openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days 1 \
-    -subj /CN=github.com -addext subjectAltName=DNS:github.com \
-    -keyout "$ACCEPTANCE_GIT_TLS_DIR/key.pem" -out "$ACCEPTANCE_GIT_TLS_DIR/cert.pem" >/dev/null 2>&1
-  origin="$origin:$ACCEPTANCE_GIT_HTTPS_PORT"
-  resolve="github.com:$ACCEPTANCE_GIT_HTTPS_PORT:127.0.0.1"
-  git_options=(-c "http.curloptResolve=$resolve" -c "http.sslCAInfo=$ACCEPTANCE_GIT_TLS_DIR/cert.pem")
-  curl_options=(--resolve "$resolve" --cacert "$ACCEPTANCE_GIT_TLS_DIR/cert.pem")
-  node "$fixture/git-https-fixture.mjs" &
-else
-  bash "$fixture/git-https-fixture.sh" &
-fi
+bash "$fixture/git-https-fixture.sh" &
 server=$!
 export NO_PROXY=github.com no_proxy=github.com
 for ((attempt=0; attempt<100; attempt++)); do
-  if curl "${curl_options[@]}" --silent --max-time 1 --output /dev/null "$origin/"; then break; fi
+  if curl --silent --max-time 1 --output /dev/null "$origin/"; then break; fi
   kill -0 "$server"
   sleep 0.05
 done
 
 export HOME=/dev/null XDG_CONFIG_HOME=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https
 git_with_token() {
-  GESPANN_GIT_TOKEN="$token" git "${git_options[@]}" -c core.hooksPath=/dev/null -c credential.helper= \
+  GESPANN_GIT_TOKEN="$token" git -c core.hooksPath=/dev/null -c credential.helper= \
     -c "credential.$origin.helper=!f() { if [ \"\$1\" = get ]; then printf \"username=x-access-token\\npassword=%s\\n\" \"\$GESPANN_GIT_TOKEN\"; fi; }; f" \
     -c http.followRedirects=false "$@"
 }
@@ -69,7 +54,7 @@ else await github.revokeCheckoutToken(argument);
 JS
 }
 status() {
-  curl "${curl_options[@]}" --silent --max-time 3 --output /dev/null --write-out '%{http_code}' "$@"
+  curl --silent --max-time 3 --output /dev/null --write-out '%{http_code}' "$@"
 }
 
 for repo in gespann-demo extra-demo; do
@@ -78,7 +63,7 @@ for repo in gespann-demo extra-demo; do
   discovery="$url/info/refs?service=git-upload-pack"
   test "$(status "$discovery")" = 401
   test "$(status -X POST "$url/git-upload-pack")" = 401
-  if git "${git_options[@]}" ls-remote "$url" HEAD >/dev/null 2>&1; then
+  if git ls-remote "$url" HEAD >/dev/null 2>&1; then
     echo "Private fixture repository accepted an anonymous Git request" >&2
     exit 1
   fi
@@ -95,14 +80,14 @@ for repo in gespann-demo extra-demo; do
   test "$(status -u "x-access-token:$token" "$discovery")" = 401
   test "$(status -u "x-access-token:$token" -X POST "$url/git-upload-pack")" = 401
 done
-git "${git_options[@]}" ls-remote "$origin/tobiasosDev/gespann-core.git" HEAD | grep -q HEAD
+git ls-remote "$origin/tobiasosDev/gespann-core.git" HEAD | grep -q HEAD
 
 demo_url="$origin/acceptance-fixture/gespann-demo.git"
 demo_discovery="$demo_url/info/refs?service=git-upload-pack"
 token=$(fixture_operation issue 2001)
 fixture_operation visibility public
 test "$(status "$demo_discovery")" = 200 || { echo "Public demo refused anonymous Git discovery" >&2; exit 1; }
-git "${git_options[@]}" ls-remote "$demo_url" HEAD | grep -q HEAD
+git ls-remote "$demo_url" HEAD | grep -q HEAD
 fixture_operation visibility private
 test "$(status "$demo_discovery")" = 401
 test "$(status -X POST "$demo_url/git-upload-pack")" = 401

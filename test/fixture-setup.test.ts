@@ -14,8 +14,6 @@ test("fixture Setup adds requested blocks and drops them when the choice changes
   const recipe = readFileSync(new URL("../.gespann/fixture-recipe.yml", import.meta.url), "utf8");
   const rerun = () => parseRecipe(withFixtureKits(recipe, setupKitNames(last)));
 
-  assert.deepEqual(rerun().uses, [], "legacy Setup has no input file");
-
   writeFileSync(input, JSON.stringify({ kits: { redis: "use", postgres: "own" } }));
   const selected = rerun();
   assert.deepEqual(selected.uses.map(({ kit, provides }) => [kit, provides]), [["redis", ["REDIS_URL"]]]);

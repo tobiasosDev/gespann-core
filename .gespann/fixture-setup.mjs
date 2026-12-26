@@ -1,15 +1,8 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-// The worker saves the input beside the rendered prompt. Legacy workers only wrote the prompt.
 export function setupKitNames(last) {
-  let input;
-  try {
-    input = JSON.parse(readFileSync(join(dirname(last), "setup-prompt.input.json"), "utf8"));
-  } catch (error) {
-    if (error.code === "ENOENT") return [];
-    throw error;
-  }
+  const input = JSON.parse(readFileSync(join(dirname(last), "setup-prompt.input.json"), "utf8"));
   return Object.entries(input.kits ?? {})
     .filter(([, choice]) => choice === "use")
     .map(([kit]) => kit);

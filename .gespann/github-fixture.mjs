@@ -127,9 +127,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   let jiraNamed = saved.jiraNamed === true;
   let cloudNamed = saved.cloudNamed !== false;
   let issueLinked = supportsIssueGoals && saved.issueLinked === true;
-  const ci = createCiFixture(saved.upstreamOverride && !saved.upstreamOverrides
-    ? { ...saved, upstreamOverrides: [[commits.head, saved.upstreamOverride]] }
-    : saved, repositories[0].id);
+  const ci = createCiFixture(saved);
   const issuePath = () => `${prefix}/${repositories[0].full_name}/issues/17`;
   const issue = {
     number: 17,
@@ -141,7 +139,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   const pulls = repositories.filter(({ id }) => routing || id === repositories[0].id || id === redisDemo.id).map((repository) => {
     const { id } = repository;
     const repo = id === repositories[0].id ? demoRepo : repository.full_name;
-    const state = repo === demoRepo ? saved : (saved.otherRepos?.[repo] ?? (id === 2002 ? saved.extra : undefined) ?? {});
+    const state = repo === demoRepo ? saved : (saved.otherRepos?.[repo] ?? {});
     const pullPath = () => `${prefix}/${repository.full_name}/pull/42`;
     return {
       get repo() { return repository.full_name; }, id, get pullPath() { return pullPath(); }, get apiRepo() { return `/repos/${repository.full_name}`; },
@@ -203,22 +201,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   checkout.publishVisibility(repositories);
   let appKey;
   const tokenForInstallation = (id) => id === installation ? installationToken : `${installationToken}-${id}`;
-  /*
-   * Cells list REST metadata / REST content reads / HTTPS Git / GraphQL linked issues / GraphQL draft writes.
-   * Old-name rows cover only REST metadata and content, resolved against the current repository.
-   * The fixture reports GraphQL missing targets and denied writes as HTTP 404/403.
-   * GitHub can signal these denials in the GraphQL errors array.
-   * Git checkout uses a scoped installation credential. The product uses user tokens
-   * for sign-in and installation listings. Personal Git and draft writes are outside
-   * those product paths. Personal draft cells apply to non-authors.
-   * Public visibility does not grant installation listings, scoped checkout token issuance, or write access.
-   * | Repository | Anonymous | Installation with repo | Installation without repo (including after transfer/removal) | Suspended / deleted installation token | Collaborator | Removed collaborator |
-   * | --- | --- | --- | --- | --- | --- | --- |
-   * | Public | OK / OK / OK / 403 / 403 | OK / OK / OK / OK / OK | OK / OK / OK / OK / 403 | 403 / 403 / 401 / 403 / 403 (suspended), 401 throughout (deleted) | OK / OK / OK / OK / write required | OK / OK / OK / OK / 403 |
-   * | Private | 404 / 404 / 401 / 403 / 403 | OK / OK / OK / OK / OK | 404 / 404 / 404 / 404 / 404 | 403 / 403 / 401 / 403 / 403 (suspended), 401 throughout (deleted) | OK / OK / OK / OK / write required | 404 / 404 / 404 / 404 / 404 |
-   * | Public (old REST name) | OK / OK | OK / OK | OK / OK | 403 / 403 (suspended), 401 / 401 (deleted) | OK / OK | OK / OK |
-   * | Private (old REST name) | 404 / 404 | OK / OK | 404 / 404 | 403 / 403 (suspended), 401 / 401 (deleted) | OK / OK | 404 / 404 |
-   */
+  // Access matrix for REST, HTTPS Git, and GraphQL: see .gespann/NOTES.md and .gespann/probe-github-lifecycle.mjs.
   async function api(target, options = {}) {
     const url = new URL(target);
     const method = options.method ?? "GET";

@@ -8,7 +8,7 @@ import { checkoutTokens } from "./github-checkout-tokens.mjs";
 const state = process.env.ACCEPTANCE_STATE_DIR ?? "/fixture-state";
 const remotes = join(state, "remotes");
 const checkout = checkoutTokens(state);
-const tls = process.env.ACCEPTANCE_GIT_TLS_DIR ?? "/run/fixture-git";
+const tls = "/run/fixture-git";
 const repoPath = /^\/(?:(?:acceptance-fixture\/(gespann-demo|extra-demo|queue-demo|guest-demo|redis-demo)|fixture-transferred\/(gespann-demo))|tobiasosDev\/(gespann-core))\.git\/(info\/refs|git-upload-pack)$/;
 
 const server = createServer({
@@ -85,5 +85,5 @@ const server = createServer({
     response.end();
   })().catch(() => response.destroy());
 });
-server.listen(Number(process.env.ACCEPTANCE_GIT_HTTPS_PORT ?? 443), "127.0.0.1");
+server.listen(443, "127.0.0.1");
 await once(server, "listening");

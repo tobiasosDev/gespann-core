@@ -47,11 +47,6 @@ function route(incoming, outgoing, fixedProfile) {
     outgoing.writeHead(403).end("The Lite fixture answers on its loopback address.");
     return;
   }
-  if (pathname === "/fixture/projects-header-reference.png") {
-    outgoing.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "no-store" });
-    outgoing.end(readFileSync(join(process.env.GESPANN_PROJECT, "projects-header-reference.png")));
-    return;
-  }
 
   if (pathname === profilePath && !fixedProfile) {
     const next = profiles.find(({ dir }) => dir === searchParams.get("profile"));

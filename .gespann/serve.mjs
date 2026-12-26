@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createCipheriv, createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -8,6 +8,7 @@ import { getRequestListener } from "/app/node_modules/@hono/node-server/dist/ind
 import { createApp, githubApp } from "/app/dist/server/app.js";
 import { loadConfig } from "/app/dist/server/config.js";
 import { Db } from "/app/dist/server/db.js";
+import { seal } from "/app/dist/server/openrouter.js";
 import { parseRecipe } from "/app/dist/verify/recipe.js";
 import { enableModelLog, modelLog } from "./fixture-codex-model.mjs";
 import { createGithubFixture, githubAppSettings, guest, legacyWriter, repoAccess, retentionPulls, user } from "./github-fixture.mjs";
@@ -160,13 +161,8 @@ if (!external) {
 }
 
 function fixtureCodexAuth() {
-  // Match the persisted credential format opened by the production orchestrator.
-  const key = createHash("sha256").update(`gespann-codex-auth:${config.sessionSecret}`).digest();
-  const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", key, iv);
   const auth = process.env.CODEX_AUTH_JSON || JSON.stringify({ fixture: true, last_refresh: "2000-01-01T00:00:00Z", tokens: { access_token: "fixture.eyJleHAiOjF9.fixture", refresh_token: "fixture-refresh-token", account_id: "fixture-account" } });
-  const body = Buffer.concat([cipher.update(auth, "utf8"), cipher.final()]);
-  return [iv, cipher.getAuthTag(), body].map((part) => part.toString("base64")).join(".");
+  return seal(config.sessionSecret, auth);
 }
 
 async function seedProject(account, repo, kits = []) {

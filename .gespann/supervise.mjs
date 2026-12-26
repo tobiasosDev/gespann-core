@@ -317,7 +317,6 @@ createServer(async (request, response) => {
     }
     webhookAllowPrivate = action === "webhook-private-on";
     restartApp();
-    response.writeHead(303, { Location: controlPath }).end();
   } else if (["arm-restore-failure", "clear-restore-failure"].includes(action)) {
     if (!external || !ready || !mixedRepairSupported || process.env.CODEX_AUTH_JSON) {
       response.writeHead(409).end("Fixture repair restore failures are unavailable.");
@@ -325,12 +324,10 @@ createServer(async (request, response) => {
     }
     if (action === "arm-restore-failure") writeFileSync(restoreFailureFile, "1");
     else rmSync(restoreFailureFile, { force: true });
-    response.writeHead(303, { Location: controlPath }).end();
   } else if (action === "hold-proof-cleanup" || action === "release-proof-cleanup") {
     if (!proofCleanup || !ready) { response.writeHead(409).end("Proof cleanup control unavailable."); return; }
     if (action === "hold-proof-cleanup") proofCleanup.arm();
     else proofCleanup.release();
-    response.writeHead(303, { Location: controlPath }).end();
   } else if (["arm-write-failure", "clear-write-failure"].includes(action)) {
     if (!external || !ready) {
       response.writeHead(409).end("Fixture database failures are unavailable.");
@@ -355,22 +352,18 @@ createServer(async (request, response) => {
       response.writeHead(500).end("Could not set the fixture database write failure.");
       return;
     }
-    response.writeHead(303, { Location: controlPath }).end();
   } else if (action === "setup-validation-pass" || action === "setup-validation-fail") {
     if (!setupRepairSupported || !ready || !decideValidation(url.searchParams.get("id"), action === "setup-validation-pass" ? "pass" : "fail")) {
       response.writeHead(409).end("There is no matching paused base validation.");
       return;
     }
-    response.writeHead(303, { Location: controlPath }).end();
   } else if (["prepare-exit", "prepare-lost", "prepare-clear"].includes(action)) {
     if (!silentPrepareSupported) { response.writeHead(409).end("Recipe check failures are unavailable."); return; }
     if (action === "prepare-clear") rmSync(silentPrepareFile, { force: true });
     else writeFileSync(silentPrepareFile, action === "prepare-exit" ? "exit" : "lost");
-    response.writeHead(303, { Location: controlPath }).end();
   } else if (action === "smtp-stall" || action === "smtp-normal") {
     if (!mailSupported) { response.writeHead(409).end("SMTP fixture is unavailable."); return; }
     mailStalled = action === "smtp-stall";
-    response.writeHead(303, { Location: controlPath }).end();
   } else if (action === "set-allowlist" || action === "unset-allowlist") {
     let value;
     if (action === "set-allowlist") {
@@ -386,11 +379,9 @@ createServer(async (request, response) => {
     }
     allowedUsers = value;
     restartApp();
-    response.writeHead(303, { Location: controlPath }).end();
   } else if (["data-success", "data-fail", "data-empty"].includes(action)) {
     if (!dataRepairSupported || !ready) { response.writeHead(409).end("Data repair controls unavailable."); return; }
     writeFileSync(dataRepairMode, action.slice(5));
-    response.writeHead(303, { Location: controlPath }).end();
   } else if (["arm-second-try", "arm-mixed-retry", "continue-second-try"].includes(action)) {
     if (!secondTrySupported || !ready || (action === "arm-mixed-retry" && !mixedRetrySupported)) {
       response.writeHead(409).end("The second-try controls are unavailable.");
@@ -406,11 +397,9 @@ createServer(async (request, response) => {
       rmSync(retryHold, { force: true });
       rmSync(retryPaused, { force: true });
     }
-    response.writeHead(303, { Location: controlPath }).end();
   } else if (captureProfile === "ssh" && (action === "ssh-shared-display" || action === "ssh-sandbox-display")) {
     if (action === "ssh-shared-display") writeFileSync(sharedDisplayOnlyFile, "1");
     else rmSync(sharedDisplayOnlyFile, { force: true });
-    response.writeHead(303, { Location: controlPath }).end();
   } else if (["restart-orchestrator", "ssh-forks-on", "ssh-forks-off", "fork-endpoint-on", "fork-endpoint-off"].includes(action)) {
     const sshAction = action.startsWith("ssh-forks-");
     const endpointAction = action.startsWith("fork-endpoint-");
@@ -427,7 +416,6 @@ createServer(async (request, response) => {
     } else {
       startOrchestrator();
     }
-    response.writeHead(303, { Location: controlPath }).end();
   } else if (!external && (!recovery || !ready)) {
     response.writeHead(409).end("The app restart controls are unavailable.");
   } else {
@@ -448,8 +436,8 @@ createServer(async (request, response) => {
         response.writeHead(400).end("Unknown action.");
         return;
     }
-    response.writeHead(303, { Location: controlPath }).end();
   }
+  if (!response.headersSent) response.writeHead(303, { Location: controlPath }).end();
 }).listen(controlSocket, () => chmodSync(controlSocket, 0o666));
 if (mailSupported) {
   const { startMailFixture } = await import("./mail-fixture.mjs");
