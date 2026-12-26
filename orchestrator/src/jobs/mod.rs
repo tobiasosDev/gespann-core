@@ -590,7 +590,7 @@ pub async fn sweep_sandboxes(ctx: &Ctx) {
     };
     stream::iter(work).for_each_concurrent(4, |(work, attempts)| async move {
         // Right after a start the provider may not have answered its first probe: no failed attempt, and the next
-        // sweep (a minute later) retries it instead of the backoff's, which would land a tick later still.
+        // sweep (woken as soon as the provider connects) retries it instead of the backoff's.
         if ctx.pool.probing(&work.provider) {
             if let Err(e) = ctx.db.defer_slot_cleanup(&work) {
                 crate::log("error", &format!("could not reschedule cleanup of {}: {e:#}", work.sandbox_id));

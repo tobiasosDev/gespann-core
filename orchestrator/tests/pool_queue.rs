@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use core_fake::Fake;
 use gespann_orchestrator::config::Config;
-use gespann_orchestrator::db::{now, Db};
+use gespann_orchestrator::db::{now, Db, SlotCleanup};
 use gespann_orchestrator::sandbox::pool::{Pool, Provider};
 use gespann_orchestrator::sandbox::Platform;
 use gespann_orchestrator::ui::Ui;
@@ -483,4 +483,202 @@ async fn a_reassigned_login_does_not_inherit_a_shared_sandbox() {
     user_with_setups(&ctx.db, 2, "alice", 0);
     assert!(ctx.pool.index_for_owner(&ctx.cfg, &ctx.db, 2, Platform::Linux).unwrap().is_none());
     assert!(ctx.sign_in_sandboxes(2).is_err());
+}
+
+async fn cleanup_remote(healthy: bool, info_delay: Duration) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let stops = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = stops.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let stops = recorded.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                    .unwrap_or(0);
+                while buf.len() < head_end + len {
+                    let n = socket.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let first = head.lines().next().unwrap_or("");
+                let mut parts = first.split(' ');
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let (status, body) = if method == "GET" && path == "/info" {
+                    if !info_delay.is_zero() {
+                        tokio::time::sleep(info_delay).await;
+                    }
+                    if healthy {
+                        ("200 OK", r#"{"kind":"fixture","home":"/home/fixture","maxJobs":1}"#)
+                    } else {
+                        ("500 Internal Server Error", "")
+                    }
+                } else if method == "POST" {
+                    if let Some(id) = path.strip_prefix("/sandboxes/").and_then(|rest| rest.strip_suffix("/stop")) {
+                        stops.lock().unwrap().push(id.to_string());
+                        ("200 OK", "{}")
+                    } else {
+                        ("404 Not Found", r#"{"error":"not found"}"#)
+                    }
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#)
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (url, stops)
+}
+
+fn seed_quarantined_slot(db: &Db, project_id: i64, platform: &str, sandbox_id: &str, provider: &str) {
+    db.with(|c| {
+        c.execute(
+            "insert or ignore into users (id, github_id, login, created) values (1, 1, 'owner', ?)",
+            [now()],
+        )?;
+        c.execute(
+            "insert into projects (id, owner_id, installation_id, repo, repo_id, default_branch, platform, created)
+             values (?, 1, 9, ?, ?, 'main', ?, ?)",
+            rusqlite::params![project_id, format!("owner/r{project_id}"), 100 + project_id, platform, now()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let done = db.enqueue(project_id, "suggest", None).unwrap();
+    db.end_job(done, "done", None).unwrap();
+    let slot = db.add_slot(project_id, sandbox_id, done).unwrap();
+    db.quarantine_slot(&SlotCleanup {
+        scope: None,
+        slot_id: slot.id,
+        sandbox_id: slot.sandbox_id,
+        provider: provider.into(),
+        remove: false,
+        teardown: None,
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn sandbox_cleanup_runs_when_delayed_provider_connects() {
+    let (linux, stops) = cleanup_remote(true, Duration::from_millis(200)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from(|key| {
+        Some(match key {
+            "SANDBOX_PROVIDER" => "remote".into(),
+            "SANDBOX_REMOTE_URL" => linux.clone(),
+            "SANDBOX_REMOTE_TOKEN" => "r".repeat(32),
+            "DATA_DIR" => dir.path().display().to_string(),
+            _ => return None,
+        })
+    })
+    .unwrap();
+    let db = Db::memory().unwrap();
+    seed_quarantined_slot(&db, 1, "linux", "sbx-held", "linux:remote");
+    let ui = silent_ui().await;
+    let ctx = Arc::new(Ctx {
+        db: db.clone(),
+        pool: Pool::from_config(&cfg),
+        ui: Ui::new(&ui, SECRET),
+        cfg,
+        locks: Locks::default(),
+        refresh_backoff: Default::default(),
+    });
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(worker::run(ctx, "me".into(), stop.clone()));
+
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let remaining: i64 = db.with(|c| c.query_row("select count(*) from slot_cleanup", [], |r| r.get(0))).unwrap();
+            if remaining == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    result.expect("queued slot_cleanup finishes right after the delayed provider connects, well under 60s");
+    assert_eq!(*stops.lock().unwrap(), vec!["sbx-held"]);
+    assert_eq!(db.slots(1).unwrap()[0].job_id, None);
+}
+
+#[tokio::test]
+async fn sandbox_cleanup_for_healthy_provider_does_not_wait_for_unreachable_provider() {
+    let (linux, linux_stops) = cleanup_remote(true, Duration::from_millis(200)).await;
+    let (macos, macos_stops) = cleanup_remote(false, Duration::ZERO).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from(|key| {
+        Some(match key {
+            "SANDBOX_PROVIDER" | "SANDBOX_PROVIDER_MACOS" => "remote".into(),
+            "SANDBOX_REMOTE_URL" => linux.clone(),
+            "MACOS_SANDBOX_REMOTE_URL" => macos.clone(),
+            "SANDBOX_REMOTE_TOKEN" | "MACOS_SANDBOX_REMOTE_TOKEN" => "r".repeat(32),
+            "DATA_DIR" => dir.path().display().to_string(),
+            _ => return None,
+        })
+    })
+    .unwrap();
+    let db = Db::memory().unwrap();
+    seed_quarantined_slot(&db, 1, "linux", "sbx-linux", "linux:remote");
+    seed_quarantined_slot(&db, 2, "macos", "sbx-macos", "macos:remote");
+    let ui = silent_ui().await;
+    let ctx = Arc::new(Ctx {
+        db: db.clone(),
+        pool: Pool::from_config(&cfg),
+        ui: Ui::new(&ui, SECRET),
+        cfg,
+        locks: Locks::default(),
+        refresh_backoff: Default::default(),
+    });
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(worker::run(ctx, "me".into(), stop.clone()));
+
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let remaining: i64 = db
+                .with(|c| c.query_row("select count(*) from slot_cleanup where sandbox_id = 'sbx-linux'", [], |r| r.get(0)))
+                .unwrap();
+            if remaining == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+
+    stop.cancel();
+    task.await.unwrap().unwrap();
+    result.expect("healthy provider cleanup finishes without waiting on the unreachable provider");
+    assert_eq!(*linux_stops.lock().unwrap(), vec!["sbx-linux"]);
+    assert!(macos_stops.lock().unwrap().is_empty());
+    assert_eq!(db.slots(1).unwrap()[0].job_id, None);
+    let macos_attempts: i64 = db
+        .with(|c| c.query_row("select attempts from slot_cleanup where sandbox_id = 'sbx-macos'", [], |r| r.get(0)))
+        .unwrap();
+    assert_eq!(macos_attempts, 0, "unreachable provider stays deferred without burning retries");
 }
