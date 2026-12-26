@@ -17,11 +17,16 @@ const writer = new BestEffortWriter<{ file: string; line?: string }, string>(
   },
 );
 let warned = false;
+const FLUSH_MS = 1000;
 process.once("beforeExit", () => {
   if (writer.hasPending && !warned) process.stderr.write("Timing incomplete\n");
 });
+/** Wait briefly for queued writes to reach disk before a short-lived CLI command exits. */
+export function flushTimings(timeoutMs = FLUSH_MS): Promise<boolean> {
+  return writer.drain(timeoutMs);
+}
 /** Ask once while finish judges and tears down. A slow or unavailable file never delays
- * result.json. Teardown observations made after the snapshot travel in the same response. */
+ * result.json past the flush budget. Teardown observations travel in the same response. */
 const finishing = new AsyncLocalStorage<{ tail: string; truncated: boolean }>();
 export function snapshotTimings(work: string) {
   const observed = { tail: "", truncated: false };
@@ -31,6 +36,7 @@ export function snapshotTimings(work: string) {
   });
   return {
     during: <T>(f: () => T) => finishing.run(observed, f),
+    ready: (timeoutMs = FLUSH_MS) => writer.drain(timeoutMs).then(() => {}),
     result: () => ({ events: (snapshot ?? "") + observed.tail, complete: snapshot !== undefined && !observed.truncated && !warned }),
   };
 }

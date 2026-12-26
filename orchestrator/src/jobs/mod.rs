@@ -230,11 +230,10 @@ async fn process_with_journal(ctx: Arc<Ctx>, job: Job, journal: Journal) {
             Ok(Flow::Done) => {
                 // Stopped while the job still owns its slots; the terminal transaction frees them.
                 if !release_slots(&cx).await { return; }
-                finish(&cx, if cx.stopped() { "cancelled" } else { "done" }, None);
+                finish(&cx, if cx.stopped() { "cancelled" } else { "done" }, None).await;
             }
             Err(e) => failed(&cx, &p, &format!("{e:#}")).await,
         }
-        crate::timing::finished();
         // The job no longer holds a lane, but a late stop reply can still price its interval and
         // return its sandbox to the pool.
         boxes::settle_late_stops(&cx).await;
@@ -402,7 +401,7 @@ async fn failed(cx: &Cx<'_>, p: &Project, message: &str) {
     }
     if !release_slots(cx).await { return; }
     if job.kind == "run" && cx.stopped() {
-        return finish(cx, "cancelled", None);
+        return finish(cx, "cancelled", None).await;
     }
     let error = cut(message, 4000);
     if job.kind == "setup" && ctx.db.project(p.id).ok().flatten().is_some_and(|p| p.setup == "queued") {
@@ -415,13 +414,14 @@ async fn failed(cx: &Cx<'_>, p: &Project, message: &str) {
         let fields = [("status", db::text("failed")), ("outcome", db::text("FAIL")), ("error", db::text(error.clone())), ("finished", db::text(db::now()))];
         match ctx.db.update_live_run(job, &fields) {
             Ok(true) => Some(serde_json::json!({ "runId": job.run_id, "jobId": job.id }).to_string()),
-            Ok(false) if cx.stopped() => return finish(cx, "cancelled", None),
+            Ok(false) if cx.stopped() => return finish(cx, "cancelled", None).await,
             Ok(false) => None,
             Err(e) => return crate::log("error", &format!("job {}: could not save its failure: {e:#}", job.id)),
         }
     } else {
         None
     };
+    crate::timing::finished().await;
     if let Err(e) = ctx.db.finish_job_after(job, "failed", Some(&error), report.as_deref().map(|r| ("report", r)), boxes::late_until(cx).as_deref()) {
         crate::log("error", &format!("job {}: could not end it: {e:#}", job.id));
     }
@@ -452,7 +452,8 @@ async fn admit(cx: &Cx<'_>) -> Result<bool> {
 
 /// Ends the job and queues "ended" for the UI in one transaction, so the server module hears of every
 /// job that held a sandbox, also when the UI is down right now or the orchestrator stops in between.
-fn finish(cx: &Cx<'_>, status: &str, error: Option<&str>) {
+async fn finish(cx: &Cx<'_>, status: &str, error: Option<&str>) {
+    crate::timing::finished().await;
     if let Err(e) = cx.ctx.db.finish_job_after(cx.job, status, error, None, boxes::late_until(cx).as_deref()) {
         crate::log("error", &format!("job {}: could not end it: {e:#}", cx.job.id));
     }

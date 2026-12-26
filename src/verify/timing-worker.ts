@@ -5,7 +5,15 @@ parentPort!.on("message", ({ seq, event }: { seq: number; event: { file: string;
   let fd: number | undefined;
   try {
     if (event.line === undefined) {
-      fd = openSync(event.file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        fd = openSync(event.file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+          parentPort!.postMessage({ seq, ok: true, result: "" });
+          return;
+        }
+        throw err;
+      }
       const stat = fstatSync(fd);
       if (!stat.isFile() || stat.size > 64 * 1024) throw new Error("timing snapshot unavailable");
       const bytes = Buffer.alloc(stat.size);
