@@ -307,16 +307,14 @@ export function parseLayout(raw: string): MirrorLayout | null {
   }
 }
 
-const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-
 /** The mirror page: the bar, one frame per size, and the script that repeats steps between them. */
-export function mirrorPage(c: { viewports: Viewport[]; path: string; note: string; report?: string }): string {
+export function mirrorPage(c: { viewports: Viewport[]; path: string; note: string; report: string }): string {
   const config = JSON.stringify({ viewports: c.viewports, path: c.path, note: c.note, report: c.report, layout: LAYOUT, heartbeat: MIRROR_LAYOUT_HEARTBEAT_MS }).replace(/</g, "\\u003c");
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>gespann mirror · ${escapeHtml(c.viewports.map((v) => v.name).join(", "))}</title>
+<title>gespann mirror · ${c.viewports.map((v) => v.name).join(", ")}</title>
 <style>
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;background:#1f2023;color:#e8e8ea;font:13px/1.4 system-ui,sans-serif;overflow:hidden}
@@ -421,7 +419,6 @@ const CLIENT = String.raw`
 
   // Record the display geometry when it changes. A hidden tab or fullscreen app leaves the layout unknown.
   function report(leaving) {
-    if (!cfg.report) return;
     lastWindow = windowState();
     var visible = leaving !== true && document.visibilityState === "visible" && document.hasFocus();
     var dpr = devicePixelRatio || 1;

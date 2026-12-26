@@ -16,7 +16,8 @@ import { referenceImages } from "./prompt.ts";
 import { adjustedKind, judge, SETTLED, type AccessUse, type Check, type DataState, type Judged, type PddSource } from "./verdict.ts";
 import { loadPdd, PDD_FILE, pddConfigFile, readPddState } from "./pdd.ts";
 import { readUncovered } from "./blocks.ts";
-import { KITS_FILE, type KitUse } from "./kits.ts";
+import { CLI_BIN, KITS_FILE, q as shellQuote, type KitUse } from "./kits.ts";
+import { writeJson } from "../util.ts";
 import { readMeasured } from "./measure.ts";
 import { httpUrl, probe, probeUrl, tcpUrl, READINESS_MS, type PrepareFailure, type ProbeMode } from "./readiness.ts";
 import { hasPddReport, stepFileName, type Access, type Recipe, type Service, type Step } from "./recipe.ts";
@@ -103,18 +104,10 @@ let scrub = outputFilter();
 let outputSeed = "";
 
 /**
- * Read and consume the managed grant or a standalone CI key map. Without a file, CI supplies
- * the named keys in the environment.
- */
-export function takeKeys(file: string | undefined, names: string[], environ: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  return readRunKeys(file, names, environ).keys;
-}
-
-/**
  * Current workers send the approved plan and its keys, or an explicit keyless decision.
  * Previous workers send a plain map, which retains its original semantics.
  */
-function readRunKeys(file: string | undefined, names: string[], environ = process.env): { keys: Record<string, string>; policy?: AccessPolicy; legacy?: boolean } {
+export function readRunKeys(file: string | undefined, names: string[], environ = process.env): { keys: Record<string, string>; policy?: AccessPolicy; legacy?: boolean } {
   let values: Record<string, unknown> = environ;
   let policy: AccessPolicy | undefined;
   let legacy = false;
@@ -213,7 +206,6 @@ async function proxyHealthy(url: string): Promise<boolean> {
  * proxy's address to $GESPANN_ENV under the variable the app reads. Returns why one did not start.
  */
 async function proxiesUp(ctx: RunContext, r: Recipe, state: State, watched: WatchedService[], keys: Record<string, string>, modes: Map<string, ProxyConfig["live"]>): Promise<string | undefined> {
-  const bin = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "../bin.js", import.meta.url));
   for (const a of r.access) {
     if (!a.proxy) continue;
     const ready = localSpan(ctx.work, "Readiness", scrub(`Proxy ${a.name}`));
@@ -241,7 +233,7 @@ async function proxiesUp(ctx: RunContext, r: Recipe, state: State, watched: Watc
     const fd = openSync(proxyFile(ctx, a, "log"), "a", 0o600);
     // Not even a CI runner's own copy of a key lands in the proxy's environment: it comes over stdin.
     const quiet = { ...process.env, ...Object.fromEntries(r.access.map((x) => [x.name, undefined])) };
-    const child = spawn(process.execPath, [bin, "verify", "proxy", "--config", "-", "--url-file", urlFile], { cwd: ctx.root, env: quiet, detached: true, stdio: ["pipe", fd, fd] });
+    const child = spawn(process.execPath, [CLI_BIN, "verify", "proxy", "--config", "-", "--url-file", urlFile], { cwd: ctx.root, env: quiet, detached: true, stdio: ["pipe", fd, fd] });
     closeSync(fd);
     child.on("error", (error) => log(ctx, `✗ proxy ${a.name}: ${error.message}`));
     child.stdin?.on("error", () => { /* a proxy that exits early never publishes its URL */ });
@@ -287,12 +279,8 @@ function proxyCounts(ctx: RunContext, r: Recipe): void {
 
 /** The services as the run ran them, from $GESPANN_WORK/access.json; empty before prepare or without any. */
 export function readAccess(work: string): AccessUse[] {
-  try {
-    const list = JSON.parse(readFileSync(join(work, ACCESS_FILE), "utf8")) as unknown;
-    return Array.isArray(list) ? (list as AccessUse[]) : [];
-  } catch {
-    return [];
-  }
+  const list = readRunJson<unknown>(join(work, ACCESS_FILE));
+  return Array.isArray(list) ? (list as AccessUse[]) : [];
 }
 
 /** `KEY=value` lines the steps appended to $GESPANN_ENV; later lines win. */
@@ -574,13 +562,6 @@ function signalGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
 }
 
 const sleep = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
-const shellQuote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
-
-function writeJson(file: string, value: unknown): void {
-  const temp = `${file}.${process.pid}.tmp`;
-  writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`);
-  renameSync(temp, file);
-}
 
 function save(ctx: RunContext, s: State): void {
   writeJson(stateFile(ctx), s);
@@ -742,23 +723,17 @@ async function stopGroups(groups: ProcessGroup[]): Promise<ProcessGroup[]> {
  */
 async function mirrorUp(ctx: RunContext, state: State, url: string, viewports: Viewport[]): Promise<string | undefined> {
   const out = join(ctx.work, "mirror.json");
-  const bin = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "../bin.js", import.meta.url));
-  const command = [process.execPath, bin, "mirror", "--url", url, "--sizes", viewports.map((v) => v.id).join(","), "--notes", join(ctx.work, "mirror-notes.txt"), "--layout", join(ctx.work, MIRROR_LAYOUT), "--out", out];
+  const command = [process.execPath, CLI_BIN, "mirror", "--url", url, "--sizes", viewports.map((v) => v.id).join(","), "--notes", join(ctx.work, "mirror-notes.txt"), "--layout", join(ctx.work, MIRROR_LAYOUT), "--out", out];
   const { pid } = background(ctx, "mirror", `exec ${command.map(shellQuote).join(" ")}`);
   if (!pid) return undefined;
   state.services.push({ name: "mirror", pid, piped: true });
   save(ctx, state);
   const until = performance.now() + 15_000;
   for (; left(until) && alive(pid); await sleep(Math.min(200, left(until)))) {
-    if (!existsSync(out)) continue;
-    try {
-      const m = JSON.parse(readFileSync(out, "utf8")) as { url?: string };
-      if (m.url) {
-        log(ctx, `✓ mirror for ${viewports.length} screen sizes at ${m.url}`);
-        return m.url;
-      }
-    } catch {
-      // still being written
+    const m = readRunJson<{ url?: string }>(out);
+    if (m?.url) {
+      log(ctx, `✓ mirror for ${viewports.length} screen sizes at ${m.url}`);
+      return m.url;
     }
   }
   log(ctx, "✗ the mirror did not start; the tester checks the screen sizes one after the other");
@@ -966,7 +941,7 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
   // nothing; with keys sent the old way (an older part of gespann), that the policy is not in force.
   const accessNotice = [
     policy && !fork ? `Key policy in force: ${policy.source ?? "the approved access list"}.` : undefined,
-    policy?.notice ?? (policy && !isDeepStrictEqual(proposed, policy.access) ? `The access list in this run's recipe is not the approved one and does not apply. ${policy.instruction}` : undefined),
+    policy && !isDeepStrictEqual(proposed, policy.access) ? `The access list in this run's recipe is not the approved one and does not apply. ${policy.instruction}` : undefined,
     legacy && !fork ? "The approved key policy is not in force for this run: an older part of gespann handed the keys out without it, so this run's own recipe decides which stored keys it uses and where they go. Upgrade every part of gespann to the same release (docs/self-host.md#upgrading)." : undefined,
   ].filter(Boolean).join(" ") || undefined;
   if (policy) writeJson(join(ctx.work, "approved-access.json"), policy.access);
@@ -1087,7 +1062,6 @@ export async function prepare(ctx: RunContext, r: Recipe, viewports: Viewport[] 
     state.alongside.push({ name: a.name, pid, statusFile, required: a.required, ...(a.output ? { output: a.output } : {}) });
     save(ctx, state);
   }
-  save(ctx, state);
   const mirrorSpan = viewports.length > 1 && httpUrl(url) ? localSpan(ctx.work, "Readiness", "Viewport mirror") : null;
   const mirror = mirrorSpan ? await mirrorUp(ctx, state, url, viewports) : undefined;
   mirrorSpan?.(!!mirror);
@@ -1111,8 +1085,9 @@ async function loadData(ctx: RunContext, r: Recipe, state: State, script: string
   const file = resolve(script);
   if (!existsSync(file)) return `the data script ${file} does not exist`;
   const list = join(dirname(file), DATA_FILE);
+  const rawStates = readRunJson<unknown>(list);
   const states = readDataStates(list);
-  if (!states.length || states.length !== entries(list)) return `${list} must list every data state, each with what and source`;
+  if (!states.length || !Array.isArray(rawStates) || states.length !== rawStates.length) return `${list} must list every data state, each with what and source`;
   const keyless = Object.fromEntries(r.access.map((a) => [a.name, undefined]));
   log(ctx, `▶ data for this test (${states.length} ${states.length === 1 ? "state" : "states"})`);
   const end = localSpan(ctx.work, "Prepare step", "Test data");
@@ -1127,27 +1102,13 @@ async function loadData(ctx: RunContext, r: Recipe, state: State, script: string
   return undefined;
 }
 
-/** How many entries a `data.json` has, valid or not. */
-function entries(file: string): number {
-  try {
-    const list = JSON.parse(readFileSync(file, "utf8")) as unknown;
-    return Array.isArray(list) ? list.length : 0;
-  } catch {
-    return 0;
-  }
-}
-
 /** The data states in a `data.json`, each with what and source; empty when it is missing or unreadable. */
 export function readDataStates(file: string): DataState[] {
-  try {
-    const list = JSON.parse(readFileSync(file, "utf8")) as unknown;
-    if (!Array.isArray(list)) return [];
-    return list
-      .map((d) => ({ what: typeof d?.what === "string" ? d.what.trim() : "", source: typeof d?.source === "string" ? d.source.trim() : "" }))
-      .filter((d) => d.what && d.source);
-  } catch {
-    return [];
-  }
+  const list = readRunJson<unknown>(file);
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((d) => ({ what: typeof d?.what === "string" ? d.what.trim() : "", source: typeof d?.source === "string" ? d.source.trim() : "" }))
+    .filter((d) => d.what && d.source);
 }
 
 // Each cleanup command gets its full allowance even when an earlier command timed out.
@@ -1204,21 +1165,19 @@ function resumeAccess(ctx: RunContext, r: Recipe): Recipe {
     r = { ...r, access: JSON.parse(readFileSync(file, "utf8")) as Access[] };
     useAccess(ctx, r, {}, proposed);
   } else {
-    useAccess(ctx, r, takeKeys(undefined, r.access.map((a) => a.name)));
+    useAccess(ctx, r, readRunKeys(undefined, r.access.map((a) => a.name)).keys);
   }
   return r;
 }
 
+/** The worker reads the facts of a finish run with `--facts` from here. */
+export const FACTS = "facts.json";
+
 /**
- * `facts`: also write `work/facts.json` for the worker (spec rows "finish(n)", S-1): the document facts, the required
- * checks' exits and the teardown errors. `result.json`, the summary and the exit code stay exactly the same.
  * `pictures`: a base test that only takes before pictures. The base lacks the change, so a step recorded as failed can
  * still have its picture, and the recorded plan is not held against the answers. Every other rule stays. Only the worker
  * says so, never a file the tester or the PR's code could write.
  */
-/** The worker reads the facts of a finish run with `--facts` from here. */
-export const FACTS = "facts.json";
-
 export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, facts = false, pictures = false): Promise<Finished> {
   const receipt = join(ctx.work, FACTS);
   if (facts) rmSync(receipt, { force: true });
@@ -1386,29 +1345,17 @@ function readIfPresent(file: string): string | undefined {
 
 /** What the orchestrator kept from the first test when the second only reruns blocked checks. */
 function settledVerdict(work: string): Record<string, unknown> | undefined {
-  try {
-    const raw = readIfPresent(join(work, SETTLED));
-    if (raw === undefined) return undefined;
-    const settled: unknown = JSON.parse(raw);
-    if (typeof settled === "object" && settled !== null && !Array.isArray(settled)) return settled as Record<string, unknown>;
-  } catch {
-    return undefined;
-  }
+  const settled = readRunJson<unknown>(join(work, SETTLED));
+  return typeof settled === "object" && settled !== null && !Array.isArray(settled) ? (settled as Record<string, unknown>) : undefined;
 }
 
 /** The linked issues the tester was given (`issues.json` in the work dir, written by the orchestrator). */
 function linkedIssues(ctx: RunContext): { ref: string; url?: string }[] {
-  const file = join(ctx.work, "issues.json");
-  if (!existsSync(file)) return [];
-  try {
-    const list = JSON.parse(readFileSync(file, "utf8")) as { ref?: unknown; url?: unknown }[];
-    if (!Array.isArray(list)) return [];
-    return list
-      .map((i) => ({ ref: String(i?.ref ?? ""), ...(typeof i?.url === "string" && /^https?:\/\//.test(i.url) ? { url: i.url } : {}) }))
-      .filter((i) => i.ref);
-  } catch {
-    return [];
-  }
+  const list = readRunJson<{ ref?: unknown; url?: unknown }[]>(join(ctx.work, "issues.json"));
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((i) => ({ ref: String(i?.ref ?? ""), ...(typeof i?.url === "string" && /^https?:\/\//.test(i.url) ? { url: i.url } : {}) }))
+    .filter((i) => i.ref);
 }
 
 /** The run a work dir belongs to, as `prepare` left it there. */
@@ -1501,7 +1448,6 @@ function flagSwitchNotes(work: string): string[] {
   return [...new Set(notes)];
 }
 
-/** The feature flags found in the PR's diff (`flag-changes.json` in the work dir, written with the tester's prompt). */
 /** The checks the tester marked focus in progress.json: they show what the PR changes. */
 function focusChecks(progress: string | undefined): string[] {
   if (progress === undefined) return [];
@@ -1529,14 +1475,8 @@ function flagScanFailed(ctx: RunContext): boolean {
 }
 
 function flagKeys(ctx: RunContext): string[] {
-  const file = join(ctx.work, FLAG_CHANGES);
-  if (!existsSync(file)) return [];
-  try {
-    const list = JSON.parse(readFileSync(file, "utf8")) as { key?: unknown }[];
-    return Array.isArray(list) ? list.map((f) => String(f?.key ?? "")).filter(Boolean) : [];
-  } catch {
-    return [];
-  }
+  const list = readRunJson<{ key?: unknown }[]>(join(ctx.work, FLAG_CHANGES));
+  return Array.isArray(list) ? list.map((f) => String(f?.key ?? "")).filter(Boolean) : [];
 }
 
 /** A proof file exists; an image must also start like a PNG, JPEG, GIF or WebP. */

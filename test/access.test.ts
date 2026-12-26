@@ -11,7 +11,7 @@ import { Db } from "../src/server/db.ts";
 import { open } from "../src/server/openrouter.ts";
 import { repairPrompt, setupPrompt, testerPrompt } from "../src/verify/prompt.ts";
 import { parseRecipe, RecipeError } from "../src/verify/recipe.ts";
-import { accessUses, finish, prepare, switchFlag, takeKeys, type RunContext } from "../src/verify/run.ts";
+import { accessUses, finish, prepare, readRunKeys, switchFlag, type RunContext } from "../src/verify/run.ts";
 import { setupCopyHttp } from "./fixtures/copy-http.ts";
 
 setupCopyHttp();
@@ -224,8 +224,8 @@ test("without a key every PR runs against the fake; a CI runner's own environmen
   assert.equal(accessUses(a, { MAC_PROVIDER_TOKEN: KEY }, null)[0]?.real, false, "unreadable changes never hand the key out");
   const many = accessUses(a, { MAC_PROVIDER_TOKEN: KEY }, ["orchestrator/src/sandbox/a.rs", "orchestrator/src/sandbox/b.rs", "orchestrator/src/sandbox/c.rs", "orchestrator/src/sandbox/d.rs", "orchestrator/src/sandbox/e.rs"]);
   assert.equal(many[0]?.why, "the PR changes orchestrator/src/sandbox/a.rs, orchestrator/src/sandbox/b.rs, orchestrator/src/sandbox/c.rs and 2 more");
-  assert.deepEqual(takeKeys(undefined, ["MAC_PROVIDER_TOKEN", "NONE"], { MAC_PROVIDER_TOKEN: KEY }), { MAC_PROVIDER_TOKEN: KEY });
-  assert.deepEqual(takeKeys(join(tmpdir(), "gespann-no-such-keys.json"), ["MAC_PROVIDER_TOKEN"]), {});
+  assert.deepEqual(readRunKeys(undefined, ["MAC_PROVIDER_TOKEN", "NONE"], { MAC_PROVIDER_TOKEN: KEY }).keys, { MAC_PROVIDER_TOKEN: KEY });
+  assert.deepEqual(readRunKeys(join(tmpdir(), "gespann-no-such-keys.json"), ["MAC_PROVIDER_TOKEN"]).keys, {});
 });
 
 test("prompts: setup and repair fake outside services and list them; the tester never blocks a check for running against a fake", () => {

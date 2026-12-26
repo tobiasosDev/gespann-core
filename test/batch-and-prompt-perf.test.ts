@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { defaultBaseUrl, imageLooksBlank, playwrightSearchDirs, resolvePlaywrightBrowsersPath, resolveStepUrl, runAssertions, safeShotName } from "../src/verify/batch.ts";
+import { imageLooksBlank, playwrightSearchDirs, resolvePlaywrightBrowsersPath, resolveStepUrl, runAssertions, safeShotName } from "../src/verify/batch.ts";
 import { buildContextPacket, DIFF_PATCH_FILE, DIFF_STAT_FILE, hasSpeedClaim } from "../src/verify/context.ts";
 import { compactNotes } from "../src/verify/notes.ts";
 import { basePrompt, picturePlan, promptFor, testerPrompt } from "../src/verify/prompt.ts";
@@ -97,7 +97,7 @@ test("promptFor pre-computes diff, CI files and conditional speed rules", (t) =>
   assert.equal(hasSpeedClaim("Reduce latency of search", ""), true);
 });
 
-test("safeShotName, resolveStepUrl and defaultBaseUrl validate batch inputs", (t) => {
+test("safeShotName and resolveStepUrl validate batch inputs", () => {
   assert.equal(safeShotName("invoices.png"), "invoices.png");
   assert.throws(() => safeShotName("../secret.png"));
   assert.throws(() => safeShotName("sub/shot.png"));
@@ -110,12 +110,6 @@ test("safeShotName, resolveStepUrl and defaultBaseUrl validate batch inputs", (t
     "http://127.0.0.1:4500/projects?tab=1",
   );
   assert.throws(() => resolveStepUrl("/login", ""));
-
-  const dir = mkdtempSync(join(tmpdir(), "gespann-baseurl-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  assert.equal(defaultBaseUrl(dir), "");
-  writeFileSync(join(dir, "prepared.json"), JSON.stringify({ url: "http://127.0.0.1:3000", mirror: "http://127.0.0.1:4500/" }));
-  assert.equal(defaultBaseUrl(dir), "http://127.0.0.1:4500/");
 });
 
 test("testerPrompt keeps batch instructions on web and omits them on iOS", () => {

@@ -163,11 +163,8 @@ export interface PddConfig {
   check?: PddCheckConfig;
 }
 
-/** Default trusted GitHub App slug for `pdd.check`. */
 export const PDD_DEFAULT_CHECK_APP = "github-actions";
-/** Maximum character length for a `pdd.check` job name. */
 export const PDD_MAX_CHECK_NAME = 100;
-/** Valid GitHub App slug for `pdd.check.app`. */
 export const PDD_CHECK_APP_RE = /^[a-z0-9-]{1,39}$/;
 
 /** Maximum UTF-8 byte length for a repo-relative PDD Kit report path. */
@@ -179,12 +176,10 @@ const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 const MARKDOWN_EXT_RE = /\.(?:md|markdown)$/i;
 const SHA40_RE = /^[0-9a-f]{40}$/i;
 
-/** True when `name` is a safe GitHub check-run job name (1–100 chars, no control characters or newlines). */
 export function isValidPddCheckName(name: string): boolean {
   return name.length <= PDD_MAX_CHECK_NAME && name.trim().length > 0 && !CONTROL_RE.test(name);
 }
 
-/** True when `app` is a valid GitHub App slug (`^[a-z0-9-]{1,39}$`). */
 export function isValidPddCheckApp(app: string): boolean {
   return PDD_CHECK_APP_RE.test(app);
 }
@@ -206,11 +201,8 @@ export function recipePddCheck(recipe: string | null | undefined): PddCheckConfi
 
 /** True when `path` is a safe repo-relative Markdown path under `plans/` or `research/`. */
 export function isValidPddReportPath(path: string): boolean {
-  if (!path || Buffer.byteLength(path, "utf8") > PDD_MAX_REPORT_PATH || CONTROL_RE.test(path) || path.includes("\\") || path.startsWith("/")) return false;
-  if (!/^(plans|research)\//.test(path)) return false;
-  if (!MARKDOWN_EXT_RE.test(path)) return false;
-  const parts = path.split("/");
-  return parts.length >= 2 && parts.every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
+  if (Buffer.byteLength(path, "utf8") > PDD_MAX_REPORT_PATH || CONTROL_RE.test(path) || path.includes("\\") || !/^(plans|research)\//.test(path) || !MARKDOWN_EXT_RE.test(path)) return false;
+  return path.split("/").every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
 }
 
 /** True when `name` is a safe plain Markdown file name in `$GESPANN_WORK`. */
@@ -483,7 +475,7 @@ export function parseAccess(text: string): { access: Access[]; ignored: { name: 
 }
 
 /** The default for `RECIPE_MAX_MINUTES`: the longest `timeout` a recipe may set. */
-export const RECIPE_MAX_MINUTES = 120;
+const RECIPE_MAX_MINUTES = 120;
 
 /** `RECIPE_MAX_MINUTES`: the longest `timeout` this instance allows, in minutes (default 120). */
 export function recipeMaxMinutes(env: NodeJS.ProcessEnv = process.env): number {
@@ -552,7 +544,6 @@ function pddSpec(top: Reader, problems: string[]): PddConfig | undefined {
 
 export function parseRecipe(text: string, maxMinutes = recipeMaxMinutes()): Recipe {
   const problems: string[] = [];
-  const notes: string[] = [];
   let raw: unknown;
   try {
     raw = parse(text);
@@ -628,10 +619,9 @@ export function parseRecipe(text: string, maxMinutes = recipeMaxMinutes()): Reci
     cleanup: top.list("cleanup").map((s) => step(s)),
   };
   if (recipe.timeout > maxMinutes) {
-    notes.push(`timeout: ${recipe.timeout} minutes is more than this instance allows; gespann uses ${maxMinutes} (RECIPE_MAX_MINUTES)`);
+    recipe.notes = [`timeout: ${recipe.timeout} minutes is more than this instance allows; gespann uses ${maxMinutes} (RECIPE_MAX_MINUTES)`];
     recipe.timeout = maxMinutes;
   }
-  if (notes.length) recipe.notes = notes;
   problems.push(...accessListProblems(recipe.access));
   const access = recipe.access.map((a) => a.name).filter(Boolean);
   const urls = recipe.access.flatMap((a) => (a.proxy?.url ? [a.proxy.url] : []));

@@ -131,7 +131,6 @@ export function keyVariable(agent: TesterAgent, key: string): string {
 const MAX_ARG = 100_000;
 
 export interface Launch {
-  bin: string;
   args: string[];
   /** Written to the agent's stdin; otherwise stdin is empty. */
   stdin?: string;
@@ -152,7 +151,6 @@ export function launch(agent: TesterAgent, o: LaunchOpts): Launch {
   const model = o.model ? ["--model", o.model] : [];
   if (agent === "claude") {
     return {
-      bin: "claude",
       // Only the user's settings: hooks and settings the PR puts into .claude/ do not run in the tester.
       args: [
         "-p",
@@ -176,7 +174,6 @@ export function launch(agent: TesterAgent, o: LaunchOpts): Launch {
   if (agent === "copilot") {
     const prompt = Buffer.byteLength(o.prompt, "utf8") <= MAX_ARG ? o.prompt : `Your task is in the file ${o.promptFile}. Read all of it first, then do exactly what it says.`;
     return {
-      bin: "copilot",
       args: [
         "-p",
         prompt,
@@ -197,7 +194,6 @@ export function launch(agent: TesterAgent, o: LaunchOpts): Launch {
     };
   }
   return {
-    bin: "grok",
     args: ["--prompt-file", o.promptFile, "--output-format", "json", "--always-approve", "--no-memory", ...(o.model ? ["-m", o.model] : []), ...(o.effort ? ["--effort", o.effort] : [])],
     env: { GROK_MEMORY: "0" },
   };
@@ -211,9 +207,7 @@ const GROK_OUTPUT_LIMIT = GROK_OUTPUT_LIMIT_MIB * 1024 * 1024;
 const CLI_NAMES = { claude: "Claude Code", copilot: "GitHub Copilot", grok: "Grok" };
 
 export class TesterError extends Error {
-  readonly agent: TesterAgent;
   readonly code: TesterErrorCode;
-  readonly reset: string | undefined;
 
   constructor(agent: TesterAgent, code: TesterErrorCode, reset?: string) {
     const messages: Record<TesterErrorCode, string> = {
@@ -228,9 +222,7 @@ export class TesterError extends Error {
     };
     super(`${CLI_NAMES[agent]} ${messages[code]}`);
     this.name = "TesterError";
-    this.agent = agent;
     this.code = code;
-    this.reset = reset;
   }
 }
 
@@ -465,10 +457,6 @@ export class LastMessage {
     return [...this.failedServers].filter((server) => this.servers.get(server) === false);
   }
 
-  get failure(): string {
-    return this.reported?.message || this.printed;
-  }
-
   get printed(): string {
     return this.plain.join("\n").trim();
   }
@@ -480,7 +468,7 @@ export class LastMessage {
     const reportedCode = this.reported?.code;
     const code = reportedCode && reportedCode !== "unknown" ? reportedCode : classify(this.plain.filter((line) => !isMcpFailure(line)).join("\n"));
     const reset = code === "quota"
-      ? this.reported?.reset ?? this.quotaReset ?? resetTime(`${this.failure}\n${this.printed}`.match(/\b(?:resets?(?: at)?|try (?:again|back) at)\s*[:=-]?\s*([^\n·]+)/i)?.[1])
+      ? this.reported?.reset ?? this.quotaReset ?? resetTime(`${this.reported?.message ?? ""}\n${this.printed}`.match(/\b(?:resets?(?: at)?|try (?:again|back) at)\s*[:=-]?\s*([^\n·]+)/i)?.[1])
       : undefined;
     return new TesterError(this.agent, code, reset);
   }
@@ -499,12 +487,11 @@ export const TESTER_CLI_VERSIONS = { claude: claudeLock.packages[""].dependencie
 
 /** Installs an absent CLI into the sandbox's home. Preinstalled CLIs are managed by the sandbox owner. */
 export function ensureCli(agent: TesterAgent, env: NodeJS.ProcessEnv): void {
-  const bin = agent;
-  if (has(bin, env)) return;
+  if (has(agent, env)) return;
   const version = TESTER_CLI_VERSIONS[agent];
   say(`installing ${CLI_NAMES[agent]} ${version}`);
   installTool(agent, { claude: claudeLock, copilot: copilotLock, grok: grokLock }[agent], env);
-  if (!has(bin, env)) throw new Error(`Could not install ${CLI_NAMES[agent]} ${version}. Check the sandbox path and installer log, then retry.`);
+  if (!has(agent, env)) throw new Error(`Could not install ${CLI_NAMES[agent]} ${version}. Check the sandbox path and installer log, then retry.`);
 }
 
 export interface AgentRun {
@@ -560,7 +547,7 @@ export async function runAgent(r: AgentRun): Promise<void> {
   const l = launch(r.agent, { model: r.model, effort: r.effort, prompt, promptFile: r.promptFile, mcpFile });
   const log = createWriteStream(r.logFile);
   const last = new LastMessage(r.agent, servers);
-  const child = spawn(l.bin, l.args, { env: { ...env, ...l.env, ...(key ? { [keyVariable(r.agent, key)]: key } : {}) }, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(r.agent, l.args, { env: { ...env, ...l.env, ...(key ? { [keyVariable(r.agent, key)]: key } : {}) }, stdio: ["pipe", "pipe", "pipe"] });
   key = "";
   const forward = (sig: NodeJS.Signals) => () => child.kill(sig);
   const onTerm = forward("SIGTERM");
@@ -581,7 +568,7 @@ export async function runAgent(r: AgentRun): Promise<void> {
   });
   const code = await new Promise<number>((resolve) => {
     child.on("error", (err) => {
-      log.write(`gespann: could not start ${l.bin}: ${err.message}\n`);
+      log.write(`gespann: could not start ${r.agent}: ${err.message}\n`);
       resolve(127);
     });
     child.on("close", (c) => resolve(c ?? 1));

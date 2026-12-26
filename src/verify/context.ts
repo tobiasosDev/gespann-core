@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /**
@@ -24,8 +24,7 @@ export interface ContextPacket {
   diffStat?: string;
   diffInline?: string;
   diffFile?: string;
-  ciFiles?: string[];
-  /** Whether the PR title/body/diff appears to make a speed/performance claim. */
+  ciFiles: string[];
   speedClaim: boolean;
 }
 
@@ -41,7 +40,6 @@ export function hasSpeedClaim(prText?: string, diff?: string | null): boolean {
 }
 
 function readClipped(file: string, max: number): { text: string; truncated: boolean } | undefined {
-  if (!existsSync(file)) return undefined;
   try {
     const raw = readFileSync(file, "utf8").trim();
     if (!raw) return undefined;
@@ -101,7 +99,6 @@ export function buildContextPacket(repoDir: string, base: string, head: string, 
   };
 }
 
-/** Formats a pre-computed context packet for inclusion at the end of the tester prompt. */
 export function formatContextPacket(ctx: ContextPacket, work: string): string[] {
   const lines: string[] = ["", "Pre-collected PR context (already read for you — do not re-run `cat pr.md`, `git diff` or `git ls-files` unless you need lines beyond what is shown):"];
   if (ctx.prText) {
@@ -110,9 +107,7 @@ export function formatContextPacket(ctx: ContextPacket, work: string): string[] 
   if (ctx.issuesText) {
     lines.push("", `Linked issues${ctx.issuesTruncated ? ` (truncated; full in ${work}/issues.md)` : ""}:`, ctx.issuesText);
   }
-  if (ctx.ciFiles) {
-    lines.push("", `Repo e2e/CI files (${ctx.ciFiles.length}): ${ctx.ciFiles.length ? ctx.ciFiles.join(", ") : "none"}`);
-  }
+  lines.push("", `Repo e2e/CI files (${ctx.ciFiles.length}): ${ctx.ciFiles.length ? ctx.ciFiles.join(", ") : "none"}`);
   if (ctx.diffStat) {
     lines.push("", "Diff stat:", ctx.diffStat);
   }

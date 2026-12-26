@@ -7,7 +7,11 @@ import { test } from "node:test";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
-import { loadPdd, parsePddReport, PDD_FILE, PDD_MAX_BYTES } from "../src/verify/pdd.ts";
+import { loadPdd, parseEntries, PDD_FILE, PDD_MAX_BYTES } from "../src/verify/pdd.ts";
+const parsePddReport = (raw: string) => {
+  const entries = parseEntries(raw);
+  return entries ? { ok: true as const, hints: entries.map((e) => e.hint) } : { ok: false as const };
+};
 import { promptFor, testerPrompt } from "../src/verify/prompt.ts";
 import { parseRecipe, PDD_MAX_CI_FILE, PDD_MAX_REPORT_PATH, recipeLine, type RecipeError } from "../src/verify/recipe.ts";
 import { finish, prepare, type RunContext } from "../src/verify/run.ts";

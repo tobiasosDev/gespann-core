@@ -52,11 +52,9 @@ export function proofStop(run: { outcome?: string | null; verdict?: string | nul
 
 /** Metadata-only PDD status saved in `$GESPANN_WORK`; never holds raw report text or raw hints. */
 export const PDD_FILE = "pdd.json";
-/** Upper bound on a single PDD Kit report file (256 KiB). */
 export const PDD_MAX_BYTES = 256 * 1024;
 /** Maximum usable open assumptions forwarded to the tester prompt. */
 export const PDD_MAX_HINTS = 8;
-/** Maximum characters per sanitized assumption hint. */
 export const PDD_MAX_HINT_CHARS = 240;
 
 export interface PddLoaded {
@@ -211,7 +209,6 @@ export function pddNote(p: PddSource, related: number): string {
 
 const HTML_TAG_RE =
   /<!--[\s\S]*?-->|<\/[a-zA-Z][a-zA-Z0-9-]*\s*>|<[a-zA-Z][a-zA-Z0-9-]*(?:\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>/g;
-const MAX_LOCAL_PATH_BYTES = 4096;
 
 /**
  * Normalizes and sanitizes one hint while preserving operators, case, and Unicode.
@@ -380,7 +377,7 @@ function collectHints(lines: string[]): string[] {
   return hints;
 }
 
-function parseEntries(raw: string): Entry[] | null {
+export function parseEntries(raw: string): Entry[] | null {
   if (!raw || raw.length > PDD_MAX_BYTES * 2 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(raw)) return null;
   const lines = raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
   if (CI_TREE_HEADER_RE.test(lines[0] ?? "")) lines.shift();
@@ -397,15 +394,6 @@ function parseEntries(raw: string): Entry[] | null {
     if (entries.length >= PDD_MAX_HINTS) break;
   }
   return hasSignal || entries.length ? entries : null;
-}
-
-/**
- * Parses one bounded Markdown PDD Kit report/plan and returns sanitized, deduplicated open-assumption hints.
- * Returns `{ ok: false }` when the input is empty, binary/invalid, or does not look like a PDD Kit Markdown report.
- */
-export function parsePddReport(raw: string): { ok: true; hints: string[] } | { ok: false } {
-  const entries = parseEntries(raw);
-  return entries ? { ok: true, hints: entries.map((e) => e.hint) } : { ok: false };
 }
 
 /** Git output, or undefined when the command fails, times out or exceeds `maxBuffer`. */
@@ -450,7 +438,6 @@ function readGitBlob(repoDir: string, rev: string, repoPath: string): FileRead {
 
 /** Opens and reads a regular file with O_NOFOLLOW | O_NONBLOCK (never follows symlinks, never blocks on FIFOs, never reads devices/oversized files). */
 function readLocalFileNoFollow(filePath: string, maxBytes: number): FileRead {
-  if (!filePath || Buffer.byteLength(filePath, "utf8") > MAX_LOCAL_PATH_BYTES) return UNREADABLE;
   let fd: number;
   try {
     fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
@@ -592,7 +579,6 @@ export function writePddState(work: string, { state, file, origin, usable, ignor
 
 const isCount = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0;
 
-/** Reads and validates metadata-only PDD status from `$GESPANN_WORK/pdd.json`. */
 export function readPddState(work: string): PddSource | undefined {
   const text = readLocalFileNoFollow(join(work, PDD_FILE), 4096);
   if (typeof text !== "string") return undefined;

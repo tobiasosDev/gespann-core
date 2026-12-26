@@ -82,7 +82,6 @@ export function flagChanges(diff: string): FlagChange[] {
   type DiffLine = { text: string; changed: boolean };
   const sides: Record<"-" | "+", DiffLine[]> = { "-": [], "+": [] };
   const flush = () => {
-    if (!file || file === "/dev/null" || IGNORED.test(file)) return;
     for (const sign of ["-", "+"] as const) {
       for (const { key, env } of keysOf(sides[sign], file)) {
         const e = seen.get(key) ?? { added: false, removed: false, env: true, files: new Set<string>() };

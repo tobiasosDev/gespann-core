@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { accessLines } from "../src/server/comment.ts";
 import { setupPrompt } from "../src/verify/prompt.ts";
-import { callKey, PLACEHOLDER, startProxy, type ProxyConfig } from "../src/verify/proxy.ts";
+import { PLACEHOLDER, startProxy, type ProxyConfig } from "../src/verify/proxy.ts";
 import { parseRecipe, RecipeError } from "../src/verify/recipe.ts";
 import { finish, prepare, type RunContext } from "../src/verify/run.ts";
 import { setupCopyHttp } from "./fixtures/copy-http.ts";
@@ -242,6 +242,10 @@ test("replay matches the same request variant and keeps unsafe requests live", a
     {
       name: "same query parameters in a different order",
       first: ["/?z=2&a=1"], second: ["/?a=1&z=2"], replayed: 1, recorded: 1,
+    },
+    {
+      name: "repeated query parameter values in a different order",
+      first: ["/?sort=a&sort=b"], second: ["/?sort=b&sort=a"], replayed: 0, recorded: 2,
     },
     {
       name: "different byte range, range first",
@@ -664,9 +668,6 @@ test("the budget caps real calls; ignored fields and the base path behave like t
   } finally {
     await p.close();
   }
-  assert.equal(callKey("POST", "/x", Buffer.from('{"a":1,"b":2}')), callKey("post", "/x", Buffer.from('{"b":2,"a":1}')));
-  assert.notEqual(callKey("POST", "/x", Buffer.from("{}")), callKey("POST", "/y", Buffer.from("{}")));
-  assert.notEqual(callKey("GET", "/x?sort=a&sort=b", Buffer.alloc(0)), callKey("GET", "/x?sort=b&sort=a", Buffer.alloc(0)));
 });
 
 const git = (d: string, ...args: string[]) => {

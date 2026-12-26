@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { Measured } from "./measure.ts";
 
 export type VerdictKind = "PASS" | "FAIL" | "BLOCKED" | "SKIP";
@@ -717,10 +718,6 @@ const NOT_AGAIN = "The second test did not test this again after the copy was fi
 const AFTER_FIX = "After the copy was fixed, the checks it had blocked were tested again";
 
 const blocked = (e: Entry) => e.result === "blocked";
-/** Deep equality of two JSON values, whatever their key order (`==` on `serde_json::Value` in orchestrator/src/verify.rs). */
-const canon = (v: unknown): unknown =>
-  Array.isArray(v) ? v.map(canon) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon((v as Entry)[k])])) : v;
-const same = (a: unknown, b: unknown) => JSON.stringify(canon(a)) === JSON.stringify(canon(b));
 const openReference = (r: Entry) => r.target === true && blocked(r);
 const noted = (e: Entry, prefix: string): Entry => {
   const o = String(e.observed ?? "");
@@ -753,14 +750,14 @@ export function mergeSettled(settled: Entry, second: Entry): Entry {
   // then does a settled check absorb a rerun with its result. A pass never eats the rerun a blocked check needs.
   const copy = next.map(() => false);
   for (const f of first.filter((f) => !blocked(f))) {
-    const i = next.findIndex((n, j) => !used[j] && same(n, f));
+    const i = next.findIndex((n, j) => !used[j] && isDeepStrictEqual(n, f));
     if (i >= 0) used[i] = copy[i] = true;
   }
   // A blocked check's own left-over copy (a second test that already merged and left it blocked) answers nothing:
   // the check writes it again itself when nothing else answers it, so two blocked checks of one key never grow by one.
   for (const f of first.filter(blocked)) {
     const left = noted(f, NOT_AGAIN);
-    const i = next.findIndex((n, j) => !used[j] && same(n, left));
+    const i = next.findIndex((n, j) => !used[j] && isDeepStrictEqual(n, left));
     if (i >= 0) used[i] = true;
   }
   /** The ID a blocked check had, and the second test's entries that answered it: the changes name those from then on. */

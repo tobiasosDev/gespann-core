@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { plan, triggered } from "../src/verify/plan.ts";
-import { parseRecipe, RECIPE_MAX_MINUTES, recipeMaxMinutes, type RecipeError } from "../src/verify/recipe.ts";
+import { parseRecipe, recipeMaxMinutes, type RecipeError } from "../src/verify/recipe.ts";
 
 const MINIMAL = `
 version: 1
@@ -68,8 +68,7 @@ test("a minimal recipe gets the defaults", () => {
 test("a timeout above the instance's maximum is clamped and reported, not refused", () => {
   const long = MINIMAL.replace("version: 1", "version: 1\ntimeout: 600");
   const r = parseRecipe(long);
-  assert.equal(r.timeout, RECIPE_MAX_MINUTES);
-  assert.equal(RECIPE_MAX_MINUTES, 120);
+  assert.equal(r.timeout, 120);
   assert.match(r.notes?.[0] ?? "", /timeout: 600 minutes is more than this instance allows; gespann uses 120/);
   assert.equal(parseRecipe(long, 240).timeout, 240);
   assert.equal(parseRecipe(long, 900).timeout, 600);

@@ -49,41 +49,29 @@ export function isRuntimeFile(raw: string, ignore: string[] = []): boolean {
   return !NON_RUNTIME.some((re) => re.test(f));
 }
 
-/**
- * Fast pre-boot triage: returns a SKIP reason when every changed file is purely non-runtime
- * (tests, docs, CI, or ignored by the recipe's trigger.ignore), so gespann does not boot a
- * sandbox or build the app just to return SKIP. Never skips changes under `.gespann/`.
- */
-export function nonRuntimeSkipReason(files: string[], ignore: string[] = []): string | null {
-  if (!files.length) return null;
-  if (files.some((f) => isRuntimeFile(f, ignore))) return null;
-  return "only non-runtime files changed (tests, docs, or CI); skipped without starting a sandbox";
-}
-
 export interface Phase {
   phase: "kit" | "setup" | "service" | "flags" | "up" | "alongside" | "tester" | "wait" | "verdict" | "down" | "stop" | "cleanup";
   name: string;
-  run?: string;
   /** Runs even when an earlier phase failed. */
   always?: boolean;
 }
 
-/** The order a run follows. The runner executes exactly this list; `gespann recipe` prints it. */
+/** The phases of a run in order, as `gespann recipe` prints them. */
 export function plan(r: Recipe): Phase[] {
   const out: Phase[] = [];
   for (const u of r.uses) out.push({ phase: "kit", name: `${u.kit} (${u.about}): ${u.provides.join(", ")}` });
-  for (const s of r.setup) out.push({ phase: "setup", name: s.name, run: s.run });
-  for (const s of r.services) out.push({ phase: "service", name: s.name, run: s.run });
-  if (r.flags) out.push({ phase: "flags", name: "feature flags", run: r.flags.run });
-  out.push({ phase: "up", name: "environment up", run: r.env.up });
-  for (const a of r.alongside) out.push({ phase: "alongside", name: a.name, run: a.run });
+  for (const s of r.setup) out.push({ phase: "setup", name: s.name });
+  for (const s of r.services) out.push({ phase: "service", name: s.name });
+  if (r.flags) out.push({ phase: "flags", name: "feature flags" });
+  out.push({ phase: "up", name: "environment up" });
+  for (const a of r.alongside) out.push({ phase: "alongside", name: a.name });
   out.push({ phase: "tester", name: `tester on ${r.env.url}` });
   for (const a of r.alongside) out.push({ phase: "wait", name: a.name });
   out.push({ phase: "verdict", name: "validate verdict.json" });
-  out.push({ phase: "down", name: "environment down", run: r.env.down, always: true });
+  out.push({ phase: "down", name: "environment down", always: true });
   for (const s of r.services) out.push({ phase: "stop", name: s.name, always: true });
   for (const u of r.uses) out.push({ phase: "stop", name: `kit ${u.kit}`, always: true });
-  for (const s of r.cleanup) out.push({ phase: "cleanup", name: s.name, run: s.run, always: true });
+  for (const s of r.cleanup) out.push({ phase: "cleanup", name: s.name, always: true });
   return out;
 }
 

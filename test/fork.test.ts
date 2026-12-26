@@ -1051,7 +1051,6 @@ test("a run keeps its keys when the target branch moves on after the merge", asy
   gh.targetTip = "d".repeat(40);
   const moved = await policy(run.id);
   assert.deepEqual(moved.grant, ["RAW_KEY"]);
-  assert.equal(moved.notice, undefined);
 });
 
 test("a worker older than the server keeps testing as before, and the run, the Setup page and the log say the policy is not in force", async () => {

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { createRequire } from "node:module";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { CLI_BIN } from "./kits.ts";
 import { screenshot } from "./run.ts";
 import { sizeOfFile } from "./sizes.ts";
 import { noteFootage } from "./footage.ts";
@@ -148,8 +148,6 @@ const SHOT_NAME_RE = /^[A-Za-z0-9._-]+\.(png|jpe?g|webp)$/i;
 export const BATCH_PLAN_FILE = "batch-plan.json";
 
 const CHROME_CANDIDATES = [
-  process.env.CHROME_PATH,
-  process.env.CHROMIUM_PATH,
   "/usr/bin/google-chrome",
   "/usr/bin/google-chrome-stable",
   "/usr/bin/chromium",
@@ -157,9 +155,8 @@ const CHROME_CANDIDATES = [
   "/snap/bin/chromium",
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   "/Applications/Chromium.app/Contents/MacOS/Chromium",
-].filter((p): p is string => Boolean(p));
+];
 
-/** Finds an installed system Chrome/Chromium binary, if any. */
 export function findChromeBinary(): string | undefined {
   for (const p of CHROME_CANDIDATES) {
     if (existsSync(p)) return p;
@@ -184,20 +181,15 @@ export function safeShotName(name: string): string {
 /** Reads the X11 display size via `xdpyinfo` when running headed on `$DISPLAY`. */
 export function readDisplaySize(): { width: number; height: number } | null {
   if (!process.env.DISPLAY) return null;
-  try {
-    const r = spawnSync("xdpyinfo", [], { encoding: "utf8", timeout: 5000 });
-    if (r.status !== 0) return null;
-    const m = /dimensions:\s+(\d+)x(\d+) pixels/.exec(r.stdout ?? "");
-    if (!m) return null;
-    const width = Number(m[1]);
-    const height = Number(m[2]);
-    return Number.isFinite(width) && Number.isFinite(height) && width >= 320 && height >= 240 ? { width, height } : null;
-  } catch {
-    return null;
-  }
+  const r = spawnSync("xdpyinfo", [], { encoding: "utf8", timeout: 5000 });
+  if (r.status !== 0) return null;
+  const m = /dimensions:\s+(\d+)x(\d+) pixels/.exec(r.stdout ?? "");
+  if (!m) return null;
+  const width = Number(m[1]);
+  const height = Number(m[2]);
+  return Number.isFinite(width) && Number.isFinite(height) && width >= 320 && height >= 240 ? { width, height } : null;
 }
 
-/** Reads `prepared.json` in `work` for the app URL and optional mirror URL. */
 function readPrepared(work: string): { mirror?: string; url?: string } {
   const file = join(work, "prepared.json");
   if (!existsSync(file)) return {};
@@ -230,12 +222,6 @@ export function resolveStepUrl(raw: string, baseUrl: string, appUrl?: string): s
   return new URL(raw, baseUrl).toString();
 }
 
-/** Reads `prepared.json` in `work` for a default mirror or app URL. */
-export function defaultBaseUrl(work: string): string {
-  const p = readPrepared(work);
-  return p.mirror ?? p.url ?? "";
-}
-
 function isMirrorBase(baseUrl: string, prepared: { mirror?: string }): boolean {
   if (baseUrl.includes("/__gespann/mirror")) return true;
   if (!baseUrl || !prepared.mirror) return false;
@@ -257,10 +243,6 @@ function repoRootOf(work: string): string {
     }
   }
   return process.cwd();
-}
-
-function cliBin(): string {
-  return fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "../bin.js", import.meta.url));
 }
 
 function parseViewport(spec?: string | { width: number; height: number }): { width: number; height: number } {
@@ -312,32 +294,27 @@ interface BrowserDriver {
  * used to catch Xvfb/Chromium compositor lag before accepting a headed proof screenshot.
  */
 export function imageLooksBlank(file: string): boolean {
-  if (!existsSync(file)) return false;
-  try {
-    const r = spawnSync("ffmpeg", ["-nostdin", "-v", "error", "-i", file, "-vf", "scale=64:36", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], {
-      maxBuffer: 1024 * 1024,
-      timeout: 5000,
-    });
-    if (r.status !== 0 || !r.stdout || r.stdout.length !== 64 * 36 * 3) return false;
-    const buf = r.stdout;
-    const ci = (18 * 64 + 32) * 3;
-    const r0 = buf[ci] ?? 0;
-    const g0 = buf[ci + 1] ?? 0;
-    const b0 = buf[ci + 2] ?? 0;
-    let diff = 0;
-    for (let y = 4; y < 32; y++) {
-      for (let x = 4; x < 60; x++) {
-        const i = (y * 64 + x) * 3;
-        if (Math.abs((buf[i] ?? 0) - r0) > 8 || Math.abs((buf[i + 1] ?? 0) - g0) > 8 || Math.abs((buf[i + 2] ?? 0) - b0) > 8) {
-          diff++;
-          if (diff >= 5) return false;
-        }
+  const r = spawnSync("ffmpeg", ["-nostdin", "-v", "error", "-i", file, "-vf", "scale=64:36", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], {
+    maxBuffer: 1024 * 1024,
+    timeout: 5000,
+  });
+  if (r.status !== 0 || !r.stdout || r.stdout.length !== 64 * 36 * 3) return false;
+  const buf = r.stdout;
+  const ci = (18 * 64 + 32) * 3;
+  const r0 = buf[ci] ?? 0;
+  const g0 = buf[ci + 1] ?? 0;
+  const b0 = buf[ci + 2] ?? 0;
+  let diff = 0;
+  for (let y = 4; y < 32; y++) {
+    for (let x = 4; x < 60; x++) {
+      const i = (y * 64 + x) * 3;
+      if (Math.abs((buf[i] ?? 0) - r0) > 8 || Math.abs((buf[i + 1] ?? 0) - g0) > 8 || Math.abs((buf[i + 2] ?? 0) - b0) > 8) {
+        diff++;
+        if (diff >= 5) return false;
       }
     }
-    return true;
-  } catch {
-    return false;
   }
+  return true;
 }
 
 const MIRROR_ALL_READY_JS = (expectVisibleContent: boolean) => `(() => {
@@ -872,7 +849,6 @@ async function createCdpDriver(
     throw err;
   }
 
-  // Open the first page target over HTTP JSON endpoint.
   const origin = wsUrl.replace(/^ws:\/\//, "http://").replace(/\/devtools\/.*$/, "");
   const targets = (await (await fetch(`${origin}/json/list`)).json()) as { type: string; webSocketDebuggerUrl?: string }[];
   const pageWs = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl)?.webSocketDebuggerUrl;
@@ -1016,8 +992,8 @@ async function createCdpDriver(
     }
   };
 
-  const clickAt = async (step: BatchStep, timeoutMs: number): Promise<void> => {
-    const pt = await waitFor(async () => {
+  const pointOf = async (step: BatchStep, timeoutMs: number, label: string): Promise<{ x: number; y: number }> =>
+    waitFor(async () => {
       return await evalJson<{ x: number; y: number } | null>(`(() => {
         const { frame } = ${activeDocJs};
         const el = ${findElJs(step)};
@@ -1027,7 +1003,10 @@ async function createCdpDriver(
         const fr = frame ? frame.getBoundingClientRect() : { left: 0, top: 0 };
         return r.width > 0 && r.height > 0 ? { x: fr.left + r.left + r.width / 2, y: fr.top + r.top + r.height / 2 } : null;
       })()`);
-    }, timeoutMs, `clickable element (${step.selector ?? step.text ?? step.name ?? step.role})`);
+    }, timeoutMs, label);
+
+  const clickAt = async (step: BatchStep, timeoutMs: number): Promise<void> => {
+    const pt = await pointOf(step, timeoutMs, `clickable element (${step.selector ?? step.text ?? step.name ?? step.role})`);
     await send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
     await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
     await new Promise((r) => setTimeout(r, 150));
@@ -1133,16 +1112,7 @@ async function createCdpDriver(
       await send("DOM.setFileInputFiles", { nodeId: node, files });
     },
     async hover(step, timeoutMs) {
-      const pt = await waitFor(async () => {
-        return await evalJson<{ x: number; y: number } | null>(`(() => {
-          const { frame } = ${activeDocJs};
-          const el = ${findElJs(step)};
-          if (!el) return null;
-          const r = el.getBoundingClientRect();
-          const fr = frame ? frame.getBoundingClientRect() : { left: 0, top: 0 };
-          return { x: fr.left + r.left + r.width / 2, y: fr.top + r.top + r.height / 2 };
-        })()`);
-      }, timeoutMs, `hover target`);
+      const pt = await pointOf(step, timeoutMs, "hover target");
       await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt.x, y: pt.y });
     },
     async wait(step, timeoutMs) {
@@ -1237,11 +1207,7 @@ async function createCdpDriver(
       ws.close();
       proc.kill("SIGTERM");
       await new Promise((r) => setTimeout(r, 150));
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // already stopped
-      }
+      proc.kill("SIGKILL");
       rmSync(userDataDir, { recursive: true, force: true });
     },
   };
@@ -1254,28 +1220,14 @@ async function runOneStep(driver: BrowserDriver, step: BatchStep, baseUrl: strin
       await driver.goto(resolveStepUrl(step.url ?? "/", baseUrl, appUrl), timeout);
       return undefined;
     case "click":
-      await driver.click(step, timeout);
-      return undefined;
     case "fill":
-      await driver.fill(step, timeout);
-      return undefined;
     case "type":
-      await driver.type(step, timeout);
-      return undefined;
     case "select":
-      await driver.select(step, timeout);
-      return undefined;
     case "press":
-      await driver.press(step, timeout);
-      return undefined;
     case "upload":
-      await driver.upload(step, timeout);
-      return undefined;
     case "hover":
-      await driver.hover(step, timeout);
-      return undefined;
     case "wait":
-      await driver.wait(step, timeout);
+      await driver[step.action](step, timeout);
       return undefined;
     case "scroll":
       await driver.scroll(step);
@@ -1296,7 +1248,7 @@ async function runOneStep(driver: BrowserDriver, step: BatchStep, baseUrl: strin
     }
     case "flag": {
       if (!step.key || (step.state !== "on" && step.state !== "off")) throw new Error("flag requires key and state (on|off)");
-      const r = spawnSync(process.execPath, [cliBin(), "verify", "flag", step.key, step.state, "--work", work], {
+      const r = spawnSync(process.execPath, [CLI_BIN, "verify", "flag", step.key, step.state, "--work", work], {
         cwd: repoRootOf(work),
         encoding: "utf8",
         timeout: 10 * 60_000,
@@ -1448,14 +1400,10 @@ export async function runAssertions(
 function capturedFilesLookBlank(full: string): boolean {
   const dir = dirname(full);
   const name = basename(full);
-  try {
-    const crops = readdirSync(dir)
-      .filter((f) => sizeOfFile(f)?.from === name)
-      .map((f) => join(dir, f));
-    if (crops.length > 0) return crops.some((c) => imageLooksBlank(c));
-  } catch {
-    // fall back to full file check
-  }
+  const crops = readdirSync(dir)
+    .filter((f) => sizeOfFile(f)?.from === name)
+    .map((f) => join(dir, f));
+  if (crops.length > 0) return crops.some((c) => imageLooksBlank(c));
   return imageLooksBlank(full);
 }
 
@@ -1486,8 +1434,8 @@ async function captureProof(
 }
 
 /** Converts an absolute URL on the copy/mirror origin to a portable relative path for base-branch replay. */
-function portableStepUrl(raw: string | undefined, origins: Set<string>): string | undefined {
-  if (!raw || !/^https?:\/\//i.test(raw)) return raw;
+function portableStepUrl(raw: string, origins: Set<string>): string {
+  if (!/^https?:\/\//i.test(raw)) return raw;
   try {
     const u = new URL(raw);
     if (origins.has(u.origin)) {
@@ -1495,7 +1443,7 @@ function portableStepUrl(raw: string | undefined, origins: Set<string>): string 
         const p = u.searchParams.get("path");
         return p && p.startsWith("/") ? p : "/";
       }
-      return `${u.pathname}${u.search}${u.hash}` || "/";
+      return `${u.pathname}${u.search}${u.hash}`;
     }
   } catch {
     // keep as-is
@@ -1505,7 +1453,7 @@ function portableStepUrl(raw: string | undefined, origins: Set<string>): string 
 
 function portableSteps(steps: BatchStep[] | undefined, origins: Set<string>): BatchStep[] | undefined {
   if (!steps?.length) return undefined;
-  return steps.map((s) => (s.action === "goto" && s.url ? { ...s, url: portableStepUrl(s.url, origins) ?? s.url } : s));
+  return steps.map((s) => (s.action === "goto" && s.url ? { ...s, url: portableStepUrl(s.url, origins) } : s));
 }
 
 /** Persists a portable, merged copy of the batch plan to `work/batch-plan.json` for base-branch replay. */
@@ -1526,19 +1474,14 @@ function saveBatchPlan(work: string, plan: BatchPlan, baseUrl: string, appUrl: s
       try {
         prev = JSON.parse(readFileSync(file, "utf8")) as { setup?: BatchStep[]; checks?: BatchCheck[] };
       } catch {
-        prev = {};
+        // ignore malformed prior plan
       }
     }
     const setup = plan.setup?.length ? portableSteps(plan.setup, origins) : prev.setup;
     const incoming: BatchCheck[] = plan.checks.map((c, idx) => ({
+      ...c,
       id: c.id || `check-${idx + 1}`,
-      expect: c.expect,
-      ...(c.focus ? { focus: true } : {}),
-      ...(c.flag ? { flag: c.flag } : {}),
-      ...(c.state ? { state: c.state } : {}),
-      ...(c.steps?.length ? { steps: portableSteps(c.steps, origins) } : {}),
-      ...(c.assert?.length ? { assert: c.assert } : {}),
-      ...(c.shot ? { shot: c.shot } : {}),
+      steps: portableSteps(c.steps, origins),
     }));
     const incomingIds = new Set(incoming.map((c) => c.id));
     const priorChecks = Array.isArray(prev.checks) ? prev.checks.filter((c) => c?.id && !incomingIds.has(c.id)) : [];
@@ -1552,7 +1495,6 @@ function saveBatchPlan(work: string, plan: BatchPlan, baseUrl: string, appUrl: s
   }
 }
 
-/** Executes a batched verification plan and returns a compact structured report. */
 export async function runBatch(
   plan: BatchPlan,
   opts: { work: string; out: string; url?: string; viewport?: string; headless?: boolean },
