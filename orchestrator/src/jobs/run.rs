@@ -707,8 +707,15 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
         cx.jr
             .step("tester.original", || async {
                 if let Ok(raw) = cx.sb().download(&b.id, &format!("{dir}/work/tester-verdict.json")).await {
+                    let filtered = match serde_json::from_slice::<Value>(&raw) {
+                        Ok(mut verdict) => {
+                            cx.jr.json(&mut verdict, "verdict");
+                            serde_json::to_vec(&verdict).unwrap_or_else(|_| cx.public(&String::from_utf8_lossy(&raw)).into_bytes())
+                        }
+                        Err(_) => cx.public(&String::from_utf8_lossy(&raw)).into_bytes(),
+                    };
                     let dest = std::path::Path::new(&ctx.cfg.data_dir).join("runs").join(run.id.to_string());
-                    if let Err(e) = std::fs::create_dir_all(&dest).and_then(|_| std::fs::write(dest.join("tester-verdict.json"), raw)) {
+                    if let Err(e) = std::fs::create_dir_all(&dest).and_then(|_| std::fs::write(dest.join("tester-verdict.json"), filtered)) {
                         cx.log(&format!("could not keep tester-verdict.json: {e}"));
                     }
                 }
@@ -983,12 +990,16 @@ fn decision_files(cx: &Cx<'_>, run: &Run, judged: &Value, mut files: Vec<String>
         files.push("tester-verdict.json".into());
     }
     if let Some(patch) = recipe_patch {
-        let pending = dest.join(".recipe-patch.tmp");
-        let write = std::fs::write(&pending, patch).and_then(|_| std::fs::rename(&pending, dest.join(RECIPE_PATCH)));
-        files.retain(|f| f != RECIPE_PATCH);
-        match write {
-            Ok(()) => files.push(RECIPE_PATCH.into()),
-            Err(e) => cx.log(&format!("could not store {RECIPE_PATCH}: {e}")),
+        if cx.public(patch) != patch {
+            cx.log(&format!("omitted {RECIPE_PATCH}: the recipe diff contained a credential"));
+        } else {
+            let pending = dest.join(".recipe-patch.tmp");
+            let write = std::fs::write(&pending, patch).and_then(|_| std::fs::rename(&pending, dest.join(RECIPE_PATCH)));
+            files.retain(|f| f != RECIPE_PATCH);
+            match write {
+                Ok(()) => files.push(RECIPE_PATCH.into()),
+                Err(e) => cx.log(&format!("could not store {RECIPE_PATCH}: {e}")),
+            }
         }
     } else if dest.join(RECIPE_PATCH).is_file() && !files.iter().any(|f| f == RECIPE_PATCH) {
         files.push(RECIPE_PATCH.into());
@@ -1260,6 +1271,10 @@ async fn recover_recipe(cx: &Cx<'_>, p: &Project, run: &Run, b: &mut Sbx, after_
     let from_default = setup(cx, &current, "setup.", true).await?;
     let latest = cx.ctx.db.project(p.id)?.unwrap_or(current);
     *b = ensure_sandbox(cx, &latest, "recover.install").await?;
+    if from_default.is_none() {
+        // `save_bundle` leaves `slot.bundle = 0` so the sanitized archive replaces any raw files on disk.
+        cx.jr.step("recover.resync", || sync_recipe(cx, &latest, b)).await?;
+    }
     if let Some(head) = restore {
         cx.jr.step("recover.restore", || async {
             let co = cx.sb().exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach {} && git clean -fdq", b.repo, q(&head)), 120).await?;

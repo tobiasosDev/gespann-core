@@ -285,6 +285,10 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], start
                     if rewritten.trim().is_empty() || rewritten.len() > MAX_PATCH_BYTES {
                         return Ok(None);
                     }
+                    if cx.public(&rewritten) != rewritten {
+                        cx.log(&format!("omitted {RECIPE_PATCH}: the recipe diff contained a credential"));
+                        return Ok(None);
+                    }
                     Ok(Some(rewritten))
                 })
                 .await?

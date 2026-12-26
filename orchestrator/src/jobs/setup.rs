@@ -76,6 +76,9 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
         let path = format!("{dir}/verify.yml");
         recipe_check(cx, b, &path).await?;
         let recipe = sb.read_file(&b.id, &path).await?.ok_or_else(|| anyhow!("could not read .gespann/verify.yml"))?;
+        if cx.public(&recipe) != recipe {
+            bail!(".gespann/verify.yml contained a credential and cannot be saved");
+        }
         db.save_setup_recipe(p.id, cx.job.id, &recipe, &[("setup", text("ready")), ("recipe", text(recipe.clone())), ("setup_error", Value::Null)])?;
         cx.log(&format!("recipe: .gespann/verify.yml of {}", p.default_branch));
         Ok(Some(dir))
@@ -86,6 +89,9 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
     let prompt_file = format!("{}/setup-prompt.txt", b.gespann);
     cx.jr
         .step(&k("prompt"), || async {
+            // The setup agent is about to rewrite `b.project`; mark the slot unsaved so a failed setup
+            // never leaves unvalidated agent files marked as the project's current bundle.
+            db.set_slot_bundle(b.slot.id, 0)?;
             let mut input = json!({ "repo": p.repo, "repoDir": b.repo, "projectDir": b.project, "criteria": p.criteria });
             add_prompt_env(cx, p, &mut input);
             if let Ok(kits @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(&p.kits) {
@@ -127,7 +133,12 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
     let checks = cx.public(&sb.read_file(&b.id, &format!("{}/CHECKS.md", b.project)).await?.unwrap_or_default()).trim().to_string();
     let proof_dir = format!("{}/projects/{}", cx.ctx.cfg.data_dir, p.id);
     std::fs::create_dir_all(&proof_dir)?;
-    let proof = async { anyhow::Ok(std::fs::write(format!("{proof_dir}/setup-proof.png"), sb.download(&b.id, &format!("{}/setup-proof.png", b.project)).await?)?) };
+    let proof = async {
+        let bytes = sb.download(&b.id, &format!("{}/setup-proof.png", b.project)).await?;
+        let lossy = String::from_utf8_lossy(&bytes);
+        anyhow::ensure!(cx.public(&lossy) == lossy, "setup-proof.png contained a credential");
+        anyhow::Ok(std::fs::write(format!("{proof_dir}/setup-proof.png"), bytes)?)
+    };
     if proof.await.is_err() {
         cx.log("no setup-proof.png");
     }

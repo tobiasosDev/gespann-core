@@ -288,6 +288,55 @@ impl Sandboxes for FakeSandboxes {
                 return Ok(ok(""));
             }
         }
+        if command.contains("tar -xzf project.tgz -C project.new") {
+            if let Some(gespann) = command.split("cd ").nth(1).and_then(|r| r.split(';').next()).map(str::trim) {
+                let tgz_path = format!("{gespann}/project.tgz");
+                let bytes = self.state(|s| s.files.get(&tgz_path).cloned());
+                if let Some(data) = bytes.filter(|b| b.starts_with(&[0x1f, 0x8b])) {
+                    let tmp = tempfile::tempdir()?;
+                    let in_tgz = tmp.path().join("project.tgz");
+                    std::fs::write(&in_tgz, &data)?;
+                    let st = std::process::Command::new("tar").args(["-xzf"]).arg(&in_tgz).arg("-C").arg(tmp.path()).status()?;
+                    if !st.success() {
+                        return Ok(CommandResult { exit_code: Some(1), ..ok("tar extract failed") });
+                    }
+                    let proj = tmp.path().join("project");
+                    let mut extracted = Vec::new();
+                    let mut stack = vec![proj.clone()];
+                    while let Some(dir) = stack.pop() {
+                        for entry in std::fs::read_dir(&dir)? {
+                            let entry = entry?;
+                            let p = entry.path();
+                            if p.is_dir() { stack.push(p); }
+                            else if p.is_file() {
+                                let rel = p.strip_prefix(&proj)?.to_string_lossy().replace('\\', "/");
+                                extracted.push((format!("{gespann}/project/{rel}"), std::fs::read(&p)?));
+                            }
+                        }
+                    }
+                    let prefix = format!("{gespann}/project/");
+                    self.state(|s| {
+                        s.files.retain(|k, _| !k.starts_with(&prefix));
+                        for (k, v) in extracted { s.files.insert(k, v); }
+                        s.files.remove(&tgz_path);
+                    });
+                }
+            }
+        }
+        if let Some(cp_idx) = command.find("cp -a ") {
+            let args: Vec<&str> = command[cp_idx + 6..].split_whitespace().collect();
+            if args.len() >= 2 && args[1].contains("project.repaired/project") {
+                let src_prefix = format!("{}/", args[0].trim_end_matches('/'));
+                let dst_prefix = format!("{}/", args[1].trim_end_matches('/'));
+                self.state(|s| {
+                    let copied: Vec<(String, Vec<u8>)> = s.files.iter()
+                        .filter_map(|(k, v)| k.strip_prefix(&src_prefix).map(|rel| (format!("{dst_prefix}{rel}"), v.clone())))
+                        .collect();
+                    s.files.retain(|k, _| !k.starts_with(&dst_prefix));
+                    for (k, v) in copied { s.files.insert(k, v); }
+                });
+            }
+        }
         if command.contains("00000000ba5e") && command.contains("umask 077") {
             self.push_during_base("keys");
         }
@@ -1216,7 +1265,9 @@ async fn setup_redacts_notes_and_checks_before_job_end_deletes_output_credential
     assert!(!p.criteria.contains(&access), "projects.criteria leaked setup credential: {}", p.criteria);
     assert!(p.criteria.contains("[redacted run credential"), "projects.criteria missing redaction marker: {}", p.criteria);
 
-    // The archived recipe-1.tgz bundle on disk must also have NOTES.md and CHECKS.md redacted.
+    // The archived recipe-1.tgz bundle on disk must also have NOTES.md and CHECKS.md redacted,
+    // and the warm slot must stay at bundle 0 so the next job unpacks the sanitized archive over it.
+    assert_eq!(w.ctx.db.slots(1).unwrap().iter().map(|s| s.bundle).collect::<Vec<_>>(), [0]);
     let bundle_tgz = format!("{}/projects/1/recipe-1.tgz", w.ctx.cfg.data_dir);
     let unpack = tempfile::tempdir().unwrap();
     assert!(std::process::Command::new("tar").args(["-xzf", &bundle_tgz, "-C"]).arg(unpack.path()).status().unwrap().success());
@@ -1224,6 +1275,68 @@ async fn setup_redacts_notes_and_checks_before_job_end_deletes_output_credential
     let bundled_checks = std::fs::read_to_string(unpack.path().join("project/CHECKS.md")).unwrap();
     assert!(!bundled_notes.contains(&access) && bundled_notes.contains("[redacted run credential"), "{bundled_notes}");
     assert!(!bundled_checks.contains(&access) && bundled_checks.contains("[redacted run credential"), "{bundled_checks}");
+
+    // Rotate the user's Codex access token so job 2 no longer knows `access`, then run a repair job
+    // on the same warm sandbox slot: `sync_recipe` must overwrite the raw NOTES.md before repair snapshots it.
+    let rotated_access = {
+        use base64::Engine;
+        let exp = (chrono::Utc::now() + chrono::Duration::days(5)).timestamp();
+        format!("e30.{}.rotatedsig", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::json!({ "exp": exp }).to_string()))
+    };
+    let rotated = codex::seal(SECRET, &serde_json::json!({
+        "last_refresh": chrono::Utc::now().to_rfc3339(),
+        "tokens": { "access_token": rotated_access, "refresh_token": "r2", "id_token": "i2", "account_id": "a" }
+    }).to_string());
+    w.ctx.db.with(|c| {
+        c.execute("update users set codex_auth = ? where id = 1", [&rotated])?;
+        c.execute("insert into jobs (id, kind, project_id, run_id, status, created, started) values (2, 'run', 1, 1, 'running', 'now', 'now')", [])
+    }).unwrap();
+    w.sb.state(|s| {
+        s.tester_done = true;
+        s.gap = true;
+        s.mixed = true;
+    });
+    let job2 = w.ctx.db.job(2).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job2)).await.expect("run+repair ends");
+    assert_eq!(w.ctx.db.project(1).unwrap().unwrap().bundle, 2);
+    let notes2: String = w.ctx.db.with(|c| c.query_row("select coalesce(notes, '') from projects where id = 1", [], |r| r.get(0))).unwrap();
+    assert!(!notes2.contains(&access) && notes2.contains("[redacted run credential"), "warm slot repair leaked or dropped projects.notes: {notes2}");
+    let bundle2 = format!("{}/projects/1/recipe-2.tgz", w.ctx.cfg.data_dir);
+    let unpack2 = tempfile::tempdir().unwrap();
+    assert!(std::process::Command::new("tar").args(["-xzf", &bundle2, "-C"]).arg(unpack2.path()).status().unwrap().success());
+    let bundled_notes2 = std::fs::read_to_string(unpack2.path().join("project/NOTES.md")).unwrap();
+    assert!(!bundled_notes2.contains(&access) && bundled_notes2.contains("[redacted run credential"), "warm slot repair leaked or dropped recipe-2.tgz NOTES.md: {bundled_notes2}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_rejects_committed_repo_recipe_containing_a_recognized_token() {
+    let w = world("setup", None).await;
+    w.ctx.db.with(|c| c.execute("update projects set recipe = null where id = 1", [])).unwrap();
+    let gh_token = format!("ghp_{}", "A".repeat(36));
+    w.sb.state(|s| {
+        s.repo_recipe = true;
+        s.files.insert(format!("{SB}/gespann/repo-recipe/verify.yml"), format!("version: 1\naccess:\n  - name: GH\n    about: {gh_token}\n").into_bytes());
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("setup ends");
+    let p = w.ctx.db.project(1).unwrap().unwrap();
+    assert_eq!(p.setup, "failed");
+    assert!(p.setup_error.unwrap_or_default().contains("contained a credential"));
+    let stored: Option<String> = w.ctx.db.with(|c| c.query_row("select recipe from projects where id = 1", [], |r| r.get(0))).unwrap();
+    assert!(stored.is_none(), "committed recipe with token must not be stored: {stored:?}");
+    assert!(w.ctx.db.step_get(1, "saved-recipe").unwrap().is_none(), "saved-recipe must not store a token");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repo_recipe_repair_omits_patch_when_diff_contains_a_credential() {
+    let gh_token = format!("ghp_{}", "B".repeat(36));
+    let (w, log) = repo_recipe_run(serde_json::json!([setup_check()]), Some(recipe_diff(&format!("+    about: {gh_token}")))).await;
+    assert!(log.contains("omitted recipe-patch.diff: the recipe diff contained a credential"), "{log}");
+    assert_eq!(w.ctx.db.step_get(1, "repair.patch").unwrap().as_deref(), Some("null"), "unfiltered patch must not be stored in job_steps");
+    let patch_path = std::path::Path::new(&w.ctx.cfg.data_dir).join("runs").join("1").join("recipe-patch.diff");
+    assert!(!patch_path.exists(), "recipe-patch.diff must not be written when it contains a credential");
+    let run_files: Vec<String> = serde_json::from_str(&w.ctx.db.run_result(1).unwrap().unwrap().1).unwrap();
+    assert!(!run_files.iter().any(|f| f == "recipe-patch.diff"), "{run_files:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

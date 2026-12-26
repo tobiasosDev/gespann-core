@@ -1286,6 +1286,9 @@ fn sanitize_bundle_with(data: &[u8], redact: impl Fn(&str) -> String) -> Result<
         if norm != "project" && norm != "project/" && !norm.starts_with("project/") {
             bail!("recipe archive contains entry outside project/: {raw}");
         }
+        if redact(raw) != *raw {
+            bail!("the recipe archive contained a credential in an entry name");
+        }
     }
 
     let extract = std::process::Command::new("tar")
@@ -1307,6 +1310,17 @@ fn sanitize_bundle_with(data: &[u8], redact: impl Fn(&str) -> String) -> Result<
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                bail!("recipe archive contains non-UTF-8 file name");
+            };
+            let rel = path
+                .strip_prefix(&root)?
+                .to_str()
+                .ok_or_else(|| anyhow!("recipe archive contains non-UTF-8 path"))?
+                .replace('\\', "/");
+            if redact(&name) != name || redact(&rel) != rel {
+                bail!("the recipe archive contained a credential in an entry name");
+            }
             let meta = std::fs::symlink_metadata(&path)?;
             if meta.file_type().is_symlink() {
                 bail!("recipe archive contains symlink: {}", path.display());
@@ -1325,7 +1339,6 @@ fn sanitize_bundle_with(data: &[u8], redact: impl Fn(&str) -> String) -> Result<
                     bail!("recipe archive contains hardlink: {}", path.display());
                 }
             }
-            let rel = path.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
             let bytes = std::fs::read(&path)?;
             if let Ok(text) = std::str::from_utf8(&bytes) {
                 let clean = redact(text);
@@ -1333,7 +1346,21 @@ fn sanitize_bundle_with(data: &[u8], redact: impl Fn(&str) -> String) -> Result<
                     if rel == "verify.yml" {
                         bail!("the recipe archive contained a credential in verify.yml");
                     }
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        perms.set_readonly(false);
+                        let _ = std::fs::set_permissions(&path, perms);
+                    }
                     std::fs::write(&path, clean.as_bytes())?;
+                }
+            } else {
+                if rel == "verify.yml" {
+                    bail!("recipe archive verify.yml is not valid UTF-8");
+                }
+                let lossy = String::from_utf8_lossy(&bytes);
+                if redact(&lossy) != lossy {
+                    bail!("the recipe archive contained a credential in a binary file");
                 }
             }
         }
@@ -1383,7 +1410,10 @@ pub(crate) async fn save_bundle(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<()>
     if !db.bump_bundle(p.id, current)? {
         bail!("another save moved the project's recipe on meanwhile");
     }
-    db.set_slot_bundle(b.slot.id, version)?;
+    // Keep `slot.bundle` at 0 (same as `save_bundle_if`): the sandbox's own `project/` may hold
+    // unsanitized files that `pack` redacted for the archive, so the next job unpacks the sanitized
+    // archive over it before reading or repairing `project/`.
+    db.set_slot_bundle(b.slot.id, 0)?;
     tidy_bundles(data_dir, p.id, version, cx.job.id, version);
     Ok(())
 }
@@ -1812,6 +1842,50 @@ mod tests {
             });
             let err = sanitize_bundle_with(&linked, redact).unwrap_err().to_string();
             assert!(err.contains("unsupported entry type"), "{err}");
+        }
+
+        // Invalid UTF-8 prefix (e.g. 0xff before a secret) must not bypass credential detection.
+        let non_utf8 = make_tgz(&|proj| {
+            std::fs::write(proj.join("verify.yml"), "version: 1\n").unwrap();
+            let mut blob = vec![0xffu8];
+            blob.extend_from_slice(secret.as_bytes());
+            std::fs::write(proj.join("NOTES.md"), blob).unwrap();
+        });
+        let err = sanitize_bundle_with(&non_utf8, redact).unwrap_err().to_string();
+        assert!(err.contains("binary file"), "{err}");
+
+        // Entry names (file or directory) containing a credential must be rejected without echoing it.
+        let leaky_file_name = make_tgz(&|proj| {
+            std::fs::write(proj.join("verify.yml"), "version: 1\n").unwrap();
+            std::fs::write(proj.join(format!("note-{secret}.txt")), "ok\n").unwrap();
+        });
+        let err = sanitize_bundle_with(&leaky_file_name, redact).unwrap_err().to_string();
+        assert!(err.contains("entry name") && !err.contains(secret), "{err}");
+
+        let leaky_dir_name = make_tgz(&|proj| {
+            std::fs::write(proj.join("verify.yml"), "version: 1\n").unwrap();
+            std::fs::create_dir_all(proj.join(format!("dir-{secret}"))).unwrap();
+        });
+        let err = sanitize_bundle_with(&leaky_dir_name, redact).unwrap_err().to_string();
+        assert!(err.contains("entry name") && !err.contains(secret), "{err}");
+
+        // Read-only UTF-8 files inside the archive are still redacted cleanly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro = make_tgz(&|proj| {
+                std::fs::write(proj.join("verify.yml"), "version: 1\n").unwrap();
+                let note = proj.join("NOTES.md");
+                std::fs::write(&note, format!("readonly {secret}\n")).unwrap();
+                std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o444)).unwrap();
+            });
+            let clean_ro = sanitize_bundle_with(&ro, redact).unwrap();
+            let out_ro = tempfile::tempdir_in(tmp.path()).unwrap();
+            let ro_tgz = out_ro.path().join("ro.tgz");
+            std::fs::write(&ro_tgz, &clean_ro).unwrap();
+            assert!(std::process::Command::new("tar").args(["-xzf"]).arg(&ro_tgz).arg("-C").arg(out_ro.path()).status().unwrap().success());
+            let notes = std::fs::read_to_string(out_ro.path().join("project/NOTES.md")).unwrap();
+            assert!(!notes.contains(secret) && notes.contains("[redacted run credential]"), "{notes}");
         }
     }
 
