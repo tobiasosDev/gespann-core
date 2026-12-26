@@ -492,9 +492,16 @@ export function resolvePlaywrightBrowsersPath(env: NodeJS.ProcessEnv = process.e
 }
 
 /** Attempts to require `playwright` or `playwright-core` from known sandbox locations. */
-function loadPlaywright(): any | null {
+export function loadPlaywright(
+  env: NodeJS.ProcessEnv = process.env,
+  accountHome: string | undefined = accountHomedir(),
+): any | null {
+  // Playwright caches PLAYWRIGHT_BROWSERS_PATH when its registry module loads, so set any host fallback before require().
+  const hostBrowsers = resolvePlaywrightBrowsersPath(env, accountHome);
+  const setHostBrowsers = Boolean(hostBrowsers && !env.PLAYWRIGHT_BROWSERS_PATH);
+  if (setHostBrowsers) env.PLAYWRIGHT_BROWSERS_PATH = hostBrowsers;
   const req = createRequire(import.meta.url);
-  const dirs = playwrightSearchDirs();
+  const dirs = playwrightSearchDirs(env, accountHome);
 
   for (const pkg of ["playwright", "playwright-core"]) {
     try {
@@ -513,6 +520,7 @@ function loadPlaywright(): any | null {
       }
     }
   }
+  if (setHostBrowsers) delete env.PLAYWRIGHT_BROWSERS_PATH;
   return null;
 }
 
@@ -522,8 +530,6 @@ async function createPlaywrightDriver(
   headless: boolean,
   kioskDisplay: { width: number; height: number } | null,
 ): Promise<BrowserDriver> {
-  const hostBrowsers = resolvePlaywrightBrowsersPath();
-  if (hostBrowsers) process.env.PLAYWRIGHT_BROWSERS_PATH = hostBrowsers;
   const launchArgs = [
     "--no-sandbox",
     "--disable-dev-shm-usage",
@@ -1346,19 +1352,22 @@ export async function runAssertions(
       const ok = await pollUntil(() => driver.isVisible({ selector }), assertWaitMs);
       waited = true;
       results.push({ ok, detail: ok ? `visible: ${selector}` : `expected visible: ${selector}` });
-    } else if (!a.selector && a.contains !== undefined) {
-      const needle = a.contains;
-      let ok = latestText.includes(needle);
-      if (!ok) {
-        ok = await pollUntil(async () => {
-          latestText = await driver.textExcerpt();
-          return latestText.includes(needle);
-        }, assertWaitMs, 150);
-        waited = true;
+    } else {
+      if (a.contains !== undefined) {
+        const needle = a.contains;
+        let ok = latestText.includes(needle);
+        if (!ok) {
+          ok = await pollUntil(async () => {
+            latestText = await driver.textExcerpt();
+            return latestText.includes(needle);
+          }, assertWaitMs, 150);
+          waited = true;
+        }
+        results.push({ ok, detail: ok ? `page contains "${needle}"` : `page missing "${needle}"` });
       }
-      results.push({ ok, detail: ok ? `page contains "${needle}"` : `page missing "${needle}"` });
-    } else if (!a.selector && a.equals !== undefined) {
-      results.push({ ok: false, detail: 'assertion "equals" requires "selector"' });
+      if (a.equals !== undefined) {
+        results.push({ ok: false, detail: 'assertion "equals" requires "selector"' });
+      }
     }
     if (a.urlContains) {
       const needle = a.urlContains;

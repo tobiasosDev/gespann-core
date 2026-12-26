@@ -4,9 +4,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { imageLooksBlank, playwrightSearchDirs, resolvePlaywrightBrowsersPath, resolveStepUrl, runAssertions, safeShotName } from "../src/verify/batch.ts";
 import { DIFF_PATCH_FILE, DIFF_STAT_FILE, hasSpeedClaim } from "../src/verify/context.ts";
-import { basePrompt, picturePlan, promptFor, testerPrompt } from "../src/verify/prompt.ts";
+import { basePrompt, picturePlan, promptFor, testerPrompt, type TesterInput } from "../src/verify/prompt.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
 import { requestedScreens } from "../.gespann/viewport-proof.mjs";
 
@@ -253,6 +254,12 @@ test("runAssertions checks bare selector visibility and rejects malformed or unk
   assert.equal(bareEquals.results.length, 1);
   assert.equal(bareEquals.results[0]?.ok, false);
 
+  const containsAndBareEquals = await run([{ contains: "Home", equals: "Nope" }]);
+  assert.equal(containsAndBareEquals.results.length, 2);
+  assert.equal(containsAndBareEquals.results[0]?.ok, true);
+  assert.equal(containsAndBareEquals.results[1]?.ok, false);
+  assert.match(containsAndBareEquals.results[1]?.detail ?? "", /"equals" requires "selector"/);
+
   const typoKey = await run([{ urlContain: "/home" }]);
   assert.equal(typoKey.results.length, 1);
   assert.equal(typoKey.results[0]?.ok, false);
@@ -275,6 +282,17 @@ test("playwrightSearchDirs and resolvePlaywrightBrowsersPath find host-installed
   assert.ok(dirs.includes(join(hostHome, ".local", "lib", "node_modules", "@playwright", "mcp", "node_modules")));
   assert.equal(resolvePlaywrightBrowsersPath({ HOME: sandbox }, hostHome), hostBrowsers);
   assert.equal(resolvePlaywrightBrowsersPath({ HOME: sandbox, PLAYWRIGHT_BROWSERS_PATH: "/custom" }, hostHome), undefined);
+
+  // Verify Playwright reads PLAYWRIGHT_BROWSERS_PATH at module load time before launch.
+  const batchUrl = pathToFileURL(join(process.cwd(), "src", "verify", "batch.ts")).href;
+  const childEnv = { ...process.env, HOME: sandbox };
+  delete childEnv.PLAYWRIGHT_BROWSERS_PATH;
+  const exePath = execFileSync(
+    process.execPath,
+    ["-e", `import(${JSON.stringify(batchUrl)}).then(({ loadPlaywright }) => { const pw = loadPlaywright(process.env, ${JSON.stringify(hostHome)}); console.log(pw.chromium.executablePath()); })`],
+    { env: childEnv, encoding: "utf8" },
+  ).trim();
+  assert.ok(exePath.startsWith(hostBrowsers), `expected Playwright executable inside ${hostBrowsers}, got ${exePath}`);
 });
 
 test("testerPrompt and basePrompt keep large joined addenda intact without re-compacting", () => {
@@ -283,6 +301,7 @@ test("testerPrompt and basePrompt keep large joined addenda intact without re-co
   const recipePrompt = `## Tester rules\n\nNever delete customer records.\n${"Extra rule context.\n".repeat(120)}`; // ~2400 chars
   const joinedAddendum = `${shortNotes.trim()}\n\n${recipePrompt.trim()}`; // > 4000 chars
 
+  // Pass a legacy notesFile field to ensure joined addenda are never re-compacted even if supplied.
   const promptWithJoined = testerPrompt({
     repo: "o/r",
     pr: 1,
@@ -294,7 +313,8 @@ test("testerPrompt and basePrompt keep large joined addenda intact without re-co
     criteria: "",
     recipe,
     addendum: joinedAddendum,
-  });
+    notesFile: "/work/NOTES.md",
+  } as TesterInput & { notesFile: string });
   assert.match(promptWithJoined, /Never delete customer records\./);
   assert.doesNotMatch(promptWithJoined, /Tester rules \(L\d+-\d+\)/);
 
@@ -309,8 +329,9 @@ test("testerPrompt and basePrompt keep large joined addenda intact without re-co
     criteria: "",
     recipe,
     addendum: joinedAddendum,
+    notesFile: "/work/NOTES.md",
     claims: [{ expect: "Cart works", observed: "Failed", pre_existing: "Same on main" }],
-  });
+  } as TesterInput & { notesFile: string; claims: { expect: string; observed: string; pre_existing: string }[] });
   assert.match(baseWithJoined, /Never delete customer records\./);
   assert.doesNotMatch(baseWithJoined, /Tester rules \(L\d+-\d+\)/);
 });
