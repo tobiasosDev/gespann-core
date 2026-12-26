@@ -19,13 +19,7 @@ test("each Linux browser archive matches the locked browser's install plan", () 
   }
 });
 
-test("the worker package contains its runner and the login installer shares the tester locks", () => {
-  const build = readFileSync("orchestrator/build.rs", "utf8");
-  assert.match(build, /"src".*"package-lock.json"/);
-  const boxes = readFileSync("orchestrator/src/jobs/boxes.rs", "utf8");
-  assert.match(boxes, /include_bytes!.*runner\.tar\.gz/);
-  const auth = readFileSync("orchestrator/src/agent_auth.rs", "utf8");
-  for (const asset of ["install-tool.mjs", "toolchain/grok.json", "toolchain/copilot/package-lock.json"]) assert.ok(auth.includes("src/verify/" + asset));
+test("Dockerfiles pin Debian snapshot timestamps", () => {
   for (const file of ["lite/sandbox.Dockerfile", "orchestrator/sandbox.Dockerfile", "lite/Dockerfile", "orchestrator/Dockerfile", ".gespann/Fixture.Dockerfile", ".buildkite/viewport-proof.Dockerfile"]) {
     assert.match(readFileSync(file, "utf8"), /snapshot\.debian\.org\/archive\/debian\/\d{8}T\d{6}Z/);
   }

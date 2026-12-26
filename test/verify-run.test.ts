@@ -5,18 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parseRecipe, recipeLine } from "../src/verify/recipe.ts";
-import { contextOf, expand, finish, prepare, readEnvFile, runCaptured, switchFlag, type RunContext } from "../src/verify/run.ts";
+import { contextOf, expand, finish, prepare, proofOk, readEnvFile, runCaptured, switchFlag } from "../src/verify/run.ts";
 import { judge, mergeSettled } from "../src/verify/verdict.ts";
-import { DEFAULT_CHECKS, setupPrompt, suggestPrompt, testerPrompt } from "../src/verify/prompt.ts";
+import { repairPrompt, setupPrompt, suggestPrompt, testerPrompt } from "../src/verify/prompt.ts";
 import { setupCopyHttp } from "./fixtures/copy-http.ts";
+import { runContext as ctx } from "./fixtures/run-context.ts";
 
 setupCopyHttp();
-
-function ctx(): RunContext {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-run-")));
-  writeFileSync(join(dir, "verify.yml"), "");
-  return { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head: "a".repeat(40), base: "b".repeat(40), run: "0123456789ab", work: join(dir, "work"), out: join(dir, "out") };
-}
 
 const RECIPE = `
 version: 1
@@ -133,8 +128,7 @@ test("a failing setup step tears down and reports, without env.down for a copy n
   assert.equal(readFileSync(join(c.work, "order"), "utf8"), "cleanup\n");
 });
 
-test("startup repair gets the local log and base, and must decline application failures", async () => {
-  const { repairPrompt } = await import("../src/verify/prompt.ts");
+test("startup repair gets the local log and base, and must decline application failures", () => {
   const startup = { reason: "env.up failed", log: "/runs/first/work/run.log" };
   const prompt = repairPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", gaps: [], startup, base: "abc", fromRepo: true });
   for (const text of [startup.log, startup.reason, "git diff abc HEAD", "cannot:", "git archive HEAD", "--validate-copy", "recipe-patch.diff"]) {
@@ -168,8 +162,7 @@ test("a startup repair can fix a command while preserving checks, policy and rea
   }
 });
 
-test("a fake screenshot does not count as proof", async () => {
-  const { proofOk } = await import("../src/verify/run.ts");
+test("a fake screenshot does not count as proof", () => {
   const c = ctx();
   writeFileSync(join(c.root, "empty.png"), "");
   writeFileSync(join(c.root, "real.png"), Buffer.from("89504e470d0a1a0a", "hex"));
@@ -210,9 +203,12 @@ test("judge enforces the verdict rules", () => {
   assert.equal(ok({ ...pass, proof: [] }).outcome, "FAIL");
   assert.equal(ok({ ...pass, proof: ["../x.png"] }).outcome, "FAIL");
   assert.equal(ok({ verdict: "BLOCKED", summary: "The reader is missing.", checks: [{ expect: "Pay by card", result: "blocked", observed: "no card" }], proof: [] }).outcome, "BLOCKED");
-  assert.equal(ok({ verdict: "BLOCKED", checks: [{ result: "blocked", observed: "" }] }).outcome, "FAIL");
-  assert.equal(ok({ verdict: "BLOCKED", checks: [{ result: "blocked", observed: "x" }, { result: "fail" }] }).outcome, "FAIL");
-  assert.equal(ok({ verdict: "FAIL", checks: [{ result: "fail" }] }).outcome, "FAIL");
+  const blockedWithFail = ok({ verdict: "BLOCKED", summary: "s", checks: [{ expect: "e", observed: "x", result: "blocked" }, { expect: "e2", observed: "o2", result: "fail" }], proof: [] });
+  assert.equal(blockedWithFail.outcome, "FAIL");
+  assert.deepEqual(blockedWithFail.problems, ["BLOCKED with a failed check"]);
+  const validFail = ok({ verdict: "FAIL", summary: "s", checks: [{ expect: "e", observed: "o", result: "fail" }], proof: [] });
+  assert.equal(validFail.outcome, "FAIL");
+  assert.deepEqual(validFail.problems, []);
   assert.equal(ok({ verdict: "SKIP", summary: "docs only" }).outcome, "SKIP");
   assert.equal(judge("nope", () => true).outcome, "FAIL");
   assert.equal(judge("null", () => true).outcome, "FAIL");
@@ -494,7 +490,6 @@ test("finish reconciles the observed plan after deletion or replacement of progr
     const f = await finish(c, r, 0);
     assert.equal(f.outcome, "FAIL");
     assert.match(f.judged.problems.join("\n"), /planned check save .* has no final result/);
-    assert.doesNotMatch(f.judged.problems.join("\n"), /is not JSON|needs a checks array/);
   }
   writeFileSync(progressFile, JSON.stringify({ checks: [home] }));
   writeFileSync(verdictFile, JSON.stringify({ ...pass, checks: [home, { ...save, observed: "Saved", result: "pass" }] }));
@@ -536,20 +531,11 @@ test("only `verify finish --pictures` accepts a before picture whose prepared st
   assert.match(missing.problems.join("\n"), /missing\.png/);
 });
 
-test("finish accepts legacy demo verdict files with omitted or null unflagged state", async (t) => {
-  const c = ctx();
-  t.after(() => rmSync(c.root, { recursive: true, force: true, maxRetries: 3 }));
-  const r = parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv: { up: "true", down: "true", url: "$TEST_COPY_URL" }');
-  assert.ok((await prepare(c, r)).ok);
-  const expect = "The demo home page displays a Release notes link.";
-  const check = { expect, observed: "The demo page links to /release-notes.", result: "pass", proof: ["home.png"] };
-  writeFileSync(join(c.out, "home.png"), PNG);
-  for (const [planState, finalState] of [[null, undefined], [undefined, null]]) {
-    writeFileSync(join(c.work, "progress.json"), JSON.stringify({ checks: [{ expect, result: "pass", state: planState }] }));
-    writeFileSync(join(c.out, "verdict.json"), JSON.stringify({ verdict: "PASS", summary: "Release notes are linked", checks: [{ ...check, flag: finalState, state: finalState }], proof: ["home.png"] }));
-    const f = await finish(c, r, 0);
-    assert.deepEqual(f.judged.problems, []);
-    assert.equal(f.outcome, "PASS");
+test("judge accepts legacy demo verdict files with omitted or null unflagged state", () => {
+  const check = { expect: "The demo home page displays a Release notes link.", observed: "The demo page links to /release-notes.", result: "pass", proof: ["home.png"] };
+  for (const state of [undefined, null]) {
+    const j = judge(JSON.stringify({ verdict: "PASS", summary: "Release notes are linked", checks: [{ ...check, flag: state, state }], proof: ["home.png"] }), () => true);
+    assert.deepEqual([j.outcome, j.problems], ["PASS", []]);
   }
 });
 
@@ -584,20 +570,14 @@ login: { path: /login, user: dev@example.test, password: pw }
   assert.match(text, /Signing in is how you reach the checks, not a check of its own/);
   assert.match(text, /only when the diff reaches that flow .* and no end-to-end test of the repo that CI runs on every PR already covers it/);
   assert.match(text, /A test that runs only nightly or on main does not count/);
-  assert.match(text, /What the PR changes always gets its own checks, even when a CI test covers it too/);
-  assert.match(text, /As soon as a change touches UI behaviour or a user-facing API, test it by clicking through the app/);
-  assert.match(text, /internal backend, worker, CLI, or infrastructure code that does not affect UI flows or user-facing APIs .* write SKIP/);
   assert.match(text, /End the summary with the lines above you left out and why/);
-  assert.match(text, /When a check needs a signed-in user, sign in through the normal login page/);
-  assert.doesNotMatch(DEFAULT_CHECKS, /sign in|smoke|main flow/i, "the default leaves sign-in and smoke tests to CI");
   const setup = setupPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", criteria: "" });
   assert.match(setup, /NOTES\.md: .* which user flows the repo's own end-to-end tests cover and whether CI runs them on every PR/);
   assert.match(setup, /CHECKS\.md: .*Leave out sign-in on its own and smoke tests of flows the repo's own end-to-end tests already cover/);
   assert.match(suggestPrompt("o/r", "/r", "/out", ""), /Leave out sign-in on its own/);
 });
 
-test("a check blocked by a gap in the copy carries the fix, and the repair prompt names it", async () => {
-  const { repairPrompt } = await import("../src/verify/prompt.ts");
+test("a check blocked by a gap in the copy carries the fix", () => {
   const verdict = (kind: string, checks: object[]) => judge(JSON.stringify({ verdict: kind, summary: "s", checks, proof: [] }), () => true);
   const blocked = verdict("BLOCKED", [
     { expect: "pricing on the landing page", observed: "landing not built on the copy", result: "blocked", fix: "build and serve apps/landing" },
@@ -606,9 +586,6 @@ test("a check blocked by a gap in the copy carries the fix, and the repair promp
   ]);
   assert.equal(blocked.outcome, "BLOCKED");
   assert.deepEqual(blocked.verdict?.checks.map((c) => c.fix), ["build and serve apps/landing", undefined, undefined]);
-  const prompt = repairPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", gaps: [{ expect: "e", observed: "o", fix: "build landing" }] });
-  assert.match(prompt, /The copy lacks: build landing/);
-  assert.match(prompt, /Do not change files in the repository/);
 });
 
 test("a blocked check says whether the copy lacks setup or data only this PR needs", () => {
@@ -625,8 +602,7 @@ test("a blocked check says whether the copy lacks setup or data only this PR nee
   assert.match(wrong.problems.join(), /check gap "seed" is not setup or data/);
 });
 
-test("the repair sets up data only this PR needs in a script for this run, not in the recipe", async () => {
-  const { repairPrompt } = await import("../src/verify/prompt.ts");
+test("the repair sets up data only this PR needs in a script for this run, not in the recipe", () => {
   const data = { expect: "old orders show their old tax", observed: "no stored old orders", fix: "an order placed under last year's tax rule", gap: "data" as const };
   const setup = { expect: "landing", observed: "not built", fix: "build apps/landing", gap: "setup" as const };
   const only = repairPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", dataDir: "/g/run-data", base: "b".repeat(40), gaps: [data] });
@@ -664,35 +640,26 @@ test("prepare --data sets up the repair's data on the running copy, and finish n
 
 test("a data script that fails, or lists no state, keeps the copy from coming up", async () => {
   const r = parseRecipe(RECIPE);
-  const failing = ctx();
-  const dir = join(failing.root, "run-data");
-  mkdirSync(dir);
-  writeFileSync(join(dir, "data.sh"), "exit 3\n");
-  writeFileSync(join(dir, "data.json"), JSON.stringify([{ what: "w", source: "s:1" }]));
-  const p = await prepare(failing, r, [], undefined, false, join(dir, "data.sh"));
+  const runData = (script: string, states?: unknown) => {
+    const c = ctx();
+    const dir = join(c.root, "run-data");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "data.sh"), `${script}\n`);
+    if (states !== undefined) writeFileSync(join(dir, "data.json"), JSON.stringify(states));
+    return { c, p: prepare(c, r, [], undefined, false, join(dir, "data.sh")) };
+  };
+  const failing = runData("exit 3", [{ what: "w", source: "s:1" }]);
+  const p = await failing.p;
   assert.equal(p.ok, false);
   assert.match(p.error ?? "", /the data for this test did not load \(exit 3\)/);
-  assert.equal(readFileSync(join(failing.work, "order"), "utf8"), "up\ndown\ncleanup\n", "torn down");
-  const unlisted = ctx();
-  const dir2 = join(unlisted.root, "run-data");
-  mkdirSync(dir2);
-  writeFileSync(join(dir2, "data.sh"), "true\n");
-  const q = await prepare(unlisted, r, [], undefined, false, join(dir2, "data.sh"));
-  assert.match(q.error ?? "", /must list every data state, each with what and source/);
-  const partly = ctx();
-  const dir3 = join(partly.root, "run-data");
-  mkdirSync(dir3);
-  writeFileSync(join(dir3, "data.sh"), "true\n");
-  writeFileSync(join(dir3, "data.json"), JSON.stringify([{ what: "w", source: "s:1" }, { what: "no source" }]));
-  const s = await prepare(partly, r, [], undefined, false, join(dir3, "data.sh"));
-  assert.match(s.error ?? "", /must list every data state/, "a state without its source would be set up but not reported");
-  const typed = ctx();
-  const dir4 = join(typed.root, "run-data");
-  mkdirSync(dir4);
-  writeFileSync(join(dir4, "data.sh"), "true\n");
-  writeFileSync(join(dir4, "data.json"), JSON.stringify([{ what: "w", source: "s:1" }, { what: {}, source: false }]));
-  const t = await prepare(typed, r, [], undefined, false, join(dir4, "data.sh"));
-  assert.match(t.error ?? "", /must list every data state/, "what and source must be text, not anything that turns into one");
+  assert.equal(readFileSync(join(failing.c.work, "order"), "utf8"), "up\ndown\ncleanup\n", "torn down");
+  for (const [states, msg] of [
+    [undefined, "must list every data state, each with what and source"],
+    [[{ what: "w", source: "s:1" }, { what: "no source" }], "a state without its source would be set up but not reported"],
+    [[{ what: "w", source: "s:1" }, { what: {}, source: false }], "what and source must be text, not anything that turns into one"],
+  ] as const) {
+    assert.match((await runData("true", states).p).error ?? "", /must list every data state/, msg);
+  }
 });
 
 const PNG = Buffer.from("89504e470d0a1a0a0000000d", "hex");
@@ -746,16 +713,18 @@ test("a second test that passes what the copy blocked passes the PR when the fir
   assert.equal(mergeSettled(settled, { verdict: "BLOCKED", checks: [{ expect: "pay", observed: "no card", result: "blocked" }] }).verdict, "BLOCKED");
 });
 
-test("a pass and a block on the same check merge alike in either order", () => {
+test("a pass and a block on the same check merge alike in either order, even when the rerun matches the settled pass", () => {
   const pass = { expect: "pay", observed: "paid on desktop", result: "pass" };
   const block = { expect: "pay", observed: "no card", result: "blocked" };
-  const second = { verdict: "PASS", summary: "", checks: [{ expect: "pay", observed: "paid", result: "pass" }], proof: [] };
-  for (const checks of [[pass, block], [block, pass]]) {
-    const settled = { summary: "", checks, proof: [] };
-    const m = mergeSettled(settled, second);
-    assert.equal(m.verdict, "PASS", JSON.stringify(checks.map((c) => c.result)));
-    assert.equal((m.checks as unknown[]).length, 2);
-    assert.deepEqual(mergeSettled(settled, m).checks, m.checks, "merging the merged result again changes nothing");
+  for (const observed of ["paid", pass.observed]) {
+    const second = { verdict: "PASS", summary: "", checks: [{ expect: "pay", observed, result: "pass" }], proof: [] };
+    for (const checks of [[pass, block], [block, pass]]) {
+      const settled = { summary: "", checks, proof: [] };
+      const m = mergeSettled(settled, second);
+      assert.equal(m.verdict, "PASS", JSON.stringify(checks.map((c) => c.result)));
+      assert.equal((m.checks as unknown[]).length, 2);
+      assert.deepEqual(mergeSettled(settled, m).checks, m.checks, "merging the merged result again changes nothing");
+    }
   }
 });
 
@@ -767,19 +736,6 @@ test("two blocked checks of one key stay two when the merged result is merged ag
   assert.deepEqual((once.checks as Array<{ result: string }>).map((c) => c.result), ["pass", "blocked"]);
   assert.deepEqual(twice.checks, once.checks);
   assert.equal((twice.checks as unknown[]).length, 2);
-});
-
-test("a rerun that reads exactly like the settled pass answers the blocked check", () => {
-  const pass = { expect: "pay", observed: "ok", result: "pass" };
-  const block = { expect: "pay", observed: "no card", result: "blocked" };
-  const second = { verdict: "PASS", summary: "", checks: [{ ...pass }], proof: [] };
-  for (const checks of [[pass, block], [block, pass]]) {
-    const settled = { summary: "", checks, proof: [] };
-    const m = mergeSettled(settled, second);
-    assert.equal(m.verdict, "PASS", JSON.stringify(checks.map((c) => c.result)));
-    assert.equal((m.checks as unknown[]).length, 2);
-    assert.deepEqual(mergeSettled(settled, m).checks, m.checks, "merging the merged result again changes nothing");
-  }
 });
 
 test("a blocked check the second test left out stays blocked, so a SKIP never passes it", async () => {

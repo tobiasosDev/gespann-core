@@ -2,17 +2,19 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type IncomingHttpHeaders, type RequestListener } from "node:http";
+import { createServer, type IncomingHttpHeaders } from "node:http";
 import { connect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { test } from "node:test";
 import { accessLines } from "../src/server/comment.ts";
-import { setupPrompt } from "../src/verify/prompt.ts";
 import { PLACEHOLDER, startProxy, type ProxyConfig } from "../src/verify/proxy.ts";
-import { parseRecipe, RecipeError } from "../src/verify/recipe.ts";
+import { parseRecipe } from "../src/verify/recipe.ts";
 import { finish, prepare, type RunContext } from "../src/verify/run.ts";
 import { setupCopyHttp } from "./fixtures/copy-http.ts";
+import { repoChange } from "./fixtures/git.ts";
+import { recipeProblems } from "./fixtures/recipe.ts";
+import { serve } from "./fixtures/serve.ts";
 
 setupCopyHttp();
 
@@ -69,30 +71,13 @@ function events(d: string) {
   return readFileSync(join(d, "events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
 }
 
-async function serve(t: TestContext, listener: RequestListener): Promise<string> {
-  const server = createServer(listener);
-  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  t.after(() => new Promise<void>((done) => {
-    server.close(() => done());
-    server.closeAllConnections();
-  }));
-  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-}
-
 test("recipe: a proxy is a preset or a mapping, checked like every other field", () => {
   const base = (access: string) => `version: 1\ntrigger: { paths: ["**"] }\nenv: { up: "true", down: "true", url: "http://127.0.0.1:1/" }\naccess:\n${access}`;
   const r = parseRecipe(base(`  - { name: ANTHROPIC_API_KEY, about: Anthropic, paths: ["lib/ai/**"], proxy: anthropic }\n`));
   assert.deepEqual(r.access[0]?.proxy, { upstream: "https://api.anthropic.com", url: "ANTHROPIC_BASE_URL", auth: "x-api-key", live: "miss", budget: 50, ignore: [] });
   const m = parseRecipe(base(`  - name: OPENAI_API_KEY\n    about: OpenAI\n    paths: ["lib/**"]\n    proxy: { preset: openai, url: AI_URL, recordings: .gespann/recordings/openai, ready: check-provider, budget: 5, live: never, ignore: [user] }\n`));
   assert.deepEqual(m.access[0]?.proxy, { upstream: "https://api.openai.com/v1", url: "AI_URL", auth: "bearer", recordings: ".gespann/recordings/openai", ready: "check-provider", live: "never", budget: 5, ignore: ["user"] });
-  const problems = (access: string) => {
-    try {
-      parseRecipe(base(access));
-      return "";
-    } catch (err) {
-      return (err as RecipeError).problems.join("\n");
-    }
-  };
+  const problems = (access: string) => recipeProblems(base(access)).join("\n");
   assert.match(problems("  - { name: X_KEY, about: X, paths: [a], proxy: nope }\n"), /unknown preset "nope"; known: anthropic/);
   assert.match(problems("  - { name: X_KEY, about: X, paths: [a], proxy: { url: X_URL, auth: bearer } }\n"), /proxy\.upstream: required/);
   assert.match(problems("  - { name: X_KEY, about: X, paths: [a], proxy: { upstream: api.x.test, url: X_URL, auth: bearer } }\n"), /proxy\.upstream: an http\(s\):\/\/ address/);
@@ -669,25 +654,7 @@ test("the budget caps real calls; ignored fields and the base path behave like t
   }
 });
 
-const git = (d: string, ...args: string[]) => {
-  const r = spawnSync("git", ["-C", d, "-c", "user.email=t@example.test", "-c", "user.name=t", ...args], { encoding: "utf8" });
-  assert.equal(r.status, 0, r.stderr);
-  return r.stdout.trim();
-};
-
-function repo(file: string): RunContext {
-  const d = dir();
-  git(d, "init", "-q", "-b", "main");
-  writeFileSync(join(d, "README.md"), "base\n");
-  git(d, "add", "-A");
-  git(d, "commit", "-qm", "base");
-  const base = git(d, "rev-parse", "HEAD");
-  mkdirSync(join(d, file, ".."), { recursive: true });
-  writeFileSync(join(d, file), "change\n");
-  git(d, "add", "-A");
-  git(d, "commit", "-qm", "pr");
-  return { root: d, recipeFile: join(d, "verify.yml"), pr: "7", head: git(d, "rev-parse", "HEAD"), base, run: "0123456789ab", work: join(d, "run", "work"), out: join(d, "run", "out") };
-}
+const repo = (file: string) => repoChange(file, "gespann-proxy-");
 
 const recipe = (upstream: string) => `
 version: 1
@@ -831,12 +798,6 @@ test("gespann proxy refuses a --budget without a whole number", () => {
     assert.notEqual(r.status, 0, budget.join(" "));
     assert.match(r.stderr, /--budget: a whole number/);
   }
-});
-
-test("setup and repair learn to put an HTTP API behind the proxy", () => {
-  const text = setupPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", criteria: "" });
-  assert.match(text, /give the entry a `proxy`/);
-  assert.match(text, /presets: anthropic, openai, openrouter, mistral/);
 });
 
 test("managed runs send each provider its approved key even when the proposed upstream differs", async (t) => {

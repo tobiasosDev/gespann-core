@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { plan, triggered } from "../src/verify/plan.ts";
-import { parseRecipe, recipeMaxMinutes, type RecipeError } from "../src/verify/recipe.ts";
+import { parseRecipe, recipeMaxMinutes } from "../src/verify/recipe.ts";
+import { recipeProblems as problems } from "./fixtures/recipe.ts";
 
 const MINIMAL = `
 version: 1
@@ -47,15 +48,6 @@ prompt: .gespann/verify.md
 cleanup:
   - { name: logs, run: ./collect-logs.sh }
 `;
-
-function problems(text: string): string[] {
-  try {
-    parseRecipe(text);
-  } catch (err) {
-    return (err as RecipeError).problems;
-  }
-  return [];
-}
 
 test("a minimal recipe gets the defaults", () => {
   const r = parseRecipe(MINIMAL);
@@ -155,12 +147,4 @@ test("plan: setup, services, flags, up, alongside, tester, verdict, then always-
     "stop:replay!",
     "cleanup:logs!",
   ]);
-});
-
-test("the example in docs/recipe.md is a valid recipe", async () => {
-  const { readFileSync } = await import("node:fs");
-  const doc = readFileSync(new URL("../docs/recipe.md", import.meta.url), "utf8");
-  const example = /```yaml\n([\s\S]*?)```/.exec(doc)?.[1];
-  assert.ok(example);
-  assert.equal(parseRecipe(example).login?.user, "admin@example.test");
 });

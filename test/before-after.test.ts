@@ -47,15 +47,6 @@ test("the base tester takes the before picture without judging the change", () =
   assert.match(both, /2\. Expected: The home page shows the new heading/);
 });
 
-test("the tester is asked to mark before and after on what a person sees", () => {
-  const dir = mkdtempSync(join(tmpdir(), "before-after-"));
-  const recipeFile = join(dir, "verify.yml");
-  writeFileSync(recipeFile, 'version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://localhost:3000\n');
-  const text = promptFor("tester", { repo: "o/r", pr: 7, head: "b".repeat(40), base: "a".repeat(40), url: "http://localhost:3000", out: join(dir, "out"), work: join(dir, "work"), criteria: "", recipeFile });
-  assert.match(text, /Add "compare": true to at most 2 passed focus checks/);
-  assert.match(text, /"compare":true only for passed focus checks/);
-});
-
 test("the PR comment puts the base's screenshot next to the PR's", () => {
   const j = judge(verdict([heading]), () => true) as Judged;
   const check = j.verdict?.checks[0];

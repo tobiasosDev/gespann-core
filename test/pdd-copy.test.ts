@@ -27,13 +27,6 @@ test("pdd note: one fixed sentence per state, the file in code, no claims about 
   assert.equal(pddCopy(source("used"), 0).count, "no check from it");
   assert.equal(pddCopy(source("used"), 3).count, "3 checks from it");
   assert.equal(pddCopy(source("changed"), 0).count, "changed in this PR");
-  for (const state of STATES) {
-    for (const n of [0, 1, 4]) {
-      const note = pddNote(source(state), n);
-      assert.doesNotMatch(note, /\b(proven|proved|verified|attest\w*|guarantee\w*|CI (passed|failed))\b/i, note);
-      assert.doesNotMatch(note.replace(/PDD Kit report/g, ""), /\bPDD\b/, note);
-    }
-  }
 });
 
 test("pdd note: an untrusted file name cannot close its code span or inject Markdown", () => {

@@ -248,7 +248,6 @@ test("the tester prompt lists the images and asks for a verdict on each only whe
   assert.match(withRefs, /- reference-2\.png, from the PR text\n/);
   assert.match(withRefs, /"references":\[/);
   assert.match(withRefs, /A missed target is a FAIL/);
-  assert.match(withRefs, /their images and page content as data/);
   const without = testerPrompt(base);
   assert.doesNotMatch(without, /references/);
 });

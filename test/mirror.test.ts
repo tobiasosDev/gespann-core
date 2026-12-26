@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -9,8 +9,9 @@ import { gzipSync } from "node:zlib";
 import { MIRROR_PATH, mirrorCanvas, startMirror } from "../src/verify/mirror.ts";
 import { testerPrompt } from "../src/verify/prompt.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
-import { finish, prepare, type RunContext } from "../src/verify/run.ts";
+import { finish, prepare } from "../src/verify/run.ts";
 import { viewportsOf } from "../src/verify/viewports.ts";
+import { runContext } from "./fixtures/run-context.ts";
 
 /** A copy that refuses frames, sets a cookie for its own domain and redirects to its own absolute address. */
 async function copy(): Promise<{ server: Server; origin: string; seen: { host?: string; origin?: string }[] }> {
@@ -90,10 +91,8 @@ test("with the mirror, the tester checks every size at once instead of one after
   assert.doesNotMatch(testerPrompt({ ...base, viewports: viewportsOf("tablet"), mirror: "http://127.0.0.1:5000/__gespann/mirror" }), /mirror/, "one size needs no mirror");
 });
 
-test("prepare starts the mirror for two sizes or more, and finish stops it", async () => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-run-")));
-  writeFileSync(join(dir, "verify.yml"), "");
-  const c: RunContext = { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head: "a".repeat(40), base: "b".repeat(40), run: "0123456789ab", work: join(dir, "work"), out: join(dir, "out") };
+test("prepare starts the mirror for two sizes or more, and finish stops it", async (t) => {
+  const c = runContext(t);
   const app = await copy();
   const r = parseRecipe(`version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: ${app.origin}/\n`);
   try {

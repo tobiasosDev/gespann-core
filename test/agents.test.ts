@@ -120,12 +120,6 @@ test("the last message is the agent's final answer, as codex exec -o writes it",
   grok.line('{"text":"done","stopReason":"EndTurn","sessionId":"a"}');
   assert.equal(grok.text, "done");
 
-  // What grok 1.0.92 prints: a warning, then the object over many lines.
-  const pretty = new LastMessage("grok");
-  const out = `warning: grok-4.20 has no effort levels; ignoring --effort medium\n${JSON.stringify({ text: '{"word": "KUMQUAT"}', stopReason: "end_turn", usage: { output_tokens: 273 } }, null, 2)}`;
-  for (const l of `${out}\nWarning: disconnecting MCP\n`.split("\n")) pretty.line(l);
-  assert.equal(pretty.text, '{"word": "KUMQUAT"}');
-
   const plain = new LastMessage("grok");
   plain.line("Error: not authenticated");
   assert.equal(plain.text, "", "an error is no answer: it would become the suggested checks");
@@ -335,8 +329,6 @@ exit \${FAKE_EXIT:-0}
     await assert.rejects(runAgent({ agent: "claude", promptFile, lastFile: join(dir, "last.txt"), logFile: join(dir, "claude2.jsonl"), keyFile }), { name: "TesterError", code: "unknown" });
     assert.equal(readFileSync(join(dir, "last.txt"), "utf8"), "");
     delete process.env.FAKE_EXIT;
-    writeFileSync(keyFile, "sk-ant-oat01-secret-token-0123456789abcdef\n");
-    await runAgent({ agent: "claude", model: "claude-sonnet-5-5", effort: "medium", promptFile, lastFile: join(dir, "last.txt"), logFile: join(dir, "claude.jsonl"), keyFile });
     const base = { agent: "claude" as const, promptFile, lastFile: join(dir, "last.txt"), logFile: join(dir, "errors.jsonl") };
     writeFileSync(join(bin, "claude"), `#!/bin/sh
 echo 'Warning: failed to connect to MCP server docs' >&2

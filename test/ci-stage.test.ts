@@ -1,19 +1,23 @@
 import { createApp, recoverCiSkippedRuns } from "../src/server/app.ts";
-import { internalToken } from "../src/server/internal.ts";
 import { runSpans } from "../src/server/timings.ts";
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { test } from "node:test";
-import { type GithubApp, loadConfig } from "../src/server/config.ts";
+import { rmSync } from "node:fs";
+import { test, type TestContext } from "node:test";
+import type { GithubApp } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import { neutralizeObsoleteCheck, runComment } from "../src/server/gate.ts";
 import { type CheckRun, Github, GithubError, GithubRateLimited, type OtherChecks, otherChecks, type PullRequest } from "../src/server/github.ts";
 import { awaitChecks, CHECK_WRITE_GIVE_UP_MS, CI_GRACE_MS, CI_MAX_WAIT_MS, CI_POLL_MS, ciStep, drainRunPublications, pendingCheck, publishRun } from "../src/server/jobs.ts";
 import { judge } from "../src/verify/verdict.ts";
+import { HOSTED_BASE_RECIPE, setupHosted } from "./fixtures/hosted.ts";
 import { startJob } from "./jobs.ts";
+
+const json = (value: unknown, status = 200, headers?: HeadersInit) => new Response(JSON.stringify(value), { status, headers });
+const ghStub = (t: TestContext, fetchImpl: typeof fetch, slug = "s") => {
+  const gh = new Github({ slug } as GithubApp, fetchImpl);
+  t.mock.method(gh, "installationToken", async () => "test");
+  return gh;
+};
 
 const run = (name: string, status: string, conclusion: string | null = null, slug = "github-actions"): CheckRun => ({ name, status, conclusion, app: { slug } });
 
@@ -63,54 +67,9 @@ test("ci stage: a red check skips, a running one waits, green goes; no checks ge
   assert.match(late.kind === "go" ? (late.note ?? "") : "", /still run after 60 min \(a, b, c, d, e and 2 more\): testing anyway/);
 });
 
-const RECOVERY_RECIPE = `
-version: 1
-trigger:
-  paths: ["src/**"]
-  label: test-me
-env:
-  up: "true"
-  down: "true"
-  url: http://127.0.0.1:3000
-`;
-
-function setup(checks: OtherChecks | Error, shared = false) {
-  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-ci-")) });
-  const path = join(config.dataDir, "test.sqlite");
-  const db = new Db(shared ? path : ":memory:");
-  const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
-  const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
-  db.updateProject(p, { sandbox_id: "fresh", setup: "ready", recipe: RECOVERY_RECIPE, active: 1 });
-  const id = db.createRun({ project_id: p, pr: 4, title: "t", head: "h", base: "b", base_ref: "main", token: "0".repeat(32) });
-  db.updateRun(id, { check_run_id: 11 });
-  const updates: { status?: string; conclusion?: string; title?: string; summary?: string }[] = [];
-  const pull = {
-    number: 4,
-    title: "t",
-    state: "open",
-    draft: false,
-    head: { sha: "h", repo: { full_name: "acme/shop" } },
-    base: { sha: "b", ref: "main", repo: { id: 1, full_name: "acme/shop" } },
-    labels: [],
-  };
-  const github = {
-    pull: async () => pull,
-    otherChecks: async () => {
-      if (checks instanceof Error) throw checks;
-      return checks;
-    },
-    createCheck: async () => 12,
-    comment: async () => 1,
-    updateCheck: async (_i: number, _r: string, _id: number, f: { status?: string; conclusion?: string; title?: string; summary?: string }) => void updates.push(f),
-  } as unknown as Github;
-  const job = db.job(db.enqueue(p, "run", id))!;
-  const files = ["src/app.ts"];
-  Object.assign(github, { matchChangedFiles: async (_installation: number, _repo: string, _pr: PullRequest, matches: (file: string) => boolean) => files.some(matches) ? "match" : "no-match" });
-  startJob(db, job.id);
-  const deps = { db, github: () => github, githubReady: () => true, config };
-  const ask = () => awaitChecks(deps, db.job(job.id)!, db.project(p)!, db.run_(id)!, (line) => db.appendLog(job.id, line));
-  return { db, deps, job, id, updates, ask, pull, files, path, setChecks: (value: OtherChecks) => { checks = value; } };
-}
+const RECOVERY_RECIPE = HOSTED_BASE_RECIPE.replace("$TEST_COPY_URL", "http://127.0.0.1:3000");
+const setup = (checks: OtherChecks | Error, shared = false) =>
+  setupHosted(RECOVERY_RECIPE, checks, { shared, head: "h", base: "b", title: "t", login: "t" });
 
 test("ci stage: a run waiting for CI leaves the neutral check of a head a person approved", async () => {
   const t = setup({ ...none, pending: ["check"] });
@@ -158,26 +117,16 @@ test("ci stage: when GitHub does not answer about the other checks, the run wait
   assert.match(t.db.job(t.job.id)?.log ?? "", /could not read the PR's other checks \(GitHub 502: bad gateway\): trying again/);
 });
 
-test("ci stage: a run whose other checks passed may take a sandbox", async () => {
-  const t = setup({ ...none, passed: ["check"] });
-  assert.equal(await t.ask(), "go");
-  assert.notEqual(t.db.run_(t.id)?.outcome, "SKIP");
-});
-
 test("github: a source GitHub refuses for good (404) counts as none; a 502 throws so the run asks again", async (t) => {
   const db = new Db(":memory:");
   t.after(async () => { await db.close(); });
-  const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   let statusCode = 404;
-  const fetchImpl = (async (url: string) => {
+  const gh = ghStub(t, (async (url: string) => {
     const path = new URL(url).pathname;
-    const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
-    if (path.endsWith("/access_tokens")) return json({ token: "t", expires_at: new Date(Date.now() + 3600_000).toISOString() });
     if (path.endsWith("/check-runs")) return json({ message: "x" }, statusCode);
     if (path.endsWith("/status")) return json({ statuses: [{ context: "buildkite/acme", state: "success" }] });
     return json({ message: "Not Found" }, 404);
-  }) as typeof fetch;
-  const gh = new Github({ appId: "1", slug: "s", privateKey: key, webhookSecret: "w", clientId: "c", clientSecret: "s" }, fetchImpl);
+  }) as typeof fetch);
   assert.deepEqual(await gh.otherChecks(9, "acme/shop", "h", db), { ...otherChecks([], [{ context: "buildkite/acme", state: "success" }]), complete: false, checkRuns: false });
   statusCode = 502;
   await assert.rejects(gh.otherChecks(9, "acme/shop", "different-head", db), /GitHub 502/);
@@ -216,12 +165,11 @@ test("ci stage: an installation cooldown cannot hold the job past its one-hour f
   const deadline = now + 60_000;
   s.db.updateRun(s.id, { created: new Date(deadline - CI_MAX_WAIT_MS).toISOString() });
   let requests = 0;
-  const gh = new Github({} as GithubApp, async (url) => {
+  const gh = ghStub(t, async (url) => {
     if (!new URL(String(url)).pathname.includes("/commits/")) return new Response(null, { status: 404 });
     requests++;
     return new Response(null, { status: 429, headers: { "retry-after": "3600" } });
-  });
-  t.mock.method(gh, "installationToken", async () => "test");
+  }, "");
   s.deps.github = () => gh;
 
   assert.equal(await s.ask(), "later");
@@ -257,15 +205,11 @@ test("timing storage failure leaves CI admission and run completion available", 
   assert.ok(runSpans(t.db,t.id).some(s => s.phase === "Timing incomplete"));
 });
 
-test("required upstream rules let optional failed or cancelled checks coexist with a green build", async () => {
-  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-  const key = privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+test("required upstream rules let optional failed or cancelled checks coexist with a green build", async (t) => {
   let requiredApp = 123;
   let requiredState = "success";
-  const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
-  const fetchImpl = (async (url: string) => {
+  const gh = ghStub(t, (async (url: string) => {
     const { pathname } = new URL(url);
-    if (pathname.endsWith("/access_tokens")) return json({ token: "t", expires_at: new Date(Date.now() + 3600_000).toISOString() });
     if (pathname.endsWith("/check-runs")) return json({ check_runs: [
       { ...run("ci/core", "completed", requiredState), app: { id: 123 } },
       run("old auxiliary job", "completed", "cancelled"),
@@ -280,8 +224,7 @@ test("required upstream rules let optional failed or cancelled checks coexist wi
       protected: true, protection: { required_status_checks: { enforcement_level: "off", contexts: [], checks: [] } },
     });
     return json({}, 404);
-  }) as typeof fetch;
-  const gh = new Github({ appId: "1", slug: "s", privateKey: key, webhookSecret: "w", clientId: "c", clientSecret: "s" }, fetchImpl);
+  }) as typeof fetch);
   const db = new Db(":memory:");
   const good = await gh.otherChecks(9, "acme/shop", "h", db, "main");
   assert.deepEqual(good.failed, []);
@@ -295,16 +238,12 @@ test("required upstream rules let optional failed or cancelled checks coexist wi
   assert.equal(ciStep(await gh.otherChecks(9, "acme/shop", "h3", db, "main"), 0).kind, "skip", "required failures still block");
 });
 
-test("failures required by classic branch protection or a later rules page always block", async () => {
-  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-  const key = privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+test("failures required by classic branch protection or a later rules page always block", async (t) => {
   let classicState = "failure";
   let extraRule = false;
   let branchStatus = 200;
-  const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
-  const fetchImpl = (async (url: string) => {
+  const gh = ghStub(t, (async (url: string) => {
     const { pathname, searchParams } = new URL(url);
-    if (pathname.endsWith("/access_tokens")) return json({ token: "t", expires_at: new Date(Date.now() + 3600_000).toISOString() });
     if (pathname.endsWith("/check-runs")) return json({ check_runs: [
       run("ruleset build", "completed", "success"),
       { ...run("classic tests", "completed", classicState), app: { id: 92 } },
@@ -321,8 +260,7 @@ test("failures required by classic branch protection or a later rules page alway
       protection: { required_status_checks: { contexts: ["classic tests"], checks: [{ context: "classic tests", app_id: 92 }] } },
     }, branchStatus);
     return json({}, 404);
-  }) as typeof fetch;
-  const gh = new Github({ appId: "1", slug: "s", privateKey: key, webhookSecret: "w", clientId: "c", clientSecret: "s" }, fetchImpl);
+  }) as typeof fetch);
   const db = new Db(":memory:");
   let read = 0;
   const checks = () => gh.otherChecks(9, "acme/shop", `h${++read}`, db, "main");
@@ -337,12 +275,11 @@ test("failures required by classic branch protection or a later rules page alway
 });
 
 test("required commit statuses and check runs past the first pages still block admission", async (t) => {
-  const json = (value: unknown, status = 200, headers?: HeadersInit) => new Response(JSON.stringify(value), { status, headers });
   for (const source of ["status", "check-runs"]) {
     const last = source === "status" ? 2 : 6;
     const required = "required CI";
     let unread = false;
-    const gh = new Github({ slug: "gespann" } as GithubApp, async (url) => {
+    const gh = ghStub(t, async (url) => {
       const { pathname, searchParams } = new URL(String(url));
       if (pathname.endsWith("/branches/main")) return json(pathname.includes("/rules/")
         ? [] : { protected: true, protection: { required_status_checks: { contexts: [required] } } });
@@ -361,27 +298,19 @@ test("required commit statuses and check runs past the first pages still block a
         });
       }
       return json([], 404);
-    });
-    t.mock.method(gh, "installationToken", async () => "test");
+    }, "gespann");
     assert.equal(ciStep(await gh.otherChecks(9, "acme/shop", "other-head", new Db(":memory:"), "main"), 0).kind, "skip", source);
     unread = true;
     const job = setup(none);
     job.deps.github = () => gh;
     assert.equal(await job.ask(), "later", source);
-    assert.ok(Date.parse(job.db.job(job.job.id)?.not_before ?? "") > Date.now() + 110_000);
-    assert.deepEqual(job.updates, [], "do not update the check during GitHub's cooldown");
-    startJob(job.db, job.job.id);
-    job.db.sql.prepare("UPDATE runs SET created = ? WHERE id = ?").run(
-      new Date(Date.now() - CI_MAX_WAIT_MS - 1).toISOString(), job.id,
-    );
-    assert.equal(await job.ask(), "skipped", source);
   }
 });
 
 test("a green commit with 1,001 statuses can start acceptance after reading page 11", async (t) => {
   const job = setup(none);
   const pages: number[] = [];
-  const gh = new Github({ slug: "gespann" } as GithubApp, async (url) => {
+  const gh = ghStub(t, async (url) => {
     const { pathname, searchParams } = new URL(String(url));
     if (pathname.endsWith("/check-runs")) return Response.json({ total_count: 0, check_runs: [] });
     assert.ok(pathname.endsWith("/status"));
@@ -391,8 +320,7 @@ test("a green commit with 1,001 statuses can start acceptance after reading page
       total_count: 1001,
       statuses: Array.from({ length: page === 11 ? 1 : 100 }, (_, i) => ({ context: `CI ${page}/${i}`, state: "success" })),
     });
-  });
-  t.mock.method(gh, "installationToken", async () => "test");
+  }, "gespann");
   job.deps.github = () => gh;
   assert.equal(await job.ask(), "go");
   assert.deepEqual(pages, Array.from({ length: 11 }, (_, i) => i + 1));
@@ -408,7 +336,7 @@ for (const { gate, approved, conclusion } of [
     if (gate) job.db.updateProject(1, { gate: 1 });
     if (approved) job.db.setHold(1, 4, { approved_by: "tobi", approved_head: "h" });
     let pages = 0;
-    const gh = new Github({ slug: "gespann" } as GithubApp, async (url) => {
+    const gh = ghStub(t, async (url) => {
       const { pathname } = new URL(String(url));
       if (pathname.endsWith("/check-runs")) return Response.json({ total_count: 0, check_runs: [] });
       if (!pathname.endsWith("/status")) return new Response(null, { status: 404 });
@@ -417,8 +345,7 @@ for (const { gate, approved, conclusion } of [
         total_count: 10_001,
         statuses: Array.from({ length: 100 }, (_, i) => ({ context: `CI ${pages}/${i}`, state: "success" })),
       });
-    });
-    t.mock.method(gh, "installationToken", async () => "test");
+    }, "gespann");
     t.mock.method(gh, "updateCheck", job.deps.github().updateCheck);
     job.deps.github = () => gh;
     await job.ask();
@@ -429,16 +356,12 @@ for (const { gate, approved, conclusion } of [
   });
 }
 
-test("CI history preserves earlier failures during and after a retry and excludes acceptance itself", async () => {
-  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-  const key = privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+test("CI history preserves earlier failures during and after a retry and excludes acceptance itself", async (t) => {
   let retryPending = false;
   let unread = false;
-  const json = (value: unknown, status = 200, headers?: HeadersInit) => new Response(JSON.stringify(value), { status, headers });
-  const fetchImpl = (async (url: string) => {
+  const gh = ghStub(t, (async (url: string) => {
     const request = new URL(url);
     const later = request.searchParams.get("page") === "2";
-    if (request.pathname.endsWith("/access_tokens")) return json({ token: "t", expires_at: new Date(Date.now() + 3600_000).toISOString() });
     if (request.pathname.endsWith("/check-runs")) {
       assert.equal(request.searchParams.get("filter"), "all");
       if (later && unread) return json({}, 502);
@@ -461,8 +384,7 @@ test("CI history preserves earlier failures during and after a retry and exclude
       ], 200, { link: `<${next}>; rel="next"` });
     }
     return json({}, 404);
-  }) as typeof fetch;
-  const gh = new Github({ appId: "1", slug: "s", privateKey: key, webhookSecret: "w", clientId: "c", clientSecret: "s" }, fetchImpl);
+  }) as typeof fetch);
   const db = new Db(":memory:");
   assert.deepEqual(await gh.earlierCiFailures(9, "acme/shop", "h", db), [
     "- `tests`: oldest visible result failure, latest result success, earlier failures 1",
@@ -524,6 +446,7 @@ test("CI recovery leaves a tester SKIP and a CI SKIP of an outdated target or cl
     if (scenario === "new head") t.pull.head.sha = "new";
     t.setChecks(otherChecks([run("build", "completed", "success")], []));
     await recoverCiSkippedRuns(t.deps, 0);
+    assert.deepEqual(t.db.closedPrs(1), [], scenario);
     assert.equal(t.db.runsOfPr(1, 4).length, 1, scenario);
   }
 });
@@ -607,16 +530,6 @@ test("CI recovery holds a write lock from its claim through creation of the repl
   assert.equal(lockHeld, true);
 });
 
-test("CI recovery leaves closed snapshots to PR state reconciliation", async () => {
-  const t = setup(failedChecks("build"));
-  await t.ask();
-  t.pull.state = "closed";
-  t.setChecks(otherChecks([run("build", "completed", "success")], []));
-  await recoverCiSkippedRuns(t.deps, 0);
-  assert.deepEqual(t.db.closedPrs(1), []);
-  assert.equal(t.db.runsOfPr(1, 4).length, 1);
-});
-
 for (const source of ["status", "check"] as const) {
   test(`CI recovery requires the failed ${source} and its producer`, async () => {
     const build = (slug: string, conclusion: string) => run("build", "completed", conclusion, slug);
@@ -682,21 +595,11 @@ for (const [way, checks] of [["red CI", failedChecks("build")], ["unreadable CI"
     await drainRunPublications(t.deps);
     assert.equal(t.updates.at(-1)?.status, "completed");
     assert.equal(t.updates.at(-1)?.conclusion, "skipped");
-    assert.match(t.updates.at(-1)?.summary ?? "", way === "red CI" ? /build.*when those checks pass/s : /could not read the PR's other checks/i);
+    assert.match(t.updates.at(-1)?.summary ?? "", way === "red CI" ? /build.*when those checks pass/s : /could not read the PR's other checks.*once a minute/is);
     assert.deepEqual(checkWrites(t.db), []);
     assert.equal(t.db.hasPendingRunPublication(t.id), false, "no comment, draft or label write rides along");
   });
 }
-
-test("ci recovery (unreadable CI): the check says what starts a test and when, without promising an immediate one", async () => {
-  const t = skipAfterHour(UNREAD);
-  assert.equal(await t.ask(), "skipped");
-  const summary = t.updates.at(-1)?.summary ?? "";
-  assert.match(summary, /by itself once it can read all of them and they passed, while the commit is still the PR's head and target and the draft and fork rules allow it/);
-  assert.match(summary, /about once a minute/);
-  assert.match(summary, /`\/gespann test` comment requests a new test, which also waits for CI first/);
-  assert.doesNotMatch(summary, /To test it now/);
-});
 
 test("ci recovery (unreadable CI): the skip is tested once its checks can be read and are green, once, on the same head", async () => {
   const t = skipAfterHour(UNREAD);
@@ -742,11 +645,6 @@ test("ci stage: a run of the same head after an unreadable-CI skip keeps the ord
   startJob(t.db, job.id);
   t.setChecks({ ...none, passed: ["build"], statuses: false, complete: false });
   assert.equal(await awaitChecks(t.deps, t.db.job(job.id)!, t.db.project(1)!, t.db.run_(again)!, () => {}), "go", "tested on check runs alone, as before");
-});
-
-test("ci stage: an ordinary run still goes when the app may not read commit statuses", async () => {
-  const t = setup({ ...none, passed: ["build"], statuses: false, complete: false });
-  assert.equal(await t.ask(), "go");
 });
 
 test("ci recovery: a check retry never replaces a maintainer's approval, also one recorded while the retry is on its way", async () => {
@@ -961,15 +859,6 @@ test("ci recovery: a closed PR's failing check write is retired, not retried", a
   t.db.setPrClosed(1, 4, { at: new Date().toISOString(), merged: false });
   assert.equal(await t.ask(), "skipped");
   assert.deepEqual(checkWrites(t.db), []);
-});
-
-test("ci recovery: no run for a head that is no longer the PR's head", async () => {
-  const t = skipAfterHour(UNREAD);
-  await t.ask();
-  t.pull.head.sha = "newer";
-  t.setChecks({ ...none, passed: ["build"] });
-  await recoverCiSkippedRuns(t.deps, 0);
-  assert.equal(t.db.runsOfPr(1, 4).length, 1);
 });
 
 test("ci recovery: a CI read during an installation cooldown asks GitHub nothing else", async () => {

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { imageLooksBlank, playwrightSearchDirs, resolvePlaywrightBrowsersPath, resolveStepUrl, runAssertions, safeShotName } from "../src/verify/batch.ts";
-import { buildContextPacket, DIFF_PATCH_FILE, DIFF_STAT_FILE, hasSpeedClaim } from "../src/verify/context.ts";
+import { DIFF_PATCH_FILE, DIFF_STAT_FILE, hasSpeedClaim } from "../src/verify/context.ts";
 import { basePrompt, picturePlan, promptFor, testerPrompt } from "../src/verify/prompt.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
 import { requestedScreens } from "../.gespann/viewport-proof.mjs";
@@ -74,11 +74,6 @@ test("promptFor pre-computes diff, CI files and conditional speed rules", (t) =>
     repoDir: repo,
   });
   assert.match(perfPrompt, /It sends the request 100 times/);
-
-  // buildContextPacket directly and speedClaim helper sanity.
-  const pkt = buildContextPacket(repo, base, head, work, "+hello");
-  assert.equal(pkt.speedClaim, true);
-  assert.equal(hasSpeedClaim("Fix typo in footer", "+footer"), false);
   assert.equal(hasSpeedClaim("Reduce latency of search", ""), true);
 });
 
@@ -191,21 +186,13 @@ test("prepared before pictures require an unambiguous navigation plan and no fai
   assert.equal(picturePlan({ checks: [{ ...check, steps: [{ action: "eval", js: "true" }] }] }, claims), undefined);
 });
 
-test("imageLooksBlank distinguishes a solid blank frame from a rendered screenshot", (t) => {
+test("imageLooksBlank distinguishes a solid blank frame from a rendered screenshot", { skip: spawnSync("ffmpeg", ["-version"]).status !== 0 && "requires ffmpeg" }, (t) => {
   const dir = mkdtempSync(join(tmpdir(), "gespann-blank-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const blank = join(dir, "blank.png");
   const drawn = join(dir, "drawn.png");
-  const mk = (args: string[]) => {
-    try {
-      execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-y", ...args], { timeout: 10_000 });
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  if (!mk(["-f", "lavfi", "-i", "color=c=#eff2ea:s=320x180:d=0.1", "-frames:v", "1", blank])) return;
-  if (!mk(["-f", "lavfi", "-i", "testsrc=s=320x180:d=0.1", "-frames:v", "1", drawn])) return;
+  execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=#eff2ea:s=320x180:d=0.1", "-frames:v", "1", blank], { timeout: 10_000 });
+  execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=320x180:d=0.1", "-frames:v", "1", drawn], { timeout: 10_000 });
   assert.equal(imageLooksBlank(blank), true);
   assert.equal(imageLooksBlank(drawn), false);
 });

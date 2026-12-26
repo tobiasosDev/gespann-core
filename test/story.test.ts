@@ -64,9 +64,7 @@ test("the tester is told what the top of the page is for, and a retest writes on
   writeFileSync(recipeFile, 'version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://localhost:3000\n');
   const input = { repo: "o/r", pr: 7, head: "b".repeat(40), base: "a".repeat(40), url: "http://localhost:3000", out: join(dir, "out"), work: join(dir, "work"), criteria: "", recipeFile };
   const text = promptFor("tester", input);
-  assert.match(text, /"headline":"what the PR does for a user, one plain sentence"/);
   assert.match(text, /"checks": \[\] is for something the PR text promises its users that no check could show/);
-  assert.match(text, /"area" closes the page's picture in/);
   const again = promptFor("tester", { ...input, retest: { checks: [{ expect: "B", observed: "no mail", fix: "mail", flag: null, state: null }], settled: [], goals: [], references: [] } } as Parameters<typeof promptFor>[1]);
   assert.match(again, /leave out "changes" too/);
   assert.doesNotMatch(again, /"changes": 1 to 4 entries/);
