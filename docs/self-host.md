@@ -51,7 +51,8 @@ docker run -d --name gespann --restart unless-stopped --network gespann \
 docker run -d --name gespann-orchestrator --restart unless-stopped --network gespann \
   -v gespann-data:/data \
   -v /var/run/docker.sock:/var/run/docker.sock --group-add "$SOCKET_GID" \
-  -e NODE_ENV -e BASE_URL -e SESSION_SECRET -e UI_URL=http://gespann:3000 \
+  -e NODE_ENV -e BASE_URL -e SESSION_SECRET \
+  -e UI_URL=http://gespann:3000 -e GESPANN_SAME_HOST_HTTP_ORIGIN=http://gespann:3000 \
   -e SANDBOX_PROVIDER=docker -e SANDBOX_IMAGE=gespann-sandbox gespann-orchestrator
 ```
 
@@ -78,7 +79,7 @@ For a prepared [SSH worker](#ssh), use the following command in place of the Doc
 SECRET="$SESSION_SECRET"
 docker run -d --name gespann-orchestrator --restart unless-stopped --network gespann \
   -v gespann-data:/data \
-  -e NODE_ENV -e BASE_URL -e UI_URL=http://gespann:3000 \
+  -e NODE_ENV -e BASE_URL -e UI_URL=http://gespann:3000 -e GESPANN_SAME_HOST_HTTP_ORIGIN=http://gespann:3000 \
   -e SESSION_SECRET=$SECRET \
   -e SANDBOX_PROVIDER=ssh -e SANDBOX_TRUSTED_OWNER=alice -e SSH_HOST=gespann@ci.example.com -e SSH_PRIVATE_KEY="$(cat gespann_ci)" \
   gespann-orchestrator
@@ -136,6 +137,7 @@ The orchestrator:
 | `GESPANN_SOURCE_URL` | the gespann-core repository a `GESPANN_REF` override installs from (default GitHub). For test copies |
 | `MAX_PARALLEL_JOBS` | how many jobs each sandbox provider runs at once ([Parallel jobs](#parallel-jobs)); default: computed from its host, or what a sandbox service allows |
 | `UI_URL` | where the orchestrator reaches the UI (default `BASE_URL`) |
+| `GESPANN_SAME_HOST_HTTP_ORIGIN` | private HTTP origin (`scheme://host:port`) the orchestrator may call over plain HTTP on the same host, e.g. `http://gespann:3000` on a local Docker network; loopback HTTP works without it, all other worker endpoints need verified HTTPS |
 | `HEALTH_PORT` | port of its `GET /healthz` (default 3001, loopback in development) |
 | `MODEL_RELAY_PORT` | turns the [tester model relay](#tester-model-relay) on for Docker sandboxes on this machine, on this port (3741 is usual). Off when both relay settings are unset |
 | `MODEL_RELAY_URL` | turns the relay on for every sandbox: the HTTPS address under which they reach it ([Tester model relay](#tester-model-relay)). The relay then listens on `MODEL_RELAY_PORT` (default 3741) |
