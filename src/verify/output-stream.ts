@@ -2,6 +2,19 @@ import { outputFilter } from "./output.ts";
 
 const begin = /-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----/;
 const end = /-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----/;
+const endSuffix = "PRIVATE KEY-----";
+const escapedBody = /^(?:[A-Za-z0-9+/=]|\\+[rn])*/;
+
+function couldBeEndPrefix(text: string): boolean {
+  if (!text || text.length > 64) return false;
+  if ("-----END ".startsWith(text)) return true;
+  if (!text.startsWith("-----END ")) return false;
+  const tail = text.slice("-----END ".length);
+  if (endSuffix.startsWith(tail)) return true;
+  const space = tail.indexOf(" ");
+  if (space < 0) return /^[A-Z0-9]+$/.test(tail);
+  return /^[A-Z0-9]+$/.test(tail.slice(0, space)) && endSuffix.startsWith(tail.slice(space + 1));
+}
 
 /** A service can outlive prepare. Bound retained input even when it writes no newline. */
 export async function* filteredOutput(chunks: AsyncIterable<string>, values: string[], seed?: string, privateContinuation?: (text: string) => void) {
@@ -10,37 +23,128 @@ export async function* filteredOutput(chunks: AsyncIterable<string>, values: str
   const prefixes = values.filter(Boolean).flatMap((v) => [v, JSON.stringify(v).slice(1, -1), encodeURIComponent(v), Buffer.from(v).toString("base64"), Buffer.from(v).toString("base64url")]);
   let pending = "";
   let inKey = false;
+  let escapedKey: boolean | null = null;
   let keyBytes = 0;
   let shortKeyLine = false;
+  const recordKeyBytes = (part: string): string | null => {
+    const bytes = Buffer.byteLength(part);
+    let notice: string | null = null;
+    if (keyBytes + bytes > 64 * 1024) {
+      if (keyBytes <= 64 * 1024) notice = "[truncated private key; continuation in private run files]\n";
+      privateContinuation?.(part);
+    }
+    keyBytes += bytes;
+    return notice;
+  };
   for await (const chunk of chunks) {
     pending += chunk;
     for (;;) {
       const newline = pending.indexOf("\n");
       if (inKey) {
-        const line = pending.slice(0, newline < 0 ? undefined : newline);
-        if (!end.test(line) && (shortKeyLine || /[^A-Za-z0-9+/=\r]/.test(line))) {
+        if (escapedKey === null) {
+          if (pending === "" || pending === "\r" || (/^\\+$/.test(pending) && pending.length < 16)) break;
+          if (/^\r?\n/.test(pending)) {
+            escapedKey = false;
+            pending = pending.replace(/^\r?\n/, "");
+            yield "\n";
+            continue;
+          }
+          if (/^\\+[rn]/.test(pending) || /^[A-Za-z0-9+/=]/.test(pending)) {
+            escapedKey = true;
+            continue;
+          }
+          const immediateEnd = end.exec(pending);
+          if (immediateEnd?.index === 0) {
+            pending = pending.slice(immediateEnd[0].length);
+            inKey = false;
+            continue;
+          }
+          if (couldBeEndPrefix(pending)) break;
           inKey = false;
-          shortKeyLine = false;
-          yield "[truncated private key]\n";
+          yield "[truncated private key]";
           continue;
         }
-        if (newline < 0 && pending.length < retain) break;
-        shortKeyLine = newline >= 0 && line.length > 0 && line.trimEnd().length < 40;
-        const bytes = Buffer.byteLength(line) + Number(newline >= 0);
-        if (keyBytes + bytes > 64 * 1024) {
-          if (keyBytes <= 64 * 1024) yield "[truncated private key; continuation in private run files]\n";
-          privateContinuation?.(line + (newline >= 0 ? "\n" : ""));
+        if (escapedKey) {
+          const bodyLen = escapedBody.exec(pending)![0].length;
+          const rest = pending.slice(bodyLen);
+          const finish = end.exec(rest);
+          if (finish?.index === 0) {
+            const consumed = pending.slice(0, bodyLen + finish[0].length);
+            const notice = recordKeyBytes(consumed);
+            if (notice) yield notice;
+            pending = rest.slice(finish[0].length);
+            inKey = false;
+            escapedKey = null;
+            shortKeyLine = false;
+            continue;
+          }
+          if (rest === "") {
+            if (pending.length < retain) break;
+            const notice = recordKeyBytes(pending);
+            if (notice) yield notice;
+            pending = "";
+            break;
+          }
+          if ((/^\\+$/.test(rest) && rest.length < 16) || couldBeEndPrefix(rest)) {
+            if (bodyLen > 0) {
+              const notice = recordKeyBytes(pending.slice(0, bodyLen));
+              if (notice) yield notice;
+              pending = rest;
+            }
+            break;
+          }
+          if (bodyLen > 0) {
+            const notice = recordKeyBytes(pending.slice(0, bodyLen));
+            if (notice) yield notice;
+          }
+          pending = rest;
+          inKey = false;
+          escapedKey = null;
+          shortKeyLine = false;
+          yield "[truncated private key]";
+          continue;
         }
-        keyBytes += bytes;
+        const line = pending.slice(0, newline < 0 ? undefined : newline);
+        const finish = end.exec(line);
+        if (!finish) {
+          if (newline < 0 && couldBeEndPrefix(line)) break;
+          if (shortKeyLine || /[^A-Za-z0-9+/=\r]/.test(line)) {
+            inKey = false;
+            escapedKey = null;
+            shortKeyLine = false;
+            yield "[truncated private key]\n";
+            continue;
+          }
+          if (newline < 0 && pending.length < retain) break;
+        }
+        if (finish) {
+          const afterEnd = line.slice(finish.index + finish[0].length);
+          const endWholeLine = afterEnd.replace(/\r$/, "") === "";
+          const consumed = endWholeLine
+            ? line + (newline >= 0 ? "\n" : "")
+            : line.slice(0, finish.index + finish[0].length);
+          const notice = recordKeyBytes(consumed);
+          if (notice) yield notice;
+          pending = endWholeLine
+            ? (newline < 0 ? "" : pending.slice(newline + 1))
+            : pending.slice(finish.index + finish[0].length);
+          inKey = false;
+          escapedKey = null;
+          shortKeyLine = false;
+          continue;
+        }
+        shortKeyLine = newline >= 0 && line.length > 0 && line.trimEnd().length < 40;
+        const notice = recordKeyBytes(line + (newline >= 0 ? "\n" : ""));
+        if (notice) yield notice;
         pending = newline < 0 ? "" : pending.slice(newline + 1);
-        if (end.test(line)) inKey = false;
         continue;
       }
       const start = begin.exec(pending);
       if (start) {
-        yield redact(pending.slice(0, start.index)) + "[redacted private key]\n";
-        pending = pending.slice(start.index + start[0].length).replace(/^\r?\n/, "");
+        yield redact(pending.slice(0, start.index)) + "[redacted private key]";
+        pending = pending.slice(start.index + start[0].length);
         inKey = true;
+        escapedKey = null;
         keyBytes = 0;
         shortKeyLine = false;
         continue;

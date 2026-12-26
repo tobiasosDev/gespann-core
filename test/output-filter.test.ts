@@ -67,3 +67,45 @@ test("a planned check keeps its identity in the worker protocol", () => {
   assert.equal(progress.checks[0]?.result, check.result);
   assert.notEqual(progress.metadata.checks[0]?.id, check.id);
 });
+
+test("JSON-escaped PEM private keys split across chunks never leak key material", async () => {
+  const beginPem = ["-----BEGIN", "PRIVATE KEY-----"].join(" ");
+  const endPem = ["-----END", "PRIVATE KEY-----"].join(" ");
+  const partA = "MIIEfixtureSecretBodyPartOne0123456789abcdef";
+  const partB = "MIIEfixtureSecretBodyPartTwofedcba9876543210";
+  const cases: { name: string; chunks: string[]; expectAfter: string }[] = [
+    {
+      name: "split mid-body",
+      chunks: [`{"key":"${beginPem}\\n${partA}`, `${partB}\\n${endPem}","after":"ok"}\n`],
+      expectAfter: '","after":"ok"}\n',
+    },
+    {
+      name: "split inside escape and END marker",
+      chunks: [`{"key":"${beginPem}\\`, `n${partA}\\r\\n${partB}\\n-----END PRI`, `VATE KEY-----","after":"ok"}\n`],
+      expectAfter: '","after":"ok"}\n',
+    },
+    {
+      name: "double-escaped JSON string",
+      chunks: [`{"nested":"\\"${beginPem}\\\\n${partA}`, `${partB}\\\\n${endPem}\\"","after":"ok"}\n`],
+      expectAfter: '\\"","after":"ok"}\n',
+    },
+    {
+      name: "truncated escaped PEM without END",
+      chunks: [`{"key":"${beginPem}\\n${partA}`, `${partB}","after":"ok"}\n`],
+      expectAfter: '","after":"ok"}\n',
+    },
+    {
+      name: "multiline PEM with split END marker after short line",
+      chunks: [`before\n${beginPem}\n${partA.slice(0, 12)}\n-----END PRI`, `VATE KEY-----\nafter\n`],
+      expectAfter: "after\n",
+    },
+  ];
+  for (const c of cases) {
+    let output = "";
+    for await (const part of filteredOutput((async function* () { yield* c.chunks; })(), [])) output += part;
+    assert.ok(output.includes("[redacted private key]"), `${c.name}: missing redaction marker`);
+    assert.ok(!output.includes(partA), `${c.name}: leaked partA in ${JSON.stringify(output)}`);
+    assert.ok(!output.includes(partB), `${c.name}: leaked partB in ${JSON.stringify(output)}`);
+    assert.ok(output.includes(c.expectAfter), `${c.name}: dropped trailing JSON in ${JSON.stringify(output)}`);
+  }
+});
