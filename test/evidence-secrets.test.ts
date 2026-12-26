@@ -41,13 +41,16 @@ function setup(t: { after: (fn: () => void) => void }) {
   db.setAccessKey(p, "MAPS_API_KEY", sealed(PLAIN.access), "…3e4f");
   const at = new Date().toISOString();
   const all = Object.values(PLAIN).join(" ");
+  const projectSecrets = Object.entries(PLAIN).filter(([k]) => k !== "output").map(([, v]) => v).join(" ");
+  db.sql.prepare("update projects set setup_error=? where id=?").run(`setup failed with ${projectSecrets}`, p);
   const run = Number(db.sql.prepare("insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished, error) values (?, 7, ?, ?, ?, 'main', 'done', 'PASS', ?, ?, '[]', ?, ?, ?, ?)").run(
     p, `uses ${all}`, "b".repeat(40), "a".repeat(40),
     JSON.stringify({ outcome: "PASS", problems: [], verdict: { verdict: "PASS", summary: `saw ${all}`, checks: [], proof: [] } }), "0".repeat(32), at, at, at, all,
   ).lastInsertRowid);
   // The orchestrator's journal (orchestrator/src/journal.rs): the run's credentials, sealed as one JSON list.
   db.sql.exec("create table if not exists job_steps (job_id integer not null, key text not null, result text not null, primary key (job_id, key))");
-  const job = Number(db.sql.prepare("insert into jobs (project_id, kind, status, run_id, created) values (?, 'run', 'done', ?, ?)").run(p, run, at).lastInsertRowid);
+  const job = Number(db.sql.prepare("insert into jobs (project_id, kind, status, run_id, error, created) values (?, 'run', 'done', ?, ?, ?)").run(p, run, `job saw ${all}`, at).lastInsertRowid);
+  db.sql.prepare("insert into jobs (project_id, kind, status, log, error, created) values (?, 'setup', 'failed', ?, ?, ?)").run(p, `setup log ${projectSecrets}`, `setup err ${projectSecrets}`, at);
   db.sql.prepare("insert into job_steps (job_id, key, result) values (?, 'output.credentials', ?)").run(job, sealed(JSON.stringify([PLAIN.output])));
   const server = createApp({ config, db, github: () => { throw new Error("no github in this test"); }, githubReady: () => false });
   const pages = async () => {
@@ -62,11 +65,20 @@ function setup(t: { after: (fn: () => void) => void }) {
 }
 
 test("the project list, a project, its runs and a run load with every kind of stored secret, and none of them shows", async (t) => {
-  const { pages } = setup(t);
-  for (const { path, status, body } of await pages()) {
+  const { p, pages } = setup(t);
+  const answers = await pages();
+  for (const { path, status, body } of answers) {
     assert.equal(status, 200, path);
     for (const [kind, plain] of Object.entries(PLAIN)) assert.equal(body.includes(plain), false, `${path} shows the ${kind} secret`);
   }
+  const project = JSON.parse(answers.find((a) => a.path === `/api/projects/${p}`)!.body) as {
+    setup_error: string;
+    jobs: { kind: string; status: string; error: string | null; log: string }[];
+  };
+  assert.match(project.setup_error, /\[redacted run credential/);
+  assert.deepEqual(project.jobs.map((j) => `${j.kind}:${j.status}`).sort(), ["run:done", "setup:failed"]);
+  assert.match(project.jobs.find((j) => j.kind === "run")!.error ?? "", /\[redacted run credential/);
+  assert.match(project.jobs.find((j) => j.kind === "setup")!.log, /\[redacted run credential/);
 });
 
 test("the project list sends of the newest run only the fields it shows", async (t) => {

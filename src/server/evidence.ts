@@ -23,12 +23,11 @@ function readable<T>(what: string, read: () => T): T | undefined {
   }
 }
 
-export function evidenceFilter(db: Db, run: number, open?: (sealed: string) => string) {
-  if (!open) return outputFilter();
-  const values: string[] = [];
+function collectProjectSecrets(db: Db, projectId: number, open: (sealed: string) => string): string[] | null {
   const owner = db.sql.prepare(`select u.id, u.codex_auth, u.grok_auth, u.claude_key, u.grok_key, u.copilot_key, u.openrouter_key
-    from runs r join projects p on p.id=r.project_id join users u on u.id=p.owner_id where r.id=?`).get(run);
-  if (!owner) return outputFilter();
+    from projects p join users u on u.id=p.owner_id where p.id=?`).get(projectId);
+  if (!owner) return null;
+  const values: string[] = [];
   function collect(entry: unknown) {
     if (entry && typeof entry === "object") for (const [name, field] of Object.entries(entry)) {
       if (typeof field === "string" && /^(?:key|access_token|refresh_token|id_token|OPENAI_API_KEY)$/i.test(name)) values.push(field);
@@ -45,20 +44,44 @@ export function evidenceFilter(db: Db, run: number, open?: (sealed: string) => s
       if (value !== undefined) values.push(value);
     }
   }
-  for (const row of db.sql.prepare("select project_id, name, sealed from project_access where project_id=(select project_id from runs where id=?)").all(run)) {
+  for (const row of db.sql.prepare("select project_id, name, sealed from project_access where project_id=?").all(projectId)) {
     const value = readable(`project access ${String(row.name)} of project ${String(row.project_id)}`, () => open(String(row.sealed)));
     if (value !== undefined) values.push(value);
   }
-  if (db.sql.prepare("select 1 from sqlite_master where type='table' and name='job_steps'").get()) {
-    for (const row of db.sql.prepare("select s.job_id, s.key, s.result from job_steps s join jobs j on j.id=s.job_id where j.run_id=? and (s.key='output.credentials' or s.key glob 'output.checkout.*')").all(run)) {
-      const list = readable(`job ${String(row.job_id)} ${String(row.key)}`, () => JSON.parse(open(String(row.result))) as unknown);
-      if (Array.isArray(list)) values.push(...list.filter((value): value is string => typeof value === "string"));
-    }
+  return values;
+}
+
+function collectJobSteps(db: Db, sql: string, param: number, open: (sealed: string) => string): string[] {
+  if (!db.sql.prepare("select 1 from sqlite_master where type='table' and name='job_steps'").get()) return [];
+  const values: string[] = [];
+  for (const row of db.sql.prepare(sql).all(param)) {
+    const list = readable(`job ${String(row.job_id)} ${String(row.key)}`, () => JSON.parse(open(String(row.result))) as unknown);
+    if (Array.isArray(list)) values.push(...list.filter((value): value is string => typeof value === "string"));
   }
+  return values;
+}
+
+export function projectEvidenceFilter(db: Db, projectId: number, open?: (sealed: string) => string, jobId?: number) {
+  if (!open) return outputFilter();
+  const values = collectProjectSecrets(db, projectId, open);
+  if (!values) return outputFilter();
+  if (jobId !== undefined) {
+    values.push(...collectJobSteps(db, "select job_id, key, result from job_steps where job_id=? and (key='output.credentials' or key glob 'output.checkout.*')", jobId, open));
+  }
+  const seed = db.evidenceSeed && `${db.evidenceSeed}:${jobId ?? `project:${projectId}`}`;
+  return outputFilter(values, seed);
+}
+
+export function evidenceFilter(db: Db, run: number, open?: (sealed: string) => string) {
+  if (!open) return outputFilter();
+  const row = db.sql.prepare("select project_id, files from runs where id=?").get(run);
+  if (!row) return outputFilter();
+  const values = collectProjectSecrets(db, Number(row.project_id), open);
+  if (!values) return outputFilter();
+  values.push(...collectJobSteps(db, "select s.job_id, s.key, s.result from job_steps s join jobs j on j.id=s.job_id where j.run_id=? and (s.key='output.credentials' or s.key glob 'output.checkout.*')", run, open));
   const seed = db.evidenceSeed && `${db.evidenceSeed}:${db.jobOfRun(run)?.id ?? run}`;
   const filter = outputFilter(values, seed);
-  const row = db.sql.prepare("select files from runs where id=?").get(run);
-  const names = JSON.parse(String(row?.files ?? "[]")) as string[];
+  const names = JSON.parse(String(row.files ?? "[]")) as string[];
   const aliases = new Map<string, string>();
   for (const name of names) {
     if (filter(name) === name) continue;

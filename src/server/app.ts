@@ -460,7 +460,10 @@ export function createApp(d: AppDeps): Hono<Env> {
     const job = db.jobs(run.project_id, 500).find((j) => j.run_id === run.id);
     return c.json(filterEvidence({ ...run, verdict: run.verdict ? JSON.parse(run.verdict) : null, files: JSON.parse(run.files), job: job ? { status: job.status, error: job.error, log: job.log } : null }, db.evidence(run.id)));
   });
-  app.get("/ops/projects/:id/jobs", (c) => c.json(db.jobs(Number(c.req.param("id")), 20).map((job) => job.run_id ? filterEvidence(job, db.evidence(job.run_id)) : job)));
+  app.get("/ops/projects/:id/jobs", (c) => {
+    const projectId = Number(c.req.param("id"));
+    return c.json(db.jobs(projectId, 20).map((job) => filterEvidence(job, job.run_id ? db.evidence(job.run_id) : db.projectEvidence(projectId, job.id))));
+  });
 
   app.get("/api/me", (c) => {
     const u = c.get("user");
@@ -948,6 +951,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const trackerPolicy = { ...savedPolicy, jiraProjects: [...new Set([...savedPolicy.jiraProjects, ...legacyProjects])] };
     return c.json({
       ...rest,
+      setup_error: rest.setup_error ? db.projectEvidence(p.id)(rest.setup_error) : rest.setup_error,
       codex: config.codexEndpoint ? "connected" : (owner?.codex_state ?? "none"),
       codex_account: config.codexEndpoint ? "own endpoint" : (owner?.codex_account ?? null),
       codex_model: owner?.codex_model ?? null,
@@ -981,7 +985,8 @@ export function createApp(d: AppDeps): Hono<Env> {
       /** All of the project's runs by how they ended, so the list can say how many it does not show yet. */
       run_counts: db.runCounts(p.id),
       closed: db.closedPrs(p.id),
-      jobs: db.jobs(p.id, 30).map((j) => ({ ...j, log: j.kind === "run" ? "" : j.log })),
+      jobs: db.jobs(p.id, 30).map((j) =>
+        filterEvidence({ ...j, log: j.kind === "run" ? "" : j.log }, j.run_id ? db.evidence(j.run_id) : db.projectEvidence(p.id, j.id))),
     });
   });
 

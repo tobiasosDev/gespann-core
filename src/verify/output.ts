@@ -65,6 +65,7 @@ export function filterEvidence<T>(value: T, filter: (text: string) => string, sc
     if (schema !== "metadata") {
       if (schema === "run" && ((path === "token" && /^[0-9a-f]{32}$/.test(field)) ||
         (["head", "base"].includes(path) && /^[0-9a-f]{40,64}$/.test(field)) ||
+        (path === "kind" && /^(login|setup|run|suggest|release)$/.test(field)) ||
         (path === "status" && /^(queued|running|done|failed|cancelled)$/.test(field)))) return field;
       if (schema === "progress" || (schema === "run" && path.startsWith("progress."))) {
         const key = schema === "progress" ? path : path.slice("progress.".length);

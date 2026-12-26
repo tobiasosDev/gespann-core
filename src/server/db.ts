@@ -1,6 +1,6 @@
 import { SIGN_IN_LIMITS, type SignInLimits } from "./config.ts";
 import type { CiDecision } from "./jobs.ts";
-import { evidenceFilter } from "./evidence.ts";
+import { evidenceFilter, projectEvidenceFilter } from "./evidence.ts";
 import { outputFilter } from "../verify/output.ts";
 import { closeTimingWriter, TIMING_SCHEMA, waitPhase } from "./timings.ts";
 import type { ProjectRole } from "./roles.ts";
@@ -594,6 +594,7 @@ export class Db {
   evidenceSeed?: string;
   openEvidenceSecret?: (sealed: string) => string;
   evidence(run: number) { return evidenceFilter(this, run, this.openEvidenceSecret); }
+  projectEvidence(projectId: number, jobId?: number) { return projectEvidenceFilter(this, projectId, this.openEvidenceSecret, jobId); }
   readonly path: string;
   constructor(path: string, options: { exclusive?: boolean } = {}) {
     this.path = path;
@@ -1738,8 +1739,8 @@ export class Db {
   }
 
   appendLog(id: number, line: string): void {
-    const run = this.one<{ run_id: number | null }>("select run_id from jobs where id=?", id)?.run_id;
-    const filter = run ? this.evidence(run) : filterLog;
+    const job = this.one<{ project_id: number; run_id: number | null }>("select project_id, run_id from jobs where id=?", id);
+    const filter = job?.run_id ? this.evidence(job.run_id) : job ? this.projectEvidence(job.project_id, id) : filterLog;
     this.run("update jobs set log = substr(log || ?, -200000) where id = ?", `${now().slice(11, 19)} ${filter(line)}\n`, id);
   }
 
