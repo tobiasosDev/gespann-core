@@ -108,4 +108,20 @@ test("JSON-escaped PEM private keys split across chunks never leak key material"
     assert.ok(!output.includes(partB), `${c.name}: leaked partB in ${JSON.stringify(output)}`);
     assert.ok(output.includes(c.expectAfter), `${c.name}: dropped trailing JSON in ${JSON.stringify(output)}`);
   }
+
+  // JSON serializers may escape `/` as `\/`, `\\/` or `\u002f`: every single byte split must stay redacted.
+  const slashPayloads = [
+    `{"key":"${beginPem}\\nMIIE\\/secretA+part\\/One=\\nMIIE\\/secretB+part\\/Two=\\n${endPem}","after":"ok"}\n`,
+    `{"nested":"\\"${beginPem}\\\\nMIIE\\\\/secretA+part\\\\/One=\\\\nMIIE\\\\/secretB+part\\\\/Two=\\\\n${endPem}\\"","after":"ok"}\n`,
+    `{"key":"${beginPem}\\u000aMIIE\\u002fsecretA\\u002bpart\\u002fOne\\u003d\\u000aMIIE\\u002fsecretB\\u002bpart\\u002fTwo\\u003d\\u000a${endPem}","after":"ok"}\n`,
+  ];
+  for (const payload of slashPayloads) {
+    for (let i = 1; i < payload.length; i++) {
+      let output = "";
+      for await (const part of filteredOutput((async function* () { yield payload.slice(0, i); yield payload.slice(i); })(), [])) output += part;
+      assert.ok(output.includes("[redacted private key]"), `split ${i}: missing marker in ${JSON.stringify(output)}`);
+      assert.ok(!output.includes("secretA") && !output.includes("secretB"), `split ${i}: leaked PEM body in ${JSON.stringify(output)}`);
+      assert.ok(output.includes(',"after":"ok"}\n'), `split ${i}: dropped trailing JSON in ${JSON.stringify(output)}`);
+    }
+  }
 });

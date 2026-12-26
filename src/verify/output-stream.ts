@@ -3,7 +3,10 @@ import { outputFilter } from "./output.ts";
 const begin = /-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----/;
 const end = /-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----/;
 const endSuffix = "PRIVATE KEY-----";
-const escapedBody = /^(?:[A-Za-z0-9+/=]|\\+[rn])*/;
+const escapedUnit = /(?:[A-Za-z0-9+/=]|\\+(?:[rn/]|u00(?:0[aAdD]|2[bBfF]|3[dD])))/;
+const escapedBody = new RegExp(`^${escapedUnit.source}*`);
+const escapedStart = new RegExp(`^${escapedUnit.source}`);
+const partialEscape = /^\\+(?:u(?:0(?:0[023]?)?)?)?$/;
 
 function couldBeEndPrefix(text: string): boolean {
   if (!text || text.length > 64) return false;
@@ -42,14 +45,14 @@ export async function* filteredOutput(chunks: AsyncIterable<string>, values: str
       const newline = pending.indexOf("\n");
       if (inKey) {
         if (escapedKey === null) {
-          if (pending === "" || pending === "\r" || (/^\\+$/.test(pending) && pending.length < 16)) break;
+          if (pending === "" || pending === "\r" || (partialEscape.test(pending) && pending.length < 24)) break;
           if (/^\r?\n/.test(pending)) {
             escapedKey = false;
             pending = pending.replace(/^\r?\n/, "");
             yield "\n";
             continue;
           }
-          if (/^\\+[rn]/.test(pending) || /^[A-Za-z0-9+/=]/.test(pending)) {
+          if (escapedStart.test(pending)) {
             escapedKey = true;
             continue;
           }
@@ -85,7 +88,7 @@ export async function* filteredOutput(chunks: AsyncIterable<string>, values: str
             pending = "";
             break;
           }
-          if ((/^\\+$/.test(rest) && rest.length < 16) || couldBeEndPrefix(rest)) {
+          if ((partialEscape.test(rest) && rest.length < 24) || couldBeEndPrefix(rest)) {
             if (bodyLen > 0) {
               const notice = recordKeyBytes(pending.slice(0, bodyLen));
               if (notice) yield notice;
