@@ -1154,6 +1154,28 @@ async fn setup_requires_a_teardown_summary_even_when_the_copy_answers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_redacts_notes_and_checks_before_job_end_deletes_output_credentials() {
+    let w = world("setup", None).await;
+    let raw_auth: String = w.ctx.db.with(|c| c.query_row("select codex_auth from users where id = 1", [], |r| r.get(0))).unwrap();
+    let auth: serde_json::Value = serde_json::from_str(&codex::open(SECRET, &raw_auth).unwrap()).unwrap();
+    let access = auth["tokens"]["access_token"].as_str().unwrap().to_string();
+    w.sb.state(|s| {
+        s.files.insert(format!("{SB}/gespann/project/verify.yml"), b"version: 1".to_vec());
+        s.files.insert(format!("{SB}/gespann/project/NOTES.md"), format!("notes saw {access}").into_bytes());
+        s.files.insert(format!("{SB}/gespann/project/CHECKS.md"), format!("check saw {access}").into_bytes());
+    });
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("setup ends");
+    assert!(w.ctx.db.step_get(1, "output.credentials").unwrap().is_none(), "finish_job deletes output.credentials");
+    let p = w.ctx.db.project(1).unwrap().unwrap();
+    let notes: String = w.ctx.db.with(|c| c.query_row("select coalesce(notes, '') from projects where id = 1", [], |r| r.get(0))).unwrap();
+    assert!(!notes.contains(&access), "projects.notes leaked setup credential: {notes}");
+    assert!(notes.contains("[redacted run credential"), "projects.notes missing redaction marker: {notes}");
+    assert!(!p.criteria.contains(&access), "projects.criteria leaked setup credential: {}", p.criteria);
+    assert!(p.criteria.contains("[redacted run credential"), "projects.criteria missing redaction marker: {}", p.criteria);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_with_unconfirmed_teardown_does_not_start_a_repair() {
     let w = repaired_world().await;
     w.sb.state(|s| s.finish_without_summary = true);

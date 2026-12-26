@@ -120,8 +120,8 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
     }
     let recipe = sb.read_file(&b.id, &b.recipe).await?.filter(|r| !r.is_empty()).ok_or_else(|| anyhow!("{name} wrote no {}", b.recipe))?;
     recipe_check(cx, b, &b.recipe).await?;
-    let notes = sb.read_file(&b.id, &format!("{}/NOTES.md", b.project)).await?;
-    let checks = sb.read_file(&b.id, &format!("{}/CHECKS.md", b.project)).await?.unwrap_or_default().trim().to_string();
+    let notes = sb.read_file(&b.id, &format!("{}/NOTES.md", b.project)).await?.map(|s| cx.public(&s));
+    let checks = cx.public(&sb.read_file(&b.id, &format!("{}/CHECKS.md", b.project)).await?.unwrap_or_default()).trim().to_string();
     let proof_dir = format!("{}/projects/{}", cx.ctx.cfg.data_dir, p.id);
     std::fs::create_dir_all(&proof_dir)?;
     let proof = async { anyhow::Ok(std::fs::write(format!("{proof_dir}/setup-proof.png"), sb.download(&b.id, &format!("{}/setup-proof.png", b.project)).await?)?) };

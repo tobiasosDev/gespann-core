@@ -359,7 +359,7 @@ pub(crate) async fn keep_fixed(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, bas
         cx.jr
             .step("repair.save", || async move {
                 let recipe = sb.read_file(&b.id, &format!("{snap}/project/verify.yml")).await?.unwrap_or_default();
-                let notes = sb.read_file(&b.id, &format!("{snap}/project/NOTES.md")).await?;
+                let notes = sb.read_file(&b.id, &format!("{snap}/project/NOTES.md")).await?.map(|s| cx.public(&s));
                 let _one = cx.ctx.locks.lock("publishing", p.id).await;
                 // The recipe and notes are saved before the staged copy goes (`save_bundle_if`).
                 save_bundle_if(cx, p, b, snap, base, || db.update_project(p.id, &[("recipe", text(recipe)), ("notes", opt_text(notes))])).await

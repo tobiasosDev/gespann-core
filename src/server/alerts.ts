@@ -82,9 +82,8 @@ export async function alertJobEnded(d: AlertDeps, jobId: number): Promise<void> 
   const rule = alertRules(d.db, p.owner_id).find((r) => r.id === c.hit);
   if (!owner?.email || !rule?.on || streak.mailed || streak.count < rule.after) return;
   if (!d.db.claimStreakMail(p.id, c.hit, job.id, rule.after)) return;
-  const raw = alertMail(d.config.baseUrl, c.hit, streak.count, p, job, run, owner);
   const filter = run ? d.db.evidence(run.id) : d.db.projectEvidence(p.id, job.id);
-  const mail = { ...raw, text: filter(raw.text) };
+  const mail = alertMail(d.config.baseUrl, c.hit, streak.count, p, job, run, owner, filter);
   try {
     await d.mailer.send(mail);
   } catch (err) {
@@ -107,11 +106,11 @@ function summaryOf(run: Run | null): string {
   }
 }
 
-export function alertMail(baseUrl: string, category: StreakCategory, count: number, p: Project, job: Job, run: Run | null, owner: User): Mail {
+export function alertMail(baseUrl: string, category: StreakCategory, count: number, p: Project, job: Job, run: Run | null, owner: User, filter: (text: string) => string = (text) => text): Mail {
   const repo = p.repo;
   const times = count > 1 ? ` ${count} times in a row` : "";
   const ref = run ? `PR #${run.pr}` : "a PR";
-  const pr = run ? `${ref}${run.title ? `, "${run.title}"` : ""}` : ref;
+  const pr = run ? `${ref}${run.title ? `, "${filter(run.title)}"` : ""}` : ref;
   let subject: string;
   let lead: string;
   let reason: string;
@@ -140,7 +139,7 @@ export function alertMail(baseUrl: string, category: StreakCategory, count: numb
   }
   const lines = [`Hi ${owner.name || owner.login},`, "", lead, ""];
   if (count > 1 && run && category !== "setup") lines.push(`Last: ${pr}`);
-  if (reason) lines.push(`Reason: ${firstLines(reason)}`);
+  if (reason) lines.push(`Reason: ${firstLines(filter(reason))}`);
   lines.push(`Details: ${link}`, "");
   lines.push("No further mail about this until it stops and starts again.");
   lines.push(`Change these mails or turn them off: ${baseUrl}/settings#mail`);

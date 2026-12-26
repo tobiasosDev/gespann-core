@@ -141,12 +141,18 @@ test("one unreadable stored secret leaves the pages up, the other secrets hidden
 test("setup_error, MCP setup_status, and setup alert mails redact journaled and stored setup secrets", async (t) => {
   const { db, config, server, p, owner } = setup(t);
   const setupJournalSecret = fake("setup", "checkout", "journal", "9d8c7b6a");
+  const splitPrefix = setupJournalSecret.slice(0, 14);
+  const splitSuffix = setupJournalSecret.slice(14);
   const at = new Date().toISOString();
+  // Put a wrapped secret across the log_tail line boundary (last 40 lines) and straddling the 600-char alert cap & 4000-char notes cap.
+  const wrappedLog = `${splitPrefix}\n${splitSuffix}\n${Array.from({ length: 39 }, (_, i) => `line ${i}`).join("\n")}`;
+  const straddlingErr = `${"e".repeat(588)}${setupJournalSecret} after`;
+  const straddlingNotes = `${"n".repeat(3988)}${setupJournalSecret} after`;
   const setupJob = Number(
     db.sql.prepare("insert into jobs (project_id, kind, status, log, error, created) values (?, 'setup', 'failed', ?, ?, ?)").run(
       p,
-      `setup log leaked ${PLAIN.access} and ${setupJournalSecret}`,
-      `setup err leaked ${PLAIN.access} and ${setupJournalSecret}`,
+      `${wrappedLog}\nsetup log leaked ${PLAIN.access} and ${setupJournalSecret}`,
+      straddlingErr,
       at,
     ).lastInsertRowid,
   );
@@ -156,18 +162,18 @@ test("setup_error, MCP setup_status, and setup alert mails redact journaled and 
   );
   db.sql.prepare("update projects set setup='failed', setup_error=?, notes=? where id=?").run(
     `setup failed with ${PLAIN.access} and ${setupJournalSecret}`,
-    `notes saw ${setupJournalSecret}`,
+    straddlingNotes,
     p,
   );
 
-  // GET /api/projects/:id must redact journaled setup secrets in setup_error as well as jobs.
+  // GET /api/projects/:id must redact journaled setup secrets in setup_error, notes, and jobs.
   const pageRes = await server.request(`/api/projects/${p}`, { headers: { Cookie: `gs=${"o".repeat(64)}`, "x-gespann": "1" } });
   assert.equal(pageRes.status, 200);
   const pageBody = await pageRes.text();
   assert.equal(pageBody.includes(setupJournalSecret), false, "GET /api/projects/:id leaked journaled setup secret");
   assert.equal(pageBody.includes(PLAIN.access), false, "GET /api/projects/:id leaked stored secret");
 
-  // MCP setup_status (both overview and per-project detail) must redact setup_error, notes, setup_job.error and log_tail.
+  // MCP setup_status (both overview and per-project detail) must redact BEFORE slicing notes (4000) and log_tail (40 lines).
   const { token } = db.createToken(owner.id, "mcp-check");
   const mcpCall = async (args: Record<string, unknown>) => {
     const res = await server.request("/mcp", {
@@ -181,16 +187,18 @@ test("setup_error, MCP setup_status, and setup alert mails redact journaled and 
   for (const [label, args] of [["overview", {}], ["projectSetup", { repo: "acme/shop" }]] as const) {
     const body = await mcpCall(args);
     assert.equal(body.includes(setupJournalSecret), false, `MCP setup_status (${label}) leaked journaled setup secret`);
+    assert.equal(body.includes(splitPrefix), false, `MCP setup_status (${label}) leaked truncated prefix of journaled setup secret`);
+    assert.equal(body.includes(splitSuffix), false, `MCP setup_status (${label}) leaked truncated suffix of journaled setup secret`);
     assert.equal(body.includes(PLAIN.access), false, `MCP setup_status (${label}) leaked stored secret`);
     assert.match(body, /\[redacted run credential/, `MCP setup_status (${label}) missing redaction marker`);
   }
 
-  // Setup failure alert mail must redact stored and journaled secrets too.
+  // Setup failure alert mail must redact BEFORE truncating reason at 600 chars.
   db.sql.prepare("update users set email='owner@example.test' where id=?").run(owner.id);
   const sent: { text: string }[] = [];
   await alertJobEnded({ db, config, mailer: { sends: true, send: async (m) => { sent.push(m); } } }, setupJob);
   assert.equal(sent.length, 1);
   assert.equal(sent[0]!.text.includes(setupJournalSecret), false, "alert mail leaked journaled setup secret");
-  assert.equal(sent[0]!.text.includes(PLAIN.access), false, "alert mail leaked stored secret");
-  assert.match(sent[0]!.text, /\[redacted run credential/);
+  assert.equal(sent[0]!.text.includes(splitPrefix), false, "alert mail leaked truncated prefix across 600-char boundary");
+  assert.match(sent[0]!.text, /\[redacted /);
 });

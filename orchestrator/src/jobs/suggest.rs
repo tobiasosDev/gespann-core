@@ -62,7 +62,7 @@ async fn run_suggest(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<()> {
         Some(t) => Some(t),
         None => sb.read_file(&b.id, &format!("{}/suggest-last.txt", b.gespann)).await?,
     };
-    let suggestion = text_of.unwrap_or_default().trim().to_string();
+    let suggestion = cx.public(&text_of.unwrap_or_default()).trim().to_string();
     if suggestion.is_empty() {
         bail!("{}", if r.timed_out { format!("{name} took longer than 20 minutes") } else { format!("{name} proposed nothing (exit {}): {}", js_code(r.exit_code), tail(&r.tail, 500)) });
     }

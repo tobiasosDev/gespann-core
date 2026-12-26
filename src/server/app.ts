@@ -949,6 +949,8 @@ export function createApp(d: AppDeps): Hono<Env> {
       ...rest,
       setup_error: rest.setup_error ? projectFilter(rest.setup_error) : rest.setup_error,
       notes: rest.notes ? projectFilter(rest.notes) : rest.notes,
+      criteria: rest.criteria ? projectFilter(rest.criteria) : rest.criteria,
+      suggestion: rest.suggestion ? projectFilter(rest.suggestion) : rest.suggestion,
       codex: config.codexEndpoint ? "connected" : (owner?.codex_state ?? "none"),
       codex_account: config.codexEndpoint ? "own endpoint" : (owner?.codex_account ?? null),
       codex_model: owner?.codex_model ?? null,
