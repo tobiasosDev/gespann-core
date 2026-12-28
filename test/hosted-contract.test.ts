@@ -21,13 +21,15 @@ const readyMs = Date.parse(started) + 5_000;
 test("server module, worker API and metering contract", async t => {
   const { createApp } = await source<typeof import("../src/server/app.ts")>("app");
   const { Db } = await source<typeof import("../src/server/db.ts")>("db");
+  const { closeTimingWriter } = await source<typeof import("../src/server/timings.ts")>("timings");
   const { loadConfig } = await source<typeof import("../src/server/config.ts")>("config");
   const { loadServerModule } = await source<typeof import("../src/server/extension.ts")>("extension");
   const { internalToken } = await source<typeof import("../src/server/internal.ts")>("internal");
   const dataDir = mkdtempSync(join(tmpdir(), "gespann-module-contract-"));
   const config = loadConfig({ DATA_DIR: dataDir, SESSION_SECRET: secret });
   const db = new Db(config.dbPath);
-  t.after(() => {
+  t.after(async () => {
+    await closeTimingWriter(db);
     db.sql.close();
     rmSync(dataDir, { force: true, recursive: true });
   });

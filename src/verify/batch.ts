@@ -158,8 +158,8 @@ const CHROME_CANDIDATES = [
 ];
 
 export function findChromeBinary(): string | undefined {
-  for (const p of CHROME_CANDIDATES) {
-    if (existsSync(p)) return p;
+  for (const p of [process.env.CHROME_PATH, process.env.CHROMIUM_PATH, ...CHROME_CANDIDATES]) {
+    if (p && existsSync(p)) return p;
   }
   const which = spawnSync("sh", ["-c", "command -v google-chrome google-chrome-stable chromium chromium-browser 2>/dev/null | head -n 1"], {
     encoding: "utf8",
@@ -1339,13 +1339,14 @@ export async function runAssertions(
         return matches(actual);
       }, assertWaitMs);
       waited = true;
+      const text = actual ?? "";
       if (a.equals !== undefined) {
-        const ok = (actual ?? "").trim() === a.equals.trim();
-        results.push({ ok, detail: ok ? `${a.selector} == "${a.equals}"` : `${a.selector}: expected "${a.equals}", got "${(actual ?? "").trim().slice(0, 120)}"` });
+        const ok = actual !== null && text.trim() === a.equals.trim();
+        results.push({ ok, detail: actual === null ? `selector not found: ${a.selector}` : ok ? `${a.selector} == "${a.equals}"` : `${a.selector}: expected "${a.equals}", got "${text.trim().slice(0, 120)}"` });
       }
       if (a.contains !== undefined) {
-        const ok = (actual ?? "").includes(a.contains);
-        results.push({ ok, detail: ok ? `${a.selector} contains "${a.contains}"` : `${a.selector}: missing "${a.contains}" in "${(actual ?? "").trim().slice(0, 120)}"` });
+        const ok = actual !== null && text.includes(a.contains);
+        results.push({ ok, detail: actual === null ? `selector not found: ${a.selector}` : ok ? `${a.selector} contains "${a.contains}"` : `${a.selector}: missing "${a.contains}" in "${text.trim().slice(0, 120)}"` });
       }
     } else if (a.selector) {
       const selector = a.selector;

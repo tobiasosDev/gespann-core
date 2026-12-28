@@ -139,12 +139,14 @@ function isSchemaKey(schema: Schema, path: string, key: string): boolean {
 
 /** Only the caller knows whether a JSON object is a protocol response or arbitrary evidence. */
 export function filterEvidence<T>(value: T, filter: (text: string) => string, schema: Schema = "run"): T {
-  const visit = (field: unknown, path: string): unknown => {
+  const visit = (field: unknown, path: string | null): unknown => {
+    // An untrusted field name must never reset its descendants to the trusted outer DTO.
+    if (path === null) return filterEvidence(field, filter, "metadata");
     if (Array.isArray(field)) return field.map(entry => visit(entry, path + "[]"));
     if (field && typeof field === "object") {
       return Object.fromEntries(Object.entries(field).map(([key, entry]) => [
         isSchemaKey(schema, path, key) ? key : filter(key),
-        visit(entry, /[.\[\]]/.test(key) ? "metadata." : path ? path + "." + key : key),
+        visit(entry, schema !== "values" && /[.\[\]]/.test(key) ? null : path ? path + "." + key : key),
       ]));
     }
     if (typeof field !== "string") return field;

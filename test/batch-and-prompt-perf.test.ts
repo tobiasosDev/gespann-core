@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { imageLooksBlank, playwrightSearchDirs, resolvePlaywrightBrowsersPath, resolveStepUrl, runAssertions, safeShotName } from "../src/verify/batch.ts";
+import { findChromeBinary, imageLooksBlank, playwrightSearchDirs, resolvePlaywrightBrowsersPath, resolveStepUrl, runAssertions, safeShotName } from "../src/verify/batch.ts";
 import { DIFF_PATCH_FILE, DIFF_STAT_FILE, hasSpeedClaim } from "../src/verify/context.ts";
 import { basePrompt, picturePlan, promptFor, testerPrompt, type TesterInput } from "../src/verify/prompt.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
@@ -76,6 +76,21 @@ test("promptFor pre-computes diff, CI files and conditional speed rules", (t) =>
   });
   assert.match(perfPrompt, /It sends the request 100 times/);
   assert.equal(hasSpeedClaim("Reduce latency of search", ""), true);
+});
+
+test("Chrome fallback reads binary overrides when resolving the browser", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-chrome-"));
+  const chrome = join(dir, "chrome");
+  writeFileSync(chrome, "");
+  const original = process.env;
+  t.after(() => {
+    process.env = original;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env = { ...original, CHROME_PATH: chrome, CHROMIUM_PATH: process.execPath };
+  assert.equal(findChromeBinary(), chrome);
+  process.env.CHROME_PATH = join(dir, "missing");
+  assert.equal(findChromeBinary(), process.execPath);
 });
 
 test("safeShotName and resolveStepUrl validate batch inputs", () => {
@@ -224,7 +239,7 @@ test("runAssertions checks bare selector visibility and rejects malformed or unk
     isVisible: async (target: { selector?: string; text?: string }) => Boolean(target.selector && visibleSelectors.has(target.selector)),
     waitVisible: async () => false,
     waitHidden: async () => true,
-    textOf: async () => null,
+    textOf: async (selector: string) => selector === "#present" ? "" : null,
     mirrorWarnings: async () => [],
     waitForShotReady: async () => undefined,
     flushPaint: async () => undefined,
@@ -245,6 +260,14 @@ test("runAssertions checks bare selector visibility and rejects malformed or unk
   const missingSelector = await run([{ selector: "#does-not-exist" }]);
   assert.equal(missingSelector.results.length, 1);
   assert.equal(missingSelector.results[0]?.ok, false);
+
+  for (const assertion of [{ equals: "" }, { contains: "" }]) {
+    const missing = await run([{ selector: "#missing", ...assertion }]);
+    assert.equal(missing.results[0]?.ok, false);
+    assert.match(missing.results[0]?.detail ?? "", /selector not found/);
+    const empty = await run([{ selector: "#present", ...assertion }]);
+    assert.equal(empty.results[0]?.ok, true);
+  }
 
   const presentSelector = await run([{ selector: "#present" }]);
   assert.equal(presentSelector.results.length, 1);

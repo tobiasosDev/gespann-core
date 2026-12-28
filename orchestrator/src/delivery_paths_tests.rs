@@ -305,6 +305,7 @@ const READS: &[(&str, &str, &str)] = &[
     ("model_relay::resume", "reads open", "the step's own run token (short-lived, bound to the step)"),
     // Not tester credentials.
     ("jobs::boxes::git", "reads git_token", "a read-only GitHub checkout token for one command, revoked after it (expires within an hour)"),
+    ("jobs::run::observed_plans", "reads open", "the tester's own check IDs, replayed only to the same attempt for verdict reconciliation"),
     ("jobs::run::key_plan", "reads access_keys", "whether the project has stored keys, for the run's key decision; nothing goes into a sandbox"),
     ("jobs::run::key_preflight", "reads access_keys", "whether the project has stored keys, for the run's key decision; nothing goes into a sandbox"),
     ("jobs::run::attempt_tester", "reads access_keys", "the project's own service keys for prepare (docs/access.md); never on fork runs"),

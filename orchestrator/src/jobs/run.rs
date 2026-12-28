@@ -1486,33 +1486,44 @@ struct Prepared {
 }
 
 /// Keep the check fields used to reconcile a verdict. Ignore partial writes and progress notes.
-fn plan_snapshot(raw: &str) -> Option<Value> {
-    let mut plan: Value = serde_json::from_str(raw).ok()?;
-    let checks = plan.get_mut("checks")?.as_array_mut()?;
+fn plan_snapshot(progress: &Value, original: &Value) -> Option<Value> {
+    let mut checks = progress.get("checks")?.as_array()?.clone();
     if checks.is_empty() {
         return None;
     }
-    for check in checks.iter_mut() {
+    for (index, check) in checks.iter_mut().enumerate() {
         if let Some(row) = check.as_object_mut() {
             row.retain(|key, _| ["id", "expect", "flag", "state", "result", "focus"].contains(&key.as_str()));
+            // The same tester must reconcile its original IDs, even if two share a redaction marker.
+            if let Some(id) = original["checks"][index]["id"].as_str() {
+                row.insert("id".into(), Value::String(id.to_owned()));
+            }
         }
     }
     Some(json!({ "checks": checks }))
 }
 
+/// Workers before sealed plans wrote JSON arrays. Keep those readable on takeover.
+fn observed_plans(cx: &Cx<'_>, key: &str) -> Result<Option<Vec<Value>>> {
+    let Some(stored) = cx.ctx.db.step_get(cx.jr.job_id, key)? else { return Ok(None) };
+    let json = if stored.starts_with('[') { stored } else { cx.ctx.cfg.open_stored_secret(&stored)? };
+    Ok(Some(serde_json::from_str(&json)?))
+}
+
 /// Keep observed plans in the job journal so a takeover or a missing final file cannot erase them.
 async fn read_tester(cx: &Cx<'_>, b: &Sbx, live_run: Option<i64>, file: &str, key: &str, attempt: u32) -> Result<()> {
-    let raw = cx.sb().read_file(&b.id, file).await.ok().flatten().and_then(|raw| {
-        let mut progress: Value = serde_json::from_str(&raw).ok()?;
+    let (raw, plan) = cx.sb().read_file(&b.id, file).await.ok().flatten().and_then(|raw| {
+        let original: Value = serde_json::from_str(&raw).ok()?;
+        let mut progress = original.clone();
         cx.jr.json(&mut progress, "progress");
-        Some(progress.to_string())
-    });
-    if let Some(plan) = raw.as_deref().and_then(plan_snapshot) {
-        let (db, job_id) = (&cx.ctx.db, cx.jr.job_id);
-        let mut observed: Vec<Value> = db.step_get(job_id, key)?.map(|raw| serde_json::from_str(&raw)).transpose()?.unwrap_or_default();
+        Some((Some(progress.to_string()), plan_snapshot(&progress, &original)))
+    }).unwrap_or_default();
+    if let Some(plan) = plan {
+        let mut observed = observed_plans(cx, key)?.unwrap_or_default();
         if observed.last() != Some(&plan) {
             observed.push(plan);
-            db.step_put(job_id, key, &serde_json::to_string(&observed)?)?;
+            let sealed = crate::codex::seal(&cx.ctx.cfg.session_secret, &serde_json::to_string(&observed)?);
+            cx.ctx.db.step_put(cx.jr.job_id, key, &sealed)?;
             crate::timing::checks(attempt, raw.as_deref());
         }
     }
@@ -1705,7 +1716,6 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     if claims.is_none() {
         stage(cx, run.id, n, Stage::Verdict).await;
     }
-    let db = &cx.ctx.db;
     let plan_saved: bool = cx
         .jr
         .step(&k("plan.saved"), || async {
@@ -1715,8 +1725,8 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
             let result = cx
                 .jr
                 .step(&k("finish.plan"), || async {
-                    if let Some(plan) = db.step_get(cx.job.id, &k("tester.plans"))? {
-                        sb.write_file(&b.id, &format!("{dir}/work/progress-observed.json"), plan.as_bytes()).await?;
+                    if let Some(plans) = observed_plans(cx, &k("tester.plans"))? {
+                        sb.write_file(&b.id, &format!("{dir}/work/progress-observed.json"), &serde_json::to_vec(&plans)?).await?;
                     }
                     Ok(())
                 })

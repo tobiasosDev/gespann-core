@@ -122,6 +122,25 @@ test("a working override repairs a dormant field with the old server still conne
   } finally { db.sql.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("maintenance rotates sealed tester plans and leaves legacy arrays readable", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rotate-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = { ...next, dbPath: join(dir, "main.sqlite") };
+  const writer = new Db(config.dbPath);
+  writer.sql.exec("create table job_steps (job_id integer, key text, result text, primary key (job_id, key))");
+  const plan = JSON.stringify([{ checks: [{ id: "check-1" }] }]);
+  const insert = writer.sql.prepare("insert into job_steps values (?, 'a1.tester.plans', ?)");
+  insert.run(1, seal(old.sessionSecret, plan));
+  insert.run(2, plan);
+  writer.sql.close();
+  assert.equal(rotation.migrateSecrets(config), 1);
+  const db = new Db(config.dbPath);
+  t.after(() => db.sql.close());
+  const rows = db.sql.prepare("select result from job_steps order by job_id").all();
+  assert.equal(open(config.sessionSecret, String(rows[0]?.result)), plan);
+  assert.equal(rows[1]?.result, plan);
+});
+
 test("maintenance rewraps the model relay grants of steps that were running", () => {
   const dir = mkdtempSync(join(tmpdir(), "rotate-test-"));
   const config = { ...next, dbPath: join(dir, "main.sqlite") };

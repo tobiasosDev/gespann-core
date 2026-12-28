@@ -314,7 +314,7 @@ function projectSetup(d: McpDeps, v: Viewer, p: Project): ToolResult {
   const jobFilter = job ? d.db.projectEvidence(p.id, job.id) : projectFilter;
   const listed = savedAccess(p) ?? [];
   const stored = new Set(d.db.accessKeys(p.id).map((k) => k.name));
-  const missing = listed.filter((x) => !stored.has(x.name)).map((x) => ({ name: x.name, about: x.about }));
+  const missing = listed.filter((x) => !stored.has(x.name)).map((x) => ({ name: projectFilter(x.name), about: projectFilter(x.about) }));
   const owner = d.db.user(p.owner_id)?.login ?? null;
   const proof = join(d.dataDir, "projects", String(p.id), "setup-proof.png");
   const data = {

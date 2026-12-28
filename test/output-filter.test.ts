@@ -74,6 +74,18 @@ test("the runner keeps proof basenames until collection sees the manifest", () =
   assert.deepEqual(result.judged.verdict.checks[0]?.proof, proof);
 });
 
+test("punctuation in run metadata cannot reset the schema of nested keys", () => {
+  const secret = "synthetic marker";
+  const filter = outputFilter([secret]);
+  for (const key of ["meta.data", "checks[]", "checks[].id"]) {
+    const check = { [key]: [{ [secret]: 1, result: secret }] };
+    const run = { verdict: { verdict: { checks: [check] } }, progress: { checks: [check] } };
+    const filtered = filterEvidence(run, filter);
+    assert.ok(!JSON.stringify(filtered).includes(secret));
+    assert.deepEqual(filtered.progress.checks[0]?.[key], [{ [filter(secret)]: 1, result: filter(secret) }]);
+  }
+});
+
 test("a planned check keeps its identity in the worker protocol", () => {
   const check = { id: "c1", expect: "visible", result: "pass" };
   const filter = outputFilter(["c1", "pass"]);

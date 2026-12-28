@@ -920,7 +920,7 @@ impl Db {
             if let Some(after) = ended_after.filter(|after| *after > at.as_str()) {
                 tx.execute("update outbox set next_try = ? where id = last_insert_rowid()", [after])?;
             }
-            tx.execute("delete from job_steps where job_id = ? and key = ?", rusqlite::params![id, crate::journal::OUTPUT_CREDENTIALS])?;
+            tx.execute("delete from job_steps where job_id = ? and (key = ? or key glob 'a[0-9]*.tester.plans')", rusqlite::params![id, crate::journal::OUTPUT_CREDENTIALS])?;
             if let Some((kind, payload)) = also {
                 tx.execute("insert into outbox (kind, payload, created, next_try) values (?, ?, ?, ?)", rusqlite::params![kind, payload, at, at])?;
             }

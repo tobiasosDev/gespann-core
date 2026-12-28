@@ -173,6 +173,9 @@ test("setup_error, MCP setup_status, and setup alert mails redact journaled and 
     "  - name: MAPS_API_KEY",
     `    about: "Maps proposed (${PLAIN.access} / ${setupJournalSecret} / ${PLAIN.output})"`,
     '    paths: ["src/**", "lib/**"]',
+    "  - name: OTHER_API_KEY",
+    `    about: "Other service (${PLAIN.access} / ${setupJournalSecret})"`,
+    '    paths: ["src/**"]',
     "env:",
     `  up: "echo ${PLAIN.access} ${PLAIN.output}"`,
     '  down: "true"',
@@ -244,6 +247,7 @@ test("setup_error, MCP setup_status, and setup alert mails redact journaled and 
   };
   for (const [label, args] of [["overview", {}], ["projectSetup", { repo: "acme/shop" }]] as const) {
     const body = await mcpCall(args);
+    if (label === "projectSetup") assert.match(body, /OTHER_API_KEY/, "missing service is listed");
     assert.equal(body.includes(setupJournalSecret), false, `MCP setup_status (${label}) leaked journaled setup secret`);
     assert.equal(body.includes(splitPrefix), false, `MCP setup_status (${label}) leaked truncated prefix of journaled setup secret`);
     assert.equal(body.includes(splitSuffix), false, `MCP setup_status (${label}) leaked truncated suffix of journaled setup secret`);
