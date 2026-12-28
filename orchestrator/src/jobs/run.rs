@@ -1519,18 +1519,29 @@ fn observed_plans(cx: &Cx<'_>, key: &str) -> Result<Option<Vec<Value>>> {
     Ok(Some(plans))
 }
 
-fn save_plans(cx: &Cx<'_>, key: &str, mut plans: Vec<Value>) -> Result<()> {
+/// Replaying the append-only history assigns the same alias to each private ID.
+/// Reserve the prefix so a literal check name cannot overwrite a redacted failure.
+fn mask_plan_ids(plans: &mut [Value], filter: impl Fn(&str) -> String) -> Vec<(usize, usize, String)> {
+    const PREFIX: &str = "[private check ";
+    let mut aliases = BTreeMap::new();
     let mut ids = Vec::new();
     for (i, plan) in plans.iter_mut().enumerate() {
         let Some(checks) = plan.get_mut("checks").and_then(Value::as_array_mut) else { continue };
         for (j, check) in checks.iter_mut().enumerate() {
             let Some(Value::String(id)) = check.get_mut("id") else { continue };
-            let safe = cx.jr.text(id);
-            if safe != *id {
-                ids.push((i, j, std::mem::replace(id, safe)));
+            let name = id.trim();
+            if name.starts_with(PREFIX) || filter(id) != *id {
+                let next = aliases.len() + 1;
+                let n = aliases.entry(name.to_owned()).or_insert(next);
+                ids.push((i, j, std::mem::replace(id, format!("{PREFIX}{n}]"))));
             }
         }
     }
+    ids
+}
+
+fn save_plans(cx: &Cx<'_>, key: &str, mut plans: Vec<Value>) -> Result<()> {
+    let ids = mask_plan_ids(&mut plans, |id| cx.jr.text(id));
     let json = serde_json::to_string(&plans)?;
     if ids.is_empty() {
         return cx.ctx.db.step_put(cx.jr.job_id, key, &json);
@@ -2763,6 +2774,25 @@ mod listing_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_distinguishes_private_check_ids_even_when_the_filter_returns_the_same_marker() {
+        let snapshot = |id: &str, result: &str| json!({"checks":[{"id":id,"expect":"saved","result":result}]});
+        let mut plans = vec![
+            snapshot("first", "fail"), snapshot("second", "pass"), snapshot(" second ", "pass"),
+            snapshot("[private check 1]", "pass"), snapshot("public", "pass"),
+        ];
+        let ids = mask_plan_ids(&mut plans, |id| match id.trim() {
+            "first" | "second" => "[redacted]".to_owned(),
+            _ => id.to_owned(),
+        });
+        assert_eq!(ids.len(), 4);
+        let id = |n: usize| &plans[n]["checks"][0]["id"];
+        assert_ne!(id(0), id(1));
+        assert_eq!(id(1), id(2));
+        assert_ne!(id(0), id(3));
+        assert_eq!(id(4), "public");
+    }
 
     #[test]
     fn settled_retest_keeps_the_report_that_prompted_the_check() {

@@ -85,8 +85,11 @@ test("the project list, a project, its runs and a run load with every kind of st
 
 test("get_run filters object keys in older stored verdicts before flattening them", async (t) => {
   const { db, server, run, owner } = setup(t);
-  const check = { expect: "saved", observed: "visible", result: "pass", [PLAIN.access]: "extra", "meta.data": { [PLAIN.output]: 1 } };
-  db.updateRun(run, { verdict: JSON.stringify({ outcome: "PASS", problems: [], verdict: { verdict: "PASS", summary: "saved", checks: [check], proof: [] } }) });
+  const image = PLAIN.access + ".png";
+  const before = PLAIN.output + ".png";
+  const check = { expect: "saved", observed: "visible", result: "pass", [PLAIN.access]: "extra", "meta.data": { [PLAIN.output]: 1 },
+    proof: [image], before: { observed: "missing", proof: [before] } };
+  db.updateRun(run, { files: JSON.stringify([image, before]), verdict: JSON.stringify({ outcome: "PASS", problems: [], verdict: { verdict: "PASS", summary: "saved", checks: [check], proof: [image] } }) });
   const { token } = db.createToken(owner.id, "mcp-check");
   const res = await server.request("/mcp", {
     method: "POST",
@@ -95,7 +98,11 @@ test("get_run filters object keys in older stored verdicts before flattening the
   });
   assert.equal(res.status, 200);
   const body = await res.text();
-  assert.match(body, /visible/);
+  const data = JSON.parse(body).result.structuredContent;
+  assert.equal(data.show_user.screenshots.length, 1);
+  assert.equal(data.show_user.screenshots[0].observed, "visible");
+  assert.equal(data.show_user.screenshots[0].url, data.files[0].url);
+  assert.equal(data.show_user.screenshots[0].before.url, data.files[1].url);
   assert.equal(body.includes(PLAIN.access), false);
   assert.equal(body.includes(PLAIN.output), false);
 });

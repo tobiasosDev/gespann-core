@@ -160,8 +160,8 @@ const SHOW_SCREENSHOTS = 3;
  * What a coding agent shows the person after a run: a few screenshots with what the tester saw on
  * each (what went wrong first, then goals, then passed checks), the video of the change and the run page.
  */
-function showUser(d: McpDeps, run: Run, judged: Judged | null) {
-  const files = filesOf(run);
+function showUser(d: McpDeps, run: Run, judged: Judged | null, files: string[], filter: (text: string) => string) {
+  const images = new Set(files.filter((file) => kindOf(file) === "image").map(filter));
   const v = judged?.verdict;
   const items: { check: string; result: string; observed: string; proof?: string[] | undefined; before?: Before | undefined }[] = [
     ...(v?.checks ?? []).filter((c) => (c.result === "fail" || c.result === "blocked") && !preExisting(c)).map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof })),
@@ -174,10 +174,10 @@ function showUser(d: McpDeps, run: Run, judged: Judged | null) {
   const seen = new Set<string>();
   const screenshots: { url: string; check: string; result: string; observed: string; before?: { url: string; observed: string } }[] = [];
   for (const it of items) {
-    const file = (it.proof ?? []).find((f) => kindOf(f) === "image" && files.includes(f) && !seen.has(f));
+    const file = (it.proof ?? []).find((f) => images.has(f) && !seen.has(f));
     if (!file) continue;
     seen.add(file);
-    const before = it.before?.proof?.find((f) => kindOf(f) === "image" && files.includes(f));
+    const before = it.before?.proof?.find((f) => images.has(f));
     screenshots.push({ url: fileUrl(d, run, file), check: it.check, result: it.result, observed: it.observed, ...(before ? { before: { url: fileUrl(d, run, before), observed: it.before?.observed ?? "" } } : {}) });
     if (screenshots.length === SHOW_SCREENSHOTS) break;
   }
@@ -463,7 +463,7 @@ const TOOLS: Tool[] = [
         ...(run.fork ? { from_fork: `Every outside service ran as a fake: ${FORK_FAKES}.` } : {}),
         proof: judged?.verdict?.proof ?? [],
         files: files.map((f) => ({ name: f, kind: kindOf(f), url: fileUrl(d, run, f) })),
-        show_user: showUser(d, run, judged),
+        show_user: showUser(d, run, judged, files, filter),
         ...(run.media_cleared
           ? {
               media_deleted:
