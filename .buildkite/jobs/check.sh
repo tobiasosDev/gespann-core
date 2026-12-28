@@ -270,7 +270,11 @@ start build
 finish build
 if ((status[build] == 0)); then
   start typecheck
+  # Node shutdown and browser startup have tight deadlines. Keep both away
+  # from the package builds that also compile the CLI on this shared agent.
+  finish tests
   start browser
+  finish browser
   start git_install
   start readme
   start tarball

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export CI=true
+# The current and previous release compile concurrently on the same agent.
+export CARGO_BUILD_JOBS=4
 # The Rust orchestrator (orchestrator/). Its tests run TypeScript through node for compatibility checks.
 export PATH="/opt/gespann-ci/node24/bin:/usr/local/bin:${HOME}/.cargo/bin:${PATH}"
 # The host's shared Rust toolchain (rustup in /opt/rustup); agent jobs do not read /etc/profile.d.
