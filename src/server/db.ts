@@ -417,6 +417,9 @@ create trigger if not exists ignore_duplicate_run_job before insert on jobs
   begin select raise(ignore); end;
 -- A run that ended with an outcome, not yet announced to the project webhook and the server module (jobs.ts drainRunNotices).
 create table if not exists run_notices (run_id integer primary key references runs(id) on delete cascade);
+create table if not exists run_proof_links (
+  run_id integer not null references runs(id) on delete cascade,
+  link_id text not null, file_id text not null, primary key (run_id, link_id));
 create table if not exists run_publications (
   run_id integer primary key references runs(id) on delete cascade,
   tries integer not null default 0, due text not null default '', error text);

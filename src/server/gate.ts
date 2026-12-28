@@ -4,6 +4,7 @@ import { readRunSnapshot, checkRunSnapshot, retryRunSnapshot } from "./observati
 import type { Judged } from "../verify/verdict.ts";
 import { recipeTrigger, targetBranches, targetsBase } from "./branches.ts";
 import { renderComment } from "./comment.ts";
+import { rememberProofLinks } from "./evidence.ts";
 import { restrictedTrackerReport, type TrackerIssueTitle } from "./tracker-policy.ts";
 import type { Db, Project, Run } from "./db.ts";
 import { type Github, GithubError, type PullRequest } from "./github.ts";
@@ -274,7 +275,10 @@ export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest, {
   const run = commentId ? d.db.runWithComment(p.id, pr.number, commentId) : undefined;
   if (run && !run.obsolete && matchesPull(run, pr)) {
     const judged = run.verdict ? (JSON.parse(run.verdict) as Judged) : null;
-    await upsertComment(d, p, pr.number, d.db.evidence(run.id)(runComment(d.baseUrl, run, judged, JSON.parse(run.files) as string[], line, d.db.jobOfRun(run.id)?.log, trackerTitles(d.db.project(p.id) ?? p, run, judged), d.db))).catch(() => undefined);
+    const filter = d.db.evidence(run.id);
+    const body = filter(runComment(d.baseUrl, run, judged, JSON.parse(run.files) as string[], line, d.db.jobOfRun(run.id)?.log, trackerTitles(d.db.project(p.id) ?? p, run, judged), d.db));
+    const updated = await upsertComment(d, p, pr.number, body).catch(() => undefined);
+    if (updated) rememberProofLinks(d.db, run, body, filter);
   } else if (retargeted && commentId) {
     const next = offTarget(p, pr) ? "Automatic testing does not cover this branch." : "Waiting for a test result for this target branch.";
     await upsertComment(d, p, pr.number, [`The target branch changed to \`${pr.base.ref}\`. The earlier result no longer applies. ${next}`, line].filter(Boolean).join("\n\n")).catch(() => undefined);
@@ -288,7 +292,7 @@ export const ciPageLimitBlocked = (run: Pick<Run, "outcome" | "error">): boolean
 
 /** Only a tested FAIL follows the gate setting. Plan and acknowledge its exact check in SQLite,
  * on either side of the network call. A PATCH that lands late leaves its own durable repair. */
-export async function publishFailedCheck(d: GateDeps, p: Project, run: Run, checkId: number, output: { title?: string; summary?: string } = {}, observed?: PullRequest, publication?: { owns: () => boolean; rearm: () => void }, respectPublication = false): Promise<boolean> {
+export async function publishFailedCheck(d: GateDeps, p: Project, run: Run, checkId: number, output: { title?: string; summary?: string } = {}, observed?: PullRequest, publication?: { owns: () => boolean; rearm: () => void; remember?: (summary: string) => void }, respectPublication = false): Promise<boolean> {
   const desired = () => {
     const hold = d.db.hold(p.id, run.pr);
     const approved = hold?.approved_head === run.head && hold.approved_by;
@@ -310,6 +314,7 @@ export async function publishFailedCheck(d: GateDeps, p: Project, run: Run, chec
   if (!write) return false;
   const { token, fields } = write;
   await d.github().updateCheck(p.installation_id, p.repo, checkId, fields);
+  if (fields.summary) publication?.remember?.(fields.summary);
   d.db.write(() => {
     const current = desired();
     const settled = current.conclusion === fields.conclusion && current.title === fields.title;

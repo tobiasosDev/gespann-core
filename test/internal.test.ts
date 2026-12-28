@@ -1066,6 +1066,76 @@ test("the proof link serves what the PR comment links without a session, as GitH
   for (const f of [...open, ...gated]) assert.equal((await server.request(`${proof}/${f}`)).status, 404, f);
 });
 
+for (const masked of [false, true]) test(`published proof links survive ${masked ? "removing" : "adding"} a matching project key`, async (t) => {
+  const { db, p, run, config, gh, server, call } = setup();
+  t.after(() => { db.sql.close(); rmSync(config.dataDir, { recursive: true, force: true }); });
+  const add = () => db.setAccessKey(p, "TEST_SERVICE", seal(config.sessionSecret, "new-welcome"), "test");
+  if (masked) add();
+  const images = ["new-welcome.png", "base-new-welcome.png", "new-welcome-on.png"];
+  const other = "private-new-welcome.png";
+  const judged = judge(JSON.stringify({
+    verdict: "PASS", summary: "Welcome works",
+    checks: images.map((image, i) => ({ expect: `State ${i}`, observed: `Saw ${i}`, result: "pass", proof: [image] })),
+    proof: images,
+  }), () => true);
+  const files = [...images, other];
+  db.updateRun(run, { check_run_id: 31, status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify(files) });
+  const dir = join(config.dataDir, "runs", String(run));
+  mkdirSync(dir, { recursive: true });
+  for (const [i, name] of files.entries()) writeFileSync(join(dir, name), `picture ${i}`);
+  assert.equal((await call("POST", `/internal/runs/${run}/report`, {})).status, 200);
+  const proof = `/proof/${"0".repeat(32)}/`;
+  const published = images.map(db.evidence(run));
+  assert.equal(new Set(published).size, images.length);
+  for (const body of [gh.comments[0], gh.checks[0]?.summary]) {
+    for (const file of published) assert.ok(body?.includes(proof + file));
+    if (masked) assert.doesNotMatch(body!, /new-welcome/);
+  }
+  if (masked) {
+    for (const alias of published) assert.match(alias, /^proof-[0-9a-f]{24}\.png$/);
+    for (const image of images) assert.equal((await server.request(proof + image)).status, 404, "never published under its original name");
+    db.deleteAccessKey(p, "TEST_SERVICE");
+  } else add();
+  const current = db.evidence(run);
+  db.republishRun(run);
+  assert.equal((await call("POST", `/internal/runs/${run}/report`, {})).status, 200);
+  assert.equal(gh.checks.length, 2);
+  if (!masked) assert.doesNotMatch(gh.checks[1]!.summary!, /new-welcome/);
+  for (const [i, image] of images.entries()) {
+    assert.notEqual(published[i], current(image));
+    for (const file of [published[i], current(image)]) {
+      const res = await server.request(proof + file);
+      assert.equal(res.status, 200);
+      assert.equal(await res.text(), `picture ${i}`);
+    }
+  }
+  for (const file of [other, current(other)]) assert.equal((await server.request(proof + file)).status, 404);
+  db.setRepoPrivate(db.project(p)!.repo_id, false);
+  db.updateRun(run, { tracker_context: JSON.stringify([{ ref: "ENG-12", title: "Checkout" }]) });
+  for (const file of published) assert.equal((await server.request(proof + file)).status, 404);
+});
+
+test("a rejected GitHub report does not grant access to an old media path", async (t) => {
+  const { db, p, run, config, gh, server, call } = setup();
+  t.after(() => { db.sql.close(); rmSync(config.dataDir, { recursive: true, force: true }); });
+  const file = "unpublished-image.png";
+  const judged = judge(JSON.stringify({
+    verdict: "PASS", summary: "Works",
+    checks: [{ expect: "Pay", observed: "Paid", result: "pass", proof: [file] }], proof: [file],
+  }), () => true);
+  db.updateRun(run, { check_run_id: 31, status: "done", outcome: "PASS", verdict: JSON.stringify(judged), files: JSON.stringify([file]) });
+  const dir = join(config.dataDir, "runs", String(run));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, file), "image");
+  gh.updateCheck = async () => { throw new GithubError(404, "Not Found"); };
+  await call("POST", `/internal/runs/${run}/report`, {});
+  assert.match(db.publicationError(run) ?? "", /404/);
+  db.setAccessKey(p, "TEST_SERVICE", seal(config.sessionSecret, "unpublished-image"), "test");
+  const proof = `/proof/${"0".repeat(32)}/`;
+  assert.equal((await server.request(proof + file)).status, 404);
+  assert.equal((await server.request(proof + db.evidence(run)(file))).status, 200);
+});
+
 test("old proof names containing an issued value have a stable downloadable alias", async () => {
   const { db, u, p, run, config, server } = setup();
   db.setRepos(u.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);

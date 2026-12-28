@@ -209,6 +209,11 @@ The worker upgrade adds filtering before storage. Historical publications and
 media require separate review. Only media explicitly referenced by the verdict
 can be shared through the run link. Other originals require project access.
 
+When a project key matches a file name, new reports use an alias. The server
+remembers which media links it successfully published in GitHub comments and
+checks. Those links keep working when a key changes, as long as the run still
+shares the media. For older reports with no link history, open the run page
+to get the current links.
 
 A long service log with an unfinished private-key block keeps ambiguous continuation
 lines in a mode-0600 file inside a private run-work directory. Only ordinary

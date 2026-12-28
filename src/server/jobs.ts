@@ -2,6 +2,7 @@ import { checkRunSnapshot, readRunSnapshot, retryRunSnapshot, StaleRunSnapshot }
 import { logTimings, publishPhase, recordPush, waitPhase } from "./timings.ts";
 import { createHash } from "node:crypto";
 import { alertJobEnded } from "./alerts.ts";
+import { rememberProofLinks } from "./evidence.ts";
 import { checkTitle, conflictNote } from "./comment.ts";
 import type { Config } from "./config.ts";
 import { type Db, type Job, MAX_PUBLICATION_ATTEMPTS, type Project, type Run } from "./db.ts";
@@ -196,8 +197,11 @@ async function publishEvidence(d: ReportDeps, p: Project, run: Run, tries: numbe
   const line = gated(p, pull) ? gateLine(gateState(d.db, p, pull), d.db.hold(p.id, run.pr)?.approved_by, run.head, p.gate === 2) : "";
   const body = runComment(d.config.baseUrl, current, judged, JSON.parse(current.files), line, d.db.jobOfRun(run.id)?.log, trackerTitles(p, current, judged), d.db);
   const comment = run.comment_id;
+  const filter = d.db.evidence(run.id);
+  const report = filter(body).slice(0, 60_000);
   await publishPhase(d.db, run.id, "Publish comment", () =>
-    d.github().updateComment(p.installation_id, p.repo, comment, d.db.evidence(run.id)(body).slice(0, 60_000)));
+    d.github().updateComment(p.installation_id, p.repo, comment, report));
+  rememberProofLinks(d.db, current, report, filter);
 }
 
 async function publishOnce(d: ReportDeps, p: Project, run: Run, tries: number, log: (s: string) => void): Promise<void> {
@@ -281,6 +285,7 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
   }
   const filterOutput = d.db.evidence(run.id);
   const currentRun = d.db.run_(run.id) ?? run;
+  const remember = (text: string) => rememberProofLinks(d.db, currentRun, text, filterOutput);
   const titles = trackerTitles(p, currentRun, judged);
   // The PR comment tracks the current draft state. A check is a record of the
   // test on this commit and can outlive a label, approval or gate mode change.
@@ -331,10 +336,11 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
     };
     await publishPhase(d.db, run.id, "Publish check", async () => {
       if ((outcome === "FAIL" && !conflict && judged?.verdict) || ciPageLimitBlocked(run)) {
-        await publishFailedCheck(gate, p, run, checkId, skip ?? output, pull ?? undefined, publication);
+        await publishFailedCheck(gate, p, run, checkId, skip ?? output, pull ?? undefined, { ...publication, remember });
       } else {
         if (conclusion === "success" && pull) checkRunSnapshot(d.db, p.id, pull);
         await gh.updateCheck(p.installation_id, p.repo, checkId, skip ?? { status: "completed", conclusion, ...output });
+        if (!skip) remember(output.summary);
       }
     }, !!judged?.verdict && !conflict);
   }
@@ -348,6 +354,7 @@ async function reportLocked(d: ReportDeps, started: Project, run: Run, judged: J
   // A PR with merge conflicts gets the comment too: it tells the PR's agent to update the branch.
   else if ((outcome !== "SKIP" && (judged?.verdict || currentRun.tracker_notice)) || conflict || state === "failed" || state === "skipped" || state === "warning") {
     const commentId = await publishPhase(d.db, run.id, "Publish comment", () => upsertComment(gate, p, run.pr, body, retry));
+    remember(body);
     if (commentId && owns()) d.db.updateRun(run.id, { comment_id: commentId });
   }
   if (followupError) throw followupError;

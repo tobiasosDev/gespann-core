@@ -1,4 +1,5 @@
 import { filterArtifact, filterEvidence } from "../verify/output.ts";
+import { previousMediaName } from "./evidence.ts";
 import { APP_SECRETS, openStoredSecret } from "./rotate-secrets.ts";
 import { readRunSnapshot, checkRunSnapshot, retryRunSnapshot, StaleRunSnapshot, type RunSnapshot } from "./observations.ts";
 import { logTimings, publishPhase, recordPush, runSpans } from "./timings.ts";
@@ -1529,7 +1530,10 @@ export function createApp(d: AppDeps): Hono<Env> {
     const run = db.runByToken(c.req.param("token"));
     if (!run) return c.text("Not found", 404);
     const filter = db.evidence(run.id);
-    const file = (JSON.parse(run.files) as string[]).find((name) => filter(name) === c.req.param("file"));
+    const files = JSON.parse(run.files) as string[];
+    const requested = c.req.param("file");
+    const current = files.find((name) => filter(name) === requested);
+    const file = current ?? previousMediaName(db, run, files, requested);
     if (!file || !/^[a-zA-Z0-9._-]+$/.test(file) || file === "." || file === "..") return c.text("Not found", 404);
     const p = db.project(run.project_id);
     const judged = run.verdict ? JSON.parse(run.verdict) as Judged : null;
@@ -1545,6 +1549,7 @@ export function createApp(d: AppDeps): Hono<Env> {
     const cut = sizeOfFile(file);
     const listed = !text && (shown(file) || (!!cut && shown(cut.from)));
     if (!listed || trackerTitles(p, run, judged)) {
+      if (!current) return c.text("Not found", 404);
       const user = c.get("user");
       if (!user || !db.canSee(user.id, p)) return c.text("Not found", 404);
     }
