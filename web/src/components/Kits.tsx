@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, ApiError, type KitInfo, type Kits } from "../api.ts";
+import { api, attempt, type KitInfo, type Kits } from "../api.ts";
 import { Badge, Fold, Mono, Notice, type Option, Segmented } from "./ui.tsx";
 
 type Choice = "auto" | "use" | "own";
@@ -49,14 +49,10 @@ function KitRow({ projectId, kit, choice, used, own, onChange }: { projectId: nu
     if (next === current) return;
     setShown(next);
     setError(null);
-    try {
-      await api(`/projects/${projectId}/kits`, { kit: kit.name, choice: next });
-      await onChange();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : String(err));
-    } finally {
-      setShown(null);
-    }
+    const r = await attempt(api(`/projects/${projectId}/kits`, { kit: kit.name, choice: next }));
+    if (r.error !== undefined) setError(r.error);
+    else await onChange();
+    setShown(null);
   };
 
   return (

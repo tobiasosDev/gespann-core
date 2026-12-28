@@ -33,7 +33,10 @@ test("the other orders keep owner blocks and do not lift anything", () => {
     owners,
   );
   assert.equal(rows("name").at(-1), "zeta/checkout");
-  assert.equal(rows("recent").length, 81);
+  assert.deepEqual(
+    blocks([project("acme/old", "PASS", 50), project("acme/mid", "PASS", 10), project("acme/new", "PASS", 1)], "recent", ["acme"])[0]?.projects.map((p) => p.repo),
+    ["acme/new", "acme/mid", "acme/old"],
+  );
 });
 
 test("one owner: one flat block, needs a look first", () => {

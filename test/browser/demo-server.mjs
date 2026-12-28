@@ -6,6 +6,8 @@ import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getRequestListener } from "@hono/node-server";
+import { expect } from "@playwright/test";
+import axe from "axe-core";
 import { createApp } from "../../dist/server/app.js";
 import { loadConfig } from "../../dist/server/config.js";
 import { Db } from "../../dist/server/db.js";
@@ -47,6 +49,40 @@ export const blockedTitle = "Greet signed-in users by name";
 export const bugTitle = "Apply coupons to the cart total";
 export const releaseTitle = "What's new in gespann-demo";
 
+export function insertRun(db, fields) {
+  const row = { base_ref: "main", status: "done", token: randomUUID().replaceAll("-", ""), files: "[]", ...fields };
+  const keys = Object.keys(row);
+  return Number(
+    db.sql.prepare(`insert into runs (${keys.join(",")}) values (${keys.map(() => "?").join(",")})`).run(...keys.map((k) => row[k])).lastInsertRowid,
+  );
+}
+
+export function demoFixture(options) {
+  return [async ({}, use) => {
+    const demo = await startDemoServer(options);
+    try {
+      await use(demo);
+    } finally {
+      await demo.close();
+    }
+  }, { scope: "worker" }];
+}
+
+export async function openRun(page, context, demo, run, width = 1280) {
+  await page.setViewportSize({ width, height: 900 });
+  await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
+  await page.goto(`${demo.baseURL}${typeof run === "string" ? run : `/runs/${run}`}`);
+  await expect(page.locator("section[data-form]")).toBeVisible();
+}
+
+export async function seriousAxe(page) {
+  await page.evaluate(axe.source);
+  return page.evaluate(async () => {
+    const { violations } = await window.axe.run({ include: [["#main"]] });
+    return violations.flatMap((v) => v.nodes.filter((n) => ["serious", "critical"].includes(n.impact ?? v.impact)).map((n) => `${v.id}: ${n.target.join(" ")}`));
+  });
+}
+
 /**
  * `role`: the demo user's access to the repository. `extraProjects`: that many more repositories and projects for the same user (`acme/service-01` …, every
  * third one under `labs`), each with one run; every fourth failed. For the sidebar's switcher.
@@ -82,7 +118,6 @@ export async function startDemoServer({ role = "manage", extraProjects = 0, seed
     const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
     const github = fixture.github({ ...githubAppSettings, privateKey });
     const owner = db.upsertUser({ github_id: user.id, login: user.login, name: user.name, avatar: user.avatar_url });
-    db.setRepos(owner.id, repoAccess.map((repo) => ({ ...repo, role })));
     db.setCodex(owner.id, { codex_state: "connected", codex_account: "Local Codex fixture" });
     db.setPendingEmail(owner.id, "acceptance-tester@example.test");
     db.confirmEmail(owner.id, "acceptance-tester@example.test");
@@ -93,13 +128,12 @@ export async function startDemoServer({ role = "manage", extraProjects = 0, seed
       const n = String(i + 1).padStart(2, "0");
       return { repo_id: 90_000 + i, installation_id: repoAccess[0].installation_id, account: i % 3 === 2 ? "labs" : "acme", full_name: `${i % 3 === 2 ? "labs" : "acme"}/service-${n}`, private: true, default_branch: "main" };
     });
-    if (extraRepos.length) db.setRepos(owner.id, [...repoAccess, ...extraRepos].map((repo) => ({ ...repo, role })));
+    db.setRepos(owner.id, [...repoAccess, ...extraRepos].map((repo) => ({ ...repo, role })));
     for (const [i, r] of extraRepos.entries()) {
       const id = db.createProject({ owner_id: owner.id, installation_id: r.installation_id, repo: r.full_name, repo_id: r.repo_id, default_branch: "main" });
       db.updateProject(id, { active: 1, setup: "ready" });
       const when = `${mergedDay}T${String(10 + (i % 10)).padStart(2, "0")}:00:00.000Z`;
-      db.sql.prepare("insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, token, files, created, started, finished) values (?, ?, ?, ?, ?, 'main', 'done', ?, ?, '[]', ?, ?, ?)")
-        .run(id, 100 + i, `Change ${i + 1}`, head, base, i % 4 === 0 ? "FAIL" : "PASS", randomUUID().replaceAll("-", ""), when, when, when);
+      insertRun(db, { project_id: id, pr: 100 + i, title: `Change ${i + 1}`, head, base, outcome: i % 4 === 0 ? "FAIL" : "PASS", created: when, started: when, finished: when });
     }
 
     const [repo] = repoAccess;
@@ -109,18 +143,17 @@ export async function startDemoServer({ role = "manage", extraProjects = 0, seed
       owner_id: owner.id, installation_id: repo.installation_id, repo: repo.full_name,
       repo_id: repo.repo_id, default_branch: repo.default_branch,
     });
-    db.updateProject(projectId, {
-      active: 1, gate: 0, setup: "ready",
-      recipe: readFileSync(new URL("fixture-recipe.yml", fixtureDir), "utf8"),
-      criteria: "Open the demo page and check its welcome heading.",
-      notes: "This is the seeded demo project. Its recipe starts the local HTML page.",
-    });
     // Outside services: a list carried over at the upgrade (a repair last wrote it), a stored key, and a
     // repair's proposal that adds a service, so the Setup page shows every part of the key policy.
     const fixtureRecipe = readFileSync(new URL("fixture-recipe.yml", fixtureDir), "utf8");
     const service = '  - { name: OPENAI_API_KEY, about: Answer drafts, paths: ["src/answers/**"], proxy: openai }\n';
     const extra = '  - { name: MAPS_API_KEY, about: Store locator map, paths: ["src/stores/**", "src/locator/**"] }\n';
-    db.updateProject(projectId, { recipe: `${fixtureRecipe.trimEnd()}\naccess:\n${service}${extra}` });
+    db.updateProject(projectId, {
+      active: 1, gate: 0, setup: "ready",
+      recipe: `${fixtureRecipe.trimEnd()}\naccess:\n${service}${extra}`,
+      criteria: "Open the demo page and check its welcome heading.",
+      notes: "This is the seeded demo project. Its recipe starts the local HTML page.",
+    });
     db.sql.prepare("update projects set access_recipe = ?, access_origin = 'carried-repair', access_at = ? where id = ?")
       .run(`${fixtureRecipe.trimEnd()}\naccess:\n${service}`, `${mergedDay}T12:00:00.000Z`, projectId);
     // Sealed with the instance key, as the Setup page stores a key (app.ts); the server opens them to keep them out of run evidence.
@@ -142,10 +175,7 @@ export async function startDemoServer({ role = "manage", extraProjects = 0, seed
       decision: { v: 2, row: "D-14", outcome: "PASS", headline: "Passed: 1 check", fix: null, lines: [], changed: [], proof: [],
         attempts: [{ n: 1, tester: "ok", finish: "acked", doc: "valid", counts: true, partial: [] }] },
     };
-    const proofToken = randomUUID().replaceAll("-", "");
-    const { lastInsertRowid: runId } = db.sql.prepare(
-      "insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished) values (?, 41, ?, ?, ?, 'main', 'done', 'PASS', ?, ?, ?, ?, ?, ?)",
-    ).run(projectId, runTitle, head, base, JSON.stringify(verdict), proofToken, JSON.stringify(["welcome.png", "recording.webm"]), at, at, at);
+    const runId = insertRun(db, { project_id: projectId, pr: 41, title: runTitle, head, base, outcome: "PASS", verdict: JSON.stringify(verdict), files: JSON.stringify(["welcome.png", "recording.webm"]), created: at, started: at, finished: at });
     const finished = Date.parse(at);
     db.sql.prepare("insert into run_spans (run_id, attempt, phase, started, ended, outcome) values (?, 1, 'Test the change', ?, ?, 'ok')")
       .run(runId, finished - 60_000, finished);
@@ -158,9 +188,7 @@ export async function startDemoServer({ role = "manage", extraProjects = 0, seed
       verdict: { verdict: "BLOCKED", summary: "The copy has no test user, so the tester could not sign in.", checks: [{ expect: "A signed-in user sees the welcome heading.", observed: "No test user exists in the copy.", result: "blocked", proof: [] }], proof: [] },
       outcome: "BLOCKED", problems: [],
     };
-    db.sql.prepare(
-      "insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished) values (?, 42, ?, ?, ?, 'main', 'done', 'BLOCKED', ?, ?, '[]', ?, ?, ?)",
-    ).run(projectId, blockedTitle, head, base, JSON.stringify(blocked), randomUUID().replaceAll("-", ""), later, later, later);
+    insertRun(db, { project_id: projectId, pr: 42, title: blockedTitle, head, base, outcome: "BLOCKED", verdict: JSON.stringify(blocked), created: later, started: later, finished: later });
     // A real bug for the overview: a FAIL that the PR's next commit fixed. Dated from today, so the
     // overview's period (the last weeks up to now) always holds it.
     const daysAgo = (n) => new Date(Date.now() - n * 86_400_000).toISOString();
@@ -168,9 +196,8 @@ export async function startDemoServer({ role = "manage", extraProjects = 0, seed
       verdict: { verdict: "FAIL", summary: "The total ignores the coupon.", checks: [{ expect: "The cart total includes the coupon.", observed: "The total stayed at 40.00 after the coupon.", result: "fail", proof: [] }], proof: [] },
       outcome: "FAIL", problems: [],
     };
-    const insertRun = db.sql.prepare("insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished) values (?, 43, ?, ?, ?, 'main', 'done', ?, ?, ?, '[]', ?, ?, ?)");
-    insertRun.run(projectId, bugTitle, "c".repeat(40), base, "FAIL", JSON.stringify(failed), randomUUID().replaceAll("-", ""), daysAgo(3), daysAgo(3), daysAgo(3));
-    insertRun.run(projectId, bugTitle, "d".repeat(40), base, "PASS", JSON.stringify({ ...verdict, decision: undefined }), randomUUID().replaceAll("-", ""), daysAgo(2), daysAgo(2), daysAgo(2));
+    insertRun(db, { project_id: projectId, pr: 43, title: bugTitle, head: "c".repeat(40), base, outcome: "FAIL", verdict: JSON.stringify(failed), created: daysAgo(3), started: daysAgo(3), finished: daysAgo(3) });
+    insertRun(db, { project_id: projectId, pr: 43, title: bugTitle, head: "d".repeat(40), base, outcome: "PASS", verdict: JSON.stringify({ ...verdict, decision: undefined }), created: daysAgo(2), started: daysAgo(2), finished: daysAgo(2) });
     const proofDir = join(dataDir, "runs", String(runId));
     mkdirSync(proofDir, { recursive: true });
     copyFileSync(new URL("reference-target.png", fixtureDir), join(proofDir, "welcome.png"));

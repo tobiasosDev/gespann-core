@@ -39,10 +39,10 @@ const roles = { GESPANN_CONTROL_TOKEN: "fixture-control-".repeat(3), GESPANN_CHE
  * checkout of origin/main with its runtime dependencies for the server. Without them those cases are skipped.
  */
 export const previousWorker = process.env.TEST_OLD_ORCHESTRATOR;
-export const previousServer = process.env.TEST_OLD_SERVER;
+export const previousServer = process.env.TEST_OLD_ROOT;
 
 /** `root`: another checkout's server, e.g. the previous release's (versions.mjs). */
-export function startServer(t, dir, { port = 0, githubUrl, preload, scoped, entry = process.env.TEST_GESPANN_SERVER_BIN || "src/bin.ts", serverEnv, root: cwd = root } = {}) {
+export function startServer(t, dir, { port = 0, githubUrl, preload, scoped, entry = "src/bin.ts", serverEnv, root: cwd = root } = {}) {
   const imports = ["test/process/github-fetch.mjs", ...(preload ? [preload] : [])];
   const args = imports.flatMap((file) => ["--import", fileURLToPath(new URL(file, root))]);
   return start(t, process.execPath, [...args, entry, "serve"], {
@@ -153,22 +153,7 @@ export async function world(t, scenario) {
   function job(head = gh.pr.head.sha) {
     return sql.prepare("select jobs.* from jobs join runs on runs.id = jobs.run_id where runs.pr = 7 and runs.head = ?").get(head);
   }
-  function expirePublication() {
-    const writer = new DatabaseSync(data.path);
-    try {
-      assert.equal(writer.prepare("update run_publications set due = '' where run_id = ? and tries > 0").run(run().id).changes, 1);
-    } finally {
-      writer.close();
-    }
-  }
-  function setOwnerCap(cap) {
-    const writer = new DatabaseSync(data.path);
-    try {
-      writer.exec("pragma busy_timeout = 2000");
-      assert.equal(writer.prepare("update users set max_jobs = ? where id = ?").run(cap, u.id).changes, 1);
-    } finally {
-      writer.close();
-    }
-  }
-  return { dir: data.dir, session, token, dataDir: data.dir, gh, sb, source, run, job, sql, server, worker, write, expirePublication, setOwnerCap, project, image: scenario.image ?? "cart.png", realRunner: scenario.realRunner, get origin() { return origin; } };
+  const expirePublication = () => write((writer) => assert.equal(writer.prepare("update run_publications set due = '' where run_id = ? and tries > 0").run(run().id).changes, 1));
+  const setOwnerCap = (cap) => write((writer) => assert.equal(writer.prepare("update users set max_jobs = ? where id = ?").run(cap, u.id).changes, 1));
+  return { dir: data.dir, session, token, gh, sb, source, run, job, sql, server, worker, write, expirePublication, setOwnerCap, project, image: scenario.image ?? "cart.png", realRunner: scenario.realRunner, get origin() { return origin; } };
 }

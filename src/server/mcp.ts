@@ -1,6 +1,6 @@
 import { MAX_OVERVIEW_WEEKS, OVERVIEW_WEEKS, overview as statsOf, overviewWeeks } from "./overview.ts";
 import { filterArtifact, filterEvidence } from "../verify/output.ts";
-import { managesAccess } from "./access-policy.ts";
+import { managesAccess, savedAccess } from "./access-policy.ts";
 import { runSpans } from "./timings.ts";
 import { retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { GrantCheckError, permits, roleNeeded } from "./roles.ts";
@@ -8,11 +8,11 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { sizeOfFile } from "../verify/sizes.ts";
 import { pddNote, proofStop } from "../verify/pdd.ts";
-import { parseRecipe } from "../verify/recipe.ts";
 import { preExisting, type Before, type Judged } from "../verify/verdict.ts";
 import { conflictOf, issuesOf } from "./issues.ts";
-import { CLIP, conflictNote, FORK_FAKES, RECIPE_PATCH } from "./comment.ts";
-import { type AgentProvider, type Db, type Project, type Run, SIGN_IN_AGENTS, TESTER_NAMES } from "./db.ts";
+import { CLIP, FORK_FAKES, RECIPE_PATCH } from "./comment.ts";
+import { type Db, type Project, type Run, SIGN_IN_AGENTS, TESTER_NAMES } from "./db.ts";
+import type { SignInLimits } from "./config.ts";
 import { runComment, withPrLock } from "./gate.ts";
 import type { PullRequest } from "./github.ts";
 import { SKILL_ENTRY, SKILL_MD, SKILL_RESOURCE, SKILL_URI } from "./skill.ts";
@@ -47,6 +47,8 @@ export interface McpDeps {
   orchestratorUp?: () => boolean;
   /** How long connect_tester waits for the sign-in's link and code (default 20 s). */
   signInWaitMs?: number;
+  /** Per-user hourly/daily device sign-in limits (default SIGN_IN_LIMITS). */
+  signInLimits?: SignInLimits;
   /** gespann lite (docs/lite.md): local repositories, tested through verify. */
   lite?: LiteDeps;
 }
@@ -158,8 +160,8 @@ const SHOW_SCREENSHOTS = 3;
  * What a coding agent shows the person after a run: a few screenshots with what the tester saw on
  * each (what went wrong first, then goals, then passed checks), the video of the change and the run page.
  */
-function showUser(d: McpDeps, run: Run, judged: Judged | null) {
-  const files = filesOf(run);
+function showUser(d: McpDeps, run: Run, judged: Judged | null, files: string[], filter: (text: string) => string) {
+  const images = new Set(files.filter((file) => kindOf(file) === "image").map(filter));
   const v = judged?.verdict;
   const items: { check: string; result: string; observed: string; proof?: string[] | undefined; before?: Before | undefined }[] = [
     ...(v?.checks ?? []).filter((c) => (c.result === "fail" || c.result === "blocked") && !preExisting(c)).map((c) => ({ check: c.expect, result: c.result as string, observed: c.observed, proof: c.proof })),
@@ -172,10 +174,10 @@ function showUser(d: McpDeps, run: Run, judged: Judged | null) {
   const seen = new Set<string>();
   const screenshots: { url: string; check: string; result: string; observed: string; before?: { url: string; observed: string } }[] = [];
   for (const it of items) {
-    const file = (it.proof ?? []).find((f) => kindOf(f) === "image" && files.includes(f) && !seen.has(f));
+    const file = (it.proof ?? []).find((f) => images.has(f) && !seen.has(f));
     if (!file) continue;
     seen.add(file);
-    const before = it.before?.proof?.find((f) => kindOf(f) === "image" && files.includes(f));
+    const before = it.before?.proof?.find((f) => images.has(f));
     screenshots.push({ url: fileUrl(d, run, file), check: it.check, result: it.result, observed: it.observed, ...(before ? { before: { url: fileUrl(d, run, before), observed: it.before?.observed ?? "" } } : {}) });
     if (screenshots.length === SHOW_SCREENSHOTS) break;
   }
@@ -293,7 +295,14 @@ function overview(d: McpDeps, userId: number): ToolResult {
   return json({
     github_app: { repositories: d.db.repos(userId).length, install_url: installOf(d) },
     tester: testerOf(d, userId),
-    projects: projects.map((p) => ({ project_id: p.id, repo: p.repo, setup: p.setup, setup_error: p.setup_error, testing_prs: !!p.active, url: projectUrl(d, p) })),
+    projects: projects.map((p) => ({
+      project_id: p.id,
+      repo: p.repo,
+      setup: p.setup,
+      setup_error: p.setup_error ? d.db.projectEvidence(p.id)(p.setup_error) : p.setup_error,
+      testing_prs: !!p.active,
+      url: projectUrl(d, p),
+    })),
     next: nextFor(d, userId),
   });
 }
@@ -301,14 +310,11 @@ function overview(d: McpDeps, userId: number): ToolResult {
 /** One project's environment: its state, why it failed, the end of the setup log, keys still missing, the setup screenshot. */
 function projectSetup(d: McpDeps, v: Viewer, p: Project): ToolResult {
   const job = d.db.lastJob(p.id, "setup");
-  let listed: { name: string; about: string }[] = [];
-  try {
-    listed = p.recipe ? parseRecipe(p.recipe).access : [];
-  } catch {
-    // an unreadable recipe lists none
-  }
+  const projectFilter = d.db.projectEvidence(p.id);
+  const jobFilter = job ? d.db.projectEvidence(p.id, job.id) : projectFilter;
+  const listed = savedAccess(p) ?? [];
   const stored = new Set(d.db.accessKeys(p.id).map((k) => k.name));
-  const missing = listed.filter((x) => !stored.has(x.name)).map((x) => ({ name: x.name, about: x.about }));
+  const missing = listed.filter((x) => !stored.has(x.name)).map((x) => ({ name: projectFilter(x.name), about: projectFilter(x.about) }));
   const owner = d.db.user(p.owner_id)?.login ?? null;
   const proof = join(d.dataDir, "projects", String(p.id), "setup-proof.png");
   const data = {
@@ -317,11 +323,17 @@ function projectSetup(d: McpDeps, v: Viewer, p: Project): ToolResult {
     owner,
     url: projectUrl(d, p),
     setup: p.setup,
-    setup_error: p.setup_error,
+    setup_error: p.setup_error ? projectFilter(p.setup_error) : p.setup_error,
     testing_prs: !!p.active,
     recipe: p.recipe ? "written (.gespann/verify.yml)" : null,
-    notes: p.notes ? p.notes.slice(0, 4000) : null,
-    setup_job: job ? { status: job.status, started: job.started, finished: job.finished, error: job.error, log_tail: job.log.split("\n").slice(-SETUP_LOG_LINES).join("\n") } : null,
+    notes: p.notes ? projectFilter(p.notes).slice(0, 4000) : null,
+    setup_job: job ? {
+      status: job.status,
+      started: job.started,
+      finished: job.finished,
+      error: job.error ? jobFilter(job.error) : job.error,
+      log_tail: jobFilter(job.log).split("\n").slice(-SETUP_LOG_LINES).join("\n"),
+    } : null,
     ...(missing.length ? { keys_missing: { services: missing, how: `the recipe fakes these services; for real access the owner (${owner}) pastes each key on the project page (${projectUrl(d, p)}), never in the chat` } } : {}),
     next: "operator" in v ? "" : nextFor(d, v.userId, p),
   };
@@ -398,7 +410,9 @@ const TOOLS: Tool[] = [
     },
     call: (a, v, d) => {
       const { run, project } = runOf(d, v, a);
-      const judged = judgedOf(run);
+      const filter = d.db.evidence(run.id);
+      // Validate the stored shape before flattening checks and decisions into the MCP response.
+      const judged = filterEvidence(judgedOf(run), filter, "judged");
       const files = filesOf(run);
       const stop = proofStop(run);
       const allSpans = runSpans(d.db, run.id);
@@ -449,7 +463,7 @@ const TOOLS: Tool[] = [
         ...(run.fork ? { from_fork: `Every outside service ran as a fake: ${FORK_FAKES}.` } : {}),
         proof: judged?.verdict?.proof ?? [],
         files: files.map((f) => ({ name: f, kind: kindOf(f), url: fileUrl(d, run, f) })),
-        show_user: showUser(d, run, judged),
+        show_user: showUser(d, run, judged, files, filter),
         ...(run.media_cleared
           ? {
               media_deleted:
@@ -459,7 +473,7 @@ const TOOLS: Tool[] = [
             }
           : {}),
       };
-      return json(filterEvidence(result, d.db.evidence(run.id)));
+      return json(filterEvidence(result, filter));
     },
   },
   {
@@ -675,11 +689,13 @@ const TOOLS: Tool[] = [
         return json({ tester: who, state: "connected", in_use: d.db.agent(user)?.agent === who, next: nextFor(d, user) });
       }
       if (!d.orchestratorUp?.()) throw new ToolError("gespann's job service is not running, and the sign-in needs it; try again in a minute");
-      if (switched) d.db.setAgent(user, { agent: who });
-      if (signInOf(d, user, who).state !== "pending") {
-        if (who === "codex") d.db.setCodex(user, { codex_state: "pending", codex_login: null });
-        else d.db.setKeyAgent(user, who, { login_state: "pending", login: null });
+      const asked = d.db.requestDeviceLogin(user, who, d.signInLimits);
+      if (!asked.ok) {
+        const minutes = Math.max(1, Math.ceil((Date.parse(asked.retryAt) - Date.now()) / 60_000));
+        const wait = minutes < 90 ? `about ${minutes} minute${minutes === 1 ? "" : "s"}` : `about ${Math.round(minutes / 60)} hours`;
+        throw new ToolError(`You started ${asked.limit} sign-ins in the last ${asked.window === "hour" ? "hour" : "24 hours"}, the most this instance allows. Try again in ${wait}.`);
       }
+      if (switched) d.db.setAgent(user, { agent: who });
       // The sign-in runs in a sandbox; its link and code appear after a few seconds.
       const until = Date.now() + (d.signInWaitMs ?? 20_000);
       let s = signInOf(d, user, who);
@@ -858,8 +874,6 @@ async function rerunLite(d: McpDeps, project: Project, run: Run): Promise<ToolRe
 }
 
 const offered = (d: McpDeps) => TOOLS.filter((t) => (d.lite ? !t.github : !t.lite));
-
-export const TOOL_NAMES = TOOLS.map((t) => t.name);
 
 interface RpcRequest {
   jsonrpc?: string;

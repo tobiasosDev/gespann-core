@@ -4,15 +4,13 @@ import type { Attention, ProjectRow } from "../api.ts";
 import { navigate } from "../live.ts";
 import { landing } from "../nav.tsx";
 import { closeSwitcher, listing, recentProjects } from "../switcher.ts";
-import { KIND_WORD } from "./NeedsALook.tsx";
+import { KIND_TONE, KIND_WORD, TONE_TEXT } from "./NeedsALook.tsx";
 import { cn, Picker } from "./ui.tsx";
 
-const TONE = { bad: "text-bad", warn: "text-warn", info: "text-info", muted: "text-muted-foreground" } as const;
-
 /** The one word a project's row says, only when something is not as usual. */
-export function projectWord(p: ProjectRow, attention: Attention | null): { word: string; tone: keyof typeof TONE } | null {
+export function projectWord(p: ProjectRow, attention: Attention | null): { word: string; tone: keyof typeof TONE_TEXT } | null {
   const a = attention?.projects[p.id];
-  if (a) return { word: KIND_WORD[a.worst], tone: a.worst === "fail" || a.worst === "setup" ? "bad" : a.worst === "blocked" ? "warn" : a.worst === "approval" ? "info" : "muted" };
+  if (a) return { word: KIND_WORD[a.worst], tone: KIND_TONE[a.worst] };
   if (p.setup === "running" || p.setup === "queued") return { word: "Preparing", tone: "info" };
   if (p.last?.status === "running") return { word: "Running", tone: "info" };
   if (!p.active) return { word: p.setup === "ready" ? "Paused" : "Not set up", tone: "muted" };
@@ -54,7 +52,7 @@ export function ProjectSwitcher({ projects, current, attention }: { projects: Pr
                 {here && <Check className="size-4 shrink-0 text-muted-foreground" role="img" aria-label="open now" />}
               </span>
             ),
-            end: w && <span className={cn("shrink-0 text-small", TONE[w.tone])}>{w.word}</span>,
+            end: w && <span className={cn("shrink-0 text-small", TONE_TEXT[w.tone])}>{w.word}</span>,
           };
         }),
       }))}

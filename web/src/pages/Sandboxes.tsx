@@ -1,7 +1,7 @@
 import { Minus, Plus } from "lucide-react";
 import { useState } from "react";
-import { api, type Boxes, duration, hours, type RunningBox } from "../api.ts";
-import { useResource, useTick } from "../live.ts";
+import { api, type Boxes, duration, hours, type RunningBox, shortDay } from "../api.ts";
+import { useAction, useResource, useTick } from "../live.ts";
 import { Link } from "../nav.tsx";
 import { Block, Rows, SettingsPane } from "../components/settings.tsx";
 import { PageState } from "../components/states.tsx";
@@ -81,11 +81,10 @@ function Days({ days }: { days: Boxes["time"]["days"] }) {
   const top = Math.max(...days.map((d) => d.seconds), 1);
   const today = new Date().toISOString().slice(0, 10);
   const shown = hover !== null ? days[hover] : undefined;
-  const label = (day: string) => new Date(`${day}T00:00:00Z`).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
   return (
     <div>
       <div className="mb-1 h-4 text-small text-muted-foreground" aria-live="polite">
-        {shown ? `${label(shown.day)}: ${shown.seconds ? hours(shown.seconds) : "no sandbox time"}` : ""}
+        {shown ? `${shortDay(shown.day)}: ${shown.seconds ? hours(shown.seconds) : "no sandbox time"}` : ""}
       </div>
       <div className="flex h-20 items-end gap-0.5" onMouseLeave={() => setHover(null)}>
         {days.map((d, i) => {
@@ -100,7 +99,7 @@ function Days({ days }: { days: Boxes["time"]["days"] }) {
               onMouseEnter={() => setHover(i)}
               onFocus={() => setHover(i)}
               onBlur={() => setHover(null)}
-              aria-label={`${label(d.day)}: ${d.seconds ? hours(d.seconds) : "none"}`}
+              aria-label={`${shortDay(d.day)}: ${d.seconds ? hours(d.seconds) : "none"}`}
             >
               <span
                 className={cn("block w-full rounded-t", d.seconds ? (hover === i ? "bg-foreground" : "bg-info") : future ? "h-px bg-border/60" : "h-px bg-border", d.day === today && !d.seconds && "h-0.5 bg-info/60")}
@@ -111,8 +110,8 @@ function Days({ days }: { days: Boxes["time"]["days"] }) {
         })}
       </div>
       <div className="mt-1 flex justify-between text-label text-muted-foreground tabular-nums">
-        <span>{label(days[0]?.day ?? today)}</span>
-        <span>{label(days.at(-1)?.day ?? today)}</span>
+        <span>{shortDay(days[0]?.day ?? today)}</span>
+        <span>{shortDay(days.at(-1)?.day ?? today)}</span>
       </div>
     </div>
   );
@@ -123,22 +122,10 @@ export const boxesLive = () => true;
 
 export function Sandboxes() {
   const { data, at: loadedAt, reload } = useResource<Boxes>("/boxes", boxesLive, 5000);
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState<string | null>(null);
+  const { busy, error: failed, run } = useAction(reload);
   useTick(!!data?.running.length);
   if (!data) return <PageState path="/boxes" what="the sandboxes" inline />;
-  const setLimit = async (limit: number) => {
-    setBusy(true);
-    setFailed(null);
-    try {
-      await api("/boxes/limit", { limit });
-    } catch (err) {
-      setFailed((err as Error).message);
-    } finally {
-      setBusy(false);
-      await reload();
-    }
-  };
+  const setLimit = (limit: number) => run(() => api("/boxes/limit", { limit }));
   const { host: hostRoom, cap, limit, running, queued, waitingForChecks, time } = data;
   // The most you can choose: the host's room, or less when the server module caps your jobs.
   const host = cap !== null && hostRoom !== null ? Math.min(cap.jobs, hostRoom) : hostRoom;

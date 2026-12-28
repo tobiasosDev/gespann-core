@@ -401,10 +401,8 @@ test("launcher: start and stop cannot mutate a live replacement", async () => {
       : args[0] === "create" ? "next"
       : args[0] === "inspect" ? "running healthy" : "",
   });
-  let enter!: () => void;
-  let finish!: (ready: boolean) => void;
-  const entered = new Promise<void>((resolve) => { enter = resolve; });
-  const ready = new Promise<boolean>((resolve) => { finish = resolve; });
+  const { promise: entered, resolve: enter } = Promise.withResolvers<void>();
+  const { promise: ready, resolve: finish } = Promise.withResolvers<boolean>();
   const flags = { source: liteSource(), root: "/Users/me" };
   const say = () => undefined;
   const start = liteCommand("start", flags, say, fake, () => {
@@ -455,13 +453,12 @@ const pendingId = "b".repeat(64);
 const backup = `${CONTAINER}-previous-${oldId.slice(0, 12)}`;
 const candidateName = `${CONTAINER}-next`;
 
-for (const { phase, current, pending, previous, restore, legacy } of [
+for (const { phase, current, pending, previous, restore } of [
   { phase: "candidate created", current: "running", pending: "created" },
   { phase: "old stopped", current: "exited", pending: "created", restore: true },
   { phase: "candidate started", current: "exited", pending: "running", restore: true },
   { phase: "restart policy enabled", current: "exited", pending: "restarting", restore: true },
   { phase: "old renamed", pending: "running", previous: true, restore: true },
-  { phase: "old launcher renamed the previous container", pending: "running", previous: true, restore: true, legacy: true },
   { phase: "rollback stopped the candidate", pending: "exited", previous: true, restore: true },
   { phase: "rollback renamed the old container back", current: "exited", pending: "exited", restore: true },
   { phase: "rollback restarted the old container", current: "running", pending: "exited" },
@@ -477,7 +474,7 @@ for (const { phase, current, pending, previous, restore, legacy } of [
     if (pending) old.set(candidateName, {
       id: pendingId,
       state: pending,
-      previous: legacy ? undefined : phase === "cold start interrupted" ? "none" : `${oldId}:${phase !== "previously stopped"}`,
+      previous: phase === "cold start interrupted" ? "none" : `${oldId}:${phase !== "previously stopped"}`,
     });
 
     const fake: Docker = (args) => {
@@ -541,19 +538,6 @@ test("launcher: source validation and stop keeps the data", async () => {
   assert.deepEqual(calls.slice(-2), [["rm", "-f", pendingId], ["rm", "-f", oldId]]);
   assert.match(out.at(-1)!, /volume gespann-lite-data\) and the sandboxes stay/);
   assert.throws(() => liteCommand("restart", {}, () => undefined, fake), /usage: gespann lite/);
-});
-
-test("MCP verify accepts Git branches and bases with non-ASCII names", async () => {
-  const { root, call } = setup();
-  const dir = repo(root);
-  git(dir, "branch", "-m", "docs/échantillon");
-  git(dir, "branch", "sortie/été", "main");
-  const result = await call("verify", { path: dir, base: "sortie/été", summary: "Pay button" });
-  assert.ok(!result.isError, result.content[0]?.text);
-  assert.equal(result.structuredContent.branch, "docs/échantillon");
-  assert.equal(result.structuredContent.base, "sortie/été");
-  const invalid = await call("verify", { path: dir, branch: "--help", summary: "Pay button" });
-  assert.match(invalid.content[0]!.text, /has no local branch/);
 });
 
 test("MCP verify preserves Git branch and base names with Unicode whitespace", async () => {

@@ -165,13 +165,6 @@ export function mediaOf(c: ReleaseContent): Set<string> {
   return new Set(c.features.flatMap((f) => [...(f.video ? [f.video] : []), ...f.shots.map((s) => s.file)]));
 }
 
-export interface ReleaseEdit {
-  title: string;
-  intro: string;
-  features: { pr: number; title: string; text: string; shots: string[]; video: boolean }[];
-  others: number[];
-}
-
 const str = (v: unknown, max: number, what: string): string => {
   if (typeof v !== "string") throw new Error(`${what} must be text`);
   if (v.length > max) throw new Error(`${what} is longer than ${max} characters`);

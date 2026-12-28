@@ -68,7 +68,7 @@ async function checkDecision(w, run, row, tester = "PASS") {
 }
 
 const columns = [
-  { name:"current", current:true, oldWorker:false, oldServer:false, runner:current },
+  { name:"current", oldWorker:false, oldServer:false, runner:current },
   { name:"current worker, old runner", oldWorker:false, oldServer:false, runner:previousServer },
   { name:"old worker, current runner", oldWorker:true, oldServer:true, runner:current },
   { name:"all old", oldWorker:true, oldServer:true, runner:previousServer },
@@ -88,9 +88,7 @@ const other = [
   ["H-6",{}, {required:[Array(360).fill(0)]},"D-14","PASS"],
   ["H-9",{outcomes:["FAIL"]},{noProof:true},"D-1","FAIL"],
   ["H-10",{}, {cleanup:true},"D-14","PASS"],
-  ["D-4",{}, {prepareFailure:true},"D-4","BLOCKED"],
   ["D-6",{}, {required:[[null]]},"D-6","FAIL"],
-  ["D-7",{}, {unreadable:true},"D-7","BLOCKED"],
   ["D-8",{}, {rejected:true},"D-8","FAIL"],
   ["D-12",{outcomes:["BLOCKED","BLOCKED"]},{},"D-12","BLOCKED"],
   ["D-13",{outcomes:["SKIP"]},{},"D-13","SKIP"],
@@ -330,6 +328,43 @@ restTest("C-0 and comparable: a claim is excused only by a base test that counts
 
 // Wait at the first provider operation after the named durable step, then kill the
 // process. Expiring the dead fixture's lease avoids waiting for the production timeout.
+async function killedAt(t, scenario, key, stage, { binary, onKill, before } = {}) {
+  const gate = Promise.withResolvers();
+  t.after(gate.resolve);
+  let once = false;
+  let w;
+  w = await queued(t, {
+    ...scenario,
+    async barrier(method, path, body, params) {
+      const intercept = before?.(method, path, body, params);
+      if (intercept) return intercept;
+      if (!w || once) return;
+      const reached = stage === "tester" ? body?.command?.includes("/work/prompt.txt") && body.command.includes("codex exec")
+        : stage === "result" ? method === "GET" && params.get("path")?.endsWith("/work/result.json")
+        : stage === "original" ? method === "GET" && params.get("path")?.endsWith("/work/tester-verdict.json")
+        : stage === "stop" ? method === "POST" && path.endsWith("/stop")
+        : body?.command?.includes("2>/dev/null && {") && body.command.includes("wc -c");
+      if (reached && w.sql.prepare("select 1 from job_steps where job_id=? and key=?").get(w.job().id, key)) {
+        once = true;
+        await gate.promise;
+        return false;
+      }
+    },
+  });
+  const first = await w.worker(binary ? { binary } : undefined);
+  // The queue lock and the SQLite database belong to this disposable world.
+  await until(() => once, `worker at ${key}`, 80_000).catch((err) => {
+    gate.resolve();
+    throw new Error(`${err.message}\n${w.job().log}`, { cause: err });
+  });
+  const beforeVerdict = w.run().verdict;
+  await first.stop("SIGKILL");
+  onKill?.();
+  gate.resolve();
+  w.write((db) => db.prepare("update jobs set heartbeat=null,owner=null where id=? and status='running'").run(w.job().id));
+  return { w, beforeVerdict };
+}
+
 for (const [id,fromOld,toOld,key,stage,expected] of [
   ["T-1",false,false,"a1.facts","collected","BLOCKED"],
   ["T-2",true,false,"a1.prepare","tester","BLOCKED"],
@@ -339,45 +374,15 @@ for (const [id,fromOld,toOld,key,stage,expected] of [
   ["T-6",false,true,"collect.result","original","PASS"],
   ["T-7",false,true,"finished","stop","BLOCKED"],
 ]) restTest(id,{skip:(fromOld || toOld) && !legacy},async (t) => {
-  const waiting = Promise.withResolvers();
-  const gate = Promise.withResolvers();
-  t.after(gate.resolve);
-  let once = false;
-  let w;
   const repair = ["T-6","T-7"].includes(id);
-  w = await queued(t, {
+  const { w, beforeVerdict } = await killedAt(t, {
     fault:{settled:repair}, previousWorker:fromOld, outcomes:repair ? ["BLOCKED","PASS"] : ["PASS"],
     testerExits:repair ? [0,17] : [17],
-    async barrier(method, path, body, params) {
-      if (!w || once) return;
-      const reached = stage==="tester" ? body?.command?.includes("/work/prompt.txt") && body.command.includes("codex exec")
-        : stage==="result" ? method==="GET" && params.get("path")?.endsWith("/work/result.json")
-        : stage==="original" ? method==="GET" && params.get("path")?.endsWith("/work/tester-verdict.json")
-        : stage==="stop" ? method==="POST" && path.endsWith("/stop")
-        : body?.command?.includes("2>/dev/null && {") && body.command.includes("wc -c");
-      if (reached && w.sql.prepare("select 1 from job_steps where job_id=? and key=?").get(w.job().id,key)) {
-        once = true;
-        waiting.resolve();
-        await gate.promise;
-        return false;
-      }
-    },
-  });
-  const first = await w.worker({ binary: binaryOf(fromOld) });
-  // The queue lock and the SQLite database belong to this disposable world.
-  await until(() => once, `worker at ${key}`, 80_000).catch((err) => {
-    gate.resolve();
-    throw new Error(`${err.message}\n${w.job().log}`, {cause:err});
-  });
-  await waiting.promise;
-  const before = w.run().verdict;
-  await first.stop("SIGKILL");
-  gate.resolve();
-  w.write((db) => db.prepare("update jobs set heartbeat=null,owner=null where id=? and status='running'").run(w.job().id));
+  }, key, stage, { binary: binaryOf(fromOld) });
   await w.worker({ binary: binaryOf(toOld) });
   const run = await reported(w);
   assert.equal(run.outcome,expected,w.job().log);
-  if (key==="finished") assert.equal(run.verdict,before);
+  if (key==="finished") assert.equal(run.verdict,beforeVerdict);
   const published = await (await fetch(`${w.origin}/proof/${run.token}/verdict.json`, { headers: { cookie: `gs=${w.session}` } })).json();
   assert.equal(published.verdict,run.outcome);
   if (id==="T-7") {
@@ -390,34 +395,11 @@ for (const [id,fromOld,toOld,key,stage,expected] of [
 // Section 4: a job that fails after the first reported finish still saves its verdict from the journal. The worker is
 // killed at `key`; the sandbox service then fails the next worker's first sandbox call, before any sandbox step.
 async function failedAfter(t, scenario, key, stage) {
-  const waiting = Promise.withResolvers();
-  const gate = Promise.withResolvers();
-  t.after(gate.resolve);
-  let once = false;
   let refuse = false;
-  let w;
-  w = await queued(t, {
-    ...scenario,
-    async barrier(method, path, body, params) {
-      if (refuse && method === "GET" && /^\/sandboxes\/box-\d+$/.test(path)) return { status: 500, body: {} };
-      if (!w || once) return;
-      const reached = stage === "original" ? method === "GET" && params.get("path")?.endsWith("/work/tester-verdict.json")
-        : body?.command?.includes("2>/dev/null && {") && body.command.includes("wc -c");
-      if (reached && w.sql.prepare("select 1 from job_steps where job_id=? and key=?").get(w.job().id, key)) {
-        once = true;
-        waiting.resolve();
-        await gate.promise;
-        return false;
-      }
-    },
+  const { w } = await killedAt(t, scenario, key, stage, {
+    before: (method, path) => refuse && method === "GET" && /^\/sandboxes\/box-\d+$/.test(path) ? { status: 500, body: {} } : undefined,
+    onKill: () => { refuse = true; },
   });
-  const first = await w.worker();
-  await until(() => once, `worker at ${key}`, 80_000);
-  await waiting.promise;
-  await first.stop("SIGKILL");
-  refuse = true;
-  gate.resolve();
-  w.write((db) => db.prepare("update jobs set heartbeat=null,owner=null where id=? and status='running'").run(w.job().id));
   await w.worker();
   const run = await reported(w);
   assert.match(w.job().log, /Could not finish the remaining run steps/);

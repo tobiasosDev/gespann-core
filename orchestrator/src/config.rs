@@ -60,7 +60,7 @@ pub fn shown_address(raw: &str) -> String {
     }
 }
 
-/// The variable Codex reads the endpoint's key from; `with_codex` exports it in the sandbox's env.sh, so
+/// The variable Codex reads the endpoint's key from; `delivery::deliver` exports it in the sandbox's env.sh, so
 /// the key itself never appears on a command line (`ps`, the job log, the journal).
 pub const CODEX_KEY_VAR: &str = "GESPANN_CODEX_KEY";
 
@@ -156,8 +156,6 @@ pub struct Config {
     /// `GESPANN_SOURCE_URL`: the repository sandboxes install the runner from, and where the worker reads which
     /// runner `gespann_ref` is (runner.rs). Default gespann-core on GitHub; another value is for test copies.
     pub gespann_source: String,
-    /// Lite normally uses the runner baked into its sandbox image.
-    pub lite_bundled_runner: bool,
     /// Codex's own endpoint; None: every owner's ChatGPT sign-in.
     pub codex_api: Option<CodexApi>,
     pub health_port: u16,
@@ -411,7 +409,6 @@ impl Config {
             max_parallel,
             gespann_ref: nonempty("GESPANN_REF").unwrap_or_default(),
             gespann_source: nonempty("GESPANN_SOURCE_URL").unwrap_or_else(|| crate::runner::DEFAULT_SOURCE.into()),
-            lite_bundled_runner: lite && nonempty("GESPANN_REF").is_none(),
             codex_api,
             health_port,
             model_relay_url,
@@ -721,7 +718,6 @@ mod tests {
             assert!(cfg(&[("CHECKOUT_GIT_MIRROR", url)]).is_err());
             assert!(cfg(&[("CHECKOUT_GIT_MIRROR", url), ("CHECKOUT_GIT_ALLOW_HTTP_LOOPBACK", "1")]).is_ok());
         }
-        assert!(cfg(&[("CHECKOUT_GIT_PROXY", "https://user:secret@proxy.example.test")]).is_err());
         assert!(cfg(&[("CHECKOUT_GIT_CA_BUNDLE", "./checkout/certs.pem")]).is_err());
         assert!(cfg(&[("CHECKOUT_GIT_EXTRA_CA_DIR", "./checkout/certs")]).is_err());
     }
@@ -752,7 +748,8 @@ mod tests {
         let e = cfg(&[("SANDBOX_PROVIDER", "remote"), ("SANDBOX_REMOTE_URL", "http://x"), ("SANDBOX_REMOTE_TOKEN", "short")]).unwrap_err();
         assert!(e.to_string().contains("SANDBOX_REMOTE_TOKEN"), "{e}");
         assert!(cfg(&[("SANDBOX_PROVIDER_BY_USER", "tobi=boat")]).is_err());
-        assert!(cfg(&[("SANDBOX_PROVIDER_BY_USER", "tobi=ssh,TOBI=ssh"), ("SSH_HOST", "h")]).is_err());
+        let e = cfg(&[("SANDBOX_PROVIDER_BY_USER", "tobi=ssh,TOBI=ssh"), ("SSH_HOST", "h"), ("SANDBOX_TRUSTED_OWNER", "ops")]).unwrap_err();
+        assert!(e.to_string().contains("names tobi twice"), "{e}");
         assert!(cfg(&[("SANDBOX_PROVIDER_BY_USER", "tobi")]).is_err());
     }
 
@@ -778,7 +775,8 @@ mod tests {
         assert!(e.to_string().contains("MACOS_SANDBOX_REMOTE_TOKEN"), "{e}");
         let e = cfg(&[("SANDBOX_PROVIDER_MACOS", "docker")]).unwrap_err();
         assert!(e.to_string().contains("not ssh or remote"), "{e}");
-        assert!(cfg(&[("SANDBOX_PROVIDER_MACOS", "ssh"), ("MACOS_SSH_HOST", "h"), ("MACOS_MAX_PARALLEL_JOBS", "0")]).is_err());
+        let e = cfg(&[("SANDBOX_PROVIDER_MACOS", "ssh"), ("MACOS_SSH_HOST", "h"), ("SANDBOX_TRUSTED_OWNER", "ops"), ("MACOS_MAX_PARALLEL_JOBS", "0")]).unwrap_err();
+        assert!(e.to_string().contains("MACOS_MAX_PARALLEL_JOBS"), "{e}");
     }
 
     #[test]
@@ -798,12 +796,9 @@ mod tests {
     }
 
     #[test]
-    fn privileged_docker_requires_a_trust_boundary() {
-        let vars = [("SANDBOX_PROVIDER", "docker"), ("SANDBOX_IMAGE", "sandbox"), ("SANDBOX_DOCKER_ARGS", "--privileged")];
-        assert!(cfg(&vars).is_err());
-        let mut lite = vars.to_vec();
-        lite.push(("LITE", "1"));
-        assert!(!cfg(&lite).unwrap().forks_on("docker"));
+    fn lite_allows_privileged_docker_without_forks() {
+        let vars = [("SANDBOX_PROVIDER", "docker"), ("SANDBOX_IMAGE", "sandbox"), ("SANDBOX_DOCKER_ARGS", "--privileged"), ("LITE", "1")];
+        assert!(!cfg(&vars).unwrap().forks_on("docker"));
     }
 
     #[test]

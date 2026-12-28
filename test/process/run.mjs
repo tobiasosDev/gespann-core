@@ -117,7 +117,7 @@ const cases = [
   {
     name: "server restarts at the first GitHub write for a queued run",
     outcomes: ["PASS"], conclusion: "success", blockCheckCreation: true,
-    async webhook(w, { t, server, blocked }) {
+    async webhook(w, { server, blocked }) {
       await w.gh.send(w.origin);
       await until(() => blocked.entered, "GitHub check creation to pause");
       assert.equal(w.run()?.status, "queued");
@@ -128,19 +128,10 @@ const cases = [
 
       // The request can finish at GitHub after its caller dies. Advance the abandoned
       // publication's two-minute lease so the test exercises recovery without waiting it out.
-      const queuesRuns = w.sql.prepare("select 1 from sqlite_schema where type = 'table' and name = 'run_publications'").get();
-      if (queuesRuns) {
-        await until(() => w.gh.checks.size === 1, "GitHub to complete the interrupted request");
-        w.expirePublication();
-        await until(() => w.run()?.check_run_id, "the new server to find the existing check");
-      }
+      await until(() => w.gh.checks.size === 1, "GitHub to complete the interrupted request");
+      w.expirePublication();
+      await until(() => w.run()?.check_run_id, "the new server to find the existing check");
       await w.worker();
-      if (!queuesRuns && !w.job()) {
-        await t.test("restart preserves the queued job", { todo: "CS-1 / OR-1: the run is stranded without a job" }, () => {
-          assert.ok(w.job(), "the saved run has a worker job after restart");
-        });
-        return;
-      }
       await assertReport(w, "PASS", "success");
       assert.equal(w.gh.checks.size, 1);
       assert.equal(w.sb.testers.length, 1);
@@ -222,21 +213,7 @@ function publication(w) {
   return w.sql.prepare("select tries, error from run_publications where run_id = ?").get(w.run().id);
 }
 
-async function assertRetry(t, w) {
-  // Until CS-2 / OR-6 lands, the server acknowledges the report despite GitHub's 503.
-  // Keep the failure isolated to the check assertion. The verdict and comment must still work.
-  const queuesTerminalResults = w.sql.prepare("select 1 from sqlite_schema where type = 'trigger' and name = 'publish_final_run'").get();
-  if (!queuesTerminalResults) {
-    const job = await finishedJob(w);
-    assert.equal(w.gh.terminalAttempts, 1);
-    assert.match(job.log, /could not complete the GitHub check: GitHub 503/);
-    await assertVerdict(w, w.run(), "PASS");
-    await t.test("the terminal check is retried", { todo: "CS-2 / OR-6: publication retry is missing" }, () => {
-      assert.equal(w.gh.checks.get(w.run().check_run_id).conclusion, "success");
-    });
-    return;
-  }
-
+async function assertRetry(w) {
   await assertReport(w, "PASS", "success");
   assert.equal(w.gh.terminalAttempts, 2, "one failed update followed by one successful retry");
   await until(() => !publication(w), "delivered publication to leave the queue");
@@ -263,7 +240,7 @@ test("signed GitHub webhook through the real server and worker", { concurrency: 
     });
     const server = await w.server();
     if (scenario.webhook) {
-      await scenario.webhook(w, { t, server, blocked });
+      await scenario.webhook(w, { server, blocked });
       return;
     }
     await w.gh.send(w.origin);
@@ -280,7 +257,7 @@ test("signed GitHub webhook through the real server and worker", { concurrency: 
       assert.deepEqual(w.gh.comments, []);
       await scenario.midRun(w, { server, worker });
     }
-    if (scenario.failPublication) await assertRetry(t, w);
+    if (scenario.failPublication) await assertRetry(w);
     else await assertReport(w, scenario.outcomes.at(-1), scenario.conclusion, scenario.checkHistory);
     assert.equal(w.gh.checks.size, w.gh.pr.head.sha === a ? 1 : 2);
     scenario.assertSteps?.(w);

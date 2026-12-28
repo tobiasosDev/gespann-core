@@ -13,10 +13,10 @@ import { join } from "node:path";
 import type { Context, Hono } from "hono";
 import type { AppDeps, Env } from "./app.ts";
 import { isLoopbackHostname } from "./config.ts";
-import type { Db, Job, OrchestratorBeat, Project, Run } from "./db.ts";
+import type { Db, OrchestratorBeat, Project, Run } from "./db.ts";
 import { automaticTestAllowed, matchesPull, neutralizeObsoleteCheck, withPrLock } from "./gate.ts";
 import { sameRepository } from "./fork.ts";
-import { GithubError, type LinkedIssue } from "./github.ts";
+import { GithubError, isRateLimit, type LinkedIssue } from "./github.ts";
 import { isWait, priorityFor } from "./extension.ts";
 import { awaitChecks, CI_DECISION_PROTOCOL, ciDecision, ended, issuesText, pendingCheck, prContext, publishCiWait, publishRun, refusal } from "./jobs.ts";
 import { type JiraAccess, jiraAuth, jiraIssues, type JiraNet, onJira } from "./jira.ts";
@@ -248,22 +248,15 @@ export const STUCK_LEASE_MS = 5 * 60_000;
 /** The server's readiness: the database answers, an orchestrator beats, and no running job has a dead lease. */
 export function serverReadiness(db: Db, now = Date.now()): { ok: boolean; database: boolean; orchestrator: boolean; jobs: boolean } {
   try {
-    db.sql.prepare("select 1").get();
-  } catch {
-    return { ok: false, database: false, orchestrator: false, jobs: false };
-  }
-  let orchestrator = false;
-  let jobs = false;
-  try {
-    orchestrator = orchestratorPresent(db, now);
+    const orchestrator = orchestratorPresent(db, now);
     // Uses the jobs_status index; only running rows are read.
     const cutoff = new Date(now - STUCK_LEASE_MS).toISOString();
     const stuck = db.sql.prepare("select count(*) as n from jobs where status = 'running' and (heartbeat is null or heartbeat < ?)").get(cutoff) as { n: number };
-    jobs = stuck.n === 0;
+    const jobs = stuck.n === 0;
+    return { ok: orchestrator && jobs, database: true, orchestrator, jobs };
   } catch {
     return { ok: false, database: false, orchestrator: false, jobs: false };
   }
-  return { ok: orchestrator && jobs, database: true, orchestrator, jobs };
 }
 
 /** The project owner's Linear key, null without one, or an Error when the stored key no longer opens. */
@@ -327,11 +320,7 @@ function imageNet(d: AppDeps, linear: string | Error | null, jira: JiraAccess | 
 
 /** A screenshot of this gespann in an earlier comment or PR text is the tester's own proof, never a reference. */
 function isOwnProof(baseUrl: string, u: URL): boolean {
-  try {
-    return u.origin === new URL(baseUrl).origin && u.pathname.startsWith("/proof/");
-  } catch {
-    return false;
-  }
+  return u.origin === new URL(baseUrl).origin && u.pathname.startsWith("/proof/");
 }
 
 export function mountInternal(app: Hono<Env>, d: AppDeps): void {
@@ -498,7 +487,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
       if (!current || current.status === "cancelled") return skip();
       if (!result) return go();
       const { pr } = result;
-      const obsolete = db.writeRunChange(() => {
+      const obsolete = db.write(() => {
         if (!owns()) return null;
         checkRunSnapshot(db, p.id, pr);
         const project = db.project(p.id) ?? p;
@@ -550,7 +539,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
       const safe = run ? db.evidence(Number(run.run_id))(message) : outputFilter()(message);
       console.error(JSON.stringify({ level: "error", at: "checkout token", project: p.id, message: safe }));
       if (err instanceof GithubError) {
-        if (err.status >= 500 || [408, 429].includes(err.status) || err.rateLimited) {
+        if (err.status >= 500 || err.status === 408 || isRateLimit(err)) {
           return c.json({ error: "GitHub is temporarily unable to issue a checkout token." }, 502);
         }
         const action = err.status === 401
@@ -642,5 +631,3 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     }
   });
 }
-
-/** Another delivery of the same end queued the automatic rerun first. */

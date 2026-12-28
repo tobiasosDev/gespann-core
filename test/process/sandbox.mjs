@@ -1,6 +1,6 @@
 import { runnerProtocol } from "./runner-protocol.mjs";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -136,15 +136,32 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
       }
       const result = (stdout = "", exitCode = 0) => ok({ stdout, exitCode, timedOut: false });
       execs.push(command);
-      if (hostile && command.includes(".gespann-installed")) return result("gespann: installing gespann v0.2.0 in the sandbox\ngespann 0.2.0\n");
       if (hostile && /gespann (verify access-format|--version|version)/.test(command)) return result("1\n");
       if (relayProbe && command.includes("/model/healthz")) return result(...await relayProbe());
       if (command.startsWith("rm -rf ") && command.includes("/out")) {
         for (const name of files.keys()) if (name.includes("/out/")) files.delete(name);
         return result();
       }
-      if (command.includes("tar -czf /home/user/gespann/project.tgz")) {
-        files.set("/home/user/gespann/project.tgz", Buffer.from("fixture recipe archive"));
+      const tarMatch = command.match(/^tar -czf (\S+) -C (\S+) project\b/);
+      if (tarMatch) {
+        const [, tgzPath, baseDir] = tarMatch;
+        const prefix = `${baseDir}/project/`;
+        const tmp = mkdtempSync(join(tmpdir(), "gespann-fake-bundle-"));
+        try {
+          const projDir = join(tmp, "project");
+          mkdirSync(projDir, { recursive: true });
+          for (const [k, v] of files.entries()) {
+            if (!k.startsWith(prefix)) continue;
+            const dest = join(projDir, k.slice(prefix.length));
+            mkdirSync(dirname(dest), { recursive: true });
+            writeFileSync(dest, v);
+          }
+          const out = join(tmp, "project.tgz");
+          execFileSync("tar", ["-czf", out, "-C", tmp, "project"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+          files.set(tgzPath, readFileSync(out));
+        } finally {
+          rmSync(tmp, { recursive: true, force: true });
+        }
         return result();
       }
       if (command.includes("gespann verify prompt")) {
@@ -155,8 +172,7 @@ export async function sandbox(t, { outcomes = ["PASS"], hold = [], maxJobs = 1, 
       }
       if (command.includes(" --startup-original ")) return result(local.startupCheck());
       if (command.includes("gespann verify recipe")) return result('{"ok":true,"timeout":30,"prompt":null}');
-      if (command.includes("curl -s -o /dev/null")) return result("200");
-      if (command.includes("git cat-file -e HEAD:.gespann/verify.yml") || command.includes("test -f .gespann/verify.yml || exit 3")) return result("", 3);
+      if (command.includes("git cat-file -e HEAD:.gespann/verify.yml")) return result("", 3);
       if (command.startsWith("test -f") && command.includes("test ! -L")) {
         const from=command.match(/^test -f '([^']+)'/)?.[1];
         const to=command.match(/cp -f '[^']+' '([^']+)'/)?.[1];

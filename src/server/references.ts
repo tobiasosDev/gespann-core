@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { join } from "node:path";
 import { isPrivate, publicFetch } from "./jira.ts";
+import { readBoundedBody } from "./request-body.ts";
 
 /**
  * Images in the PR text and the linked issues. One may show the intended result (a mockup, a design,
@@ -126,20 +127,9 @@ export async function readImage(raw: string, net: ImageNet = {}, tracker?: Track
       await res.body?.cancel().catch(() => {});
       throw new Error(`answered ${res.status}`);
     }
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    const reader = res.body?.getReader();
-    for (;;) {
-      const { done, value } = (await reader?.read()) ?? { done: true, value: undefined };
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_BYTES) {
-        await reader?.cancel();
-        throw new Error(`larger than ${MAX_BYTES >> 20} MB`);
-      }
-      chunks.push(value);
-    }
-    const data = Buffer.concat(chunks);
+    const bytes = await readBoundedBody(res, MAX_BYTES);
+    if (!bytes) throw new Error(`larger than ${MAX_BYTES >> 20} MB`);
+    const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const type = imageType(data);
     if (!type) throw new NoPicture("not a PNG, JPEG, GIF or WebP image");
     return { type, data };

@@ -17,7 +17,6 @@ export interface KitOption {
 }
 
 export interface Kit {
-  name: string;
   /** What it stands in for, in a few words (Setup page, recipe check). */
   about: string;
   /** `service`: the real software (a database). `fake`: a stand-in for an outside provider. */
@@ -64,13 +63,13 @@ export interface KitUse {
   stop: string;
 }
 
-const q = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+export const CLI_BIN = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "../bin.js", import.meta.url));
+export const q = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
 /** A value a recipe author wrote, in double quotes so `$GESPANN_PROJECT` still expands. */
 const dq = (s: string) => `"${s.replace(/(["\\`])/g, "\\$1")}"`;
 
 export const KITS: Record<string, Kit> = {
   postgres: {
-    name: "postgres",
     about: "PostgreSQL database",
     kind: "service",
     options: {
@@ -90,7 +89,6 @@ export const KITS: Record<string, Kit> = {
     once: (o) => (o.seed ? `docker exec -i "$c" psql -v ON_ERROR_STOP=1 -q -U postgres -d ${q(o.database as string)} < ${dq(o.seed)}` : undefined),
   },
   redis: {
-    name: "redis",
     about: "Redis cache and queue",
     kind: "service",
     options: {
@@ -105,7 +103,6 @@ export const KITS: Record<string, Kit> = {
     exports: (o) => [`${o.env}=redis://127.0.0.1:$p6379`],
   },
   mail: {
-    name: "mail",
     about: "Mail inbox (Mailpit) instead of a mail provider",
     kind: "fake",
     options: {},
@@ -117,7 +114,6 @@ export const KITS: Record<string, Kit> = {
     exports: () => ["SMTP_HOST=127.0.0.1", "SMTP_PORT=$p1025", "SMTP_URL=smtp://127.0.0.1:$p1025", "MAIL_UI=http://127.0.0.1:$p8025"],
   },
   oauth: {
-    name: "oauth",
     about: "OAuth / OpenID Connect sign-in provider",
     kind: "fake",
     options: {
@@ -247,7 +243,6 @@ export function useKit(name: string, raw: Record<string, unknown>, at: string): 
 
 /** A host block runs as a process of the runner (`gespann verify block`), which teardown stops like any service. */
 function hostUse(block: HostBlock, options: Options): KitUse {
-  const bin = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../bin.ts" : "../bin.js", import.meta.url));
   const env = `"$GESPANN_WORK/block-${block.name}.env"`;
   return {
     kit: block.name,
@@ -257,7 +252,7 @@ function hostUse(block: HostBlock, options: Options): KitUse {
     host: true,
     provides: Object.keys(block.provides),
     note: block.note,
-    run: `rm -f ${env}\nexec ${q(process.execPath)} ${q(bin)} verify block ${q(block.name)} --options ${q(JSON.stringify(options))} --vars-file ${env}`,
+    run: `rm -f ${env}\nexec ${q(process.execPath)} ${q(CLI_BIN)} verify block ${q(block.name)} --options ${q(JSON.stringify(options))} --vars-file ${env}`,
     ready: `[ -s ${env} ] || exit 1\ncat ${env} >> "$GESPANN_ENV"`,
     readyTimeout: 30,
     stop: ":",
@@ -267,9 +262,9 @@ function hostUse(block: HostBlock, options: Options): KitUse {
 /** The catalog as the Setup page and the setup agent see it. */
 export function catalog(): { name: string; about: string; kind: Kit["kind"]; provides: string[]; options: { name: string; about: string; default?: string }[] }[] {
   const listed = (options: Record<string, KitOption>) => Object.entries(options).map(([n, o]) => ({ name: n, about: o.about, ...(o.default !== undefined ? { default: o.default } : {}) }));
-  const own = Object.values(KITS).map((k) => {
+  const own = Object.entries(KITS).map(([name, k]) => {
     const defaults = Object.fromEntries(Object.entries(k.options).flatMap(([n, o]) => (o.default !== undefined ? [[n, o.default]] : [])));
-    return { name: k.name, about: k.about, kind: k.kind, provides: k.provides(defaults), options: listed(k.options) };
+    return { name, about: k.about, kind: k.kind, provides: k.provides(defaults), options: listed(k.options) };
   });
   const host = hostKits().map((b) => ({ name: b.name, about: b.about, kind: "fake" as const, provides: Object.keys(b.provides), options: listed(hostOptions(b)) }));
   return [...own, ...host];

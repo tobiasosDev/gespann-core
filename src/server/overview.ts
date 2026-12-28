@@ -110,7 +110,7 @@ export function overview(db: Db, projects: Pick<Project, "id" | "repo">[], weeks
     s.add(k);
     set.set(c, s);
   };
-  const bugs: (FoundBug & { id: number })[] = [];
+  const bugs: FoundBug[] = [];
   let runs = 0;
   const ended = (r: OverviewRun) => (r.status === "done" || r.status === "failed") && !!r.finished && r.finished >= fromIso && r.finished < toIso;
   const tokens = db.tokensOfRuns(all.filter(ended).map((r) => r.id));
@@ -142,7 +142,6 @@ export function overview(db: Db, projects: Pick<Project, "id" | "repo">[], weeks
     const others = (byPr.get(k) ?? []).filter((x) => x.id !== r.id);
     const cause = causeOf(r, others);
     for (const c of rows) c.causes[cause.cause]++;
-    const expected = failedExpectation(r);
     if (as === "FAIL" && !others.some((x) => x.id > r.id && endedAs(x) === "PASS")) {
       for (const c of rows) {
         c.still_failing.verdicts++;
@@ -150,17 +149,17 @@ export function overview(db: Db, projects: Pick<Project, "id" | "repo">[], weeks
       }
     }
     if (cause.cause === "real_bug")
-      bugs.push({ id: r.id, run: r.id, project: { id: r.project_id, repo: p.repo }, pr: r.pr, title: r.title, expected: expected ?? "", at: r.finished, ...(cause.by ? { fixed_by: cause.by } : {}), url: `/runs/${r.id}` });
+      bugs.push({ run: r.id, project: { id: r.project_id, repo: p.repo }, pr: r.pr, title: r.title, expected: failedExpectation(r) ?? "", at: r.finished, ...(cause.by ? { fixed_by: cause.by } : {}), url: `/runs/${r.id}` });
   }
   for (const [c, s] of prSets) c.prs = s.size;
   for (const [c, s] of failSets) c.still_failing.prs = s.size;
 
   const latest = bugs
-    .sort((a, b) => b.at.localeCompare(a.at) || b.id - a.id)
+    .sort((a, b) => b.at.localeCompare(a.at) || b.run - a.run)
     .slice(0, LATEST)
-    .map(({ id, ...b }) => {
+    .map((b) => {
       // Titles and expectations are run evidence: the same filter as every other place they are shown.
-      const filter = db.evidence(id);
+      const filter = db.evidence(b.run);
       return { ...b, title: b.title && filter(b.title), expected: filter(b.expected) };
     });
 

@@ -40,8 +40,6 @@ export const ATTENTION_LIMIT = 50;
 /** Heaviest first: a broken change, then a project that cannot test, then what waits on data or a person, then gespann's own failure. */
 export const SEVERITY: AttentionKind[] = ["fail", "setup", "blocked", "approval", "error"];
 
-const RUN_KIND = { FAIL: "fail", BLOCKED: "blocked" } as const;
-
 export function attention(db: Db, userId: number, limit = ATTENTION_LIMIT): Attention {
   const visible = db.projects(userId);
   const byId = new Map(visible.map((p) => [p.id, p]));
@@ -49,7 +47,7 @@ export function attention(db: Db, userId: number, limit = ATTENTION_LIMIT): Atte
   const testing = visible.filter((p) => p.active).map((p) => p.id);
   const items: AttentionItem[] = [];
   for (const r of db.attentionRuns(testing)) {
-    const kind = r.status === "failed" ? "error" : (RUN_KIND[r.outcome as keyof typeof RUN_KIND] ?? "fail");
+    const kind = r.status === "failed" ? "error" : r.outcome === "BLOCKED" ? "blocked" : "fail";
     items.push({ kind, project: r.project_id, repo: byId.get(r.project_id)?.repo ?? "", run: r.id, pr: r.pr, branch: r.branch ?? null, title: r.title, at: r.finished ?? r.created });
   }
   // A wait the instance's sandbox host causes is nothing a maintainer can approve.

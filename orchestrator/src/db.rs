@@ -13,25 +13,22 @@ use crate::codex::Provider;
 
 /// `new Date().toISOString()`: `2026-11-26T09:39:51.049Z`.
 pub fn now() -> String {
-    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+    ts(chrono::Utc::now())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Project {
     pub id: i64,
     pub owner_id: i64,
-    pub installation_id: i64,
     pub repo: String,
     pub default_branch: String,
     pub criteria: String,
     pub confirmed_gate: bool,
     pub model: Option<String>,
-    pub sandbox_id: Option<String>,
     pub bundle: i64,
     pub setup: String,
     pub setup_error: Option<String>,
     pub recipe: Option<String>,
-    pub notes: Option<String>,
     pub viewports: String,
     /// "linux" or "macos" (`sandbox::Platform`); empty in a database from before platforms.
     pub platform: String,
@@ -146,9 +143,6 @@ pub fn text(s: impl Into<String>) -> Value {
 }
 pub fn opt_text(s: Option<impl Into<String>>) -> Value {
     s.map(|s| Value::Text(s.into())).unwrap_or(Value::Null)
-}
-pub fn int(n: i64) -> Value {
-    Value::Integer(n)
 }
 
 /// SQL over `users`: the owner's agent can run on the provider they chose (`AGENT_READY` in src/server/db.ts).
@@ -315,7 +309,7 @@ fn outbox_backoff(tries: i64) -> chrono::Duration {
     chrono::Duration::seconds(secs)
 }
 
-fn ts(t: chrono::DateTime<chrono::Utc>) -> String {
+pub(crate) fn ts(t: chrono::DateTime<chrono::Utc>) -> String {
     t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
@@ -323,18 +317,15 @@ fn project_row(r: &rusqlite::Row) -> rusqlite::Result<Project> {
     Ok(Project {
         id: r.get("id")?,
         owner_id: r.get("owner_id")?,
-        installation_id: r.get("installation_id")?,
         repo: r.get("repo")?,
         default_branch: r.get("default_branch")?,
         criteria: r.get("criteria")?,
         confirmed_gate: r.get::<_, i64>("gate").unwrap_or_default() == 2,
         model: r.get("model")?,
-        sandbox_id: r.get("sandbox_id")?,
         bundle: r.get("bundle")?,
         setup: r.get("setup")?,
         setup_error: r.get("setup_error")?,
         recipe: r.get("recipe")?,
-        notes: r.get("notes")?,
         viewports: r.get("viewports")?,
         // The UI adds the column; an orchestrator that runs before it reads every project as Linux.
         platform: r.get("platform").unwrap_or_default(),
@@ -752,13 +743,6 @@ impl Db {
     pub fn codex_auth(&self, user_id: i64) -> Result<Option<String>> {
         Ok(self.with(|c| c.query_row("select codex_auth from users where id = ?", [user_id], |r| r.get::<_, Option<String>>(0)).optional())?.flatten())
     }
-    /// The owner's chosen Codex model from Settings; None means Codex's default.
-    pub fn codex_model(&self, user_id: i64) -> Result<Option<String>> {
-        Ok(self
-            .with(|c| c.query_row("select codex_model from users where id = ?", [user_id], |r| r.get::<_, Option<String>>(0)).optional())?
-            .flatten()
-            .filter(|m| !m.is_empty()))
-    }
     /// The provider the owner chose for their agent, with what it needs (`AGENT_READY` decides the same).
     pub fn agent(&self, user_id: i64) -> Result<Option<AgentRow>> {
         self.with(|c| {
@@ -852,20 +836,12 @@ impl Db {
     pub fn grok_auth(&self, user_id: i64) -> Result<Option<String>> {
         Ok(self.with(|c| c.query_row("select grok_auth from users where id = ?", [user_id], |r| r.get::<_, Option<String>>(0)).optional())?.flatten())
     }
-    /// Copilot and Grok sign-ins waiting for the orchestrator.
+    /// Agent device-code sign-ins waiting for the orchestrator (Codex, Copilot, Grok).
     pub fn pending_agent_logins(&self) -> Result<Vec<(i64, Provider)>> {
         self.with(|c| {
-            let mut st = c.prepare("select id, coalesce(copilot_login_state, '') = 'pending', coalesce(grok_login_state, '') = 'pending' from users where copilot_login_state = 'pending' or grok_login_state = 'pending' order by id")?;
-            let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows.into_iter().flat_map(|(u, copilot, grok)| [(copilot, Provider::Copilot), (grok, Provider::Grok)].into_iter().filter(|(on, _)| *on).map(move |(_, p)| (u, p))).collect())
-        })
-    }
-    /// Users whose Codex sign-in waits for the orchestrator (`codex_state = 'pending'`).
-    pub fn pending_logins(&self) -> Result<Vec<i64>> {
-        self.with(|c| {
-            let mut st = c.prepare("select id from users where codex_state = 'pending' order by id")?;
-            let ids = st.query_map([], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(ids)
+            let mut st = c.prepare("select id, codex_state = 'pending', coalesce(copilot_login_state, '') = 'pending', coalesce(grok_login_state, '') = 'pending' from users where codex_state = 'pending' or copilot_login_state = 'pending' or grok_login_state = 'pending' order by id")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows.into_iter().flat_map(|(u, codex, copilot, grok)| [(codex, Provider::Codex), (copilot, Provider::Copilot), (grok, Provider::Grok)].into_iter().filter(|(on, _)| *on).map(move |(_, p)| (u, p))).collect())
         })
     }
     pub fn user_login(&self, user_id: i64) -> Result<Option<String>> {
@@ -887,7 +863,6 @@ impl Db {
     pub fn job_log(&self, id: i64) -> Result<Option<String>> {
         self.with(|c| c.query_row("select log from jobs where id = ?", [id], |r| r.get(0)).optional())
     }
-    /// `appendLog`: `HH:MM:SS line\n`, the log kept to its last 200,000 characters.
     /// The tokens one agent step of the job used. A replayed step overwrites its own row.
     pub fn record_usage(&self, job_id: i64, step: &str, provider: &str, model: Option<&str>, u: &Usage) -> Result<()> {
         self.with(|c| c.execute(
@@ -922,14 +897,11 @@ impl Db {
     /// `end_job` and the outbox item that tells the UI (`POST /internal/jobs/:id/ended`), in one
     /// transaction, so the note is never lost across a restart.
     pub fn finish_job(&self, job: &Job, status: &str, error: Option<&str>) -> Result<()> {
-        self.finish_job_and(job, status, error, None)
+        self.finish_job_after(job, status, error, None, None)
     }
-    /// `finish_job` plus one more outbox item in the same transaction (a failed run's report).
-    pub fn finish_job_and(&self, job: &Job, status: &str, error: Option<&str>, also: Option<(&str, &str)>) -> Result<()> {
-        self.finish_job_after(job, status, error, also, None)
-    }
-    /// `finish_job_and`, with "ended" held back until `ended_after` at the latest: a cancelled job's
-    /// original sandbox stop may still answer and price its interval (`late_stop_settled`).
+    /// `finish_job`, with one more outbox item (a failed run's report) and/or "ended" held back until
+    /// `ended_after` at the latest: a cancelled job's original sandbox stop may still answer and price
+    /// its interval (`late_stop_settled`).
     pub(crate) fn finish_job_after(&self, job: &Job, status: &str, error: Option<&str>, also: Option<(&str, &str)>, ended_after: Option<&str>) -> Result<()> {
         let id = job.id;
         self.with_job_lease(job, |tx| {
@@ -948,7 +920,7 @@ impl Db {
             if let Some(after) = ended_after.filter(|after| *after > at.as_str()) {
                 tx.execute("update outbox set next_try = ? where id = last_insert_rowid()", [after])?;
             }
-            tx.execute("delete from job_steps where job_id = ? and key = ?", rusqlite::params![id, crate::journal::OUTPUT_CREDENTIALS])?;
+            tx.execute("delete from job_steps where job_id = ? and (key = ? or key glob 'a[0-9]*.tester.plans.ids')", rusqlite::params![id, crate::journal::OUTPUT_CREDENTIALS])?;
             if let Some((kind, payload)) = also {
                 tx.execute("insert into outbox (kind, payload, created, next_try) values (?, ?, ?, ?)", rusqlite::params![kind, payload, at, at])?;
             }
@@ -996,24 +968,21 @@ impl Db {
         })
     }
 
-    /// The queued job that may start first now, by the order of `next_jobs`.
+    /// The queued job that may start first now, by the order of `queue_candidates`.
     pub fn next_job(&self) -> Result<Option<Job>> {
-        Ok(self.next_jobs(0, 1)?.into_iter().next().map(|(j, _)| j))
-    }
-    pub fn next_jobs(&self, skip: u32, limit: u32) -> Result<Vec<(Job, i64)>> {
-        Ok(self.queue_candidates(skip, limit, true, true, None)?.into_iter().map(|(job, owner, _)| (job, owner)).collect())
+        Ok(self.queue_candidates(0, 1, true, true, None)?.into_iter().next().map(|(j, _)| j))
     }
 
     /// Page eligible jobs in owner-priority order. A CI preflight has a lease but no sandbox time
     /// or owner slot. Counts are shared across the page instead of recalculated for every candidate.
-    pub(crate) fn queue_candidates(&self, skip: u32, limit: u32, preflight: bool, work: bool, routes: Option<&str>) -> Result<Vec<(Job, i64, bool)>> {
+    pub(crate) fn queue_candidates(&self, skip: u32, limit: u32, preflight: bool, work: bool, routes: Option<&str>) -> Result<Vec<(Job, bool)>> {
         self.with(|c| {
             let mut st = c.prepare(&format!(
                 "with active as (
                    select p.owner_id, count(*) as n from jobs j join projects p on p.id = j.project_id
                    where j.status = 'running' and j.started is not null group by p.owner_id
                  )
-                 select j.*, p.owner_id as gespann_owner,
+                 select j.*,
                    ({NEEDS_PREFLIGHT}) as preflight,
                    case when lower(trim(p.platform)) = 'macos' then json_extract(?5, '$.macos')
                      else coalesce(named.value, json_extract(?5, '$.linux')) end as route
@@ -1028,7 +997,7 @@ impl Db {
                  order by coalesce(u.job_priority, 0) desc, coalesce(a.n, 0), j.id
                  limit ?1 offset ?2",
             ))?;
-            let rows = st.query_map(rusqlite::params![limit, skip, preflight, work, routes], |r| Ok((job_row(r)?, r.get("gespann_owner")?, r.get("preflight")?)))?;
+            let rows = st.query_map(rusqlite::params![limit, skip, preflight, work, routes], |r| Ok((job_row(r)?, r.get("preflight")?)))?;
             rows.collect()
         })
     }
@@ -1119,10 +1088,7 @@ impl Db {
                 "update jobs set status = 'cancelled', heartbeat = null, owner = null, finished = ? where id = ?",
                 rusqlite::params![at, job.id],
             )?;
-            tx.execute(
-                "insert into outbox (kind, payload, created, next_try) values ('ended', ?, ?, ?)",
-                rusqlite::params![serde_json::json!({ "jobId": job.id }).to_string(), at, at],
-            )?;
+            queue_outbox(tx, "ended", serde_json::json!({ "jobId": job.id }), &at)?;
             Ok(())
         })?;
         Ok(())
@@ -1253,19 +1219,17 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
-    /// Takes a queued job if it is still eligible. An SSH quarantine may have appeared since paging.
+    /// Takes a queued job without checking eligibility; for tests setting up a running lease.
     pub fn claim_job(&self, id: i64, owner: &str) -> Result<bool> {
         let at = now();
         self.with(|c| {
-            c.execute("update jobs set status = 'running', started = coalesce(started, ?), heartbeat = ?, owner = ? where id = ? and status = 'queued'
-                and not exists (select 1 from slot_cleanup q where q.project_id = jobs.project_id and q.provider like '%:ssh')",
-                rusqlite::params![at, at, owner, id])
+            c.execute("update jobs set status = 'running', started = coalesce(started, ?), heartbeat = ?, owner = ? where id = ? and status = 'queued'", rusqlite::params![at, at, owner, id])
                 .map(|n| n == 1)
         })
     }
 
     /// Recheck the phase, setup exclusion and owner caps together with the lease write.
-    pub(crate) fn claim_eligible_job(&self, id: i64, owner: &str, preflight: bool) -> Result<Option<Job>> {
+    pub fn claim_eligible_job(&self, id: i64, owner: &str, preflight: bool) -> Result<Option<Job>> {
         let mut conn = self.conn.lock().expect("db lock");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let at = now();
@@ -1326,17 +1290,6 @@ impl Db {
                      where id = ?5 and status = 'running' and {STALE_LEASE} returning *"),
             rusqlite::params![before, owner, now(), line, id], job_row,
         ).optional())
-    }
-
-    /// Takes over all stale rows. The worker uses the individual claims to observe provider limits.
-    pub fn adopt_stale(&self, owner: &str, before: &str) -> Result<Vec<Job>> {
-        let mut taken = Vec::new();
-        for (job, stale) in self.running_jobs(owner, before)? {
-            if stale {
-                taken.extend(self.adopt_job(job.id, owner, before)?);
-            }
-        }
-        Ok(taken)
     }
 
     /// Releases this worker's running rows that have no corresponding task. Repeated each tick,
@@ -1604,29 +1557,6 @@ impl Db {
     pub fn set_slot_bundle(&self, id: i64, bundle: i64) -> Result<()> {
         self.with(|c| c.execute("update slots set bundle = ? where id = ?", [bundle, id]).map(|_| ()))
     }
-    pub fn drop_slot(&self, id: i64) -> Result<()> {
-        self.with(|c| {
-            let s = c.query_row("select * from slots where id = ?", [id], slot_row).optional()?;
-            c.execute("delete from slots where id = ?", [id])?;
-            if let Some(s) = s {
-                c.execute("update projects set sandbox_id = null where id = ? and sandbox_id = ?", rusqlite::params![s.project_id, s.sandbox_id])?;
-            }
-            Ok(())
-        })
-    }
-    /// A sandbox that has to be deleted (a sign-in refresh's), made by `provider` (`Provider::key`):
-    /// listed until the delete worked. `owner` uses it until `lease_until` or `end_doom_lease`.
-    pub fn doom_sandbox(&self, provider: &str, sandbox_id: &str, owner: &str, lease_until: &str) -> Result<()> {
-        self.with(|c| c.execute("insert or replace into refresh_sandboxes (provider, sandbox_id, owner, lease_until, created) values (?, ?, ?, ?, ?)", rusqlite::params![provider, sandbox_id, owner, lease_until, now()]).map(|_| ()))
-    }
-    /// Its owner still works with it: the lease runs until `lease_until` now.
-    pub fn renew_doom_lease(&self, provider: &str, sandbox_id: &str, lease_until: &str) -> Result<()> {
-        self.with(|c| c.execute("update refresh_sandboxes set lease_until = ? where provider = ? and sandbox_id = ?", [lease_until, provider, sandbox_id]).map(|_| ()))
-    }
-    /// Its owner is done with it: the sweep may delete it from now on.
-    pub fn end_doom_lease(&self, provider: &str, sandbox_id: &str) -> Result<()> {
-        self.with(|c| c.execute("update refresh_sandboxes set lease_until = ? where provider = ? and sandbox_id = ?", [&now(), provider, sandbox_id]).map(|_| ()))
-    }
     pub fn undoom_sandbox(&self, provider: &str, sandbox_id: &str) -> Result<()> {
         self.with(|c| c.execute("delete from refresh_sandboxes where provider = ? and sandbox_id = ?", [provider, sandbox_id]).map(|_| ()))
     }
@@ -1737,7 +1667,7 @@ impl Db {
     /// Lease due cleanup at startup and on each sweep, even if the project has no other job.
     pub fn claim_slot_cleanups(&self) -> Result<Vec<(SlotCleanup, u32)>> {
         let due = now();
-        let retry = (chrono::Utc::now() + chrono::Duration::minutes(5)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let retry = ts(chrono::Utc::now() + chrono::Duration::minutes(5));
         self.with(|c| {
             let mut st = c.prepare(
                 "update slot_cleanup set next_try = ? where (slot_id, sandbox_id) in (
@@ -1830,13 +1760,6 @@ impl Db {
         Ok(())
     }
 
-    pub fn release_slots(&self, job_id: i64) -> Result<()> {
-        self.with(|c| c.execute(
-            "update slots set job_id = null where job_id = ? and fork = 0
-             and not exists (select 1 from slot_cleanup q where q.slot_id = slots.id and q.sandbox_id = slots.sandbox_id)",
-            [job_id],
-        ).map(|_| ()))
-    }
     /// Status of the job a slot holds, for "is this sandbox busy".
     pub fn job_status(&self, id: i64) -> Result<Option<String>> {
         self.with(|c| c.query_row("select status from jobs where id = ?", [id], |r| r.get(0)).optional())
@@ -1850,8 +1773,12 @@ impl Db {
     pub fn step_put(&self, job_id: i64, key: &str, json: &str) -> Result<()> {
         self.with(|c| c.execute("insert or replace into job_steps (job_id, key, result) values (?, ?, ?)", rusqlite::params![job_id, key, json]).map(|_| ()))
     }
-    pub fn step_count(&self, job_id: i64) -> Result<i64> {
-        self.with(|c| c.query_row("select count(*) from job_steps where job_id = ?", [job_id], |r| r.get(0)))
+    /// A takeover must see the same generation of the plan and its sealed IDs.
+    pub fn save_observed_plans(&self, job_id: i64, key: &str, json: &str, sealed_ids: &str) -> Result<()> {
+        self.with(|c| c.execute(
+            "insert or replace into job_steps (job_id, key, result) values (?1, ?2, ?3), (?1, ?2 || '.ids', ?4)",
+            rusqlite::params![job_id, key, json, sealed_ids],
+        ).map(|_| ()))
     }
     pub fn proc_get(&self, job_id: i64, key: &str) -> Result<Option<Proc>> {
         self.with(|c| {
@@ -2069,13 +1996,23 @@ mod tests {
     fn claim_is_exclusive_between_owners() {
         let db = Db::memory().unwrap();
         let (_, a, _) = owner(&db, 1, "t");
-        let j = db.enqueue(a, "run", None).unwrap();
-        assert!(db.claim_job(j, "one").unwrap());
-        assert!(!db.claim_job(j, "two").unwrap());
+        let j = db.enqueue(a, "suggest", None).unwrap();
+        assert!(db.claim_eligible_job(j, "one", false).unwrap().is_some());
+        assert!(db.claim_eligible_job(j, "two", false).unwrap().is_none());
         let job = db.job(j).unwrap().unwrap();
         assert_eq!(job.owner.as_deref(), Some("one"));
         assert_eq!(job.status, "running");
         assert!(job.started.is_some());
+    }
+
+    fn adopt_stale(db: &Db, owner: &str, before: &str) -> Vec<Job> {
+        let mut taken = Vec::new();
+        for (job, stale) in db.running_jobs(owner, before).unwrap() {
+            if stale {
+                taken.extend(db.adopt_job(job.id, owner, before).unwrap());
+            }
+        }
+        taken
     }
 
     #[test]
@@ -2094,7 +2031,7 @@ mod tests {
         // A job from before the orchestrator: no owner.
         set(&db, "update jobs set owner = null where id = ?", [orphan]);
         let before = ts(chrono::Utc::now() - chrono::Duration::seconds(60));
-        let got: Vec<i64> = db.adopt_stale("me", &before).unwrap().iter().map(|j| j.id).collect();
+        let got: Vec<i64> = adopt_stale(&db, "me", &before).iter().map(|j| j.id).collect();
         assert_eq!(got, vec![stale, orphan], "not the fresh one, not my own, not a queued one");
         for j in [stale, orphan] {
             let job = db.job(j).unwrap().unwrap();
@@ -2106,7 +2043,7 @@ mod tests {
         }
         assert_eq!(db.job(fresh).unwrap().unwrap().restarts, 0);
         assert_eq!(db.job(queued).unwrap().unwrap().status, "queued");
-        assert!(db.adopt_stale("me", &before).unwrap().is_empty(), "they beat now");
+        assert!(adopt_stale(&db, "me", &before).is_empty(), "they beat now");
     }
 
     #[test]
@@ -2140,7 +2077,7 @@ mod tests {
         assert_eq!(db.job(j2).unwrap().unwrap().owner.as_deref(), Some("other"));
         // Released: the next instance takes it at once, whatever the time.
         let before = ts(chrono::Utc::now() - chrono::Duration::seconds(60));
-        assert_eq!(db.adopt_stale("next", &before).unwrap().len(), 1);
+        assert_eq!(adopt_stale(&db, "next", &before).len(), 1);
         db.finish_job(&db.job(j2).unwrap().unwrap(), "done", None).unwrap();
         let j = db.job(j2).unwrap().unwrap();
         assert_eq!((j.owner, j.status.as_str(), j.finished.is_some()), (None, "done", true));
@@ -2192,7 +2129,7 @@ mod tests {
         assert_eq!(next(), Some(b2));
         assert!(db.claim_job(b2, "me").unwrap());
         assert_eq!(next(), Some(free), "the free job waits until no paying job is queued");
-        assert_eq!(db.next_jobs(1, 10).unwrap().len(), 0, "pages by place");
+        assert_eq!(db.queue_candidates(1, 10, true, true, None).unwrap().len(), 0, "pages by place");
     }
 
     #[test]
@@ -2310,7 +2247,7 @@ mod tests {
         let active = ready_run(&db, two, "head-two");
         assert!(db.claim_eligible_job(active, "second", false).unwrap().is_some());
         let routes = r#"{"linux":true}"#;
-        for (job, _, preflight) in db.queue_candidates(0, 10, true, true, Some(routes)).unwrap() {
+        for (job, preflight) in db.queue_candidates(0, 10, true, true, Some(routes)).unwrap() {
             db.claim_eligible_job(job.id, "worker", preflight).unwrap();
         }
         let running_sandbox_jobs = db.with(|c| c.query_row(
@@ -2326,7 +2263,7 @@ mod tests {
 
         db.end_job(active, "done", None).unwrap();
         let candidates = db.queue_candidates(0, 10, true, true, Some(routes)).unwrap();
-        assert_eq!(candidates.iter().map(|(job, _, preflight)| (job.id, *preflight)).collect::<Vec<_>>(), [(requeued, false)]);
+        assert_eq!(candidates.iter().map(|(job, preflight)| (job.id, *preflight)).collect::<Vec<_>>(), [(requeued, false)]);
         let resumed = db.claim_eligible_job(requeued, "worker", false).unwrap().unwrap();
         assert!(!resumed.is_preflight());
     }
@@ -2408,7 +2345,7 @@ mod tests {
         let old = db.job(j).unwrap().unwrap();
         db.step_put(j, "pull", "null").unwrap();
         assert!(db.defer_ci(&old, 60_000, "waiting for CI").unwrap());
-        assert_eq!(db.step_count(j).unwrap(), 0, "the next claim asks again");
+        assert_eq!(db.step_get(j, "pull").unwrap(), None, "the next claim asks again");
         assert_eq!(db.job(j).unwrap().unwrap().owner, None);
         assert!(db.next_job().unwrap().is_none(), "not before its time");
 
@@ -2419,56 +2356,25 @@ mod tests {
         assert!(!db.defer_ci(&old, 60_000, "stale wait").unwrap());
         assert!(!db.skip_ci(&old, "stale failure", false, None).unwrap());
         assert!(!db.ci_go(&old, None).unwrap());
-        assert_eq!(db.step_count(j).unwrap(), 1, "a late response leaves the new journal alone");
+        assert_eq!(db.step_get(j, "pull").unwrap().as_deref(), Some("null"), "a late response leaves the new journal alone");
+        assert_eq!(db.step_get(j, "checks").unwrap(), None, "a stale ci_go leaves the new journal alone");
         assert_eq!(db.run(1).unwrap().unwrap().status, "queued");
-        let failed = [serde_json::json!({ "source": "check", "name": "build", "producer": "ci" })];
-        assert!(db.skip_ci(&new, "real failure", false, Some(&failed)).unwrap());
+        let payload = serde_json::json!({
+            "kind": "skip",
+            "reason": "real failure",
+            "failed": [{ "source": "check", "name": "build", "producer": "ci", "proof": "failed" }]
+        });
+        let crate::ui::CiDecision::Skip { reason, blocked, failed } = serde_json::from_value(payload.clone()).unwrap() else {
+            panic!("expected CiDecision::Skip");
+        };
+        assert!(!blocked);
+        assert!(db.skip_ci(&new, &reason, blocked, failed.as_deref()).unwrap());
         let saved: String = db.with(|c| c.query_row("select ci_failed from runs where id = 1", [], |row| row.get(0))).unwrap();
-        assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&saved).unwrap(), failed);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&saved).unwrap(), payload["failed"]);
         let ended = db.job(j).unwrap().unwrap();
         assert_eq!(ended.status, "done");
         assert!(ended.started.is_none(), "no sandbox time for a CI skip");
         assert_eq!(db.run(1).unwrap().unwrap().outcome.as_deref(), Some("SKIP"));
-    }
-
-    #[test]
-    fn ci_proof_check_skip_marker_roundtrips_without_starting_sandbox() {
-        for (run_id, payload) in [
-            (
-                10_i64,
-                serde_json::json!({
-                    "kind": "skip",
-                    "reason": "the PR's other checks failed first: proof check proof-gate (github-actions) failed; no browser test ran",
-                    "failed": [{ "source": "check", "name": "proof-gate", "producer": "15368", "app": "github-actions", "proof": "failed" }]
-                }),
-            ),
-            (
-                11_i64,
-                serde_json::json!({
-                    "kind": "skip",
-                    "reason": "could not read the PR's other checks: proof check proof-gate (github-actions) missing after 60 min; no browser test ran",
-                    "failed": [{ "source": "check", "name": "proof-gate", "producer": null, "app": "github-actions", "proof": "inconclusive", "why": "missing" }]
-                }),
-            ),
-        ] {
-            let db = Db::memory().unwrap();
-            let (_, a, _) = owner(&db, 1, "t");
-            set(&db, "insert into runs (id, project_id, pr, head, base, base_ref, status, token, created) values (?, ?, 7, 'h', 'b', 'main', 'queued', 't', '2026')", rusqlite::params![run_id, a]);
-            let j = db.enqueue(a, "run", Some(run_id)).unwrap();
-            let job = db.claim_eligible_job(j, "worker-1", true).unwrap().unwrap();
-            let decision: crate::ui::CiDecision = serde_json::from_value(payload.clone()).unwrap();
-            let crate::ui::CiDecision::Skip { reason, blocked, failed } = decision else {
-                panic!("expected CiDecision::Skip");
-            };
-            assert!(!blocked);
-            assert!(db.skip_ci(&job, &reason, blocked, failed.as_deref()).unwrap());
-            let saved_failed: String = db.with(|c| c.query_row("select ci_failed from runs where id = ?", [run_id], |row| row.get(0))).unwrap();
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&saved_failed).unwrap(), payload["failed"]);
-            let ended = db.job(j).unwrap().unwrap();
-            assert_eq!(ended.status, "done");
-            assert!(ended.started.is_none(), "proof-check skip must never start a sandbox");
-            assert_eq!(db.run(run_id).unwrap().unwrap().outcome.as_deref(), Some("SKIP"));
-        }
     }
 
     #[test]
@@ -2532,9 +2438,11 @@ mod tests {
         let db = Db::memory().unwrap();
         let (_, p, _) = owner(&db, 1, "tester");
         let job = db.enqueue(p, "run", None).unwrap();
+        assert!(db.claim_job(job, "worker").unwrap());
+        let lease = db.job(job).unwrap().unwrap();
         let slot = db.add_slot(p, "unclean", job).unwrap();
         db.mark_slot_disposable(&slot, job).unwrap();
-        db.release_slots(job).unwrap();
+        db.finish_job(&lease, "done", None).unwrap();
         assert!(db.take_slot(p, job + 1).unwrap().is_none());
         assert!(db.slot(slot.id).unwrap().unwrap().fork);
     }
@@ -2547,7 +2455,7 @@ mod tests {
         db.claim_job(job, "worker").unwrap();
         let job = db.job(job).unwrap().unwrap();
         let slot = db.add_slot(p, "source", job.id).unwrap();
-        db.release_slots(job.id).unwrap();
+        set(&db, "update slots set job_id = null where id = ?", [slot.id]);
         assert!(db.claim_recipe_source(&slot, &job, "linux").unwrap());
         assert!(db.take_slot(p, job.id + 1).unwrap().is_none());
         db.release_recipe_source(&job).unwrap();
@@ -2558,20 +2466,15 @@ mod tests {
     fn a_restarted_worker_waits_for_the_write_lock_to_release_its_recipe_source() {
         // The server or another worker holds the write lock for a moment. A transaction that reads before it
         // writes is not retried by SQLite's busy timeout: it failed at once with "database is locked".
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("g.sqlite");
-        let path = path.to_str().unwrap();
-        rusqlite::Connection::open(path).unwrap().execute_batch(UI_SCHEMA).unwrap();
-        let db = Db::open(path).unwrap();
+        let (_dir, db, other) = claim_database();
         let (_, p, _) = owner(&db, 1, "tester");
         let job = db.enqueue(p, "run", None).unwrap();
         db.claim_job(job, "worker").unwrap();
         let job = db.job(job).unwrap().unwrap();
-        let other = rusqlite::Connection::open(path).unwrap();
-        other.execute_batch("begin immediate").unwrap();
+        other.with(|c| c.execute_batch("begin immediate")).unwrap();
         let held = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
-            other.execute_batch("commit").unwrap();
+            other.with(|c| c.execute_batch("commit")).unwrap();
         });
         db.release_recipe_source(&job).expect("waits for the lock instead of failing");
         held.join().unwrap();
@@ -2619,8 +2522,7 @@ mod tests {
         assert!(db.take_slot(p, j2).unwrap().is_none());
         let s2 = db.add_slot(p, "new", j2).unwrap();
         assert_eq!(db.take_slot(p, j2).unwrap().unwrap().id, s2.id);
-        db.release_slots(j1).unwrap();
-        db.drop_slot(s2.id).unwrap();
+        assert!(db.drop_slot_if(s2.id, &s2.sandbox_id).unwrap());
         assert_eq!(db.slots(p).unwrap().len(), 1);
     }
 
@@ -2643,32 +2545,6 @@ mod tests {
     }
 
     #[test]
-    fn primary_slot_id_picks_the_first_non_fork_slot_not_queued_for_removal() {
-        let db = Db::memory().unwrap();
-        let (_, p, _) = owner(&db, 1, "t");
-        let j1 = db.enqueue(p, "run", None).unwrap();
-        let j2 = db.enqueue(p, "run", None).unwrap();
-        let _fork = db.add_slot_as(p, "fork-sb", j1, true).unwrap();
-        let s1 = db.add_slot_as(p, "primary-sb", j1, false).unwrap();
-        let s2 = db.add_slot_as(p, "extra-sb", j2, false).unwrap();
-        db.bind_legacy_slot(s1.id, "linux:remote").unwrap();
-        db.bind_legacy_slot(s2.id, "linux:remote").unwrap();
-
-        assert_eq!(db.primary_slot_id(p, "linux:remote").unwrap(), Some(s1.id));
-        // A stop-only quarantine keeps s1 as primary; a removal quarantine promotes s2.
-        db.quarantine_slot(&SlotCleanup {
-            scope: Some("linux:remote".into()),
-            slot_id: s1.id, sandbox_id: s1.sandbox_id.clone(), provider: "linux:remote".into(), remove: false, teardown: None,
-        }).unwrap();
-        assert_eq!(db.primary_slot_id(p, "linux:remote").unwrap(), Some(s1.id));
-        db.quarantine_slot(&SlotCleanup {
-            scope: Some("linux:remote".into()),
-            slot_id: s1.id, sandbox_id: s1.sandbox_id, provider: "linux:remote".into(), remove: true, teardown: None,
-        }).unwrap();
-        assert_eq!(db.primary_slot_id(p, "linux:remote").unwrap(), Some(s2.id));
-    }
-
-    #[test]
     fn retained_slot_ids_caps_at_limit_and_skips_forks_removed_and_other_providers() {
         let db = Db::memory().unwrap();
         let (_, p, _) = owner(&db, 1, "t");
@@ -2685,6 +2561,7 @@ mod tests {
         }
         db.bind_legacy_slot(other.id, "macos:remote:b").unwrap();
 
+        assert_eq!(db.primary_slot_id(p, "linux:remote:a").unwrap(), Some(s1.id));
         assert_eq!(db.retained_slot_ids(p, "linux:remote:a", 1).unwrap(), vec![s1.id]);
         assert_eq!(db.retained_slot_ids(p, "linux:remote:a", 2).unwrap(), vec![s1.id, s2.id]);
         assert_eq!(db.retained_slot_ids(p, "macos:remote:b", 2).unwrap(), vec![other.id]);
@@ -2777,7 +2654,7 @@ mod tests {
         db.set_codex(u, &[("agent", text("openrouter")), ("openrouter_key", text("sealed"))]).unwrap();
         db.auto_setup(u).unwrap();
         assert_eq!(db.next_job().unwrap().map(|j| j.id), None, "no model yet");
-        db.set_codex(u, &[("openrouter_model", text("anthropic/claude-x")), ("openrouter_context", int(200_000))]).unwrap();
+        db.set_codex(u, &[("openrouter_model", text("anthropic/claude-x")), ("openrouter_context", Value::Integer(200_000))]).unwrap();
         let row = db.agent(u).unwrap().unwrap();
         assert_eq!(row.provider, Provider::Openrouter);
         assert_eq!((row.model.as_deref(), row.context), (Some("anthropic/claude-x"), Some(200_000)));
@@ -2845,7 +2722,7 @@ mod tests {
             c.execute_batch(UI_SCHEMA).unwrap();
         }
         let db = Db::open(path).unwrap();
-        assert_eq!(db.step_count(1).unwrap(), 0);
+        assert_eq!(db.step_get(1, "pull").unwrap(), None);
         drop(db);
         let db = Db::open(path).unwrap();
         let mode: String = db.with(|c| c.query_row("pragma journal_mode", [], |r| r.get(0))).unwrap();

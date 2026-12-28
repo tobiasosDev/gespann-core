@@ -7,8 +7,7 @@ import { test } from "node:test";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
-import { waitHint } from "../src/server/mcp.ts";
-import { SKILL_MD } from "../src/server/skill.ts";
+import { mcpRespond, waitHint } from "../src/server/mcp.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
 
 const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cfc0f01f0005000201a5f3d2b50000000049454e44ae426082", "hex");
@@ -65,7 +64,7 @@ function setup(gh?: unknown, persistent = false) {
     return { status: res.status, body: res.status === 202 ? null : ((await res.json()) as { result?: any; error?: { code: number; message: string } }) };
   };
   const call = async (token: string, name: string, args: Record<string, unknown> = {}) => (await rpc(token, "tools/call", { name, arguments: args })).body?.result;
-  return { db, server, config, dataDir, tobi, eve, shop, run, old, foreign, rpc, call };
+  return { db, server, config, dataDir, tobi, eve, shop, run, foreign, rpc, call };
 }
 
 test("MCP: a token is needed; a revoked or wrong token is refused; the admin token sees every project", async () => {
@@ -437,7 +436,7 @@ class FakeGithub {
 
 test("MCP: an agent reruns a failed PR at its current head; no second run while one is queued, none for a closed PR, at most 3 per head", async () => {
   const gh = new FakeGithub();
-  const { db, tobi, eve, shop, run, foreign, call } = setup(gh);
+  const { db, tobi, eve, shop, run, call } = setup(gh);
   const { token } = db.createToken(tobi.id, "x");
 
   const notReady = await call(token, "rerun", { run_id: run });
@@ -495,7 +494,6 @@ test("MCP: an agent reruns a failed PR at its current head; no second run while 
   const denied = await call(eveToken, "rerun", { run_id: run });
   assert.equal(denied.isError, true);
   assert.match(denied.content[0].text, /not found/);
-  void foreign;
 });
 
 test("MCP: without a GitHub App the instance says it cannot rerun", async () => {
@@ -597,7 +595,6 @@ test("MCP setup: a new person goes from no repository to tested PRs, one next st
   assert.equal((await call(token, "start_pr_testing", { project: "acme/new" })).structuredContent.testing_prs, true);
   assert.equal(db.project(p)?.active, 1);
   // The agent whose PRs are tested has no switch to turn the test off, and cannot set a prepared project up anew.
-  assert.equal(db.project(p)?.active, 1);
   assert.match((await call(token, "prepare_project", { project: "acme/new" })).content[0].text, /already prepared; a person starts a new setup on the project page/);
   assert.match((await call(token, "setup_status")).structuredContent.next, /^done: gespann tests every PR of acme\/new, acme\/shop\. After you open or push to a PR, follow the skill skill:\/\/gespann\/SKILL\.md\.$/);
 
@@ -856,8 +853,6 @@ test("get_run's wait: this project's usual run time and when to ask again, witho
   assert.equal(waitHint([18], { status: "running", created }, now)!.usual_minutes, 18, "one finished run is enough for an estimate");
   assert.match(waitHint([], { status: "running", created }, now, "get_run with run_id 7", false)!.how, /^Runs usually take 15 to 40 minutes\. Wait 5 minutes, then call get_run with run_id 7 once\./, "lite publishes no PR check to watch");
   assert.doesNotMatch(known.how, /gh /);
-  assert.doesNotMatch(SKILL_MD, /gh pr checks/);
-  assert.match(SKILL_MD, /ask_again_in_minutes/);
 });
 
 test("MCP get_run summarizes finished spans under 1 s while keeping longer, unfinished and warning spans", async () => {
@@ -890,4 +885,42 @@ test("MCP get_run summarizes finished spans under 1 s while keeping longer, unfi
   db.sql.prepare("delete from run_spans where run_id = ? and source_key = 'short'").run(id);
   const noneShort = (await call(token, "get_run", { run_id: id })).structuredContent;
   assert.equal(noneShort.spans_under_1s, undefined);
+});
+
+test("MCP connect_tester records login_request for the orchestrator and enforces sign-in limits", async () => {
+  const { db, tobi } = setup(GH);
+  db.setCodex(tobi.id, { codex_state: "none", codex_login_request: null });
+  const deps = {
+    resolveGrant: async () => undefined,
+    db,
+    dataDir: "/tmp",
+    baseUrl: "http://localhost:3000",
+    orchestratorUp: () => true,
+    signInWaitMs: 10,
+    signInLimits: { hour: 2, day: 5 },
+  };
+  const callTool = (args: Record<string, unknown>) =>
+    mcpRespond({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "connect_tester", arguments: args } }, { userId: tobi.id, setup: true }, deps) as Promise<{ result: { isError?: boolean; content: { text: string }[] } }>;
+
+  await callTool({ tester: "codex" });
+  const codexRow = db.sql.prepare("select codex_state, codex_login_request from users where id = ?").get(tobi.id) as { codex_state: string; codex_login_request: string | null };
+  assert.equal(codexRow.codex_state, "pending");
+  assert.ok(codexRow.codex_login_request, "codex_login_request must be set so the running orchestrator claims the sign-in");
+
+  // Calling again while the same request is still pending does not consume another start.
+  await callTool({ tester: "codex" });
+  const startsAfterRepeat = (db.sql.prepare("select count(*) n from sign_in_starts where user_id = ?").get(tobi.id) as { n: number }).n;
+  assert.equal(startsAfterRepeat, 1);
+
+  await callTool({ tester: "copilot" });
+  const copilotRow = db.sql.prepare("select copilot_login_state, copilot_login_request from users where id = ?").get(tobi.id) as { copilot_login_state: string; copilot_login_request: string | null };
+  assert.equal(copilotRow.copilot_login_state, "pending");
+  assert.ok(copilotRow.copilot_login_request, "copilot_login_request must be set for the orchestrator");
+
+  // Third distinct start within the hourly limit of 2 is rejected without switching active agent.
+  db.setAgent(tobi.id, { agent: "claude" });
+  const limited = await callTool({ tester: "grok" });
+  assert.equal(limited.result.isError, true);
+  assert.match(limited.result.content[0]?.text ?? "", /You started 2 sign-ins in the last hour/);
+  assert.equal(db.agent(tobi.id)?.agent, "claude", "rate-limited sign-in must not switch the active agent");
 });

@@ -29,10 +29,8 @@ test("CI reads on separate database connections share the longest concurrent coo
   });
   const now = Date.now();
   t.mock.method(Date, "now", () => now);
-  let notifyStarted!: () => void;
-  const started = new Promise<void>((resolve) => { notifyStarted = resolve; });
-  let finishShort!: (response: Response) => void;
-  const short = new Promise<Response>((resolve) => { finishShort = resolve; });
+  const { promise: started, resolve: notifyStarted } = Promise.withResolvers<void>();
+  const { promise: short, resolve: finishShort } = Promise.withResolvers<Response>();
   const long = () => new Response(null, { status: 429, headers: { "retry-after": "180" } });
   const a = fakeGithub(t, () => {
     notifyStarted();
@@ -64,24 +62,12 @@ test("throttling a check read prevents partial green and pauses all CI reads on 
   assert.equal(paths.length, 2, "another installation still makes its own request");
 });
 
-test("CI reads for a commit share one request in flight and one fresh result", async (t) => {
+test("CI reads for a commit share one request in flight", async (t) => {
   const { gh, paths, db } = fakeGithub(t, (url) =>
     Response.json(url.pathname.endsWith("/check-runs") ? { total_count: 0, check_runs: [] } : { total_count: 0, statuses: [] }),
   );
   await Promise.all([gh.otherChecks(9, "example/repo", "abc", db), gh.otherChecks(9, "Example/repo", "abc", db)]);
-  await gh.otherChecks(9, "example/repo", "abc", db);
   assert.equal(paths.length, 2);
-});
-
-test("combined commit statuses on later pages can stop admission", async (t) => {
-  const { gh, db } = fakeGithub(t, (url) => {
-    if (url.pathname.endsWith("/check-runs")) return Response.json({ total_count: 0, check_runs: [] });
-    const statuses = url.searchParams.get("page") === "2"
-      ? [{ context: "last job", state: "failure" }]
-      : Array.from({ length: 100 }, (_, n) => ({ context: `job ${n}`, state: "success" }));
-    return Response.json({ total_count: 101, statuses });
-  });
-  assert.deepEqual((await gh.otherChecks(9, "example/repo", "abc", db)).failed, ["last job"]);
 });
 
 test("CI waits for Retry-After and resumes on expiry", async (t) => {

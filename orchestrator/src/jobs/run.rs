@@ -14,9 +14,9 @@ use rusqlite::types::Value as Sql;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::boxes::{agent_for, agent_step, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, quarantine_teardown, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
+use super::boxes::{add_prompt_env, agent_for, agent_step, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, quarantine_teardown, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
 use super::decision::{add_partial, decide, Facts, Receipt, Required, Saved};
-use super::repair::{is_data_gap, keep_fixed, repair, RECIPE_PATCH};
+use super::repair::{is_data_gap, keep_fixed, patch_has_credential, repair, RECIPE_PATCH};
 use super::setup::{confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
 use crate::db::{now, opt_text, text, Db, Project, Run};
@@ -24,7 +24,7 @@ use crate::journal::Long;
 use crate::sandbox::scripts::{q, plan_script, still_script, videos_script_with_gaps, Cut, SizeCut, GIF, INTRO_SECS, PLAN};
 use crate::sandbox::LongResult;
 use crate::ui::Context;
-use crate::verify::{aliased_verdict, base_asks, review_claims, base_measure, change_marks, chapters, clip_gaps, clip_plan, compact_notes, compare_measure, only_pictures, resolve_on_base, split_asks, still_stretches, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, ClipPlan, Mark, Progress, Settled, Stage, Viewport, FIRST};
+use crate::verify::{aliased_verdict, review_claims, base_measure, change_marks, chapters, clip_gaps, clip_plan, compact_notes, compare_measure, only_pictures, resolve_on_base, still_stretches, BASE, change_window, combine, flag_windows, size_file, copy_gaps, empty_progress, merge_tester, parse_progress, same_screens, parse_thumbs, screen_for, merge_settled, settle, with_flag_notes, start_stage, thumb_command, viewports_of, with_aliases, ClipPlan, Mark, Progress, Settled, Stage, Viewport, FIRST};
 
 /// Marks the files in conflict in the output of a failed merge.
 const UNMERGED: &str = "gespann-unmerged: ";
@@ -75,7 +75,6 @@ const ON_BASE: u32 = 3;
 /// test's) next to this test's proof, renamed with `prefix`, and writes the combined verdict there.
 /// Fails when either did not happen: the published verdict.json and its files must match the reported
 /// result, so the step is not journaled and the run does not report a verdict naming missing files.
-#[allow(clippy::too_many_arguments)]
 async fn keep_first(cx: &Cx<'_>, b: &Sbx, from: &str, to: &str, prefix: &str, carried: &[String], judged: &Value) -> Result<()> {
     if !copy_proof(cx, b, from, to, prefix, carried).await {
         bail!("the screenshots of another test the combined result names did not come over");
@@ -184,13 +183,6 @@ impl Attempt {
     }
 }
 
-/// A test whose copy lacked something gets the copy fixed and a second test: the condition `verify_run`
-/// starts the repair on (besides the run not being stopped). For a repository recipe, setup gaps are
-/// repaired for this run only and emitted as `recipe-patch.diff` without touching the project's saved recipe.
-fn repairs(judged: Option<&Value>, clean: bool) -> bool {
-    clean && !copy_gaps(judged).is_empty()
-}
-
 /// Retry only a completed test blocked by its copy, never an account error, a
 /// withheld key, a rejected report, or an inconclusive comparison on the base.
 fn retry_copy(judged: Option<&Value>) -> bool {
@@ -283,8 +275,7 @@ enum RetestCopy {
     None,
 }
 
-/// Today's merge of a second test that counts (M-1 to M-14 keep it unchanged in this slice): the settled merge for a
-/// second test of only what the copy blocked, else a failure of the first test carried over, else the second result.
+/// Merges a counted second test: settled merge, carried-over first failure, or the second result.
 fn merge_retest(first: &Value, second: &Value, settled: Option<&Settled>) -> (Value, RetestCopy) {
     let (mut merged, copy) = if let Some(s) = settled {
         (merge_settled(&s.verdict, second), RetestCopy::Settled)
@@ -364,7 +355,7 @@ struct Journaled {
 
 /// The run as the journal gives it, with the gates of the normal path: only a second test that counts takes part in
 /// the merge (M-1, M-11), claims are compared only for a counted result that did not fail (C-0, `on_base`) and excused
-/// only by a base test that counts (`comparable`), and a run without its files is never a PASS (D-10a).
+/// only by a counted base test, and a run without its files is never a PASS (D-10a).
 fn fallback_input(attempts: &[Facts], j: Journaled, base_ref: &str, note: String) -> Option<FinalInput> {
     let first = attempts.first().filter(|a| a.n == 1 && a.acked)?;
     let (mut judged, mut counts, mut outcome) = (first.judged.clone(), first.counts(), first.outcome.clone());
@@ -475,10 +466,9 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
         }
     } else {
         // A takeover of a cancelled run still tears down with the recipe that started its copy.
-        let copied = db.step_get(cx.job.id, "recipe.repo")?.unwrap_or_else(|| "null".into());
-        match serde_json::from_str::<Option<String>>(&copied)? {
+        match cx.jr.stored::<Option<String>>("recipe.repo")?.flatten() {
             Some(dir) => Some(dir),
-            None => serde_json::from_str(&db.step_get(cx.job.id, "setup.repo")?.unwrap_or_else(|| "null".into()))?,
+            None => cx.jr.stored::<Option<String>>("setup.repo")?.flatten(),
         }
     };
     let own;
@@ -660,8 +650,8 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     // Only screenshots may follow a terminal verdict. A failure investigation
     // or a speed comparison must still finish before the decision.
     let claims = review_claims(a.judged.as_ref(), p.confirmed_gate);
-    let pictures = a.counts && a.clean && a.outcome == "PASS" && !timed
-        && !claims.is_empty() && claims.iter().all(|c| c["compare"] == true)
+    let pictures = a.counts && a.clean && a.outcome == "PASS"
+        && only_pictures(&claims, timed)
         && !cx.jr.step_done("base.checkout")?;
     let comparison = async {
         if pictures { return Ok(a); }
@@ -699,8 +689,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
         .jr
         .step("collect.result", || async {
             // An upgrading worker must reuse the original collection, even if its source has gone.
-            let old = db.step_get(cx.job.id, "collect")?.map(|s| serde_json::from_str(&s)).transpose()?;
-            if let Some(col) = old {
+            if let Some(col) = cx.jr.stored("collect")? {
                 return Ok((col, None));
             }
             Ok(collect(cx, b, run, &out, &first_out, dedupe)
@@ -718,8 +707,15 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
         cx.jr
             .step("tester.original", || async {
                 if let Ok(raw) = cx.sb().download(&b.id, &format!("{dir}/work/tester-verdict.json")).await {
+                    let filtered = match serde_json::from_slice::<Value>(&raw) {
+                        Ok(mut verdict) => {
+                            cx.jr.json(&mut verdict, "verdict");
+                            serde_json::to_vec(&verdict).unwrap_or_else(|_| cx.public(&String::from_utf8_lossy(&raw)).into_bytes())
+                        }
+                        Err(_) => cx.public(&String::from_utf8_lossy(&raw)).into_bytes(),
+                    };
                     let dest = std::path::Path::new(&ctx.cfg.data_dir).join("runs").join(run.id.to_string());
-                    if let Err(e) = std::fs::create_dir_all(&dest).and_then(|_| std::fs::write(dest.join("tester-verdict.json"), raw)) {
+                    if let Err(e) = std::fs::create_dir_all(&dest).and_then(|_| std::fs::write(dest.join("tester-verdict.json"), filtered)) {
                         cx.log(&format!("could not keep tester-verdict.json: {e}"));
                     }
                 }
@@ -742,9 +738,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
 
 /// The decision and its evidence are durable. GitHub can publish while the worker cleans the
 /// sandbox. Both operations finish before the job releases its slot.
-async fn publish_finished(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, drop_files: bool, keep: Option<i64>) -> Result<()> {
-    let mut drop_files = drop_files;
-    let mut keep = keep;
+async fn publish_finished(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, mut drop_files: bool, mut keep: Option<i64>) -> Result<()> {
     if let Some(request) = cx.jr.stored::<PictureRequest>("pictures.request")? {
         report_saved(cx, run.id).await?;
         cx.note("pictures.notice", "PR verdict saved. Before pictures follow separately and cannot change it.").await;
@@ -878,14 +872,7 @@ struct FinalInput {
 
 /// The journaled facts of every attempt that reached `finish` (`a{n}.facts`), in attempt order.
 fn attempt_facts(cx: &Cx<'_>) -> Result<Vec<Facts>> {
-    let db = &cx.ctx.db;
-    let mut attempts = vec![];
-    for n in 1..=3 {
-        if let Some(raw) = db.step_get(cx.job.id, &format!("a{n}.facts"))? {
-            attempts.push(serde_json::from_str::<Facts>(&raw)?);
-        }
-    }
-    Ok(attempts)
+    (1..=3).filter_map(|n| cx.jr.stored::<Facts>(&format!("a{n}.facts")).transpose()).collect()
 }
 
 /// Reports the run as `finished` saved it. An older server publishes the verdict and files it is sent, not the stored ones.
@@ -944,9 +931,7 @@ async fn save_run(cx: &Cx<'_>, run: &Run, input: FinalInput) -> Result<()> {
     let mut cause = None;
     let attempts = attempt_facts(cx)?;
     for key in db.step_keys(cx.job.id, ".verdict-note")? {
-        if let Some(note) = db.step_get(cx.job.id, &key)? {
-            notes.push(serde_json::from_str(&note)?);
-        }
+        notes.extend(cx.jr.stored::<String>(&key)?);
     }
     if !attempts.is_empty() && outcome.is_some() {
         let saved: Saved = cx
@@ -1005,12 +990,16 @@ fn decision_files(cx: &Cx<'_>, run: &Run, judged: &Value, mut files: Vec<String>
         files.push("tester-verdict.json".into());
     }
     if let Some(patch) = recipe_patch {
-        let pending = dest.join(".recipe-patch.tmp");
-        let write = std::fs::write(&pending, patch).and_then(|_| std::fs::rename(&pending, dest.join(RECIPE_PATCH)));
-        files.retain(|f| f != RECIPE_PATCH);
-        match write {
-            Ok(()) => files.push(RECIPE_PATCH.into()),
-            Err(e) => cx.log(&format!("could not store {RECIPE_PATCH}: {e}")),
+        if patch_has_credential(cx, patch) {
+            cx.log(&format!("omitted {RECIPE_PATCH}: the recipe diff contained a credential"));
+        } else {
+            let pending = dest.join(".recipe-patch.tmp");
+            let write = std::fs::write(&pending, patch).and_then(|_| std::fs::rename(&pending, dest.join(RECIPE_PATCH)));
+            files.retain(|f| f != RECIPE_PATCH);
+            match write {
+                Ok(()) => files.push(RECIPE_PATCH.into()),
+                Err(e) => cx.log(&format!("could not store {RECIPE_PATCH}: {e}")),
+            }
         }
     } else if dest.join(RECIPE_PATCH).is_file() && !files.iter().any(|f| f == RECIPE_PATCH) {
         files.push(RECIPE_PATCH.into());
@@ -1033,7 +1022,7 @@ fn decision_files(cx: &Cx<'_>, run: &Run, judged: &Value, mut files: Vec<String>
 
 /// A failed check the tester put down to the base branch (`pre_existing`) is believed only after it ran
 /// there: the base without the PR comes up as a copy, a tester runs just those checks, and a mark stays
-/// only when its check failed the same way (`confirm_on_base`). The same copy and tester take the before
+/// only when its check failed the same way (`resolve_on_base`). The same copy and tester take the before
 /// picture of the checks marked `compare`, so this stage runs for them too. Skipped when the run fails anyway.
 #[allow(clippy::too_many_arguments)]
 async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &Context, data: Option<&str>, a: Attempt) -> Result<Attempt> {
@@ -1043,7 +1032,6 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     let measure = if !a.counts || a.outcome == "FAIL" { None } else { base_measure(a.judged.as_ref()) };
     let Some(judged) = a.judged.as_ref().filter(|_| !claims.is_empty() || measure.is_some()) else { return Ok(a) };
     let measured = measure.is_some();
-    let asks = base_asks(claims.clone(), measure);
     let sb = cx.sb();
     crate::timing::boundary(ON_BASE, "Base comparison", None);
     let on = format!("{} at {}", run.base_ref, cut(&run.base, 12));
@@ -1090,7 +1078,7 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
         // prepare and finish see the base as head too: nothing in the copy is the PR's.
         let base_run = Run { head: run.base.clone(), ..run.clone() };
         let tested = match &unavailable {
-            None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some((&asks, dir)), None).await?),
+            None => Some(attempt(cx, p, &base_run, b, &gid, &bdir, pr, ON_BASE, data, Some((&claims, measure.as_ref(), dir)), None).await?),
             Some(_) => None,
         };
         Ok::<_, anyhow::Error>((unavailable, tested))
@@ -1150,12 +1138,7 @@ fn no_picture(tested: Option<&Attempt>, why: &str) -> String {
 /// The journal also saves a timed-out result when cancellation prevented launch.
 /// In that case there is no process handle and no copy for finish to tear down.
 fn prepare_started(cx: &Cx<'_>, n: u32) -> Result<bool> {
-    let key = format!("a{n}.prepare");
-    if cx.ctx.db.proc_get(cx.job.id, &key)?.is_some() {
-        return Ok(true);
-    }
-    // Keep cleanup for older workers that saved a completed prepare without a handle.
-    Ok(cx.jr.stored::<LongResult>(&key)?.is_some_and(|r| !r.timed_out || r.exit_code.is_some() || !r.tail.is_empty()))
+    Ok(cx.ctx.db.proc_get(cx.job.id, &format!("a{n}.prepare"))?.is_some())
 }
 
 /// Prepare atomically saves its initial teardown state before launching recipe commands.
@@ -1288,6 +1271,10 @@ async fn recover_recipe(cx: &Cx<'_>, p: &Project, run: &Run, b: &mut Sbx, after_
     let from_default = setup(cx, &current, "setup.", true).await?;
     let latest = cx.ctx.db.project(p.id)?.unwrap_or(current);
     *b = ensure_sandbox(cx, &latest, "recover.install").await?;
+    if from_default.is_none() {
+        // `save_bundle` leaves `slot.bundle = 0` so the sanitized archive replaces any raw files on disk.
+        cx.jr.step("recover.resync", || sync_recipe(cx, &latest, b)).await?;
+    }
     if let Some(head) = restore {
         cx.jr.step("recover.restore", || async {
             let co = cx.sb().exec(&b.id, &format!("cd {} && git checkout --quiet --force --detach {} && git clean -fdq", b.repo, q(&head)), 120).await?;
@@ -1304,18 +1291,13 @@ async fn recover_recipe(cx: &Cx<'_>, p: &Project, run: &Run, b: &mut Sbx, after_
 /// (each attempt empties its own run dir); None when the repository has none and the project's saved
 /// recipe applies. One sandbox runs one job at a time, so one copy per sandbox is enough.
 pub(crate) async fn repo_recipe(cx: &Cx<'_>, b: &Sbx) -> Result<Option<String>> {
-    let dir = repo_recipe_dir(b);
+    let dir = format!("{}/repo-recipe", b.gespann);
     let r = cx.sb().exec(&b.id, &repo_recipe_script(&b.repo, &dir), 120).await?;
     match r.exit_code {
         Some(0) => Ok(Some(dir)),
         Some(3) => Ok(None),
         _ => bail!("could not copy the repository's recipe: {}", tail(&r.stdout, 300)),
     }
-}
-
-/// Where `repo_recipe` copies the repository's recipe; a run that tests with it has it as `b.project`.
-fn repo_recipe_dir(b: &Sbx) -> String {
-    format!("{}/repo-recipe", b.gespann)
 }
 
 /// Exits 3 when HEAD has no `.gespann/verify.yml`, else copies `.gespann/` to `dir`.
@@ -1388,8 +1370,7 @@ async fn merge_and_read(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx) -> Result<
         }
         Ok(tip)
     });
-    let context_fut = context_step(cx, run);
-    let (base, c): (Result<String>, Result<Context>) = tokio::join!(merge_fut, context_fut);
+    let (base, c): (Result<String>, Result<Context>) = tokio::join!(merge_fut, context_step(cx, run));
     let base = base?;
     Ok((c?, base))
 }
@@ -1453,7 +1434,7 @@ async fn key_plan(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<KeyPlan> {
         let stop = || cx.stopped();
         let decision: Result<KeyPlan> = tokio::select! {
             biased;
-            () = crate::ui::stopped(&stop) => bail!("run cancelled during the key decision"),
+            () = crate::sandbox::until_cancelled(&stop) => bail!("run cancelled during the key decision"),
             result = tokio::time::timeout(Duration::from_secs(10), decide) =>
                 result.unwrap_or_else(|_| Err(crate::ui::PolicyError("timeout. Rerun the pull request.").into())),
         };
@@ -1499,42 +1480,88 @@ struct Prepared {
     ok: bool,
     #[serde(rename = "accessNotice")]
     access_notice: Option<String>,
-    #[serde(default)]
     url: Option<String>,
-    #[serde(default)]
     mirror: Option<String>,
-    #[serde(default)]
     error: Option<String>,
 }
 
 /// Keep the check fields used to reconcile a verdict. Ignore partial writes and progress notes.
-fn plan_snapshot(raw: &str) -> Option<Value> {
-    let mut plan: Value = serde_json::from_str(raw).ok()?;
-    let checks = plan.get_mut("checks")?.as_array_mut()?;
+fn plan_snapshot(progress: &Value, original: &Value) -> Option<Value> {
+    let mut checks = progress.get("checks")?.as_array()?.clone();
     if checks.is_empty() {
         return None;
     }
-    for check in checks.iter_mut() {
+    for (index, check) in checks.iter_mut().enumerate() {
         if let Some(row) = check.as_object_mut() {
             row.retain(|key, _| ["id", "expect", "flag", "state", "result", "focus"].contains(&key.as_str()));
+            // The same tester must reconcile its original IDs, even if two share a redaction marker.
+            if let Some(id) = original["checks"][index]["id"].as_str() {
+                row.insert("id".into(), Value::String(id.to_owned()));
+            }
         }
     }
     Some(json!({ "checks": checks }))
 }
 
+/// Older workers replay the JSON array verbatim. Only the IDs that needed redaction
+/// live separately, sealed and indexed by snapshot and check (both append-only).
+fn observed_plans(cx: &Cx<'_>, key: &str) -> Result<Option<Vec<Value>>> {
+    let Some(stored) = cx.ctx.db.step_get(cx.jr.job_id, key)? else { return Ok(None) };
+    let mut plans: Vec<Value> = serde_json::from_str(&stored)?;
+    if let Some(sealed) = cx.ctx.db.step_get(cx.jr.job_id, &format!("{key}.ids"))? {
+        let ids: Vec<(usize, usize, String)> = serde_json::from_str(&cx.ctx.cfg.open_stored_secret(&sealed)?)?;
+        for (plan, check, id) in ids {
+            let field = plans.get_mut(plan).and_then(|p| p.get_mut("checks")?.get_mut(check)?.get_mut("id"))
+                .context("missing observed check ID")?;
+            *field = Value::String(id);
+        }
+    }
+    Ok(Some(plans))
+}
+
+/// An older worker compares the journal to unfiltered final IDs. Give private IDs
+/// stable, job-specific aliases that the tester cannot anticipate in its final plan.
+fn mask_plan_ids(plans: &mut [Value], secret: &str, job: i64, filter: impl Fn(&str) -> String) -> Vec<(usize, usize, String)> {
+    use aws_lc_rs::hmac;
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let mut ids = Vec::new();
+    for (i, plan) in plans.iter_mut().enumerate() {
+        let Some(checks) = plan.get_mut("checks").and_then(Value::as_array_mut) else { continue };
+        for (j, check) in checks.iter_mut().enumerate() {
+            let Some(Value::String(id)) = check.get_mut("id") else { continue };
+            if filter(id) != *id {
+                let tag = hmac::sign(&key, format!("gespann-plan-id-v1:{job}:{}", id.trim()).as_bytes());
+                let alias = format!("[private check {}]", hex::encode(&tag.as_ref()[..16]));
+                ids.push((i, j, std::mem::replace(id, alias)));
+            }
+        }
+    }
+    ids
+}
+
+fn save_plans(cx: &Cx<'_>, key: &str, mut plans: Vec<Value>) -> Result<()> {
+    let ids = mask_plan_ids(&mut plans, &cx.ctx.cfg.session_secret, cx.jr.job_id, |id| cx.jr.text(id));
+    let json = serde_json::to_string(&plans)?;
+    if ids.is_empty() {
+        return cx.ctx.db.step_put(cx.jr.job_id, key, &json);
+    }
+    let sealed = crate::codex::seal(&cx.ctx.cfg.session_secret, &serde_json::to_string(&ids)?);
+    cx.ctx.db.save_observed_plans(cx.jr.job_id, key, &json, &sealed)
+}
+
 /// Keep observed plans in the job journal so a takeover or a missing final file cannot erase them.
 async fn read_tester(cx: &Cx<'_>, b: &Sbx, live_run: Option<i64>, file: &str, key: &str, attempt: u32) -> Result<()> {
-    let raw = cx.sb().read_file(&b.id, file).await.ok().flatten().and_then(|raw| {
-        let mut progress: Value = serde_json::from_str(&raw).ok()?;
+    let (raw, plan) = cx.sb().read_file(&b.id, file).await.ok().flatten().and_then(|raw| {
+        let original: Value = serde_json::from_str(&raw).ok()?;
+        let mut progress = original.clone();
         cx.jr.json(&mut progress, "progress");
-        Some(progress.to_string())
-    });
-    if let Some(plan) = raw.as_deref().and_then(plan_snapshot) {
-        let (db, job_id) = (&cx.ctx.db, cx.jr.job_id);
-        let mut observed: Vec<Value> = db.step_get(job_id, key)?.map(|raw| serde_json::from_str(&raw)).transpose()?.unwrap_or_default();
+        Some((Some(progress.to_string()), plan_snapshot(&progress, &original)))
+    }).unwrap_or_default();
+    if let Some(plan) = plan {
+        let mut observed = observed_plans(cx, key)?.unwrap_or_default();
         if observed.last() != Some(&plan) {
             observed.push(plan);
-            db.step_put(job_id, key, &serde_json::to_string(&observed)?)?;
+            save_plans(cx, key, observed)?;
             crate::timing::checks(attempt, raw.as_deref());
         }
     }
@@ -1588,7 +1615,7 @@ async fn read_facts(
     let k = |s: &str| format!("a{n}.{s}");
     let read = |file| async move { sb.read_file(&b.id, &format!("{dir}/work/{file}")).await.ok().flatten() };
     let result = read("result.json").await.and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object);
-    let receipt = if protocol == 2 { read("facts.json").await.and_then(|s| serde_json::from_str::<Receipt>(&s).ok()).filter(|r| r.matches(gid)) } else { None };
+    let mut receipt = if protocol == 2 { read("facts.json").await.and_then(|s| serde_json::from_str::<Receipt>(&s).ok()).filter(|r| r.matches(gid)) } else { None };
     let completed = !fin.timed_out && matches!(fin.exit_code, Some(0 | 1));
     let acked = completed && if protocol == 2 { receipt.is_some() } else { result.is_some() };
     let finish_cause =
@@ -1623,10 +1650,7 @@ async fn read_facts(
     }
     // The base judge's own result for this run; with protocol 2 `facts.json` comes from the same judgement.
     let from_result = result["judged"].is_object();
-    let mut judged = result["judged"].clone();
-    if !from_result {
-        judged = json!({"verdict":null,"problems":[]});
-    }
+    let mut judged = if from_result { result["judged"].clone() } else { json!({"verdict":null,"problems":[]}) };
     let required: Vec<Required> = receipt.as_ref().map(|r| r.required.clone()).unwrap_or_else(|| {
         result["alongside"].as_array().into_iter().flatten().filter(|a| a["required"] == true).filter_map(|a| serde_json::from_value(a.clone()).ok()).collect()
     });
@@ -1674,7 +1698,6 @@ async fn read_facts(
     let rule: Vec<String> = rule.iter().map(|r| cx.jr.text(r)).collect();
     judged["problems"] = json!(rule);
     cx.jr.json(&mut judged, "judged");
-    let mut receipt = receipt;
     if let Some(r) = &mut receipt {
         cx.jr.json(&mut r.verdict, "verdict");
         r.rule.clone_from(&rule);
@@ -1706,7 +1729,7 @@ async fn read_facts(
 /// `data`: the data script the repair wrote for this run, set up on the copy before the tester starts.
 /// `claims`: the test on the base branch, of these checks only (`on_base`), with the PR attempt dir for batch-plan reuse; leaves the run's progress alone.
 /// `settled`: what the first test settled and its dir, for a second test that runs only what the copy blocked (`settle`).
-async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<(&[Value], &str)>, settled: Option<(&Settled, &str)>) -> Result<Attempt> {
+async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<(&[Value], Option<&Value>, &str)>, settled: Option<(&Settled, &str)>) -> Result<Attempt> {
     let sb = cx.sb();
     let k = |s: &str| format!("a{n}.{s}");
     let (mut recording, mut retest) = (false, false);
@@ -1731,7 +1754,6 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     if claims.is_none() {
         stage(cx, run.id, n, Stage::Verdict).await;
     }
-    let db = &cx.ctx.db;
     let plan_saved: bool = cx
         .jr
         .step(&k("plan.saved"), || async {
@@ -1741,8 +1763,8 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
             let result = cx
                 .jr
                 .step(&k("finish.plan"), || async {
-                    if let Some(plan) = db.step_get(cx.job.id, &k("tester.plans"))? {
-                        sb.write_file(&b.id, &format!("{dir}/work/progress-observed.json"), plan.as_bytes()).await?;
+                    if let Some(plans) = observed_plans(cx, &k("tester.plans"))? {
+                        sb.write_file(&b.id, &format!("{dir}/work/progress-observed.json"), &serde_json::to_vec(&plans)?).await?;
                     }
                     Ok(())
                 })
@@ -1756,7 +1778,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
     let protocol = finish_protocol(cx, n).await?;
     let switch = if protocol == 2 { " --facts" } else { "" };
     // Decided here, from what this worker asked for; an older runner ignores the flag and stays strict.
-    let pictures = if claims.is_some_and(|(asks, _)| only_pictures(asks)) { " --pictures" } else { "" };
+    let pictures = if claims.is_some_and(|(claims, measure, _)| only_pictures(claims, measure.is_some())) { " --pictures" } else { "" };
     let wait = if cancelled() { 0 } else { 600 };
     let command = with_env(
         b,
@@ -1811,12 +1833,7 @@ async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &
         let db = &cx.ctx.db;
         let poll = sb.min_poll().max(Duration::from_secs(2)).as_secs_f64();
         let w: Windows = cx.jr.step(&k("record.windows"), || async move { Ok(windows(db.run(run.id)?.and_then(|r| parse_progress(r.progress.as_deref())).as_ref(), poll)) }).await?;
-        let when = if repairs(judged.as_ref(), clean) {
-            "the videos wait until the copy is fixed and the second test ran"
-        } else {
-            "preparing the videos"
-        };
-        cx.note(&k("log.videos"), &format!("verdict judged and copy down after {verdict_secs} s; {when}")).await;
+        cx.note(&k("log.videos"), &format!("verdict judged and copy down after {verdict_secs} s")).await;
         videos = Some(w);
     }
     let outcome = facts.outcome;
@@ -2034,9 +2051,16 @@ async fn clips_to_make<F: std::future::Future<Output = bool>>(w: &Windows, has: 
     (change.is_some() || !flags.is_empty()).then_some(Windows { change, flags, gaps: w.gaps.clone(), marks: w.marks.clone() })
 }
 
+async fn recipe_addendum(sb: &dyn crate::sandbox::Sandboxes, b: &Sbx, file: &str) -> Result<Option<String>> {
+    if let Some(t) = sb.read_file(&b.id, &format!("{}/{file}", b.project)).await? {
+        return Ok(Some(t));
+    }
+    sb.read_file(&b.id, &format!("{}/{file}", b.repo)).await
+}
+
 /// The part of an attempt that may fail: the copy up, the prompt, the tester and its recording.
 #[allow(clippy::too_many_arguments)]
-async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<(&[Value], &str)>, settled: Option<(&Settled, &str)>, recording_out: &mut bool, retest_out: &mut bool, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<()> {
+async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<(&[Value], Option<&Value>, &str)>, settled: Option<(&Settled, &str)>, recording_out: &mut bool, retest_out: &mut bool, cancelled: &(dyn Fn() -> bool + Send + Sync)) -> Result<()> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
     let k = |s: &str| format!("a{n}.{s}");
     // Fresh each time: a run that starts again must not show a lost attempt's proof. Once per attempt:
@@ -2210,10 +2234,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             );
             let recipe = recipe.ok();
             let prompt_addendum = match recipe.as_ref().and_then(|r| r.prompt.as_deref()) {
-                Some(file) => match sb.read_file(&b.id, &format!("{}/{file}", b.project)).await.ok().flatten() {
-                    Some(t) => Some(t),
-                    None => sb.read_file(&b.id, &format!("{}/{file}", b.repo)).await.ok().flatten(),
-                },
+                Some(file) => recipe_addendum(sb, b, file).await.ok().flatten(),
                 None => None,
             };
             (recipe, notes.ok().flatten(), prompt_addendum)
@@ -2269,10 +2290,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             let addendum = match pre_addendum {
                 Some(t) => t,
                 None => match &recipe.prompt {
-                    Some(file) => match sb.read_file(&b.id, &format!("{}/{file}", b.project)).await? {
-                        Some(t) => t,
-                        None => sb.read_file(&b.id, &format!("{}/{file}", b.repo)).await?.unwrap_or_default(),
-                    },
+                    Some(file) => recipe_addendum(sb, b, file).await?.unwrap_or_default(),
                     None => String::new(),
                 },
             };
@@ -2306,25 +2324,18 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
                 // The PR merged onto its base: the prompt reads the feature flags its diff touches from there.
                 "repoDir": b.repo,
                 "addendum": addendum,
-                "notesFile": notes_path,
                 "issues": issues,
                 "viewports": viewports,
             });
             if let Some(m) = mirror {
                 input["mirror"] = json!(m);
             }
-            if crate::sandbox::Platform::parse(&p.platform) == crate::sandbox::Platform::Macos {
-                input["platform"] = json!("macos");
-            }
-            if let Some(note) = sb.tester_note() {
-                input["testerNote"] = json!(note);
-            }
-            if let Some((asks, pr_dir)) = claims {
-                let (claims, measure) = split_asks(asks);
+            add_prompt_env(cx, p, &mut input);
+            if let Some((claims, measure, pr_dir)) = claims {
                 input["claims"] = json!(claims);
                 input["prBatchPlan"] = json!(format!("{pr_dir}/work/batch-plan.json"));
                 if let Some(m) = measure {
-                    input["measure"] = m;
+                    input["measure"] = m.clone();
                 }
             }
             if let Some((s, _)) = settled.filter(|_| retest) {
@@ -2406,7 +2417,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
             .flatten()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .is_none_or(|v| !matches!(v, Value::Array(ref a) if a.is_empty()));
-        tester_effort(false, retest, false, diff_bytes, has_flags)
+        tester_effort(diff_bytes, has_flags)
     } else {
         "medium"
     };
@@ -2488,18 +2499,10 @@ fn tester_exit_cause(code: Option<i32>, tail: &str) -> String {
     }
 }
 
-/// Picks Codex reasoning effort for a tester step: `"low"` for base comparisons and small,
-/// self-contained PRs (`<= 4 KiB` diff with no linked issues, reference targets, or feature flags),
-/// and `"medium"` for everything else to preserve bug-finding depth.
-fn tester_effort(is_base: bool, retest: bool, has_issues_or_refs: bool, diff_bytes: Option<usize>, has_flags: bool) -> &'static str {
-    if is_base {
-        return "low";
-    }
-    if !retest && !has_issues_or_refs && !has_flags && diff_bytes.is_some_and(|n| n <= 4096) {
-        "low"
-    } else {
-        "medium"
-    }
+/// Picks Codex reasoning effort for a small, self-contained PR (`<= 4 KiB` diff with no
+/// feature flags) as `"low"`, and `"medium"` otherwise to preserve bug-finding depth.
+fn tester_effort(diff_bytes: Option<usize>, has_flags: bool) -> &'static str {
+    if !has_flags && diff_bytes.is_some_and(|n| n <= 4096) { "low" } else { "medium" }
 }
 
 const MAX_FILE: u64 = 100 * 1024 * 1024;
@@ -2636,11 +2639,7 @@ async fn collect(cx: &Cx<'_>, b: &Sbx, run: &Run, out: &str, first_out: &str, de
                 let filtered = serde_json::to_vec(&verdict)?;
                 Ok(aliased_verdict(&filtered, &alias).unwrap_or(filtered))
             }
-            PROXY_EVENTS | FIRST_PROXY_EVENTS => {
-                let raw = std::str::from_utf8(&bytes)?;
-                let filtered = cx.jr.text(raw).into_bytes();
-                Ok(filtered)
-            }
+            PROXY_EVENTS | FIRST_PROXY_EVENTS => Ok(cx.jr.text(std::str::from_utf8(&bytes)?).into_bytes()),
             _ => Ok(bytes),
         });
         let filename = public_name(&f);
@@ -2702,7 +2701,6 @@ cd {root}
 for d in {dirs}; do
     if [ -L "$d" ] || [ -L "$d/work" ] || [ ! -d "$d" ]; then continue; fi
     rm -rf -- "$d/out"
-    rm -f -- "$d/work/codex.jsonl" "$d/work/recording.raw.mp4" "$d"/work/*.log
     [ ! -d "$d/work" ] || find "$d/work" -mindepth 1 -maxdepth 1 ! -name state.json -exec rm -rf {{}} +
 done"#);
             let r = cx.sb().exec(&b.id, &command, 120).await?;
@@ -2777,6 +2775,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rollback_distinguishes_private_check_ids_even_when_the_filter_returns_the_same_marker() {
+        let snapshot = |id: &str, result: &str| json!({"checks":[{"id":id,"expect":"saved","result":result}]});
+        let mut plans = vec![
+            snapshot("first", "fail"), snapshot("second", "pass"), snapshot(" second ", "pass"),
+            snapshot("[private check 1]", "pass"), snapshot("public", "pass"),
+        ];
+        let filter = |id: &str| match id.trim() {
+            "first" | "second" => "[redacted]".to_owned(),
+            _ => id.to_owned(),
+        };
+        let mut other = plans.clone();
+        let ids = mask_plan_ids(&mut plans, "fixture", 1, filter);
+        mask_plan_ids(&mut other, "fixture", 2, filter);
+        assert_eq!(ids.len(), 3);
+        let id = |n: usize| &plans[n]["checks"][0]["id"];
+        assert_ne!(id(0), id(1));
+        assert_eq!(id(1), id(2));
+        assert_ne!(id(0), &other[0]["checks"][0]["id"]);
+        assert_ne!(id(0), "[private check 1]");
+        assert_eq!(id(3), "[private check 1]");
+        assert_eq!(id(4), "public");
+    }
+
+    #[test]
     fn settled_retest_keeps_the_report_that_prompted_the_check() {
         let report = json!({"state": "used", "file": "timer.md", "origin": "ci", "usable": 1, "ignored": 0});
         let first = json!({"outcome": "BLOCKED", "pdd": report, "verdict": {"verdict": "BLOCKED", "checks": [
@@ -2805,11 +2827,6 @@ mod tests {
         assert!(clips_to_make(&w, |_: String| async { true }).await.is_none(), "nothing to make when the second test has them");
     }
 
-    #[test]
-    fn the_media_budget_covers_the_longest_recorded_encode() {
-        assert!(MEDIA_BUDGET >= Duration::from_secs(464), "a recorded 4K encode took 464 s");
-    }
-
     /// The merged result: the first test's clips alone (`first_clips`), then carried over to the second
     /// test's out dir (`first_videos_command`). Its raw recording does not stay in `work` (when ffmpeg is installed).
     #[test]
@@ -2827,7 +2844,7 @@ mod tests {
         }
         assert!(sh(&format!("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size=320x240:rate=10:d=12 -pix_fmt yuv420p {}", q(&format!("{first_out}/recording.mp4")))).status.success());
         let change = Cut { name: CLIP.into(), start: 2.0, length: 5.0 };
-        let script = crate::sandbox::scripts::videos_script(&first_out, &first_work, "/no/intro.png", "/no/outro.png", Some(&change), &[], &[], false, false);
+        let script = crate::sandbox::scripts::videos_script_with_gaps(&first_out, &first_work, "/no/intro.png", "/no/outro.png", Some(&change), &[], &[], false, false, &[]);
         assert!(sh(&script).status.success());
         assert!(!std::path::Path::new(&format!("{first_work}/recording.raw.mp4")).exists(), "the raw recording is gone from work");
         assert!(sh(&first_videos_command(&first_out, &again_out)).status.success());
@@ -2854,7 +2871,6 @@ mod tests {
 
     #[test]
     fn the_policy_handed_to_the_runner_grants_only_services_it_lists() {
-        assert!(legacy_line("x").starts_with("key rules from the pull request still apply in this run"));
         let policy = json!({ "access": [{ "name": "SHOP_KEY", "proxy": { "upstream": "https://api.openai.com/v1" } }], "grant": ["SHOP_KEY", "OTHER_KEY"], "uses": [] });
         let given = granted_only(&policy);
         assert_eq!(given["grant"], json!(["SHOP_KEY"]));
@@ -3104,15 +3120,12 @@ mod fallback_tests {
     }
 
     #[test]
-    fn tester_effort_uses_low_for_base_and_small_clean_prs_only() {
+    fn tester_effort_uses_low_for_small_clean_prs_only() {
         use super::tester_effort;
-        assert_eq!(tester_effort(true, false, true, Some(50_000), true), "low");
-        assert_eq!(tester_effort(false, false, false, Some(600), false), "low");
-        assert_eq!(tester_effort(false, false, false, Some(4096), false), "low");
-        assert_eq!(tester_effort(false, false, false, Some(4097), false), "medium");
-        assert_eq!(tester_effort(false, false, false, None, false), "medium");
-        assert_eq!(tester_effort(false, true, false, Some(600), false), "medium");
-        assert_eq!(tester_effort(false, false, true, Some(600), false), "medium");
-        assert_eq!(tester_effort(false, false, false, Some(600), true), "medium");
+        assert_eq!(tester_effort(Some(600), false), "low");
+        assert_eq!(tester_effort(Some(4096), false), "low");
+        assert_eq!(tester_effort(Some(4097), false), "medium");
+        assert_eq!(tester_effort(None, false), "medium");
+        assert_eq!(tester_effort(Some(600), true), "medium");
     }
 }

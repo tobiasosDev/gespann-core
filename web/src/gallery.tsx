@@ -1,6 +1,6 @@
 // Dev-only gallery of every primitive in every state: http://localhost:5173/ui/ (npm run dev:web).
 // The theme switch in the header shows both themes. Never built into the app (web/ui/index.html is not a build input).
-import { GitPullRequest, Inbox, Plus, RotateCw } from "lucide-react";
+import { GitPullRequest, Plus, RotateCw } from "lucide-react";
 import { StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -41,14 +41,11 @@ import {
   Select,
   StatTile,
   Switch,
-  tabPanelId,
-  Tabs,
   Textarea,
   Toolbar,
   VerdictBand,
-  VerdictMark,
 } from "./components/ui.tsx";
-import { OUTCOMES, type OutcomeKey, VERDICTS } from "./outcome.ts";
+import { OUTCOMES, type OutcomeKey } from "./outcome.ts";
 import "./index.css";
 import { ThemeSwitch } from "./components/ThemeSwitch.tsx";
 import sample from "./assets/chariot-race.png";
@@ -98,7 +95,6 @@ const SECTIONS = [
   ["lists", "List, DataTable"],
   ["cards", "Card"],
   ["stats", "StatTile, PairTrend"],
-  ["tabs", "Tabs"],
   ["states", "States"],
   ["dialog", "Dialog"],
   ["picker", "Picker"],
@@ -115,7 +111,6 @@ function Gallery() {
   const [mail, setMail] = useState(true);
   const [gate, setGate] = useState(false);
   const [tick, setTick] = useState(true);
-  const [tab, setTab] = useState<"shots" | "video" | "log">("shots");
   const [dialog, setDialog] = useState(false);
   const [picker, setPicker] = useState(false);
   const [pick, setPick] = useState("");
@@ -180,20 +175,8 @@ function Gallery() {
           </div>
         </Spec>
 
-        <Spec id="outcomes" name="VerdictMark, OutcomeBadge, OutcomeIcon" use="How a run, PR or check stands. Words, tones and icons come from outcome.ts only.">
-          <div className="grid gap-3 sm:grid-cols-2">
-            {VERDICTS.map((k) => (
-              <VerdictMark key={k} outcome={k} />
-            ))}
-          </div>
-          <div className="mt-4 flex flex-wrap gap-3">
-            <VerdictMark outcome="error" size="sm" />
-            <VerdictMark outcome="running" size="sm" />
-            <VerdictMark outcome="fail" size="sm">
-              2 of 9 checks failed
-            </VerdictMark>
-          </div>
-          <List className="mt-6" label="Outcome vocabulary">
+        <Spec id="outcomes" name="OutcomeBadge, OutcomeIcon" use="How a run, PR or check stands. Words, tones and icons come from outcome.ts only.">
+          <List label="Outcome vocabulary">
             {ALL.map((k) => (
               <ListRow key={k} end={<OutcomeBadge outcome={k} />}>
                 <span className="flex items-start gap-2.5">
@@ -251,12 +234,12 @@ function Gallery() {
           </div>
         </Spec>
 
-        <Spec id="fields" name="Field, Input, Select, Textarea" use="Field gives a control its label, hint and error; the control takes them over.">
+        <Spec id="fields" name="Field, Input, Select, Textarea" use="Field gives a control its label and hint; the control takes them over.">
           <div className="grid gap-5 sm:grid-cols-2">
             <Field label="Email" hint="gespann mails you when a project's tests keep failing.">
               <Input type="email" placeholder="you@example.com" />
             </Field>
-            <Field label="OpenRouter key" error="That key was rejected by OpenRouter. Check that it is active.">
+            <Field label="OpenRouter key">
               <Input type="password" className="font-mono" defaultValue="sk-or-v1-123" />
             </Field>
             <Field label="Target branch">
@@ -359,7 +342,6 @@ function Gallery() {
           <Card className="p-4">
             <PageHeader
               className="mb-4"
-              back={<a href="#layout">acme/checkout-web</a>}
               title="#412 Add a coupon field to checkout"
               meta="feature/coupons into main, pushed 4 minutes ago"
               actions={
@@ -437,23 +419,6 @@ function Gallery() {
           </Card>
         </Spec>
 
-        <Spec id="tabs" name="Tabs" use="Switches what one area shows. For moving between pages use links.">
-          <Tabs
-            idBase="proof"
-            label="Proof"
-            value={tab}
-            onChange={setTab}
-            items={[
-              { value: "shots", label: "Screenshots", extra: <span className="text-small text-muted-foreground tabular-nums">12</span> },
-              { value: "video", label: "Video" },
-              { value: "log", label: "Log" },
-            ]}
-          />
-          <div role="tabpanel" id={tabPanelId("proof")} aria-labelledby={`proof-tab-${tab}`} className="mt-3 rounded-lg border border-border bg-card px-4 py-6 text-body text-muted-foreground">
-            {tab === "shots" ? "12 screenshots at 3 screen sizes." : tab === "video" ? "A 2-minute recording of the run." : "The tester's log, 340 lines."}
-          </div>
-        </Spec>
-
         <Spec id="states" name="Notice, EmptyState, ErrorState, Loading" use="Every page and block has these three states; none of them is bare text.">
           <div className="space-y-3">
             <Notice tone="ok">Address confirmed. Mail goes there from now on.</Notice>
@@ -465,7 +430,7 @@ function Gallery() {
           </div>
           <div className="mt-6 grid gap-4 md:grid-cols-2">
             <Card>
-              <EmptyState icon={<Inbox className="size-6" />} title="No pull requests tested yet" action={<Button>Open a test PR</Button>}>
+              <EmptyState title="No pull requests tested yet" action={<Button>Open a test PR</Button>}>
                 Open a pull request on acme/checkout-web. gespann tests it within a few minutes and comments on it.
               </EmptyState>
             </Card>

@@ -3,14 +3,11 @@
 //! output, pid and exit code in `$HOME/.gespann-proc`.
 
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
-use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
-use base64::engine::DecodePaddingMode;
 use base64::Engine;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
@@ -105,17 +102,11 @@ async fn collect(mut r: impl AsyncRead + Unpin, buf: Arc<Mutex<Vec<u8>>>) {
 /// The exit code a script uses for a file that does not exist.
 const MISSING: i32 = 44;
 
-/// Node's base64 decoding is lenient about padding; so is this.
-const B64: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::STANDARD, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
-
 /// The shared part of the Docker and SSH providers. A provider supplies `shell`; the rest is the same.
 #[async_trait]
 pub trait ShellSandboxes: Send + Sync {
     /// Runs `script` with bash in the sandbox, after `prelude` for its home.
     async fn shell(&self, id: &str, script: &str, input: Option<&[u8]>, timeout: Duration) -> Result<Ran>;
-
-    /// Counter for background command handles, one per provider.
-    fn seq(&self) -> &AtomicU64;
 
     /// True where sandboxes share a machine, so only a sandbox's own screen may be recorded.
     fn shared_screen(&self) -> bool {
@@ -130,9 +121,7 @@ pub trait ShellSandboxes: Send + Sync {
     }
 
     async fn start(&self, id: &str, command: &str) -> Result<u64> {
-        let now = chrono::Utc::now().timestamp_millis() as u64;
-        let n = now * 100 + self.seq().fetch_add(1, Ordering::Relaxed) % 100;
-        self.start_as(id, n, command).await
+        self.start_as(id, super::new_handle(), command).await
     }
 
     async fn start_as(&self, id: &str, n: u64, command: &str) -> Result<u64> {
@@ -248,7 +237,7 @@ pub fn parse_status(stdout: &str) -> ProcessStatus {
     };
     let code = code.trim();
     let exit_code = if state == ProcState::Exited && !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()) { code.parse().ok() } else { None };
-    let text = |b64: &str| String::from_utf8_lossy(&B64.decode(b64.trim()).unwrap_or_default()).into_owned();
+    let text = |b64: &str| String::from_utf8_lossy(&base64::engine::general_purpose::STANDARD.decode(b64.trim()).unwrap_or_default()).into_owned();
     ProcessStatus { state, exit_code, stdout: text(out), stderr: text(err) }
 }
 
@@ -277,7 +266,7 @@ mod tests {
     fn parses_status() {
         let s = parse_status("exited\n3\naGVsbG8=\nb29wcw==\n");
         assert_eq!((s.state, s.exit_code, s.stdout.as_str(), s.stderr.as_str()), (ProcState::Exited, Some(3), "hello", "oops"));
-        let s = parse_status("running\n\naGk\n\n");
+        let s = parse_status("running\n\naGk=\n\n");
         assert_eq!((s.state, s.exit_code, s.stdout.as_str(), s.stderr.as_str()), (ProcState::Running, None, "hi", ""));
         assert_eq!(parse_status("").state, ProcState::Lost);
         assert_eq!(parse_status("exited\nx\n\n\n").exit_code, None);

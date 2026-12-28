@@ -1,12 +1,10 @@
 import { Check, ChevronRight, Clapperboard, ExternalLink, type LucideIcon, Minus, Search, X } from "lucide-react";
 import { type ReactNode, useState } from "react";
-import { ago, api, attempt, changeLabel, duration, type RunRow, type RunsPage } from "../api.ts";
+import { ago, api, attempt, changeLabel, duration, plural, type RunRow, type RunsPage } from "../api.ts";
 import { debounce, navigate, useResource } from "../live.ts";
 import { Link, RunStatus } from "../nav.tsx";
 import { type ClosedPr, counts, groupByPr, keepWithOlder, mergeRuns, type PrGroup, type PrState, result, type RunResult, total, usualSeconds } from "../runs.ts";
 import { Button, Card, cn, EmptyState, ErrorState, Input, LinkButton, Loading, Mono, Notice, Select, Toolbar } from "./ui.tsx";
-
-const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
 const SQUARE: Record<RunResult, string> = {
   pass: "bg-ok",
@@ -174,7 +172,6 @@ export function PrRuns({ projectId, runs: newest, counts: all, closed, header, b
   const groups = groupByPr(runs, closed);
   const usual = usualSeconds(runs);
   const of = (s: PrState) => groups.filter((g) => g.state === s);
-  const running = of("running");
   // One strip per running or queued run, not per PR: a new push can queue a run while the last one still runs.
   const live = runs.filter((r) => r.status === "running" || r.status === "queued");
 
@@ -288,13 +285,9 @@ export function PrRuns({ projectId, runs: newest, counts: all, closed, header, b
                   <th className="w-9" />
                 </tr>
               </thead>
-              <Section state="running" groups={running} heading={heading} />
-              <Section state="attention" groups={of("attention")} heading={heading} />
-              <Section state="error" groups={of("error")} heading={heading} />
-              <Section state="conflict" groups={of("conflict")} heading={heading} />
-              <Section state="passing" groups={of("passing")} heading={heading} />
-              <Section state="cancelled" groups={of("cancelled")} heading={heading} />
-              <Section state="closed" groups={of("closed")} heading={heading} />
+              {(Object.keys(TITLE) as PrState[]).map((state) => (
+                <Section key={state} state={state} groups={of(state)} heading={heading} />
+              ))}
             </table>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-border px-4 py-3 text-body text-muted-foreground">

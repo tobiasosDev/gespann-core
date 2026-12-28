@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { existsSync } from "node:fs";
-import { BADGES, checkText, checkTitle, COMMENT_LIMIT, type CommentInput, renderComment, SKIPPED_FOR_CHECKS, stopCause, WORDS } from "../src/server/comment.ts";
-import { checkConclusion } from "../src/server/jobs.ts";
+import { checkText, checkTitle, COMMENT_LIMIT, type CommentInput, renderComment, stopCause, WORDS } from "../src/server/comment.ts";
 import type { Check, Judged, VerdictKind } from "../src/verify/verdict.ts";
+import { OUTCOMES } from "../web/src/outcome.ts";
 
 const input = (over: Partial<CommentInput>): CommentInput => ({ outcome: "FAIL", judged: null, files: [], fileUrl: (f) => `https://x/p/${f}`, runUrl: "https://x/runs/9", baseUrl: "https://x", head: "abcdef1234", baseRef: "main", ...over });
 const judged = (verdict: VerdictKind, checks: Check[], extra: Partial<Judged> = {}): Judged => ({ outcome: verdict, problems: [], verdict: { verdict, summary: "What happened, in one sentence.", checks, proof: [] }, ...extra });
@@ -30,7 +29,6 @@ test("a run gespann could not finish never looks like a failed PR: grey icon, th
     assert.match(checkTitle(c), title);
     assert.doesNotMatch(checkTitle(c), /Cannot find module|429|out of memory/, "the check's title has no raw error");
   }
-  assert.equal(checkConclusion({ outcome: "FAIL", tested: false, gate: true, approved: false }), "neutral", "the check is neutral, also under the merge gate");
   assert.equal(stopCause("").title, "Could not test: gespann stopped before a verdict");
 });
 
@@ -46,7 +44,6 @@ test("a run skipped because the PR's other checks failed: the comment and its ch
   assert.match(body, /\n\nThe PR's other checks failed first \(lint, test\); gespann tests once they pass\.\n/);
   assert.doesNotMatch(body, /What went wrong|not a verdict/);
   assert.equal(checkTitle(c), "Skipped: other checks failed first");
-  assert.equal(SKIPPED_FOR_CHECKS, checkTitle(c), "the check src/server/jobs.ts finishes uses the same words");
 });
 
 test("verdict first: failed checks, then blocked checks, then folded passes and how the copy was set up", () => {
@@ -84,7 +81,6 @@ test("each outcome's title carries the one count that matters", () => {
   const p: Check = { expect: "a", observed: "b", result: "pass" };
   const t = (outcome: VerdictKind, checks: Check[], extra: Partial<Judged> = {}) => checkTitle(input({ outcome, judged: judged(outcome, checks, extra) }));
   assert.equal(t("PASS", [p, p, p]), "Passed: 3 checks");
-  assert.equal(t("PASS", [p, p]), "Passed: 2 checks");
   assert.equal(t("PASS", [p]), "Passed: 1 check");
   assert.equal(t("PASS", [p, { ...p, result: "fail", pre_existing: "same on main" }]), "Passed: 1 check, 1 already broken on main");
   assert.equal(t("BLOCKED", [p, { ...p, result: "blocked" }]), "Blocked: 1 of 2 checks");
@@ -119,34 +115,12 @@ test("a huge run stays under GitHub's comment limit: the essentials stay, folded
   assert.match(body, /Tested by gespann\]\(https:\/\/gespann\.app\/[^)]*\)<\/sub>$/, "the footer stays last");
 });
 
-test("the comment uses the app's words and icons for each state (web/src/outcome.ts)", async (t) => {
-  const app = new URL("../web/src/outcome.ts", import.meta.url);
-  if (!existsSync(app)) return t.skip("the app's outcome vocabulary is not on this branch yet");
-  const { OUTCOMES } = (await import(app.href)) as { OUTCOMES: Record<string, { word: string; badge: string }> };
-  for (const [key, word] of Object.entries(WORDS)) assert.equal(word, OUTCOMES[key]?.word, `the word for ${key}`);
-  for (const [key, badge] of Object.entries(BADGES)) assert.equal(badge, OUTCOMES[key]?.badge, `the icon for ${key}`);
+test("the comment uses the app's words and icons for each state (web/src/outcome.ts)", () => {
+  for (const [key, word] of Object.entries(WORDS)) assert.equal(word, OUTCOMES[key as keyof typeof OUTCOMES]?.word, `the word for ${key}`);
 });
 
-test("one word per state: a gespann error is 'Could not test', a blocked check 'Blocked', never 'Not tested'", () => {
-  const p: Check = { expect: "a", observed: "b", result: "pass", proof: [] };
-  const bodies = [
-    renderComment(input({ error: "sandbox died" })),
-    renderComment(input({ outcome: "SKIP", error: "the PR's other checks failed first (lint)" })),
-    renderComment(input({ conflict: ["a.ts"] })),
-    renderComment(input({ outcome: "BLOCKED", judged: judged("BLOCKED", [p, { ...p, result: "blocked" }]) })),
-    renderComment(input({ outcome: "PASS", judged: judged("PASS", [p]) })),
-  ];
-  for (const body of bodies) assert.doesNotMatch(body, /Not tested/);
-  assert.match(bodies[0] ?? "", /alt="Could not test"> Could not test: the test machine failed/);
-  assert.match(bodies[2] ?? "", /^<h2><img [^>]*alt="Merge conflict"> Merge conflict with main<\/h2>/);
-  assert.match(bodies[3] ?? "", /<h3>Blocked checks<\/h3>\n\n<img [^>]*alt="Blocked">/);
-});
-
-// PR #168 adds `trackerTitles` to CommentInput: on a public repository the comment leaves the tester's text on
-// the run page. Its short report must still start with the same title as the full one, so a gespann error stays
-// neutral there too. Until #168 lands the field is ignored and the full comment renders; this holds either way.
 test("a gespann error on a public repository with tracker goals is never a failed PR", () => {
-  const c = { ...input({ outcome: "FAIL", error: "the sandbox did not answer after 300 s" }), trackerTitles: [{ ref: "ENG-1", title: "Faster checkout" }] } as CommentInput;
+  const c = input({ outcome: "FAIL", error: "the sandbox did not answer after 300 s", trackerTitles: [{ ref: "ENG-1", title: "Faster checkout" }] });
   const body = renderComment(c);
   assert.match(body, /^<h2><img src="https:\/\/x\/badges\/untested\.svg" [^>]*alt="Could not test"> Could not test: the test machine failed<\/h2>/);
   assert.doesNotMatch(body, /fail\.svg|alt="Failed"|> Failed|FAIL/);

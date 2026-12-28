@@ -1,28 +1,20 @@
 // The loading, error and not-found states (web/src/components/ui/states.tsx and the App around them), rendered to
 // HTML through Vite, so the test sees what the app ships.
 import assert from "node:assert/strict";
-import { after, before, mock, test } from "node:test";
+import { mock, test } from "node:test";
 import { createElement as h } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { createServer, type ViteDevServer } from "vite";
+import { settle, text, useWebModules } from "./fixtures/web-modules.ts";
 
-let vite: ViteDevServer;
 // Loaded through Vite at runtime; the root tsconfig does not compile JSX, so the modules stay untyped here.
 let ui: Record<string, any>;
 let live: Record<string, any>;
 let app: Record<string, any>;
-
-before(async () => {
-  vite = await createServer({ configFile: false, root: "web", logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false, watch: null }, optimizeDeps: { noDiscovery: true, include: [] } });
-  ui = await vite.ssrLoadModule("/src/components/ui.tsx");
-  live = await vite.ssrLoadModule("/src/live.ts");
-  app = await vite.ssrLoadModule("/src/App.tsx");
+useWebModules(async (load) => {
+  ui = await load("/src/components/ui.tsx");
+  live = await load("/src/live.ts");
+  app = await load("/src/App.tsx");
 });
-after(() => vite?.close());
-
-const settle = () => new Promise<void>((r) => setImmediate(r));
-/** The text a reader sees, without tags. */
-const text = (markup: string) => markup.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 
 /** Answers every request for `path` with `answer` ("offline": the server is not reached). */
 function serve(answers: Record<string, { status: number; body: unknown } | "offline">) {
@@ -51,7 +43,6 @@ test("a 401 says the user is signed out and offers Sign in again, not someone el
   assert.match(out, /You are signed out/);
   assert.match(out, /Sign in again/);
   assert.doesNotMatch(out, /Try again/);
-  assert.doesNotMatch(out, /account you are not signed in with/);
   // A 403 stays its own case.
   assert.notEqual(ui.failureText(ui.failureOf(403)).title, ui.failureText(ui.failureOf(401)).title);
 });

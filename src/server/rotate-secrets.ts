@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { KEY_AGENTS } from "./agentkeys.ts";
 import type { Config } from "./config.ts";
 import { Db } from "./db.ts";
@@ -77,6 +76,7 @@ function scan(config: Config, db: Db, write: boolean, overrides: boolean, prefli
   changed += batches(db, "project_access", "sealed", "1", (v) => rewrap(config, "project access", v), write, preflight);
   for (const col of ["url", "secret"]) changed += batches(db, "project_webhooks", col, "1", (v) => rewrap(config, `project webhook ${col}`, v), write, preflight);
   if (db.sql.prepare("select 1 from sqlite_master where type = 'table' and name = 'job_steps'").get()) {
+    changed += batches(db, "job_steps", "result", "key glob 'a[0-9]*.tester.plans.ids'", (v) => rewrap(config, "observed check IDs", v), write, preflight);
     changed += batches(db, "job_steps", "result", "(key = 'output.credentials' or key glob 'output.checkout.*')", (v) => rewrap(config, "active job output filter", v), write, preflight);
   }
   // The orchestrator's model relay grants (one per relayed step): a revoked grant keeps '' in both columns.
@@ -122,9 +122,7 @@ export function migrateSecrets(config: Config): number {
     db.setSetting(IN_PROGRESS, "1");
     const changed = scan(config, db, true, false);
     scan({ ...config, previousSessionSecret: undefined }, db, false, false);
-    batches(db, "sessions", "id", "id not like 'sha256:%'", (v) => `sha256:${createHash("sha256").update(v).digest("hex")}`, true);
     db.sql.exec("begin immediate");
-    db.setSetting("session_hashes", "1");
     const revoke = config.browserSessionRevocationId;
     if (revoke && db.setting(REVOCATION) !== revoke) {
       db.sql.exec("delete from sessions; delete from oauth_grants; delete from api_tokens where client is not null");

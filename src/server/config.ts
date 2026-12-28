@@ -50,9 +50,9 @@ export interface Config {
   github: Partial<GithubApp>;
   /**
    * `SIGN_IN_STARTS_PER_HOUR` and `SIGN_IN_STARTS_PER_DAY`: how many agent sign-ins (each a short-lived sandbox) one
-   * user may start, across agents; 0 turns a window off. Defaults `SIGN_IN_LIMITS` when absent.
+   * user may start, across agents; 0 turns a window off.
    */
-  signInLimits?: SignInLimits;
+  signInLimits: SignInLimits;
 }
 
 export interface SignInLimits {

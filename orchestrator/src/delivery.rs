@@ -7,8 +7,8 @@
 //! configuration once more against the sandbox it writes to. A `Direct` holds the credential as it was
 //! read for the decision, so a key replaced in Settings meanwhile cannot slip in under a decision made
 //! for another one. Every path runs through here: an agent step's first delivery (setup, tester, repair,
-//! suggestion, release notes), a takeover or retry of it, a fork step's rewrite, and the Codex refresh
-//! sandbox. `paths::every_credential_write_goes_through_deliver` keeps it that way, reading the crate's
+//! suggestion, release notes) and a takeover or retry of it.
+//! `paths::every_credential_write_goes_through_deliver` keeps it that way, reading the crate's
 //! production code (delivery_paths_tests.rs).
 use std::time::Duration;
 
@@ -30,10 +30,10 @@ pub enum Secret {
     AgentKey(Provider, String),
     /// The instance's own Codex endpoint key (gespann lite), which Codex reads from env.sh.
     EndpointKey(String),
-    /// A ChatGPT sign-in for Codex; `access_only`: a fork run's copy without its refresh token.
-    CodexSignin { auth: String, access_only: bool },
-    /// An xAI sign-in for the Grok CLI; `access_only` as for Codex.
-    GrokSignin { auth: String, access_only: bool },
+    /// An access-only ChatGPT sign-in for Codex (no refresh token).
+    CodexSignin(String),
+    /// An access-only xAI sign-in for the Grok CLI (no refresh token).
+    GrokSignin(String),
 }
 
 impl Secret {
@@ -46,13 +46,13 @@ impl Secret {
             Secret::AgentKey(Provider::Grok, _) => Some("grok"),
             Secret::AgentKey(Provider::Claude | Provider::Copilot | Provider::Codex, _) => None,
             Secret::EndpointKey(_) => Some("endpoint"),
-            Secret::CodexSignin { .. } | Secret::GrokSignin { .. } => None,
+            Secret::CodexSignin(_) | Secret::GrokSignin(_) => None,
         }
     }
 
     fn value(&self) -> &str {
         match self {
-            Secret::AgentKey(_, v) | Secret::EndpointKey(v) | Secret::CodexSignin { auth: v, .. } | Secret::GrokSignin { auth: v, .. } => v,
+            Secret::AgentKey(_, v) | Secret::EndpointKey(v) | Secret::CodexSignin(v) | Secret::GrokSignin(v) => v,
         }
     }
 }
@@ -122,8 +122,8 @@ pub async fn deliver(cfg: &Config, sb: &dyn Sandboxes, id: &str, what: Delivery<
             let (place, kind) = match &d.secret {
                 Secret::AgentKey(provider, key) => (key_place(*provider)?, Kind::Credential(provider.key_name(key), Class::Reusable)),
                 Secret::EndpointKey(_) => (Place::EnvSh, Kind::Credential("Codex endpoint key", Class::Reusable)),
-                Secret::CodexSignin { access_only, .. } => (Place::Auth(".codex", crate::codex::AUTH_FILE), Kind::Credential("ChatGPT sign-in", if *access_only { Class::AccessOnly } else { Class::Renewable })),
-                Secret::GrokSignin { access_only, .. } => (Place::Auth(".grok", crate::agent_auth::GROK_AUTH_FILE), Kind::Credential("xAI sign-in", if *access_only { Class::AccessOnly } else { Class::Renewable })),
+                Secret::CodexSignin(_) => (Place::Auth(".codex", crate::codex::AUTH_FILE), Kind::Credential("ChatGPT sign-in", Class::AccessOnly)),
+                Secret::GrokSignin(_) => (Place::Auth(".grok", crate::agent_auth::GROK_AUTH_FILE), Kind::Credential("xAI sign-in", Class::AccessOnly)),
             };
             (place, d.secret.value(), kind)
         }
@@ -196,7 +196,7 @@ pub enum Route {
     /// The step's credential went in before (a takeover or a retry of the step, perhaps by an older
     /// worker): that write stands, and nothing more goes in.
     Written,
-    /// A ChatGPT or xAI sign-in: refreshed and written by its own step (`codex::with_agent_for`), which
+    /// A ChatGPT or xAI sign-in: refreshed and written by its own step (`codex::with_route`), which
     /// asks `decide` for the copy it writes.
     SignIn,
     /// The instance's own endpoint without a key: nothing goes in.
@@ -280,13 +280,11 @@ mod tests {
         }
         all.push((Secret::AgentKey(Provider::Claude, "sk-ant-oat01-fixture".into()), false));
         all.push((Secret::EndpointKey("sk-endpoint".into()), true));
-        for access_only in [false, true] {
-            all.push((Secret::CodexSignin { auth: "{}".into(), access_only }, false));
-            all.push((Secret::GrokSignin { auth: "{}".into(), access_only }, false));
-        }
+        all.push((Secret::CodexSignin("{}".into()), false));
+        all.push((Secret::GrokSignin("{}".into()), false));
         for (secret, _) in &all {
             match secret {
-                Secret::AgentKey(..) | Secret::EndpointKey(_) | Secret::CodexSignin { .. } | Secret::GrokSignin { .. } => {}
+                Secret::AgentKey(..) | Secret::EndpointKey(_) | Secret::CodexSignin(_) | Secret::GrokSignin(_) => {}
             }
         }
         all
@@ -316,6 +314,7 @@ mod tests {
         assert!(model_relay::is_fault(&err), "{err:#}");
         // A decision for another kind of sandbox does not hold for this one.
         let Decision::Direct(d) = decide(&cfg(false, 3741, true), "ssh", Secret::AgentKey(Provider::Grok, "xai-fixture".into())) else { panic!("ssh is not relayed") };
-        assert!(deliver(&cfg(false, 3741, true), &sb, "never-created", Delivery::Direct(&d), None).await.is_err());
+        let err = deliver(&cfg(false, 3741, true), &sb, "never-created", Delivery::Direct(&d), None).await.expect_err("wrong sandbox kind");
+        assert!(err.to_string().contains("decided for ssh sandboxes"), "{err:#}");
     }
 }

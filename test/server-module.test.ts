@@ -22,11 +22,18 @@ test("SERVER_MODULE loads a module file that gets the environment; none without 
   assert.equal(loadConfig({ SESSION_SECRET: "test-session-secret", SERVER_MODULE: ` ${file} ` }).serverModule, file);
 });
 
-test("the module's routes see the signed-in user and come before the web app; its links show in /api/me", async () => {
+function signedIn() {
   const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-module-")) });
   const db = new Db(":memory:");
   const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
   db.createSession("s".repeat(64), u.id);
+  const cookie = { Cookie: `gs=${"s".repeat(64)}` };
+  const github = () => { throw new Error("no github"); };
+  return { config, db, u, cookie, github };
+}
+
+test("the module's routes see the signed-in user and come before the web app; its links show in /api/me", async () => {
+  const { config, db, cookie, github } = signedIn();
   const module: ServerModule = {
     name: "test",
     links: [{ label: "Plan", href: "/plan" }],
@@ -34,13 +41,12 @@ test("the module's routes see the signed-in user and come before the web app; it
       app.get("/plan", (c) => c.text(`plan for ${h.user(c)?.login ?? "nobody"}`));
     },
   };
-  const server = createApp({ config, db, github: () => { throw new Error("no github"); }, githubReady: () => false, module });
-  const cookie = { Cookie: `gs=${"s".repeat(64)}` };
+  const server = createApp({ config, db, github, githubReady: () => false, module });
   assert.equal(await (await server.request("/plan", { headers: cookie })).text(), "plan for tobi");
   assert.equal(await (await server.request("/plan")).text(), "plan for nobody");
   assert.deepEqual((await (await server.request("/api/me", { headers: cookie })).json()).links, [{ label: "Plan", href: "/plan" }]);
   assert.deepEqual((await (await server.request("/api/me")).json()).links, [], "signed out: no links");
-  const plain = createApp({ config, db, github: () => { throw new Error("no github"); }, githubReady: () => false });
+  const plain = createApp({ config, db, github, githubReady: () => false });
   assert.deepEqual((await (await plain.request("/api/me", { headers: cookie })).json()).links, []);
 });
 
@@ -82,14 +88,7 @@ test("a module checks project rights like the server: a stale or revoked grant i
 });
 
 test("the module's Settings cards come from /api/settings/sections for the signed-in user; a failing module costs only its cards", async () => {
-  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-module-")) });
-  const db = new Db(":memory:");
-  const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
-  db.createSession("s".repeat(64), u.id);
-  const cookie = { Cookie: `gs=${"s".repeat(64)}` };
-  const github = () => {
-    throw new Error("no github");
-  };
+  const { config, db, cookie, github } = signedIn();
   const module: ServerModule = {
     name: "billing",
     settings: async (user) => [{ id: "plan", title: "Plan and usage", rows: [{ kind: "text", text: `plan of ${user.login}` }] }],
@@ -111,14 +110,7 @@ test("the module's Settings cards come from /api/settings/sections for the signe
 });
 
 test("the module hears of unexpected server errors (500) with the route pattern, not the URL, and the user; other errors and its own failure change nothing", async () => {
-  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-module-")) });
-  const db = new Db(":memory:");
-  const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
-  db.createSession("s".repeat(64), u.id);
-  const cookie = { Cookie: `gs=${"s".repeat(64)}` };
-  const github = () => {
-    throw new Error("no github");
-  };
+  const { config, db, cookie, github } = signedIn();
   const heard: { message: string; route: string; user: string | null }[] = [];
   const module: ServerModule = {
     name: "tracker",
@@ -145,14 +137,7 @@ test("the module hears of unexpected server errors (500) with the route pattern,
 });
 
 test("the module's first-run steps come from /api/first-run without malformed ones; its support address shows in /api/me", async () => {
-  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-module-")) });
-  const db = new Db(":memory:");
-  const u = db.upsertUser({ github_id: 1, login: "tobi", name: null, avatar: null });
-  db.createSession("s".repeat(64), u.id);
-  const cookie = { Cookie: `gs=${"s".repeat(64)}` };
-  const github = () => {
-    throw new Error("no github");
-  };
+  const { config, db, cookie, github } = signedIn();
   const module: ServerModule = {
     name: "billing",
     support: "help@example.com",
@@ -199,7 +184,7 @@ test("Settings waits for the shared grant refresh, so a manager sees their proje
   const db = new Db(":memory:");
   const u = db.upsertUser({ github_id: 7, login: "tobi", name: null, avatar: null });
   const repo = { repo_id: 11, installation_id: 9, account: "org", full_name: "org/demo", private: true, default_branch: "main" };
-  const id = db.createProject({ owner_id: u.id, repo: repo.full_name, ...repo });
+  db.createProject({ owner_id: u.id, repo: repo.full_name, ...repo });
   db.createSession("s".repeat(64), u.id);
   db.setGithubToken(u.id, seal(config.sessionSecret, JSON.stringify({ access: "a", refresh: "r" })));
   // The cached grant is older than five minutes: Settings must not list from it.
@@ -232,5 +217,4 @@ test("Settings waits for the shared grant refresh, so a manager sees their proje
   const [, res] = await Promise.all([sidebar, settings]);
   assert.deepEqual((await res.json()).sections[0].rows, [{ kind: "text", text: "org/demo" }], "the project shows on the first load");
   assert.equal(lists, 1, "one refresh, shared with the sidebar's");
-  assert.ok(id);
 });

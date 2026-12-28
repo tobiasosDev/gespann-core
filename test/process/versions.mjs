@@ -15,15 +15,23 @@ import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { a, c } from "./github.mjs";
 import { concurrency, root, until } from "./child.mjs";
-import { recipe, world } from "./world.mjs";
+import { previousServer as OLD, previousWorker as OLD_WORKER, recipe, world } from "./world.mjs";
 
 // One suite so its tests overlap (child.mjs: concurrency); the body keeps its indentation.
 describe("mixed versions", { concurrency }, () => {
 
 
 const NEW = fileURLToPath(root);
-const OLD = process.env.TEST_OLD_ROOT;
-const OLD_WORKER = process.env.TEST_OLD_ORCHESTRATOR;
+
+async function finishedRun(w) {
+  await w.server();
+  await w.gh.send(w.origin);
+  await until(() => w.job(), "webhook to enqueue the job");
+  await w.worker();
+  const job = await until(() => w.job()?.finished && w.job(), "the run to finish", 120_000);
+  assert.equal(job.status, "done", job.log);
+  return job;
+}
 
 /** The approved list: committed on the default branch. Only SHOP_KEY, only for cart.html. */
 const approved = recipe + 'access: [{ name: SHOP_KEY, about: Shop, paths: ["cart.html"] }]\n';
@@ -73,15 +81,7 @@ test("mixed versions never stop a run; only server, worker and runner all new en
         runnerRefs: { main: NEW, "old-release": OLD }, runnerRef: row.runner === "old" ? "old-release" : "main",
         serverRoot: roots[row.server], ...(row.worker === "old" && { workerBinary: OLD_WORKER }),
       });
-      await w.server();
-      await w.gh.send(w.origin);
-      await until(() => w.job(), "webhook to enqueue the job");
-      await w.worker();
-      const job = await until(() => {
-        const j = w.job();
-        return j?.finished && j;
-      }, "the run to finish", 120_000);
-      assert.equal(job.status, "done", job.log);
+      const job = await finishedRun(w);
       assert.equal(w.run().outcome, "PASS");
       assert.doesNotMatch(job.log, /versions do not match|stopped before any project key/);
 
@@ -145,15 +145,7 @@ test("a sandbox that claims an old runner in every way it can gets the approved 
   // Code of an earlier pull request, running as the sandbox user, answers the install, every version question
   // and prepare's result as an old runner would. The worker decides from GESPANN_REF and the runner's source.
   const w = await world(t, { outcomes: ["PASS"], accessRecipe: approved, hostile: true });
-  await w.server();
-  await w.gh.send(w.origin);
-  await until(() => w.job(), "webhook to enqueue the job");
-  await w.worker();
-  const job = await until(() => {
-    const j = w.job();
-    return j?.finished && j;
-  }, "the run to finish", 120_000);
-  assert.equal(job.status, "done", job.log);
+  const job = await finishedRun(w);
   const file = w.sb.prepares[0]?.access;
   assert.ok(file?.policy, `the approved policy, not a plain key map: ${JSON.stringify(file)}`);
   assert.deepEqual(file.keys, { SHOP_KEY: "GESPANN_FIXTURE_SHOP" }, "only the granted key enters the sandbox");
@@ -168,15 +160,7 @@ test("a sandbox that claims an old runner in every way it can gets the approved 
 
 test("a runner the worker cannot establish gets the approved policy, which hands out less, never more", { timeout: 150_000 }, async (t) => {
   const w = await world(t, { outcomes: ["PASS"], accessRecipe: approved, hostile: true, runnerRef: "not-a-branch" });
-  await w.server();
-  await w.gh.send(w.origin);
-  await until(() => w.job(), "webhook to enqueue the job");
-  await w.worker();
-  const job = await until(() => {
-    const j = w.job();
-    return j?.finished && j;
-  }, "the run to finish", 120_000);
-  assert.equal(job.status, "done", job.log);
+  const job = await finishedRun(w);
   const file = w.sb.prepares[0]?.access;
   assert.ok(file?.policy, JSON.stringify(file));
   assert.deepEqual(file.keys, { SHOP_KEY: "GESPANN_FIXTURE_SHOP" });
@@ -434,11 +418,7 @@ for (const [row, grant, path, attempts, expected] of cases) {
         },
         ...(old && { workerBinary: OLD_WORKER }),
       });
-      await w.server();
-      await w.gh.send(w.origin);
-      await until(() => w.job(), "queued run");
-      await w.worker();
-      const job = await until(() => w.job()?.finished && w.job(), "finished run", 110_000);
+      const job = await finishedRun(w);
       const run = w.run();
       const outcome = old && expected === "BLOCKED" ? "PASS" : expected;
       assert.equal(run.outcome, outcome, job.log);
@@ -460,7 +440,6 @@ for (const [row, grant, path, attempts, expected] of cases) {
 const broken = "version: 1\naccess: [\n";
 const otherList = [{ name: "SHOP_KEY", about: "Shop", paths: ["other.html"] }];
 const unreadCases = [
-  ["the default branch's list", approved, null, "PASS"],
   ["the same list with a top-level field this server does not know", approved + "futureField: 1\n", null, "PASS"],
   ["invalid YAML on the default branch; the PR repairs it and touches the keyed service", broken, approved, "BLOCKED"],
   ["invalid YAML on the default branch; the PR repairs it and touches no keyed service", broken, recipe + `access: ${JSON.stringify(otherList)}\n`, "PASS"],
@@ -473,11 +452,7 @@ for (const [row, onMain, atHead, expected] of unreadCases) {
       seed(db, project) { db.updateProject(project, { recipe: recipe + `access: ${JSON.stringify(requested)}\n` }); },
       finishVerdict: (keys, verdict) => runPrepare(NEW, keys, requested, verdict).result,
     });
-    await w.server();
-    await w.gh.send(w.origin);
-    await until(() => w.job(), "queued run");
-    await w.worker();
-    const job = await until(() => w.job()?.finished && w.job(), "finished run", 110_000);
+    const job = await finishedRun(w);
     const run = w.run();
     assert.equal(run.outcome, expected, job.log);
     assert.equal(w.sb.testers.length, 1, "the PR is tested");

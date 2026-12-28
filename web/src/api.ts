@@ -43,7 +43,6 @@ export interface MailKind {
   id: string;
   label: string;
   description: string;
-  defaultAfter: number;
   /** False for a mail without a streak (the weekly report): no "after … in a row". */
   streak: boolean;
   on: boolean;
@@ -59,7 +58,6 @@ export interface OverviewCounts {
   causes: Record<Cause, number>;
   /** FAIL verdicts no later run of the PR passed yet, and their PRs. */
   still_failing: { verdicts: number; prs: number };
-  tokens: { runs: number; input: number; cached: number; output: number };
 }
 
 /** What gespann found across the user's projects over the last weeks (src/server/overview.ts). */
@@ -68,7 +66,6 @@ export interface Overview {
   from: string;
   to: string;
   projects_counted: number;
-  runs: number;
   totals: OverviewCounts;
   by_week: (OverviewCounts & { week: string })[];
   by_project: (OverviewCounts & { id: number; repo: string })[];
@@ -90,7 +87,6 @@ export interface WeeklyReport {
   causes: Record<Cause, number>;
   healed: { tried: number; fixed: number; data: number; after: Record<Outcome | "error", number> };
   merged: number;
-  acceptance: null;
   items: { run: number; pr: number; title: string | null; head: string; outcome: "FAIL" | "BLOCKED"; cause: Cause; evidence: string; by?: number }[];
 }
 
@@ -140,7 +136,6 @@ export type CodexState = "none" | "pending" | "connected" | "failed";
 export interface CodexModel {
   id: string;
   name: string;
-  description: string;
   /** OpenAI's Codex credits per 1M tokens. */
   rates: { input: number; cached: number; output: number };
   /** Benchmark result (docs/models.md): right verdicts of `of`, mean credits per test PR. */
@@ -169,7 +164,7 @@ export interface KeyAgent {
   label: string | null;
   model: string | null;
   login: { state: "pending" | "connected" | "failed" | string; url: string | null; code: string | null; lines: string } | null;
-  /** Where the account is during a test, by the installation's configuration. Missing from older servers. */
+  /** Where the account is during a test, by the installation's configuration. */
   sandbox?: SandboxPlacement;
 }
 
@@ -244,7 +239,6 @@ export interface RunningBox {
   project_id: number;
   repo: string;
   pr: number | null;
-  sandbox_id: string | null;
   started: string;
 }
 
@@ -257,8 +251,6 @@ export interface Boxes {
   cap: { jobs: number; reason: string } | null;
   /** Jobs of your projects that may run at once. */
   limit: number | null;
-  /** Your own limit; null when you take what the host allows. */
-  own: number | null;
   running: RunningBox[];
   /** Jobs that wait for a free sandbox. */
   queued: number;
@@ -324,7 +316,6 @@ export interface JobRow {
   id: number;
   kind: "login" | "setup" | "run" | "suggest" | "release";
   status: "queued" | "running" | "done" | "failed" | "cancelled";
-  run_id: number | null;
   error: string | null;
   log: string;
   created: string;
@@ -385,8 +376,6 @@ export interface AccessPolicyInfo {
 export interface KitInfo {
   name: string;
   about: string;
-  /** `service`: the real software (a database); `fake`: a stand-in for an outside provider. */
-  kind: "service" | "fake";
   /** The variables it sets, with its default options. */
   provides: string[];
   options: { name: string; about: string; default?: string }[];
@@ -400,7 +389,6 @@ export interface Kits {
   used: { kit: string; options: Record<string, string>; provides: string[] }[];
 }
 
-/** How a run used one outside service: the real one with the project's key, or the fake. */
 /** A record gespann's repair wrote straight into the copy for this run (docs/recipe.md). */
 export interface DataState {
   what: string;
@@ -423,8 +411,6 @@ export type ProjectRole = "read" | "run" | "manage";
 
 export const canRun = (role: ProjectRole) => role === "run" || role === "manage";
 
-export type WebhookOutcome = "PASS" | "FAIL" | "BLOCKED" | "SKIP";
-
 /** One delivery of the project webhook (src/server/webhooks.ts DeliveryResult). */
 export interface WebhookDelivery {
   at: string;
@@ -438,8 +424,7 @@ export interface WebhookDelivery {
 /** The project webhook as the server shows it: the address's origin only, never the secret. */
 export interface WebhookInfo {
   url_hint: string;
-  outcomes: WebhookOutcome[];
-  created: string;
+  outcomes: Outcome[];
   last: WebhookDelivery | null;
 }
 
@@ -628,19 +613,6 @@ export interface RunHistory {
   awaitingApproval: string | null;
 }
 
-/** A check the tester got through before it stopped, from a result that is not complete (newer runners). */
-export interface PartialCheck {
-  expect: string;
-  result: Check["result"] | null;
-  observed?: string;
-}
-
-/** A notice on a run that newer runners or servers may add: its kind decides where it goes; an unknown kind shows as a plain note. */
-export interface RunNotice {
-  kind: string;
-  text: string;
-}
-
 /** The run's result as gespann judged the tester's report. */
 export interface Judged {
   /** The worker's one decision about the run; absent on runs saved before it. */
@@ -648,14 +620,8 @@ export interface Judged {
   /** `headline`, `lead` and `changes` open the run page (newer runs); older runners wrote `changes` as plain lines. */
   verdict: { verdict: Outcome; summary: string; headline?: string; lead?: string; changes?: (Change | string)[]; checks: Check[]; goals?: Goal[]; references?: Reference[]; flags?: FlagVerdict[]; untestedFlags?: string[]; proof: string[] } | null;
   problems: string[];
-  /** Screenshots that were valid in the sandbox but could not be shown later: the verdict stands. */
-  proofWarnings?: string[];
   /** Plain notes on the result, such as a feature-flag scan that failed. */
   notes?: string[];
-  notices?: RunNotice[];
-  /** false when the tester stopped before it finished; `partialChecks` holds what it got through. */
-  complete?: boolean;
-  partialChecks?: PartialCheck[];
   access?: AccessUse[];
   data?: DataState[];
   pdd?: PddSource;
@@ -749,14 +715,17 @@ export async function attempt<T>(call: Promise<T>): Promise<{ value: T; error?: 
   }
 }
 
-export function ago(iso: string | null): string {
-  if (!iso) return "–";
+export function ago(iso: string): string {
   const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
   if (s < 60) return `${s}s ago`;
   if (s < 3600) return `${Math.round(s / 60)}m ago`;
   if (s < 86400) return `${Math.round(s / 3600)}h ago`;
   return `${Math.round(s / 86400)}d ago`;
 }
+
+export const shortDay = (isoDay: string) => new Date(`${isoDay}T00:00:00Z`).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+
+export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /** Sandbox time for people: "45 s", "12 min", "3 h 05 min". */
 export function hours(seconds: number): string {
@@ -812,7 +781,6 @@ export interface ReleaseContent {
 export interface ReleaseDetail {
   role: ProjectRole;
   id: number;
-  project_id: number;
   start_day: string;
   end_day: string;
   instructions: string;

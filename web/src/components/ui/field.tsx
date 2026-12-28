@@ -6,28 +6,25 @@ import "./ui.css";
 interface FieldIds {
   id: string;
   describedBy: string | undefined;
-  invalid: boolean;
 }
 const FieldContext = createContext<FieldIds | null>(null);
 
-/** The id, description and error state a control inside a Field takes over, unless it sets its own. */
-function useField<P extends { id?: string; "aria-describedby"?: string; "aria-invalid"?: InputHTMLAttributes<HTMLInputElement>["aria-invalid"] }>(p: P): P {
+/** The id and description a control inside a Field takes over, unless it sets its own. */
+function useField<P extends { id?: string; "aria-describedby"?: string }>(p: P): P {
   const f = useContext(FieldContext);
   if (!f) return p;
-  return { ...p, id: p.id ?? f.id, "aria-describedby": p["aria-describedby"] ?? f.describedBy, "aria-invalid": p["aria-invalid"] ?? (f.invalid || undefined) };
+  return { ...p, id: p.id ?? f.id, "aria-describedby": p["aria-describedby"] ?? f.describedBy };
 }
 
 /**
- * A label above one control, an optional hint under it and the error when saving failed. The control
- * inside (Input, Select, Textarea) gets its id and description from here, so screen readers read all three.
+ * A label above one control and an optional hint under it. The control inside (Input, Select, Textarea)
+ * gets its id and description from here, so screen readers read both.
  */
-export function Field({ label, hint, error, className, children }: { label: ReactNode; hint?: ReactNode; error?: ReactNode; className?: string; children: ReactNode }) {
+export function Field({ label, hint, className, children }: { label: ReactNode; hint?: ReactNode; className?: string; children: ReactNode }) {
   const id = useId();
   const hintId = hint ? `${id}-hint` : undefined;
-  const errorId = error ? `${id}-error` : undefined;
-  const describedBy = [hintId, errorId].filter(Boolean).join(" ") || undefined;
   return (
-    <FieldContext.Provider value={{ id, describedBy, invalid: !!error }}>
+    <FieldContext.Provider value={{ id, describedBy: hintId }}>
       <div className={cn("min-w-0 space-y-1.5", className)}>
         <label htmlFor={id} className="block text-small font-medium">
           {label}
@@ -38,18 +35,13 @@ export function Field({ label, hint, error, className, children }: { label: Reac
             {hint}
           </p>
         )}
-        {error && (
-          <p id={errorId} className="text-small text-bad">
-            {error}
-          </p>
-        )}
       </div>
     </FieldContext.Provider>
   );
 }
 
 const field =
-  "w-full min-w-0 rounded-md border border-input bg-background px-2.5 text-body text-foreground placeholder:text-muted-foreground transition-colors focus:border-info/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 aria-invalid:border-bad/60";
+  "w-full min-w-0 rounded-md border border-input bg-background px-2.5 text-body text-foreground placeholder:text-muted-foreground transition-colors focus:border-info/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50";
 /** 44 px to touch on phones, 36 px from `sm` up; the same as a `md` Button, so they line up in a Toolbar. */
 const height = "h-11 sm:h-9";
 

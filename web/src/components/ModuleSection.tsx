@@ -153,9 +153,7 @@ function Row({ row, busy, run }: { row: BoxRow; busy: boolean; run: Run }) {
   if (row.kind === "button")
     return (
       <div>
-        <Button variant={row.primary ? "default" : row.danger ? "danger" : "outline"} disabled={busy} onClick={() => void run(row.action, {})}>
-          {row.label}
-        </Button>
+        <ActionButton b={row} busy={busy} run={run} />
       </div>
     );
   if (row.kind === "field")

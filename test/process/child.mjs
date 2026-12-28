@@ -53,7 +53,7 @@ export function start(t, command, args, env, { pause = false, cwd = root } = {})
   });
   const matching = (pattern) => lines.map((line) => line.match(pattern)).find(Boolean);
   return {
-    stop, exited,
+    stop,
     unblock: () => child.stdin.end("\n"),
     async wait(pattern) {
       try {
@@ -66,7 +66,6 @@ export function start(t, command, args, env, { pause = false, cwd = root } = {})
         throw new Error(`${error.message}\n${lines.join("\n")}`, { cause: error });
       }
     },
-    lines,
   };
 }
 

@@ -82,7 +82,8 @@ export async function alertJobEnded(d: AlertDeps, jobId: number): Promise<void> 
   const rule = alertRules(d.db, p.owner_id).find((r) => r.id === c.hit);
   if (!owner?.email || !rule?.on || streak.mailed || streak.count < rule.after) return;
   if (!d.db.claimStreakMail(p.id, c.hit, job.id, rule.after)) return;
-  const mail = alertMail(d.config.baseUrl, c.hit, streak.count, p, job, run, owner);
+  const filter = run ? d.db.evidence(run.id) : d.db.projectEvidence(p.id, job.id);
+  const mail = alertMail(d.config.baseUrl, c.hit, streak.count, p, job, run, owner, filter);
   try {
     await d.mailer.send(mail);
   } catch (err) {
@@ -105,44 +106,40 @@ function summaryOf(run: Run | null): string {
   }
 }
 
-export function alertMail(baseUrl: string, category: StreakCategory, count: number, p: Project, job: Job, run: Run | null, owner: User): Mail {
+export function alertMail(baseUrl: string, category: StreakCategory, count: number, p: Project, job: Job, run: Run | null, owner: User, filter: (text: string) => string = (text) => text): Mail {
   const repo = p.repo;
   const times = count > 1 ? ` ${count} times in a row` : "";
   const ref = run ? `PR #${run.pr}` : "a PR";
-  const pr = run ? `${ref}${run.title ? `, "${run.title}"` : ""}` : ref;
+  const pr = run ? `${ref}${run.title ? `, "${filter(run.title)}"` : ""}` : ref;
   let subject: string;
   let lead: string;
   let reason: string;
-  let link: string;
+  const link = category === "setup" ? `${baseUrl}/projects/${p.id}/setup` : run ? `${baseUrl}/runs/${run.id}` : `${baseUrl}/projects/${p.id}/runs`;
   switch (category) {
     case "setup":
-      subject = count > 1 ? `The copy of ${repo} could not be built${times}` : `The copy of ${repo} could not be built`;
+      subject = `The copy of ${repo} could not be built${times}`;
       lead = `gespann could not build the copy of ${repo}${times}. Its PRs are not tested until the setup works.`;
       reason = job.error ?? p.setup_error ?? "";
-      link = `${baseUrl}/projects/${p.id}/setup`;
       break;
     case "error":
       subject = count > 1 ? `gespann could not test ${repo}${times}` : `gespann could not test ${ref} of ${repo}`;
       lead = count > 1 ? `gespann could not test the last ${count} PR runs of ${repo}.` : `gespann could not test ${pr} of ${repo}.`;
       reason = run?.error ?? job.error ?? "";
-      link = run ? `${baseUrl}/runs/${run.id}` : `${baseUrl}/projects/${p.id}/runs`;
       break;
     case "fail":
       subject = count > 1 ? `${count} PR tests of ${repo} failed in a row` : `${ref} of ${repo} failed its test`;
       lead = count > 1 ? `The last ${count} PR tests of ${repo} failed.` : `${pr} of ${repo} failed its test.`;
       reason = summaryOf(run);
-      link = `${baseUrl}/runs/${run?.id}`;
       break;
     case "blocked":
       subject = count > 1 ? `${count} PR tests of ${repo} were blocked in a row` : `The test of ${ref} of ${repo} was blocked`;
       lead = count > 1 ? `The tester could not check everything in the last ${count} PR tests of ${repo}. Often the copy lacks a service or data.` : `The tester could not check everything in ${pr} of ${repo}.`;
       reason = summaryOf(run) || (run?.error ?? "");
-      link = `${baseUrl}/runs/${run?.id}`;
       break;
   }
   const lines = [`Hi ${owner.name || owner.login},`, "", lead, ""];
   if (count > 1 && run && category !== "setup") lines.push(`Last: ${pr}`);
-  if (reason) lines.push(`Reason: ${firstLines(reason)}`);
+  if (reason) lines.push(`Reason: ${firstLines(filter(reason))}`);
   lines.push(`Details: ${link}`, "");
   lines.push("No further mail about this until it stops and starts again.");
   lines.push(`Change these mails or turn them off: ${baseUrl}/settings#mail`);
@@ -170,13 +167,8 @@ export function readConfirmToken(secret: string, token: string, now = Date.now()
   const want = Buffer.from(sign(secret, payload));
   const got = Buffer.from(sig);
   if (want.length !== got.length || !timingSafeEqual(want, got)) return null;
-  try {
-    const v = JSON.parse(Buffer.from(payload, "base64url").toString()) as { u?: unknown; e?: unknown; x?: unknown };
-    if (typeof v.u !== "number" || typeof v.e !== "string" || typeof v.x !== "number" || v.x < now) return null;
-    return { userId: v.u, email: v.e };
-  } catch {
-    return null;
-  }
+  const v = JSON.parse(Buffer.from(payload, "base64url").toString()) as { u: number; e: string; x: number };
+  return v.x < now ? null : { userId: v.u, email: v.e };
 }
 
 export function confirmMail(baseUrl: string, secret: string, user: User, email: string): Mail {

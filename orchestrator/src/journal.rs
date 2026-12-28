@@ -95,10 +95,7 @@ impl Journal {
 
     /// The stored result of `key`, if it has one.
     pub fn stored<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
-        match self.db.step_get(self.job_id, key)? {
-            Some(stored) => Ok(Some(serde_json::from_str(&stored).map_err(|e| anyhow::anyhow!("journal step {key} of job {}: {e}", self.job_id))?)),
-            None => Ok(None),
-        }
+        self.db.step_get(self.job_id, key)?.map(|s| serde_json::from_str(&s).map_err(|e| anyhow::anyhow!("journal step {key} of job {}: {e}", self.job_id))).transpose()
     }
 
     /// The stored result of `key`, or runs `f` and stores its result. An error is not stored, so the
@@ -109,8 +106,8 @@ impl Journal {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        if let Some(stored) = self.db.step_get(self.job_id, key)? {
-            return serde_json::from_str(&stored).map_err(|e| anyhow::anyhow!("journal step {key} of job {}: {e}", self.job_id));
+        if let Some(value) = self.stored(key)? {
+            return Ok(value);
         }
         let value = match crate::timing::step(key) {
             Some((n, phase)) => crate::timing::measured(n, phase, f()).await?,
@@ -123,8 +120,8 @@ impl Journal {
     /// Runs `command` in the background under `key`, or attaches to the process stored under `key`.
     /// The timeout counts from the process's first start. A finished result is stored like a step's.
     pub async fn long(&self, sb: &dyn Sandboxes, sandbox_id: &str, key: &str, command: &str, opts: Long<'_>) -> Result<LongResult> {
-        if let Some(stored) = self.db.step_get(self.job_id, key)? {
-            return serde_json::from_str(&stored).map_err(|e| anyhow::anyhow!("journal step {key} of job {}: {e}", self.job_id));
+        if let Some(value) = self.stored(key)? {
+            return Ok(value);
         }
         let span = crate::timing::step(key).map(|(n, phase)| crate::timing::Span::start(n, phase));
         let done = opts.done;

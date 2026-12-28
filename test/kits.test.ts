@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { catalog, KITS_FILE } from "../src/verify/kits.ts";
 import { plan } from "../src/verify/plan.ts";
 import { setupPrompt, testerPrompt } from "../src/verify/prompt.ts";
-import { parseRecipe, type RecipeError } from "../src/verify/recipe.ts";
-import { finish, prepare, type RunContext } from "../src/verify/run.ts";
+import { parseRecipe } from "../src/verify/recipe.ts";
+import { finish, prepare } from "../src/verify/run.ts";
 import { setupCopyHttp } from "./fixtures/copy-http.ts";
+import { recipeProblems } from "./fixtures/recipe.ts";
+import { runContext } from "./fixtures/run-context.ts";
 
 setupCopyHttp();
 
@@ -23,15 +24,6 @@ env:
   down: 'echo down >> "$GESPANN_WORK/order"'
   url: $TEST_COPY_URL
 `;
-
-function problems(text: string): string[] {
-  try {
-    parseRecipe(text);
-  } catch (err) {
-    return (err as RecipeError).problems;
-  }
-  return [];
-}
 
 test("uses takes names and names with options, and fills in the defaults", () => {
   const r = parseRecipe(recipe(`  - postgres: { version: 15, seed: db/seed.sql, env: PG_URL }\n  - redis\n  - mail\n  - oauth:`));
@@ -65,17 +57,17 @@ test("a recipe without uses has none", () => {
 });
 
 test("a wrong uses entry names the problem", () => {
-  assert.deepEqual(problems(recipe("  - mongo")), ['uses[0].mongo: unknown building block "mongo"; known: postgres, redis, mail, oauth']);
-  assert.deepEqual(problems(recipe("  - postgres: { versoin: 16 }")), ["uses[0].postgres.versoin: unknown option of postgres; known: version, database, env, seed"]);
-  assert.deepEqual(problems(recipe("  - mail: { port: 25 }")), ["uses[0].mail.port: unknown option of mail, which takes none"]);
-  assert.deepEqual(problems(recipe("  - postgres: { env: database_url }")), ["uses[0].postgres.env: an environment variable in upper case, not starting with GESPANN_"]);
-  assert.deepEqual(problems(recipe("  - postgres: { seed: ../secrets.sql }")), ["uses[0].postgres.seed: a file relative to the repo, or under $GESPANN_PROJECT"]);
-  assert.deepEqual(problems(recipe("  - postgres: { version: latest }")), ["uses[0].postgres.version: a version such as 16"]);
-  assert.deepEqual(problems(recipe("  - postgres\n  - postgres")), ["uses[1]: postgres is used twice"]);
-  assert.deepEqual(problems(recipe("  - { postgres: {}, redis: {} }")), ["uses[0]: a building block's name, or one name with its options"]);
-  assert.deepEqual(problems(recipe("  postgres")), ["uses: must be a list of building blocks"]);
-  assert.deepEqual(problems(recipe("  - postgres\n  - redis: { env: DATABASE_URL }")), ["uses: two building blocks set DATABASE_URL"]);
-  assert.deepEqual(problems(recipe("  - mail", 'access:\n  - { name: SMTP_URL, about: mail provider, paths: ["mail/**"] }')), ["uses: SMTP_URL is set by a building block and listed in access"]);
+  assert.deepEqual(recipeProblems(recipe("  - mongo")), ['uses[0].mongo: unknown building block "mongo"; known: postgres, redis, mail, oauth']);
+  assert.deepEqual(recipeProblems(recipe("  - postgres: { versoin: 16 }")), ["uses[0].postgres.versoin: unknown option of postgres; known: version, database, env, seed"]);
+  assert.deepEqual(recipeProblems(recipe("  - mail: { port: 25 }")), ["uses[0].mail.port: unknown option of mail, which takes none"]);
+  assert.deepEqual(recipeProblems(recipe("  - postgres: { env: database_url }")), ["uses[0].postgres.env: an environment variable in upper case, not starting with GESPANN_"]);
+  assert.deepEqual(recipeProblems(recipe("  - postgres: { seed: ../secrets.sql }")), ["uses[0].postgres.seed: a file relative to the repo, or under $GESPANN_PROJECT"]);
+  assert.deepEqual(recipeProblems(recipe("  - postgres: { version: latest }")), ["uses[0].postgres.version: a version such as 16"]);
+  assert.deepEqual(recipeProblems(recipe("  - postgres\n  - postgres")), ["uses[1]: postgres is used twice"]);
+  assert.deepEqual(recipeProblems(recipe("  - { postgres: {}, redis: {} }")), ["uses[0]: a building block's name, or one name with its options"]);
+  assert.deepEqual(recipeProblems(recipe("  postgres")), ["uses: must be a list of building blocks"]);
+  assert.deepEqual(recipeProblems(recipe("  - postgres\n  - redis: { env: DATABASE_URL }")), ["uses: two building blocks set DATABASE_URL"]);
+  assert.deepEqual(recipeProblems(recipe("  - mail", 'access:\n  - { name: SMTP_URL, about: mail provider, paths: ["mail/**"] }')), ["uses: SMTP_URL is set by a building block and listed in access"]);
 });
 
 /** A `docker` on PATH that logs each call and answers the way a running container would. */
@@ -102,105 +94,78 @@ exit 0
   return { log, seed };
 }
 
-test("a run starts the block before setup, hands its URL on, seeds once and removes the container", async () => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-kits-")));
-  writeFileSync(join(dir, "verify.yml"), "");
-  writeFileSync(join(dir, "seed.sql"), "insert into users values (1);\n");
-  const c: RunContext = { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head: "a".repeat(40), base: "b".repeat(40), run: "0123456789ab", work: join(dir, "work"), out: join(dir, "out") };
-  const docker = fakeDocker(dir);
-  const path = process.env.PATH;
-  process.env.PATH = `${join(dir, "bin")}:${path}`;
-  try {
-    const r = parseRecipe(recipe("  - postgres: { seed: seed.sql }", `setup:\n  - { name: migrate, run: 'echo "setup $DATABASE_URL" >> "$GESPANN_WORK/order"' }`));
-    const p = await prepare(c, r);
-    assert.ok(p.ok, p.error);
-    const order = readFileSync(join(c.work, "order"), "utf8").trim().split("\n");
-    assert.deepEqual(order, ["setup postgres://postgres:gespann@127.0.0.1:5555/app", "up postgres://postgres:gespann@127.0.0.1:5555/app"]);
-    assert.equal(readFileSync(docker.seed, "utf8"), "insert into users values (1);\n");
-    assert.equal(readFileSync(join(c.work, KITS_FILE), "utf8"), "- postgres (PostgreSQL database): PostgreSQL runs at postgres://postgres:gespann@127.0.0.1:5555/app (user postgres, password gespann, database app); the app's data is there.\n");
-    await finish(c, r, 0);
-    const calls = readFileSync(docker.log, "utf8").trim().split("\n");
-    // The ready check polls beside the start, so only the start's own two calls keep their order.
-    const start = calls.filter((l) => l.startsWith("rm ") || l.startsWith("run "));
-    assert.equal(start[0], "rm -f -v gespann-0123456789ab-postgres");
-    assert.match(start[1] ?? "", /^run --rm --name gespann-0123456789ab-postgres -p 127\.0\.0\.1::5432 -e POSTGRES_PASSWORD=gespann -e POSTGRES_DB=app postgres:16-alpine$/);
-    assert.equal(calls.filter((l) => l.startsWith("exec -i")).length, 1, "seeded once");
-    assert.equal(calls.at(-1), "rm -f -v gespann-0123456789ab-postgres");
-  } finally {
-    process.env.PATH = path;
+function dockerRun(t: TestContext, env: Record<string, string> = {}) {
+  const c = runContext(t, "gespann-kits-");
+  const docker = fakeDocker(c.root);
+  const bin = join(c.root, "bin", "docker");
+  const saved: Record<string, string | undefined> = { PATH: process.env.PATH };
+  process.env.PATH = `${join(c.root, "bin")}:${saved.PATH}`;
+  for (const [k, v] of Object.entries(env)) {
+    saved[k] = process.env[k];
+    process.env[k] = v;
   }
-});
-
-test("a block that never answers fails the run with its name and is still removed", async () => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-kits-")));
-  writeFileSync(join(dir, "verify.yml"), "");
-  const c: RunContext = { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head: "a".repeat(40), base: "b".repeat(40), run: "0123456789ab", work: join(dir, "work"), out: join(dir, "out") };
-  const docker = fakeDocker(dir);
-  // `docker run` exits at once: the container did not start.
-  writeFileSync(join(dir, "bin", "docker"), readFileSync(join(dir, "bin", "docker"), "utf8").replace("run) exec sleep 60 ;;", 'run) echo "pull access denied" >&2; exit 125 ;;').replace('port) echo "127.0.0.1:5555" ;;', "port) exit 1 ;;"));
-  const path = process.env.PATH;
-  process.env.PATH = `${join(dir, "bin")}:${path}`;
-  try {
-    const p = await prepare(c, parseRecipe(recipe("  - redis")));
-    assert.equal(p.ok, false);
-    assert.match(String(p.error), /^building block "kit redis" stopped before it was ready \(log .*kit-redis\.log\)$/);
-    assert.match(readFileSync(join(c.work, "kit-redis.log"), "utf8"), /pull access denied/);
-    assert.equal(readFileSync(docker.log, "utf8").trim().split("\n").at(-1), "rm -f -v gespann-0123456789ab-redis");
-  } finally {
-    process.env.PATH = path;
-  }
-});
-
-test("a block that dies at once keeps its last words in its log, however slowly its log reader starts", async () => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-kits-")));
-  writeFileSync(join(dir, "verify.yml"), "");
-  const c: RunContext = { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head: "a".repeat(40), base: "b".repeat(40), run: "0123456789ab", work: join(dir, "work"), out: join(dir, "out") };
-  fakeDocker(dir);
-  writeFileSync(join(dir, "bin", "docker"), readFileSync(join(dir, "bin", "docker"), "utf8").replace("run) exec sleep 60 ;;", 'run) echo "pull access denied" >&2; exit 125 ;;').replace('port) echo "127.0.0.1:5555" ;;', "port) exit 1 ;;"));
-  // The log reader is a Node process: on a loaded machine it starts well after the block has died.
-  const slow = join(dir, "slow-start.cjs");
-  writeFileSync(slow, "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800);\n");
-  const saved = { PATH: process.env.PATH, NODE_OPTIONS: process.env.NODE_OPTIONS };
-  process.env.PATH = `${join(dir, "bin")}:${saved.PATH}`;
-  process.env.NODE_OPTIONS = `--require ${JSON.stringify(slow)}`;
-  try {
-    const p = await prepare(c, parseRecipe(recipe("  - redis")));
-    assert.match(String(p.error), /^building block "kit redis" stopped before it was ready/);
-    assert.equal(readFileSync(join(c.work, "kit-redis.log"), "utf8"), "pull access denied\n");
-  } finally {
-    for (const [name, value] of Object.entries(saved)) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
     }
-  }
+  });
+  return { c, docker, bin };
+}
+
+test("a run starts the block before setup, hands its URL on, seeds once and removes the container", async (t) => {
+  const { c, docker } = dockerRun(t);
+  writeFileSync(join(c.root, "seed.sql"), "insert into users values (1);\n");
+  const r = parseRecipe(recipe("  - postgres: { seed: seed.sql }", `setup:\n  - { name: migrate, run: 'echo "setup $DATABASE_URL" >> "$GESPANN_WORK/order"' }`));
+  const p = await prepare(c, r);
+  assert.ok(p.ok, p.error);
+  const order = readFileSync(join(c.work, "order"), "utf8").trim().split("\n");
+  assert.deepEqual(order, ["setup postgres://postgres:gespann@127.0.0.1:5555/app", "up postgres://postgres:gespann@127.0.0.1:5555/app"]);
+  assert.equal(readFileSync(docker.seed, "utf8"), "insert into users values (1);\n");
+  assert.equal(readFileSync(join(c.work, KITS_FILE), "utf8"), "- postgres (PostgreSQL database): PostgreSQL runs at postgres://postgres:gespann@127.0.0.1:5555/app (user postgres, password gespann, database app); the app's data is there.\n");
+  await finish(c, r, 0);
+  const calls = readFileSync(docker.log, "utf8").trim().split("\n");
+  // The ready check polls beside the start, so only the start's own two calls keep their order.
+  const start = calls.filter((l) => l.startsWith("rm ") || l.startsWith("run "));
+  assert.equal(start[0], "rm -f -v gespann-0123456789ab-postgres");
+  assert.match(start[1] ?? "", /^run --rm --name gespann-0123456789ab-postgres -p 127\.0\.0\.1::5432 -e POSTGRES_PASSWORD=gespann -e POSTGRES_DB=app postgres:16-alpine$/);
+  assert.equal(calls.filter((l) => l.startsWith("exec -i")).length, 1, "seeded once");
+  assert.equal(calls.at(-1), "rm -f -v gespann-0123456789ab-postgres");
 });
 
-test("a container that docker cannot remove, or a Docker that does not answer, is a teardown error; one already gone is not", async () => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-kits-")));
-  writeFileSync(join(dir, "verify.yml"), "");
-  const c: RunContext = { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head: "a".repeat(40), base: "b".repeat(40), run: "0123456789ab", work: join(dir, "work"), out: join(dir, "out") };
-  fakeDocker(dir);
-  const bin = join(dir, "bin", "docker");
-  const path = process.env.PATH;
-  process.env.PATH = `${join(dir, "bin")}:${path}`;
-  try {
-    const r = parseRecipe(recipe("  - redis\n  - postgres"));
-    assert.ok((await prepare(c, r)).ok);
-    // rm fails for both; Docker says redis is still there and postgres is gone.
-    writeFileSync(bin, readFileSync(bin, "utf8").replace("case \"$1\" in", 'case "$1" in\n  rm) exit 1 ;;\n  ps) case "$4" in *redis*) echo abc123 ;; esac; exit 0 ;;'));
-    process.env.GESPANN_KIT_STOP_WAIT = "1";
-    const t = Date.now();
-    const f = await finish(c, r, 0);
-    assert.deepEqual(f.teardownErrors, ['building block "redis" was not removed']);
-    assert.ok(Date.now() - t < 10_000, "gives up after its wait");
-    // Docker down: rm and ps both fail, so neither counts as removed.
-    writeFileSync(bin, "#!/bin/sh\nexit 1\n");
-    const down = await finish(c, r, 0);
-    assert.deepEqual(down.teardownErrors, ['building block "redis" was not removed', 'building block "postgres" was not removed']);
-  } finally {
-    process.env.PATH = path;
-    delete process.env.GESPANN_KIT_STOP_WAIT;
-  }
+test("a block that dies at once fails with its name, removes the container, and keeps its last words however slowly its log reader starts", async (t) => {
+  const { c, docker, bin } = dockerRun(t);
+  writeFileSync(bin, readFileSync(bin, "utf8").replace("run) exec sleep 60 ;;", 'run) echo "pull access denied" >&2; exit 125 ;;').replace('port) echo "127.0.0.1:5555" ;;', "port) exit 1 ;;"));
+  // The log reader is a Node process: on a loaded machine it starts well after the block has died.
+  const slow = join(c.root, "slow-start.cjs");
+  writeFileSync(slow, "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 800);\n");
+  const prevNodeOpts = process.env.NODE_OPTIONS;
+  process.env.NODE_OPTIONS = `--require ${JSON.stringify(slow)}`;
+  t.after(() => {
+    if (prevNodeOpts === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = prevNodeOpts;
+  });
+  const p = await prepare(c, parseRecipe(recipe("  - redis")));
+  assert.equal(p.ok, false);
+  assert.match(String(p.error), /^building block "kit redis" stopped before it was ready \(log .*kit-redis\.log\)$/);
+  assert.equal(readFileSync(join(c.work, "kit-redis.log"), "utf8"), "pull access denied\n");
+  assert.equal(readFileSync(docker.log, "utf8").trim().split("\n").at(-1), "rm -f -v gespann-0123456789ab-redis");
+});
+
+test("a container that docker cannot remove, or a Docker that does not answer, is a teardown error; one already gone is not", async (t) => {
+  const { c, bin } = dockerRun(t, { GESPANN_KIT_STOP_WAIT: "1" });
+  const r = parseRecipe(recipe("  - redis\n  - postgres"));
+  assert.ok((await prepare(c, r)).ok);
+  // rm fails for both; Docker says redis is still there and postgres is gone.
+  writeFileSync(bin, readFileSync(bin, "utf8").replace("case \"$1\" in", 'case "$1" in\n  rm) exit 1 ;;\n  ps) case "$4" in *redis*) echo abc123 ;; esac; exit 0 ;;'));
+  const start = Date.now();
+  const f = await finish(c, r, 0);
+  assert.deepEqual(f.teardownErrors, ['building block "redis" was not removed']);
+  assert.ok(Date.now() - start < 10_000, "gives up after its wait");
+  // Docker down: rm and ps both fail, so neither counts as removed.
+  writeFileSync(bin, "#!/bin/sh\nexit 1\n");
+  const down = await finish(c, r, 0);
+  assert.deepEqual(down.teardownErrors, ['building block "redis" was not removed', 'building block "postgres" was not removed']);
 });
 
 test("the setup prompt lists the catalog and the team's choices; the tester learns where the blocks are", () => {

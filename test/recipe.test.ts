@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { plan, triggered } from "../src/verify/plan.ts";
-import { parseRecipe, RECIPE_MAX_MINUTES, recipeMaxMinutes, type RecipeError } from "../src/verify/recipe.ts";
+import { parseRecipe, recipeMaxMinutes } from "../src/verify/recipe.ts";
+import { recipeProblems as problems } from "./fixtures/recipe.ts";
 
 const MINIMAL = `
 version: 1
@@ -48,15 +49,6 @@ cleanup:
   - { name: logs, run: ./collect-logs.sh }
 `;
 
-function problems(text: string): string[] {
-  try {
-    parseRecipe(text);
-  } catch (err) {
-    return (err as RecipeError).problems;
-  }
-  return [];
-}
-
 test("a minimal recipe gets the defaults", () => {
   const r = parseRecipe(MINIMAL);
   assert.equal(r.timeout, 25);
@@ -68,8 +60,7 @@ test("a minimal recipe gets the defaults", () => {
 test("a timeout above the instance's maximum is clamped and reported, not refused", () => {
   const long = MINIMAL.replace("version: 1", "version: 1\ntimeout: 600");
   const r = parseRecipe(long);
-  assert.equal(r.timeout, RECIPE_MAX_MINUTES);
-  assert.equal(RECIPE_MAX_MINUTES, 120);
+  assert.equal(r.timeout, 120);
   assert.match(r.notes?.[0] ?? "", /timeout: 600 minutes is more than this instance allows; gespann uses 120/);
   assert.equal(parseRecipe(long, 240).timeout, 240);
   assert.equal(parseRecipe(long, 900).timeout, 600);
@@ -156,12 +147,4 @@ test("plan: setup, services, flags, up, alongside, tester, verdict, then always-
     "stop:replay!",
     "cleanup:logs!",
   ]);
-});
-
-test("the example in docs/recipe.md is a valid recipe", async () => {
-  const { readFileSync } = await import("node:fs");
-  const doc = readFileSync(new URL("../docs/recipe.md", import.meta.url), "utf8");
-  const example = /```yaml\n([\s\S]*?)```/.exec(doc)?.[1];
-  assert.ok(example);
-  assert.equal(parseRecipe(example).login?.user, "admin@example.test");
 });

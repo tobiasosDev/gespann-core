@@ -71,9 +71,6 @@ case "${1:?expected build, provider, server-module, allowlist, up or down}" in
       target=external
     fi
     cp "$GESPANN_PROJECT/Fixture.Dockerfile" "$build_dir/Fixture.Dockerfile"
-    if [[ -f "$GESPANN_PROJECT/Fixture.Dockerfile.dockerignore" ]]; then
-      cp "$GESPANN_PROJECT/Fixture.Dockerfile.dockerignore" "$build_dir/Fixture.Dockerfile.dockerignore"
-    fi
     # FROM the two images built above: another builder cannot see local images.
     docker build --builder default --target "$target" --file "$build_dir/Fixture.Dockerfile" "${build_args[@]}" --tag "$image" "$core_context"
     # Keep the exact image ID for this run even if another build updates the tag.

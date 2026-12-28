@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type RequestListener } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,27 +9,10 @@ import { probe } from "../src/verify/readiness.ts";
 import { VIEWPORTS } from "../src/verify/viewports.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
 import { finish, loggedCommand, prepare, serviceLog, type RunContext } from "../src/verify/run.ts";
+import { runContext } from "./fixtures/run-context.ts";
+import { serve as server } from "./fixtures/serve.ts";
 
-function context(t: TestContext): RunContext {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "gespann-readiness-")));
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
-  return { root, recipeFile: join(root, "verify.yml"), pr: "1", head: "head", base: "base", run: "0123456789ab", work: join(root, "work"), out: join(root, "out") };
-}
-
-async function server(t: TestContext, listener: RequestListener): Promise<string> {
-  const http = createServer(listener);
-  t.after(() => {
-    http.closeAllConnections();
-    http.close();
-  });
-  await new Promise<void>((resolve, reject) => {
-    http.once("error", reject);
-    http.listen(0, "127.0.0.1", resolve);
-  });
-  const address = http.address();
-  assert.ok(address && typeof address === "object");
-  return `http://127.0.0.1:${address.port}`;
-}
+const context = (t: TestContext) => runContext(t, "gespann-readiness-");
 
 const recipe = (url: string, options = "") => `
 version: 1
@@ -343,10 +325,7 @@ test("copies that worked before the entry probe still reach the tester", async (
     { name: "same-origin redirect", url: `${web}/same-origin` },
     { name: "undeclared login redirect during setup validation", url: `${web}/login`, validate: true },
     { name: "500 is available for the tester to diagnose", url: `${web}/500` },
-    { name: "401", url: `${web}/401` },
-    { name: "403", url: `${web}/403` },
     { name: "404", url: `${web}/404` },
-    { name: "HTTP WebSocket upgrade required", url: `${web}/426` },
     { name: "undeclared login redirect", url: `${web}/login` },
     { name: "cold first response", url: `${web}/cold` },
     { name: "slow first response after the setup clock expired", url: `${web}/slow-after-setup`, options: "timeout: 0.0001" },

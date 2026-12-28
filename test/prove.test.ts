@@ -9,18 +9,13 @@ import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { Github, PullRequest } from "../src/server/github.ts";
 import { GOAL_HEADING, goalOf, promptFor, withGoal } from "../src/verify/prompt.ts";
+import { pullRequest } from "./fixtures/webhook.ts";
 
 const RECIPE = 'version: 1\ntrigger:\n  paths: ["src/**"]\nenv:\n  up: "true"\n  down: "true"\n  url: http://127.0.0.1:3000\n';
 const HEAD = "a".repeat(40);
 
-function pull(fork = false): PullRequest {
-  return {
-    number: 7, node_id: "PR_7", title: "t", body: null, draft: false, state: "open",
-    head: { sha: HEAD, ref: "f", repo: { full_name: fork ? "someone/r" : "o/r" } },
-    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "o/r", id: 42 } },
-    labels: [], html_url: "",
-  };
-}
+const pull = (fork = false): PullRequest =>
+  pullRequest({ head: { sha: HEAD, ref: "f", repo: { full_name: fork ? "someone/r" : "o/r" } } });
 
 class FakeGithub {
   current = pull();
@@ -57,7 +52,6 @@ function setup() {
     const res = await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": "issue_comment", "x-github-delivery": delivery, "x-hub-signature-256": sig } });
     assert.equal(res.status, 202);
     await Promise.all(tasks.splice(0));
-    await new Promise((ok) => setTimeout(ok, 50));
   };
   return { db, gh, comment, runs: () => db.runsOfPr(id, 7, 50) };
 }

@@ -1,6 +1,6 @@
 import { spanTime } from "../components/Timeline.tsx";
 import { ChevronLeft, ChevronRight } from "lucide-react";
-import type { Cause, Outcome, WeeklyReport } from "../api.ts";
+import { type Cause, type Outcome, shortDay, type WeeklyReport } from "../api.ts";
 import { PageState } from "../components/states.tsx";
 import { Badge, Card, CardHeader, EmptyState, OutcomeIcon, PageHeader, StatTile } from "../components/ui.tsx";
 import { OUTCOMES as OUTCOME_WORDS, verdictKey } from "../outcome.ts";
@@ -9,7 +9,6 @@ import { Link } from "../nav.tsx";
 
 const DAY = 86_400_000;
 const shift = (week: string, days: number) => new Date(Date.parse(`${week}T00:00:00Z`) + days * DAY).toISOString().slice(0, 10);
-const fmt = (d: string) => new Date(`${d}T00:00:00Z`).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
 
 const CAUSES: { id: Cause; label: string; one: string; tone: "bad" | "warn" | "info" | "muted"; about: string }[] = [
   { id: "real_bug", label: "Real bugs", one: "Real bug", tone: "bad", about: "a later commit of the PR passed" },
@@ -46,7 +45,7 @@ export function Report({ id, week }: { id: number; week: string | null }) {
             <ChevronLeft className="size-4" />
           </Link>
           <span className="min-w-40 text-center font-mono text-small">
-            {fmt(r.week)} – {fmt(r.end)}
+            {shortDay(r.week)} – {shortDay(r.end)}
           </span>
           {r.partial ? (
             <span className="p-1.5 opacity-30" aria-hidden="true">

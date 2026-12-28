@@ -157,17 +157,6 @@ function seedQuotePulls(base) {
   }));
 }
 
-function seedRequestSpeedBase(base) {
-  if (!requestSpeedSupported) return base;
-  const args = ["--git-dir", demo];
-  if (git([...args, "ls-tree", base, "--", requestSpeedFile])) return base;
-  const blob = git([...args, "hash-object", "-w", "--stdin"], requestSpeedSource(requestSpeedBaseDelay));
-  const tree = git([...args, "mktree"], `${git([...args, "ls-tree", base])}\n100644 blob ${blob}\t${requestSpeedFile}\n`);
-  const seeded = git([...args, "commit-tree", tree, "-p", base], "Seed the release summary request on main\n");
-  git([...args, "update-ref", "refs/heads/main", seeded, base]);
-  return seeded;
-}
-
 function seedScenarioPulls(base, dataHead) {
   const args = ["--git-dir", demo];
   const scenarios = [];
@@ -201,25 +190,8 @@ function seedScenarioPulls(base, dataHead) {
   return Object.fromEntries(scenarios.map(({ number, title, files }) => {
     const ref = `refs/pull/${number}/head`;
     if (existsSync(join(demo, ref))) return [number, git([...args, "rev-parse", ref])];
-    const nested = new Map();
-    const added = [];
-    for (const [file, body] of Object.entries(files)) {
-      const blob = git([...args, "hash-object", "-w", "--stdin"], body);
-      const slash = file.indexOf("/");
-      if (slash === -1) {
-        added.push(`100644 blob ${blob}\t${file}`);
-      } else {
-        const dir = file.slice(0, slash);
-        const name = file.slice(slash + 1);
-        const entries = nested.get(dir) ?? [];
-        entries.push(`100644 blob ${blob}\t${name}`);
-        nested.set(dir, entries);
-      }
-    }
-    for (const [dir, entries] of nested) {
-      const subTree = git([...args, "mktree"], [...entries, ""].join("\n"));
-      added.push(`040000 tree ${subTree}\t${dir}`);
-    }
+    const blobs = Object.fromEntries(Object.entries(files).map(([file, body]) => [file, git([...args, "hash-object", "-w", "--stdin"], body)]));
+    const added = git([...args, "ls-tree", writeTree(args, blobs)]).split("\n").filter(Boolean);
     const replaced = new Set(added.map((entry) => entry.split("\t")[1]));
     const retained = root.filter((entry) => !replaced.has(entry.split("\t")[1]));
     const tree = git([...args, "mktree"], [...retained, ...added, ""].join("\n"));
@@ -235,9 +207,7 @@ export function createFixtureRepos() {
 
   // The Git config is written after the repos and refs have been seeded.
   if (existsSync(gitConfig)) {
-    git(["--git-dir", demo, "update-ref", "refs/pull/42/head", git(["--git-dir", demo, "rev-parse", "refs/heads/demo-pr-42"])]);
-    if (!existsSync(join(demo, "refs/heads/release"))) git(["--git-dir", demo, "update-ref", "refs/heads/release", demoMain()]);
-    const base = seedRequestSpeedBase(demoMain());
+    const base = demoMain();
     const dataHead = git(["--git-dir", demo, "rev-parse", "refs/pull/47/head"]);
     return {
       base,

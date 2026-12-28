@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { adapters } from "../src/adapters/index.ts";
-import { hookCommand } from "../src/adapters/types.ts";
+import { hookCommand, parseStop } from "../src/adapters/types.ts";
 import { parseArgs } from "../src/cli.ts";
 import { MAX_CONTINUATIONS } from "../src/gate.ts";
 import { handle } from "../src/hook.ts";
@@ -64,9 +64,9 @@ test("stop gate stays out of the way without a reason, outside git and for other
 });
 
 test("adapters parse the stop payload", () => {
-  const input = adapters.claude.parse({ session_id: "abc", cwd: "/r", stop_hook_active: true }, "stop");
+  const input = parseStop("claude", { session_id: "abc", cwd: "/r", stop_hook_active: true }, "stop");
   assert.deepEqual(input, { agent: "claude", event: "stop", session: "abc", cwd: "/r", transcript: undefined, stopHookActive: true });
-  assert.equal(adapters.codex.parse({}, "post-tool").event, "other");
+  assert.equal(parseStop("codex", {}, "post-tool").event, "other");
 });
 
 test("boolean flags do not swallow positionals", () => {

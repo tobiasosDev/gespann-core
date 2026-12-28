@@ -1,5 +1,5 @@
 import { Plus } from "lucide-react";
-import type { Overview as Data } from "../api.ts";
+import { type Overview as Data, plural, shortDay } from "../api.ts";
 import { PageState } from "../components/states.tsx";
 import { Badge, Button, Card, CardHeader, DataTable, EmptyState, PageHeader, PairTrend, Section, Segmented, StatTile } from "../components/ui.tsx";
 import { navigate, useResource } from "../live.ts";
@@ -7,8 +7,6 @@ import { Link } from "../nav.tsx";
 
 const PERIODS = ["4", "12", "26"] as const;
 type Period = (typeof PERIODS)[number];
-const fmt = (d: string) => new Date(`${d}T00:00:00Z`).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
-const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 /**
  * What gespann found across every project the user can see, over the last weeks: real bugs, verdicts, FAILs not
@@ -38,7 +36,7 @@ export function Overview({ weeks }: { weeks: string | null }) {
   }
   const t = o.totals;
   const bad = t.verdicts.FAIL + t.verdicts.BLOCKED;
-  const span = `${fmt(o.from)} – ${fmt(o.to)}`;
+  const span = `${shortDay(o.from)} – ${shortDay(o.to)}`;
   return (
     <>
       <PageHeader
@@ -80,7 +78,7 @@ export function Overview({ weeks }: { weeks: string | null }) {
               description={`Of ${plural(bad, "FAIL or BLOCKED verdict", "FAIL and BLOCKED verdicts")}: ${plural(t.causes.real_bug, "real bug", "real bugs")}, ${plural(t.causes.environment_gap, "environment gap", "environment gaps")} (the copy lacked data, a service or a key), ${bad - t.causes.real_bug - t.causes.environment_gap} other.`}
             />
             <div className="px-4 py-4">
-              <PairTrend label="Real bugs and environment gaps per week" a="Real bugs" b="Environment gaps" points={o.by_week.map((w) => ({ key: w.week, label: fmt(w.week), a: w.causes.real_bug, b: w.causes.environment_gap }))} />
+              <PairTrend label="Real bugs and environment gaps per week" a="Real bugs" b="Environment gaps" points={o.by_week.map((w) => ({ key: w.week, label: shortDay(w.week), a: w.causes.real_bug, b: w.causes.environment_gap }))} />
             </div>
           </Card>
 
@@ -120,7 +118,7 @@ export function Overview({ weeks }: { weeks: string | null }) {
                       <span className="min-w-0 flex-1 basis-40 text-body sm:truncate">{b.title ?? `PR #${b.pr}`}</span>
                       <Badge tone="bad">Real bug</Badge>
                       <span className="basis-full text-small text-muted-foreground">
-                        {b.project.repo} · {fmt(b.at.slice(0, 10))}
+                        {b.project.repo} · {shortDay(b.at.slice(0, 10))}
                         {b.expected ? ` · Expected: ${b.expected}` : ""}
                       </span>
                     </Link>

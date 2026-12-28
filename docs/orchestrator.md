@@ -19,20 +19,7 @@ TypeScript CLI shipped with the orchestrator. Set `GESPANN_REF` to explicitly in
 
 The UI runs no jobs itself: without the orchestrator, jobs stay queued and Settings refuses a Codex sign-in until it runs again.
 
-## GitHub checkout
-
-The orchestrator resolves [checkout transport settings](self-host.md#github-checkout-transport) from its environment at startup and selects the settings for the job's actual sandbox provider. Only the project's clone and fetch commands receive the allowlisted Git options. The repository keeps the canonical GitHub.com origin. System and global Git config stay disabled, the checkout config is rebuilt before network operations, and the fetch keeps hooks, redirects, and interactive credential prompts disabled.
-
-The UI grants a fresh, repository-scoped read-only token. Git receives it only for direct GitHub HTTPS checkout. A configured mirror serves the same refs from its own base URL without receiving that token. The orchestrator requests revocation after each command, including a failed fetch.
-
-## When a PR gets its verdict
-
-A passing PR can receive its verdict while its job still holds the sandbox. If the only
-remaining work is to take before pictures, the worker saves and reports the result with
-the PR evidence first. It then checks out the tested base commit and takes the requested
-pictures. The run page and the current PR comment get the new evidence when ready.
-The job still uses sandbox time until cleanup. Failed checks that need confirmation and
-speed comparisons always run before the verdict.
+## Before pictures, clips and the GIF
 
 The base branch lacks the change, so a prepared step can fail there although its picture is right.
 When the base test only takes before pictures, the worker calls `gespann verify finish --pictures`,
@@ -112,8 +99,6 @@ server. Keep this value and both credentials configured. Adding scoped credentia
 alone preserves compatibility with the running worker. An installation that omits both scoped settings
 still uses the legacy bearer derived from `SESSION_SECRET`. When the server
 uses the generated local secret, requests also require a loopback Host header.
-Keep Docker-network HTTP on the same isolated host. Use a verified HTTPS
-endpoint across hosts.
 
 The orchestrator calls `UI_URL` (default `BASE_URL`). Ordinary calls retry with backoff while the UI
 is down, up to 20 minutes per call. Each outbox delivery for an ended job or run report makes one
@@ -161,16 +146,12 @@ readiness for that repository and commit. Completions also wake scheduled CI wai
 can subscribe to these events in their app settings. Readiness expires after 10 seconds and is refreshed
 in preflight. The sandbox claim checks readiness and both per-owner caps in the same transaction.
 Polling continues with staggered retries when no webhook arrives. The server module still makes its
-admission decision when a sandbox has room. If the UI offers the read-only CI decision endpoint,
-the worker applies its decision under the current job lease. Older UIs use the existing await-checks endpoint.
-
-During a rolling upgrade, old orchestrators continue to check upstream CI themselves and use their existing
-owner-cap behavior until they stop.
+admission decision when a sandbox has room.
 
 Agent provider: `users.agent` is `codex` (the ChatGPT plan), `openrouter`, `claude`, `copilot` or `grok`. The UI checks an OpenRouter key with
 OpenRouter and stores it sealed in `users.openrouter_key` (same scheme as `codex_auth`), with `openrouter_model` and its
 `openrouter_context`. Each job decides its agent once (journal step `agent`, so a takeover keeps it) and runs every
-Codex step through `with_agent`: the Codex sign-in, or the OpenRouter key in the sandbox for the length of the step
+Codex step through `delivery::route` and `codex::with_route`: the Codex sign-in, or the OpenRouter key in the sandbox for the length of the step
 (see `orchestrator/src/codex.rs`). Claude Code, Copilot and Grok keep their sealed key, its label and an optional
 model in `users.<agent>_key`, `_label` and `_model`; their steps run `gespann agent <agent>` (src/verify/agents.ts) with the
 key in `~/.gespann-agent-key` for the start of the step. Copilot and Grok also sign in with a device code
@@ -276,21 +257,7 @@ rm -rf "$DATA_DIR"
 
 See [the Docker quickstart](self-host.md#run) for GitHub setup and an HTTPS deployment. The provider variables are listed under [Sandboxes](self-host.md#sandboxes).
 
-## Running it
-
-```
-cargo build --release --manifest-path orchestrator/Cargo.toml
-DATA_DIR=/data SESSION_SECRET=… BASE_URL=https://gespann.example.com SANDBOX_PROVIDER=ssh SANDBOX_TRUSTED_OWNER=… SSH_HOST=… \
-  orchestrator/target/release/gespann-orchestrator
-```
-
-It reads `DATA_DIR`, `SESSION_SECRET` and `BASE_URL` like `gespann serve`, the sandbox variables
-(`SANDBOX_PROVIDER` docker, ssh or remote, `SANDBOX_PROVIDER_BY_USER`, `SANDBOX_*`, `SSH_*`,
-`SANDBOX_REMOTE_URL`, `SANDBOX_REMOTE_TOKEN`, `MAX_PARALLEL_JOBS`, `GESPANN_REF`, and for macOS projects
-`SANDBOX_PROVIDER_MACOS` with the same variables prefixed `MACOS_`), plus
-`UI_URL` and `HEALTH_PORT` (default 3001). `GET /healthz` reports process liveness. `GET /readyz` returns
-200 when the queue has a working database, holds the scheduler lock and has at least one connected provider.
-It returns 503 while the queue is waiting or draining. With Docker: [self-host.md](self-host.md#run).
+## Delivery and scoped requests
 
 The web service commits a queued run and its worker job together. After a restart it restores queued runs left without a job by older versions. For fresh legacy runs, GitHub check recovery gives the previous server two minutes to finish its request. Recovery finds checks by the run URL, then publishes any verdict or cancellation already saved.
 
@@ -303,9 +270,7 @@ bytes as a fifth element; the server checks it when present and still accepts an
 without it). A job
 must still own the lease for the target project or run. Queued publication and
 billing events use their own outbox assignment. Server and worker keep the same
-instance key. During a rolling server upgrade, leave existing credentials in
-place until all replicas have updated. Change worker credentials only after
-that, and disable legacy access after the last old worker exits.
+instance key.
 
 Use verified HTTPS for worker endpoints across hosts. For services on one
 machine, set `GESPANN_SAME_HOST_HTTP_ORIGIN` to the exact private HTTP origin

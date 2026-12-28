@@ -214,10 +214,6 @@ const baseKey = (r: RecordedRequest) => hash(JSON.stringify([r.method, r.path, r
 const variantKey = (r: RecordedRequest) => hash(JSON.stringify([baseKey(r), r.headers ?? {}]));
 const fileOf = (dir: string, key: string) => join(dir, `${key.slice(0, 32)}.json`);
 
-export function callKey(method: string, path: string, body: Buffer, ignore: string[] = []): string {
-  return baseKey(describeRequest(method, path, body, ignore, undefined, (name) => CREDENTIAL_FIELDS.test(name), new Set()).request);
-}
-
 /** Released proxies named files using the original path and the body before diagnostic redaction. */
 function legacyKey(method: string, path: string, body: Buffer, ignore: string[]): string {
   let payload: string;
@@ -276,9 +272,8 @@ function replayable(rec: Recording, tracked: Set<string>, fixed: Set<string>, cr
     // Released cassettes may also contain provider-specific errors with a non-auth HTTP status.
     if (modern) return true;
     const body = recordedBody(answer).toString("utf8");
-    const frames = answer.frames ?? (isSse(contentType) ? body.split(/(?:\r?\n){2}/) : undefined);
-    return frames
-      ? !frames.some((frame) => inspectAnswer(sseData(frame), credentialField).auth)
+    return isSse(contentType)
+      ? !body.split(/(?:\r?\n){2}/).some((frame) => inspectAnswer(sseData(frame), credentialField).auth)
       : !inspectAnswer(body, credentialField).auth;
   });
 }

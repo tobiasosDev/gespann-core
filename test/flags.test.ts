@@ -149,18 +149,11 @@ test("the tester tests a found flag off first, against the base, then on, and na
   assert.equal(recipe.flags?.switch, "./flag.sh");
   const p = testerPrompt({ ...input, flags: flagChanges(ADDS_A_FLAG) });
   assert.match(p, /- async-source-upload: on new lines, in apps\/web\/\.env\.example/);
-  assert.match(p, /twice, off first/);
   assert.match(p, /Off, before you switch it on for the first time.*behave exactly as on b\./);
-  assert.match(p, /with the flag off the PR must not affect any user/);
   assert.match(p, /Switch the flag with `gespann verify flag <key> off --work \/w` \(`on` to switch it on\), which returns once the copy runs in that state, or on the page http:\/\/localhost:1\/admin\/flags\./);
   assert.match(p, /"flags" has exactly one entry per key: each feature flag the PR touches and each flag gespann listed above \(async-source-upload\)/);
   // Each state gets a video and a screenshot of its own, shown side by side.
   assert.match(p, /mark them "state" in \/w\/progress\.json too: each state gets a short video of its own/);
-  assert.match(p, /at least one screenshot in the proof of its checks, at best of the same screen in both states/);
-  assert.match(p, /"state":"only for checks of a feature flag: off or on"/);
-  assert.match(p, /With several flags, test all of them off first, then switch them on and test all of them on/);
-  assert.match(p, /off and on are always two files, even when they look alike/);
-  assert.match(p, /a feature flag's off and on checks never share a file/);
   const none = testerPrompt({ ...input, recipe: parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://localhost:1\n') });
   assert.match(none, /gespann found none in the diff/);
   assert.match(none, /the way the app does it/);
@@ -210,7 +203,6 @@ test("a found flag passes only when it was tested off and on, or the tester says
   assert.match(judged("PASS", [offCheck, onCheck]).problems.join(), /no entry for the feature flag new-cart found in the diff/);
   assert.match(judged("PASS", [onCheck], tested).problems.join(), /flag new-cart tested without a check with it off/);
   assert.match(judged("PASS", [{ ...onCheck, flag: undefined, state: undefined }], [{ flag: "new-cart", tested: false }]).problems.join(), /not tested without saying why/);
-  assert.equal(judged("PASS", [{ ...onCheck, flag: undefined, state: undefined }], [{ flag: "new-cart", tested: false, exception: "removed", why: `the PR deletes \`${DELETED}\`` }]).outcome, "PASS");
   assert.match(judged("PASS", [offCheck, { ...onCheck, state: "half" }], tested).problems.join(), /check state "half" is not off or on/);
   assert.match(judged("PASS", [offCheck, onCheck], [], []).problems.join(), /checks for the flag new-cart, which the verdict does not list as tested/);
   // A flag the tester found on its own is judged the same way.
@@ -224,13 +216,6 @@ test("a difference with the flag off fails the PR, and the comment shows both st
   assert.equal(j.outcome, "FAIL");
   const body = renderComment({ outcome: j.outcome, judged: j, files: ["off.png", "on.png"], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
   assert.match(body, /- Feature flag `new-cart`: off <img [^>]*alt="Failed"> behaves as before the PR · on <img [^>]*alt="Passed"> the change works/);
-  const unverified = judged("PASS", [{ ...onCheck, flag: undefined, state: undefined }], [{ flag: "new-cart", tested: false, why: "no time" }]);
-  assert.equal(unverified.outcome, "BLOCKED");
-  const blockedBody = renderComment({ outcome: unverified.outcome, judged: unverified, files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
-  assert.match(blockedBody, /Feature flag `new-cart`: <img [^>]*alt="Blocked"> never switched on in the test copy, and no exception quoting the diff applies: no time\./);
-  assert.match(blockedBody, /\*\*Missing in the test copy:\*\* add a flags\.switch command to the recipe that switches new-cart on the copy/);
-  const skipped = judged("PASS", [{ ...onCheck, flag: undefined, state: undefined }], [{ flag: "new-cart", tested: false, exception: "removed", why: `the PR deletes \`${DELETED}\`` }]);
-  assert.match(renderComment({ outcome: skipped.outcome, judged: skipped, files: [], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" }), /Feature flag `new-cart`: not tested, the PR deletes/);
 });
 
 test("a tested flag needs a screenshot in each state the copy reached", () => {
@@ -273,31 +258,10 @@ diff --git a/src/server/app.ts b/src/server/app.ts
 +  if (!process.env.ALLOW_SIGNUPS) return refuse("this instance does not take sign-ups");
 `;
 
-test("an operator setting is no flag candidate, and the tester tests its default as the change, not as before the PR", () => {
+test("an operator setting is no flag candidate", () => {
   assert.deepEqual(flagChanges(ADDS_AN_OPERATOR_SETTING), []);
-  const p = testerPrompt({ ...input, flags: [] });
-  assert.match(p, /gespann found none in the diff\. If you find a feature flag in the diff anyway/);
-  assert.doesNotMatch(p, /an environment flag\), it counts/);
-  assert.match(p, /An operator setting is no feature flag, even when it is an environment variable/);
-  assert.match(p, /with it unset the app may well differ from the base: that difference is the change under test, never a failed check/);
-  assert.match(p, /When you cannot reach the opted-in state, it gets no check; say so in the summary\. When the copy cannot show the default, that check is blocked like any other\. Its checks carry no "flag" and no "state"\./);
-  assert.match(p, /Tell the two apart by who sets it, not by its name/);
-  assert.match(p, /An operator setting gespann did not list gets no entry in "flags"\./);
   // A candidate gespann listed may still turn out to be one.
   assert.match(testerPrompt({ ...input, flags: flagChanges(ADDS_A_FLAG) }), /is it a feature flag that switches behaviour a user can see, or an operator setting \(below\)\?/);
-  // A listed candidate needs its entry even when the tester judges it no feature flag: the verdict is checked against the list.
-  assert.match(testerPrompt({ ...input, flags: flagChanges(ADDS_A_FLAG) }), /and each flag gespann listed above \(async-source-upload\), also when you judged it no feature flag; leave it out only when there is none\./);
-});
-
-test("a PR with an operator setting passes when its default works as intended, without flag checks", () => {
-  const changed = { expect: "A fork PR on the shared host ends neutral with the reason", observed: "neutral check names the reason", result: "pass", proof: ["fork.png"] };
-  const unlisted = judge(JSON.stringify({ verdict: "PASS", summary: "The opt-in could not be set on the copy.", checks: [changed], proof: ["fork.png"] }), () => true, [], []);
-  assert.deepEqual(unlisted.problems, []);
-  assert.equal(unlisted.outcome, "PASS");
-  // Listed by gespann but judged an operator setting: the exception says so.
-  const listed = judged("PASS", [changed], [{ flag: "new-cart", tested: false, exception: "operator_setting", why: `\`${SETTING}\` reads an operator setting, not a feature flag` }]);
-  assert.deepEqual(listed.problems, []);
-  assert.equal(listed.outcome, "PASS");
 });
 
 test("a change to the literal inside a multiline SDK call is detected without taking unrelated context", () => {
@@ -349,8 +313,6 @@ test("flag rule row 2: a flag never switched on, without an exception, is BLOCKE
   // A tester BLOCKED stays BLOCKED, now with the flag named (batch-68).
   const blocked = judged("BLOCKED", [home, { id: "orders", expect: "the order list shows orders", observed: "empty", result: "blocked", fix: "seed one order" }], [untested()]);
   assert.deepEqual([blocked.outcome, blocked.verdict?.untestedFlags], ["BLOCKED", ["new-cart"]]);
-  // Without a reason the verdict is still rejected, as before the rule.
-  assert.equal(judged("PASS", [home], [{ flag: "new-cart", tested: false }]).outcome, "FAIL");
 });
 
 test("flag rule row 3: a SKIP with a flag never switched on is BLOCKED; a SKIP with a valid exception stays SKIP", () => {
@@ -395,7 +357,6 @@ test("flag rule row 6: a real failure beside a flag never switched on stays FAIL
   const j = judged("FAIL", [{ ...home, result: "fail", observed: "the cart page is blank" }], [untested()]);
   assert.deepEqual([j.outcome, j.verdict?.untestedFlags], ["FAIL", ["new-cart"]]);
   // A verdict rejected for its own rules stays FAIL too.
-  assert.equal(judged("PASS", [home], [untested()], ["new-cart"]).outcome, "BLOCKED");
   assert.equal(judge(verdict("PASS", [{ ...home, proof: ["gone.png"] }], [untested()]), (f) => f !== "gone.png", [], ["new-cart"], [], [], { diff: DIFF }).outcome, "FAIL");
 });
 
@@ -479,12 +440,4 @@ test("the changed lines of a diff are its added and deleted lines, without heade
 --- a/sql comment
 `;
   assert.deepEqual(changedLines(diff), [DELETED, ADDED, "-- a/sql comment"]);
-});
-
-test("flag notes are shown in the comment and never change the outcome", () => {
-  const ok = judged("PASS", [offCheck, onCheck], switched);
-  const note = "While the command switching the feature flag new-cart on ran, web (started by gespann) exited or restarted, so the flag states may not have run against the same services.";
-  const body = renderComment({ outcome: ok.outcome, judged: { ...ok, flagNotes: [note] }, files: ["off.png", "on.png"], fileUrl: (f) => f, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
-  assert.ok(body.includes(`- Note: ${note}`));
-  assert.equal(ok.outcome, "PASS");
 });

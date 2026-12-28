@@ -3,7 +3,7 @@ import { Fragment, type ReactNode, useRef, useState } from "react";
 import { type AgentProvider, ago, api, type Boxes, type CodexModel, type KeyAgent, type MailSettings, type Me, type OpenRouterModel, type Settings, type SettingsSection, type Tokens } from "../api.ts";
 import { ModuleSection } from "../components/ModuleSection.tsx";
 import { Block, Connected, Rows, SettingsPane } from "../components/settings.tsx";
-import { setHash, useHash, useResource, useTick } from "../live.ts";
+import { setHash, useAction, useHash, useResource, useTick } from "../live.ts";
 import { KEPT, keptNote, placementLive, sandboxNote, withoutExpired } from "../placement.ts";
 import { PageState } from "../components/states.tsx";
 import { Badge, Button, cn, Field, Fold, Input, LinkButton, List, ListRow, Loading, Log, Mono, Notice, PageHeader, RadioList, type RadioOption, StickyAside } from "../components/ui.tsx";
@@ -42,26 +42,6 @@ function agentBadge(d: Settings): ReactNode {
 /** The owner can run the tester: Codex signed in, an OpenRouter key with a model, or a key agent connected. */
 export const agentReady = (d: Settings) =>
   d.agent === "codex" ? d.codex.state === "connected" : d.agent === "openrouter" ? d.openrouter.connected && !!d.openrouter.model : !!d.keyAgents.find((a) => a.id === d.agent)?.connected;
-
-/** Runs a request with a busy flag and an error line, then reloads; true when it worked. */
-function useAction(reload: () => Promise<void>) {
-  const [busy, setBusy] = useState(false);
-  const run = async (fn: () => Promise<unknown>, setError: (e: string | null) => void) => {
-    setBusy(true);
-    setError(null);
-    try {
-      await fn();
-      return true;
-    } catch (err) {
-      setError((err as Error).message);
-      return false;
-    } finally {
-      setBusy(false);
-      await reload();
-    }
-  };
-  return { busy, run };
-}
 
 /** A request's error under the block it belongs to. */
 function Failed({ error }: { error: string | null }) {
@@ -526,8 +506,7 @@ function KeyAgentSettings({ a, reload }: { a: KeyAgent; reload: () => Promise<vo
 /* ---------------------------------------------------------------- Agent */
 
 function AgentSection({ d, reload }: { d: Settings; reload: () => Promise<void> }) {
-  const { busy, run } = useAction(reload);
-  const [failed, setFailed] = useState<string | null>(null);
+  const { busy, error: failed, run } = useAction(reload);
   const keyAgent = d.keyAgents.find((a) => a.id === d.agent);
   return (
     <SettingsPane title="Agent" lead="The tester, the environment setup and the fixes run in this agent. It applies to all your projects.">
@@ -536,7 +515,7 @@ function AgentSection({ d, reload }: { d: Settings; reload: () => Promise<void> 
           label="Agent provider"
           value={d.agent}
           disabled={busy}
-          onChange={(agent) => void run(() => api("/settings/agent", { agent }), setFailed)}
+          onChange={(agent) => void run(() => api("/settings/agent", { agent }))}
           options={AGENTS.map((o) => ({ value: o.id, label: o.title, description: o.text, aside: d.agent === o.id ? agentBadge(d) : undefined }))}
         />
         <Failed error={failed} />
@@ -576,21 +555,8 @@ function AgentAccess() {
   const { data, reload } = useResource<Tokens>("/tokens");
   const [name, setName] = useState("");
   const [fresh, setFresh] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState<string | null>(null);
+  const { busy, error: failed, run: act } = useAction(reload);
   if (!data) return <PageState path="/tokens" what="your access tokens" inline />;
-  const act = async (f: () => Promise<void>) => {
-    setBusy(true);
-    setFailed(null);
-    try {
-      await f();
-    } catch (err) {
-      setFailed((err as Error).message);
-    } finally {
-      setBusy(false);
-      await reload();
-    }
-  };
   const token = fresh ?? "<token>";
   const signIn = [
     { name: "Claude Code", text: `claude mcp add --transport http gespann ${data.mcpUrl}\n\n# then in Claude Code: /mcp → gespann → Authenticate` },
@@ -703,21 +669,12 @@ const TRACKER_GOAL = "The goal of each issue appears in the PR comment, which is
 /** Linear: issues a PR names (branch, title, "Fixes ENG-123") set its goal like GitHub issues do. */
 function LinearSection({ linear, lite, reload }: { linear: Settings["linear"]; lite: boolean; reload: () => Promise<void> }) {
   const [key, setKey] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState<string | null>(null);
-  const act = async (path: string, body: unknown) => {
-    setBusy(true);
-    setFailed(null);
-    try {
+  const { busy, error: failed, run } = useAction(reload);
+  const act = (path: string, body: unknown) =>
+    run(async () => {
       await api(path, body);
       setKey("");
-    } catch (err) {
-      setFailed((err as Error).message);
-    } finally {
-      setBusy(false);
-      await reload();
-    }
-  };
+    });
   const w = linear.workspace;
   return (
     <SettingsPane
@@ -775,21 +732,12 @@ function JiraSection({ jira, lite, reload }: { jira: Settings["jira"]; lite: boo
   const [url, setUrl] = useState("");
   const [user, setUser] = useState("");
   const [token, setToken] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState<string | null>(null);
-  const act = async (path: string, body: unknown) => {
-    setBusy(true);
-    setFailed(null);
-    try {
+  const { busy, error: failed, run } = useAction(reload);
+  const act = (path: string, body: unknown) =>
+    run(async () => {
       await api(path, body);
       setToken("");
-    } catch (err) {
-      setFailed((err as Error).message);
-    } finally {
-      setBusy(false);
-      await reload();
-    }
-  };
+    });
   const cloud = /\.atlassian\.net(\/|$)/i.test(url.replace(/^https?:\/\//i, ""));
   const s = jira.site;
   return (

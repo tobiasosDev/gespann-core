@@ -4,6 +4,7 @@ import { readRunSnapshot, checkRunSnapshot, retryRunSnapshot } from "./observati
 import type { Judged } from "../verify/verdict.ts";
 import { recipeTrigger, targetBranches, targetsBase } from "./branches.ts";
 import { renderComment } from "./comment.ts";
+import { rememberProofLinks } from "./evidence.ts";
 import { restrictedTrackerReport, type TrackerIssueTitle } from "./tracker-policy.ts";
 import type { Db, Project, Run } from "./db.ts";
 import { type Github, GithubError, type PullRequest } from "./github.ts";
@@ -70,7 +71,7 @@ export function gateState(db: Db, p: Project, pr: Pick<PullRequest, "number" | "
  * A merged or closed PR needs no test: its queued runs are cancelled and their checks skipped, so the
  * queue moves on to PRs that are still open.
  */
-export async function publishClosedChecks(d: Pick<GateDeps, "db" | "github">, p: Project, pr: Pick<PullRequest, "merged">, runs: Run[]): Promise<Run[]> {
+export async function publishClosedChecks(d: Pick<GateDeps, "db" | "github">, p: Project, pr: Pick<PullRequest, "merged">, runs: Run[]): Promise<void> {
   const what = pr.merged ? "merged" : "closed";
   for (const r of runs) {
     const check = r.check_run_id;
@@ -78,7 +79,6 @@ export async function publishClosedChecks(d: Pick<GateDeps, "db" | "github">, p:
       .catch((err: Error) => console.error(JSON.stringify({ level: "error", at: "skip-check", message: err.message })));
     logTimings(d.db, r.id);
   }
-  return runs;
 }
 
 // eslint-disable-next-line no-restricted-syntax -- lock: serializes webhook handling inside one process; after a restart events re-read the PR
@@ -107,7 +107,7 @@ export async function applyGate(d: GateDeps, p: Project, pr: PullRequest): Promi
     return current ? gateState(d.db, current, pr) : "off";
   };
   const holds = (s: GateState) => s === "testing" || s === "failed" || s === "skipped";
-  const plan = d.db.writeRunChange(() => {
+  const plan = d.db.write(() => {
     const state = currentState();
     const hold = holds(state);
     const held = d.db.hold(p.id, pr.number)?.held === 1;
@@ -123,7 +123,7 @@ export async function applyGate(d: GateDeps, p: Project, pr: PullRequest): Promi
       d.db.setHold(p.id, pr.number, { held: 0 });
       throw err;
     }
-    state = d.db.writeRunChange(() => {
+    state = d.db.write(() => {
       const next = currentState();
       if (!holds(next)) {
         // Another process may have finished releasing this PR before the draft mutation landed.
@@ -210,7 +210,6 @@ export function acceptanceHistory(db: Db, baseUrl: string, run: Run): string {
   return `\n\nAcceptance attempts on this head. First [${first.outcome}](${baseUrl}/runs/${first.id})${detail ? ` (${detail})` : ""}. Current [${run.outcome ?? "FAIL"}](${baseUrl}/runs/${run.id}).${failures.length ? ` Earlier non-passing attempts (${failures.length}) ${failureLinks}.` : ""}`;
 }
 
-/** The result comment for a finished run, with the gate as it is now. */
 export function trackerTitles(p: Project, run: Run, judged: Judged | null): TrackerIssueTitle[] | null {
   const oldRunHasTrackerGoals = !!judged?.verdict?.goals?.some((g) => !/^#\d+$/.test(g.issue));
   return restrictedTrackerReport(run.tracker_context, p.tracker_policy, p.private === 1, oldRunHasTrackerGoals);
@@ -276,7 +275,10 @@ export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest, {
   const run = commentId ? d.db.runWithComment(p.id, pr.number, commentId) : undefined;
   if (run && !run.obsolete && matchesPull(run, pr)) {
     const judged = run.verdict ? (JSON.parse(run.verdict) as Judged) : null;
-    await upsertComment(d, p, pr.number, d.db.evidence(run.id)(runComment(d.baseUrl, run, judged, JSON.parse(run.files) as string[], line, d.db.jobOfRun(run.id)?.log, trackerTitles(d.db.project(p.id) ?? p, run, judged), d.db))).catch(() => undefined);
+    const filter = d.db.evidence(run.id);
+    const body = filter(runComment(d.baseUrl, run, judged, JSON.parse(run.files) as string[], line, d.db.jobOfRun(run.id)?.log, trackerTitles(d.db.project(p.id) ?? p, run, judged), d.db));
+    const updated = await upsertComment(d, p, pr.number, body).catch(() => undefined);
+    if (updated) rememberProofLinks(d.db, run, body, filter);
   } else if (retargeted && commentId) {
     const next = offTarget(p, pr) ? "Automatic testing does not cover this branch." : "Waiting for a test result for this target branch.";
     await upsertComment(d, p, pr.number, [`The target branch changed to \`${pr.base.ref}\`. The earlier result no longer applies. ${next}`, line].filter(Boolean).join("\n\n")).catch(() => undefined);
@@ -285,12 +287,12 @@ export async function refreshComment(d: GateDeps, p: Project, pr: PullRequest, {
   }
 }
 
-/** Only a tested FAIL follows the gate setting. Plan and acknowledge its exact check in SQLite,
- * on either side of the network call. A PATCH that lands late leaves its own durable repair. */
 export const ciPageLimitBlocked = (run: Pick<Run, "outcome" | "error">): boolean =>
   run.outcome === "BLOCKED" && !!run.error?.includes("100-page limit");
 
-export async function publishFailedCheck(d: GateDeps, p: Project, run: Run, checkId: number, output: { title?: string; summary?: string } = {}, observed?: PullRequest, publication?: { owns: () => boolean; rearm: () => void }, respectPublication = false): Promise<boolean> {
+/** Only a tested FAIL follows the gate setting. Plan and acknowledge its exact check in SQLite,
+ * on either side of the network call. A PATCH that lands late leaves its own durable repair. */
+export async function publishFailedCheck(d: GateDeps, p: Project, run: Run, checkId: number, output: { title?: string; summary?: string } = {}, observed?: PullRequest, publication?: { owns: () => boolean; rearm: () => void; remember?: (summary: string) => void }, respectPublication = false): Promise<boolean> {
   const desired = () => {
     const hold = d.db.hold(p.id, run.pr);
     const approved = hold?.approved_head === run.head && hold.approved_by;
@@ -303,7 +305,7 @@ export async function publishFailedCheck(d: GateDeps, p: Project, run: Run, chec
     const blocks = (mode === 1 || (mode === 2 && confirmedFailure(stored ?? run))) && !stored?.obsolete && stored?.status !== "cancelled";
     return { ...output, status: "completed" as const, conclusion: blocks ? "failure" as const : "neutral" as const };
   };
-  const write = d.db.writeRunChange(() => {
+  const write = d.db.write(() => {
     if (respectPublication && d.db.hasPendingRunPublication(run.id)) return;
     if (publication && (!publication.owns() || d.db.run_(run.id)?.check_run_id !== checkId)) return;
     if (observed) checkRunSnapshot(d.db, p.id, observed);
@@ -312,7 +314,8 @@ export async function publishFailedCheck(d: GateDeps, p: Project, run: Run, chec
   if (!write) return false;
   const { token, fields } = write;
   await d.github().updateCheck(p.installation_id, p.repo, checkId, fields);
-  d.db.writeRunChange(() => {
+  if (fields.summary) publication?.remember?.(fields.summary);
+  d.db.write(() => {
     const current = desired();
     const settled = current.conclusion === fields.conclusion && current.title === fields.title;
     if (settled) {

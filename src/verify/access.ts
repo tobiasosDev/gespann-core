@@ -25,7 +25,6 @@ export interface AccessPolicy {
   withheld?: AccessUse[];
   /** Which access list applied and how it was approved, for the run log (access-policy.ts `sourceLabel`). */
   source?: string;
-  notice?: string;
 }
 
 /** Why a fork PR runs every service as a fake. */

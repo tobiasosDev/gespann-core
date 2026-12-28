@@ -3,10 +3,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { alertJobEnded } from "../src/server/alerts.ts";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import { seal } from "../src/server/openrouter.ts";
+import { parseRecipe } from "../src/verify/recipe.ts";
 
 // Every stored secret the run evidence filter opens (src/server/evidence.ts), in the shape its writer stores it.
 // Put together from parts, so the repository's secret scan does not take a fixture for a real credential.
@@ -41,13 +43,16 @@ function setup(t: { after: (fn: () => void) => void }) {
   db.setAccessKey(p, "MAPS_API_KEY", sealed(PLAIN.access), "…3e4f");
   const at = new Date().toISOString();
   const all = Object.values(PLAIN).join(" ");
+  const projectSecrets = Object.entries(PLAIN).filter(([k]) => k !== "output").map(([, v]) => v).join(" ");
+  db.sql.prepare("update projects set setup_error=? where id=?").run(`setup failed with ${projectSecrets}`, p);
   const run = Number(db.sql.prepare("insert into runs (project_id, pr, title, head, base, base_ref, status, outcome, verdict, token, files, created, started, finished, error) values (?, 7, ?, ?, ?, 'main', 'done', 'PASS', ?, ?, '[]', ?, ?, ?, ?)").run(
     p, `uses ${all}`, "b".repeat(40), "a".repeat(40),
     JSON.stringify({ outcome: "PASS", problems: [], verdict: { verdict: "PASS", summary: `saw ${all}`, checks: [], proof: [] } }), "0".repeat(32), at, at, at, all,
   ).lastInsertRowid);
   // The orchestrator's journal (orchestrator/src/journal.rs): the run's credentials, sealed as one JSON list.
   db.sql.exec("create table if not exists job_steps (job_id integer not null, key text not null, result text not null, primary key (job_id, key))");
-  const job = Number(db.sql.prepare("insert into jobs (project_id, kind, status, run_id, created) values (?, 'run', 'done', ?, ?)").run(p, run, at).lastInsertRowid);
+  const job = Number(db.sql.prepare("insert into jobs (project_id, kind, status, run_id, error, created) values (?, 'run', 'done', ?, ?, ?)").run(p, run, `job saw ${all}`, at).lastInsertRowid);
+  db.sql.prepare("insert into jobs (project_id, kind, status, log, error, created) values (?, 'setup', 'failed', ?, ?, ?)").run(p, `setup log ${projectSecrets}`, `setup err ${projectSecrets}`, at);
   db.sql.prepare("insert into job_steps (job_id, key, result) values (?, 'output.credentials', ?)").run(job, sealed(JSON.stringify([PLAIN.output])));
   const server = createApp({ config, db, github: () => { throw new Error("no github in this test"); }, githubReady: () => false });
   const pages = async () => {
@@ -58,15 +63,48 @@ function setup(t: { after: (fn: () => void) => void }) {
     }
     return answers;
   };
-  return { db, p, run, job, pages, owner };
+  return { db, config, server, p, run, job, pages, owner };
 }
 
 test("the project list, a project, its runs and a run load with every kind of stored secret, and none of them shows", async (t) => {
-  const { pages } = setup(t);
-  for (const { path, status, body } of await pages()) {
+  const { p, pages } = setup(t);
+  const answers = await pages();
+  for (const { path, status, body } of answers) {
     assert.equal(status, 200, path);
     for (const [kind, plain] of Object.entries(PLAIN)) assert.equal(body.includes(plain), false, `${path} shows the ${kind} secret`);
   }
+  const project = JSON.parse(answers.find((a) => a.path === `/api/projects/${p}`)!.body) as {
+    setup_error: string;
+    jobs: { kind: string; status: string; error: string | null; log: string }[];
+  };
+  assert.match(project.setup_error, /\[redacted run credential/);
+  assert.deepEqual(project.jobs.map((j) => `${j.kind}:${j.status}`).sort(), ["run:done", "setup:failed"]);
+  assert.match(project.jobs.find((j) => j.kind === "run")!.error ?? "", /\[redacted run credential/);
+  assert.match(project.jobs.find((j) => j.kind === "setup")!.log, /\[redacted run credential/);
+});
+
+test("get_run filters object keys in older stored verdicts before flattening them", async (t) => {
+  const { db, server, run, owner } = setup(t);
+  const image = PLAIN.access + ".png";
+  const before = PLAIN.output + ".png";
+  const check = { expect: "saved", observed: "visible", result: "pass", [PLAIN.access]: "extra", "meta.data": { [PLAIN.output]: 1 },
+    proof: [image], before: { observed: "missing", proof: [before] } };
+  db.updateRun(run, { files: JSON.stringify([image, before]), verdict: JSON.stringify({ outcome: "PASS", problems: [], verdict: { verdict: "PASS", summary: "saved", checks: [check], proof: [image] } }) });
+  const { token } = db.createToken(owner.id, "mcp-check");
+  const res = await server.request("/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_run", arguments: { run_id: run } } }),
+  });
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  const data = JSON.parse(body).result.structuredContent;
+  assert.equal(data.show_user.screenshots.length, 1);
+  assert.equal(data.show_user.screenshots[0].observed, "visible");
+  assert.equal(data.show_user.screenshots[0].url, data.files[0].url);
+  assert.equal(data.show_user.screenshots[0].before.url, data.files[1].url);
+  assert.equal(body.includes(PLAIN.access), false);
+  assert.equal(body.includes(PLAIN.output), false);
 });
 
 test("the project list sends of the newest run only the fields it shows", async (t) => {
@@ -123,4 +161,130 @@ test("one unreadable stored secret leaves the pages up, the other secrets hidden
     }
   }
   assert.equal(named.size, new Set(UNREADABLE.map((c) => c.what.source)).size, "every kind of stored value is named in the log");
+});
+
+test("setup_error, MCP setup_status, and setup alert mails redact journaled and stored setup secrets", async (t) => {
+  const { db, config, server, p, run, owner } = setup(t);
+  const setupJournalSecret = fake("setup", "checkout", "journal", "9d8c7b6a");
+  // Exactly 12 chars fit before both the 4000-char notes cap (3988 + 12) and the 600-char alert cap (588 + 12).
+  const splitPrefix = setupJournalSecret.slice(0, 12);
+  const splitSuffix = setupJournalSecret.slice(12);
+  const at = new Date().toISOString();
+  // Exactly 61 lines total so slice(-60) cuts right between splitPrefix (line 1) and splitSuffix (line 2).
+  const wrappedLog = `${splitPrefix}\n${splitSuffix}\n${Array.from({ length: 58 }, (_, i) => `line ${i}`).join("\n")}\nsetup log leaked ${PLAIN.access} and ${setupJournalSecret}`;
+  assert.equal(wrappedLog.split("\n").length, 61);
+  const straddlingErr = `${"e".repeat(588)}${setupJournalSecret} after`;
+  const straddlingNotes = `${"n".repeat(3988)}${setupJournalSecret} after`;
+  const approvedRecipe = [
+    "version: 1",
+    `trigger: { branches: ["main", "approved-${PLAIN.access}"], paths: ["src/**"] }`,
+    "uses: [mail]",
+    "access:",
+    "  - name: MAPS_API_KEY",
+    `    about: "Maps approved (${PLAIN.access} / ${setupJournalSecret})"`,
+    '    paths: ["src/**"]',
+    "env:",
+    `  up: "echo ${PLAIN.access}"`,
+    '  down: "true"',
+    "  url: http://127.0.0.1:3000",
+    "",
+  ].join("\n");
+  const proposedRecipe = [
+    "version: 1",
+    `trigger: { branches: ["main", "proposed-${PLAIN.access}-${PLAIN.output}"], paths: ["src/**"] }`,
+    "uses: [mail]",
+    "access:",
+    "  - name: MAPS_API_KEY",
+    `    about: "Maps proposed (${PLAIN.access} / ${setupJournalSecret} / ${PLAIN.output})"`,
+    '    paths: ["src/**", "lib/**"]',
+    "  - name: OTHER_API_KEY",
+    `    about: "Other service (${PLAIN.access} / ${setupJournalSecret})"`,
+    '    paths: ["src/**"]',
+    "env:",
+    `  up: "echo ${PLAIN.access} ${PLAIN.output}"`,
+    '  down: "true"',
+    "  url: http://127.0.0.1:3000",
+    "",
+  ].join("\n");
+  parseRecipe(approvedRecipe);
+  parseRecipe(proposedRecipe);
+  const setupJob = Number(
+    db.sql.prepare("insert into jobs (project_id, kind, status, log, error, created) values (?, 'setup', 'failed', ?, ?, ?)").run(
+      p,
+      wrappedLog,
+      straddlingErr,
+      at,
+    ).lastInsertRowid,
+  );
+  db.sql.prepare("insert into job_steps (job_id, key, result) values (?, 'output.checkout.1', ?)").run(
+    setupJob,
+    seal(config.sessionSecret, JSON.stringify([setupJournalSecret])),
+  );
+  db.sql.prepare("insert into run_publications (run_id, tries, due, error) values (?, 12, '9999', ?)").run(
+    run,
+    `publish failed with ${PLAIN.access} and ${PLAIN.output}`,
+  );
+  db.sql.prepare("update projects set setup='failed', setup_error=?, notes=?, recipe=?, access_recipe=?, branches=? where id=?").run(
+    `setup failed with ${PLAIN.access} and ${setupJournalSecret}`,
+    straddlingNotes,
+    proposedRecipe,
+    approvedRecipe,
+    `main,cfg-${PLAIN.access}`,
+    p,
+  );
+
+  // GET /api/projects/:id (including for a separate user with read access) must redact recipe, access_recipe, branches, access_policy, kits, publicationError, setup_error, notes, and jobs.
+  const reader = db.upsertUser({ github_id: 2, login: "reader", name: "R", avatar: null });
+  db.setRepos(reader.id, [{ role: "read", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
+  db.createSession("r".repeat(64), reader.id);
+  for (const [who, cookie] of [["owner", "o".repeat(64)], ["reader", "r".repeat(64)]] as const) {
+    const pageRes = await server.request(`/api/projects/${p}`, { headers: { Cookie: `gs=${cookie}`, "x-gespann": "1" } });
+    assert.equal(pageRes.status, 200);
+    const pageBody = await pageRes.text();
+    const parsed = JSON.parse(pageBody) as {
+      branches: string[];
+      recipe_branches: string[];
+      access_policy: { entries: unknown[] | null; proposed: { entries: unknown[] } | null };
+      kits: { used: unknown[] };
+      runs: { publicationError: string | null }[];
+    };
+    assert.ok(parsed.branches.length > 0 && parsed.recipe_branches.length > 0, "branch lists populated");
+    assert.ok((parsed.access_policy.entries?.length ?? 0) > 0 && (parsed.access_policy.proposed?.entries.length ?? 0) > 0, "policy entries & proposed populated");
+    assert.ok(parsed.kits.used.length > 0, "kits.used populated");
+    assert.match(parsed.runs[0]?.publicationError ?? "", /\[redacted run credential/);
+    assert.equal(pageBody.includes(setupJournalSecret), false, `GET /api/projects/:id (${who}) leaked journaled setup secret`);
+    assert.equal(pageBody.includes(PLAIN.output), false, `GET /api/projects/:id (${who}) leaked run journal secret`);
+    assert.equal(pageBody.includes(PLAIN.access), false, `GET /api/projects/:id (${who}) leaked stored secret`);
+    assert.match(pageBody, /\[redacted run credential/, `GET /api/projects/:id (${who}) missing redaction marker`);
+  }
+
+  // MCP setup_status (both overview and per-project detail) must redact BEFORE slicing notes (4000) and log_tail (60 lines).
+  const { token } = db.createToken(owner.id, "mcp-check");
+  const mcpCall = async (args: Record<string, unknown>) => {
+    const res = await server.request("/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "setup_status", arguments: args } }),
+    });
+    assert.equal(res.status, 200);
+    return res.text();
+  };
+  for (const [label, args] of [["overview", {}], ["projectSetup", { repo: "acme/shop" }]] as const) {
+    const body = await mcpCall(args);
+    if (label === "projectSetup") assert.match(body, /OTHER_API_KEY/, "missing service is listed");
+    assert.equal(body.includes(setupJournalSecret), false, `MCP setup_status (${label}) leaked journaled setup secret`);
+    assert.equal(body.includes(splitPrefix), false, `MCP setup_status (${label}) leaked truncated prefix of journaled setup secret`);
+    assert.equal(body.includes(splitSuffix), false, `MCP setup_status (${label}) leaked truncated suffix of journaled setup secret`);
+    assert.equal(body.includes(PLAIN.access), false, `MCP setup_status (${label}) leaked stored secret`);
+    assert.match(body, /\[redacted run credential/, `MCP setup_status (${label}) missing redaction marker`);
+  }
+
+  // Setup failure alert mail must redact BEFORE truncating reason at 600 chars.
+  db.sql.prepare("update users set email='owner@example.test' where id=?").run(owner.id);
+  const sent: { text: string }[] = [];
+  await alertJobEnded({ db, config, mailer: { sends: true, send: async (m) => { sent.push(m); } } }, setupJob);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.text.includes(setupJournalSecret), false, "alert mail leaked journaled setup secret");
+  assert.equal(sent[0]!.text.includes(splitPrefix), false, "alert mail leaked truncated prefix across 600-char boundary");
+  assert.match(sent[0]!.text, /\[redacted /);
 });

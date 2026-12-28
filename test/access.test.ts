@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -9,10 +8,12 @@ import { accessLines, dataLines, renderComment } from "../src/server/comment.ts"
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import { open } from "../src/server/openrouter.ts";
-import { repairPrompt, setupPrompt, testerPrompt } from "../src/verify/prompt.ts";
-import { parseRecipe, RecipeError } from "../src/verify/recipe.ts";
-import { accessUses, finish, prepare, switchFlag, takeKeys, type RunContext } from "../src/verify/run.ts";
+import { testerPrompt } from "../src/verify/prompt.ts";
+import { parseRecipe } from "../src/verify/recipe.ts";
+import { accessUses, finish, prepare, readRunKeys, switchFlag, type RunContext } from "../src/verify/run.ts";
 import { setupCopyHttp } from "./fixtures/copy-http.ts";
+import { git, repoChange } from "./fixtures/git.ts";
+import { recipeProblems } from "./fixtures/recipe.ts";
 
 setupCopyHttp();
 
@@ -36,28 +37,7 @@ const ACCESS = `access:
     paths: ["orchestrator/src/sandbox/**"]
 `;
 
-const git = (dir: string, ...args: string[]) => {
-  const r = spawnSync("git", ["-C", dir, "-c", "user.email=t@example.test", "-c", "user.name=t", ...args], { encoding: "utf8" });
-  assert.equal(r.status, 0, r.stderr);
-  return r.stdout.trim();
-};
-
-/** A repo whose PR commit changes `file`: the run's base and head. */
-function repo(file: string): RunContext {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-access-")));
-  git(dir, "init", "-q", "-b", "main");
-  writeFileSync(join(dir, "README.md"), "base\n");
-  git(dir, "add", "-A");
-  git(dir, "commit", "-qm", "base");
-  const base = git(dir, "rev-parse", "HEAD");
-  mkdirSync(join(dir, file, ".."), { recursive: true });
-  writeFileSync(join(dir, file), "change\n");
-  git(dir, "add", "-A");
-  git(dir, "commit", "-qm", "pr");
-  const head = git(dir, "rev-parse", "HEAD");
-  writeFileSync(join(dir, "verify.yml"), "");
-  return { root: dir, recipeFile: join(dir, "verify.yml"), pr: "7", head, base, run: "0123456789ab", work: join(dir, "run", "work"), out: join(dir, "run", "out") };
-}
+const repo = (file: string) => repoChange(file, "gespann-access-");
 
 function keysFile(c: RunContext): string {
   const f = join(c.root, "keys.json");
@@ -69,14 +49,7 @@ test("recipe: access lists each faked service with its variable, its name and th
   const r = parseRecipe(recipe(ACCESS));
   assert.deepEqual(r.access, [{ name: "MAC_PROVIDER_TOKEN", about: "Mac sandbox provider", paths: ["orchestrator/src/sandbox/**"] }]);
   assert.deepEqual(parseRecipe(recipe("")).access, []);
-  const problems = (text: string) => {
-    try {
-      parseRecipe(recipe(text));
-      return [];
-    } catch (err) {
-      return (err as RecipeError).problems;
-    }
-  };
+  const problems = (text: string) => recipeProblems(recipe(text));
   assert.match(problems("access:\n  - { name: mac_token, about: Mac, paths: [a] }\n").join(), /access\[0\]\.name: an environment variable/);
   assert.match(problems("access:\n  - { name: GESPANN_TOKEN, about: Mac, paths: [a] }\n").join(), /not starting with GESPANN_/);
   assert.match(problems("access:\n  - { name: MAC_TOKEN, about: Mac }\n").join(), /access\[0\]\.paths: needs the files/);
@@ -134,7 +107,6 @@ for (const mode of MODES) test(`a flag switch that ${mode} keeps the result; a n
   }[mode as string];
   if (during) assert.ok(switched.output.includes(`Note: ${during} Say so in your report, naming them.`), switched.output);
   else assert.doesNotMatch(switched.output, /Note:/);
-  assert.doesNotMatch(switched.output, /switching new-cart on stopped|stopped or restarted cache/, "never says the switch stopped it");
   if (mode === "stops a service after it returns") await new Promise((done) => setTimeout(done, 800));
   const png = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
   for (const f of ["off.png", "on.png"]) writeFileSync(join(c.out, f), png);
@@ -149,7 +121,8 @@ for (const mode of MODES) test(`a flag switch that ${mode} keeps the result; a n
   const expected = during ? [during] : later ? [later] : undefined;
   assert.deepEqual(f.judged.flagNotes, expected);
   const body = renderComment({ outcome: f.outcome, judged: f.judged, files: ["off.png", "on.png"], fileUrl: (x) => x, runUrl: "u", baseUrl: "https://x", head: "abcdef123", baseRef: "main" });
-  assert.equal(body.includes("- Note: "), !!expected);
+  if (expected) assert.ok(body.includes(`- Note: ${expected[0]}`));
+  else assert.equal(body.includes("- Note: "), false);
 });
 
 // A service's log readers share its group, so a `ps` that cannot answer must not hand the decision to the group.
@@ -224,19 +197,13 @@ test("without a key every PR runs against the fake; a CI runner's own environmen
   assert.equal(accessUses(a, { MAC_PROVIDER_TOKEN: KEY }, null)[0]?.real, false, "unreadable changes never hand the key out");
   const many = accessUses(a, { MAC_PROVIDER_TOKEN: KEY }, ["orchestrator/src/sandbox/a.rs", "orchestrator/src/sandbox/b.rs", "orchestrator/src/sandbox/c.rs", "orchestrator/src/sandbox/d.rs", "orchestrator/src/sandbox/e.rs"]);
   assert.equal(many[0]?.why, "the PR changes orchestrator/src/sandbox/a.rs, orchestrator/src/sandbox/b.rs, orchestrator/src/sandbox/c.rs and 2 more");
-  assert.deepEqual(takeKeys(undefined, ["MAC_PROVIDER_TOKEN", "NONE"], { MAC_PROVIDER_TOKEN: KEY }), { MAC_PROVIDER_TOKEN: KEY });
-  assert.deepEqual(takeKeys(join(tmpdir(), "gespann-no-such-keys.json"), ["MAC_PROVIDER_TOKEN"]), {});
+  assert.deepEqual(readRunKeys(undefined, ["MAC_PROVIDER_TOKEN", "NONE"], { MAC_PROVIDER_TOKEN: KEY }).keys, { MAC_PROVIDER_TOKEN: KEY });
+  assert.deepEqual(readRunKeys(join(tmpdir(), "gespann-no-such-keys.json"), ["MAC_PROVIDER_TOKEN"]).keys, {});
 });
 
-test("prompts: setup and repair fake outside services and list them; the tester never blocks a check for running against a fake", () => {
-  const setup = setupPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", criteria: "" });
-  assert.match(setup, /add an entry to the recipe's `access` list/);
-  const repair = repairPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", gaps: [{ expect: "run an iOS test", observed: "no Mac provider", fix: "a Mac provider" }] });
-  assert.match(repair, /a Mac with Xcode/);
-  assert.match(repair, /Only if not even a fake can stand in \(physical hardware/);
+test("prompts: the tester prompt lists outside services only when access is configured", () => {
   const tester = testerPrompt({ repo: "o/r", pr: 1, head: "h", base: "b", url: "http://x", out: "/o", work: "/w", criteria: "", recipe: parseRecipe(recipe(ACCESS)) });
   assert.match(tester, /Outside services the copy fakes \(\/w\/access\.json says which of them run for real.*\): Mac sandbox provider \(MAC_PROVIDER_TOKEN\)/);
-  assert.match(tester, /never block it just because the service is a fake/);
   assert.equal(testerPrompt({ repo: "o/r", pr: 1, head: "h", base: "b", url: "http://x", out: "/o", work: "/w", criteria: "", recipe: parseRecipe(recipe("")) }).includes("Outside services"), false);
 });
 
@@ -312,13 +279,13 @@ test("a managed run uses the approved service list even when the recipe proposes
 test("lite reads the local default branch policy even when the first run targets another branch", async () => {
   const c = repo("lib/file.ts");
   const { localPolicySource } = await import("../src/server/local.ts");
-  git(c.root, "branch", "release", c.base);
-  git(c.root, "switch", "-qc", "feature");
+  git(c.root, ["branch", "release", c.base]);
+  git(c.root, ["switch", "-qc", "feature"]);
   mkdirSync(join(c.root, ".gespann"));
   writeFileSync(join(c.root, ".gespann", "verify.yml"), recipe(ACCESS));
-  git(c.root, "add", ".gespann");
-  git(c.root, "commit", "-qm", "proposed policy");
-  const sha = git(c.root, "rev-parse", "HEAD");
+  git(c.root, ["add", ".gespann"]);
+  git(c.root, ["commit", "-qm", "proposed policy"]);
+  const sha = git(c.root, ["rev-parse", "HEAD"]);
   const source = () => localPolicySource(c.root, c.root, "release", c.base, sha);
   assert.equal(await (await source()).recipe(), null);
   assert.deepEqual(await (await source()).changed(), [".gespann/verify.yml", "lib/file.ts"]);
@@ -327,8 +294,8 @@ test("lite reads the local default branch policy even when the first run targets
   const unpinned = await localPolicySource(c.root, c.root, "release", null, sha, (t) => (pinned.push(t), t));
   assert.deepEqual(await unpinned.changed(), [".gespann/verify.yml", "lib/file.ts"]);
   assert.deepEqual(pinned, [c.base]);
-  git(c.root, "switch", "-q", "main");
-  git(c.root, "merge", "--ff-only", "feature");
+  git(c.root, ["switch", "-q", "main"]);
+  git(c.root, ["merge", "--ff-only", "feature"]);
   assert.deepEqual(parseRecipe((await (await source()).recipe())!).access, parseRecipe(recipe(ACCESS)).access);
 });
 

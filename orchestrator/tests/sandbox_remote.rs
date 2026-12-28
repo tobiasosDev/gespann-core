@@ -153,7 +153,7 @@ async fn every_call_is_one_request_of_the_protocol() {
     let (base, seen) = service(0).await;
     let r = Remote::connect(&base, TOKEN).await.unwrap();
     assert_eq!((r.kind(), r.home("sbx-1").as_str(), r.max_jobs(), r.min_poll()), ("cloud", "/home/user", Some(250), Duration::from_secs(5)));
-    assert_eq!((r.job_script("/home/user").as_deref(), r.tester_note().as_deref()), (Some("echo ready"), Some("use the browser tool")));
+    assert_eq!((r.job_script().as_deref(), r.tester_note().as_deref()), (Some("echo ready"), Some("use the browser tool")));
 
     let id = r.create(CreateOpts { name: "gespann-acme-shop".into(), purpose: Purpose::Project, labels: vec![("gespann_project".into(), "7".into())], ttl_seconds: None }).await.unwrap();
     assert_eq!(id, "sbx-1");

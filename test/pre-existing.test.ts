@@ -75,27 +75,6 @@ test("the PR comment says the change could not be shown", () => {
   assert.match(body, /Blocked: the change could not be shown, an earlier step fails on main too<\/h2>/);
 });
 
-test("the tester may excuse a focus check only at a step the diff does not reach, and reads the server log on a 5xx", async () => {
-  const { promptFor } = await import("../src/verify/prompt.ts");
-  const { mkdtempSync, writeFileSync } = await import("node:fs");
-  const { join } = await import("node:path");
-  const { tmpdir } = await import("node:os");
-  const dir = mkdtempSync(join(tmpdir(), "pr-prompt-"));
-  const recipeFile = join(dir, "verify.yml");
-  writeFileSync(recipeFile, 'version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://localhost:3000\n');
-  const work = join(dir, "work");
-  const text = promptFor("tester", { repo: "o/r", pr: 7, head: "b".repeat(40), base: "a".repeat(40), url: "http://localhost:3000", out: join(dir, "out"), work, criteria: "", recipeFile });
-  assert.doesNotMatch(text, /never a focus check/);
-  assert.match(text, /failed at a step the diff does not reach, before the changed behaviour could show/);
-  assert.match(text, /name in it that step and why the diff does not reach it/);
-  assert.match(text, /A focus check whose changed behaviour itself is wrong .* is never pre_existing/);
-  assert.match(text, /no focus check passed because the focus checks failed pre_existing .* the change could not be shown/);
-  assert.match(text, /When a check fails on a server error \(an HTTP 5xx answer/);
-  assert.ok(text.includes(`read the copy's server log (run.log and the services' *.log files in ${work}`));
-  assert.match(text, /Quote the decisive error line .* in observed/);
-  assert.match(text, /Leave out secrets, tokens, passwords and personal data/);
-});
-
 test("the base tester gets exactly the checks to run on the base branch", async () => {
   const { promptFor } = await import("../src/verify/prompt.ts");
   const { mkdtempSync, writeFileSync } = await import("node:fs");

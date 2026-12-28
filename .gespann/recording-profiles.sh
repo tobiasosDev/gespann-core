@@ -113,7 +113,6 @@ case "$action" in
           profile_args=(--env ACCEPTANCE_ROUTING_PROFILE=1 --env SANDBOX_PROVIDER_BY_USER=acceptance-tester=ssh
             --env MAX_PARALLEL_JOBS=1)
           if [[ "$profile" == module-ssh ]]; then
-            profile_args+=(--env ACCEPTANCE_QUEUE_PROJECT=1)
             if [[ "${ACCEPTANCE_RUST_ONLY:-0}" == 1 ]]; then
               profile_args+=("${remote_args[@]}" --env ACCEPTANCE_REMOTE_KIND=fixture-module --env ACCEPTANCE_REMOTE_JOBS=1)
             else
@@ -161,7 +160,6 @@ case "$action" in
         --env "COPILOT_GITHUB_TOKEN=${COPILOT_GITHUB_TOKEN:-}" --env "CODEX_AUTH_JSON=${CODEX_AUTH_JSON:-}" --env "GITHUB_COMPARE_TOKEN=${GITHUB_COMPARE_TOKEN:-}" \
         --env "ACCEPTANCE_ISSUE_GOALS=${ACCEPTANCE_ISSUE_GOALS:-0}" \
         --env "ACCEPTANCE_UPSTREAM_CI=${ACCEPTANCE_UPSTREAM_CI:-0}" \
-        --env "ACCEPTANCE_PR_GOAL=${ACCEPTANCE_PR_GOAL:-0}" \
         --env "ACCEPTANCE_CI_SCOPE=${ACCEPTANCE_CI_SCOPE:-0}" \
         --env "ACCEPTANCE_OPENROUTER=${ACCEPTANCE_OPENROUTER:-0}" \
         --env "ACCEPTANCE_FORK_ENDPOINT=${ACCEPTANCE_FORK_ENDPOINT:-0}" \

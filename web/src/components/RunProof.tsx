@@ -1,7 +1,7 @@
-import { ExternalLink, ImageOff, Maximize2 } from "lucide-react";
+import { ExternalLink, ImageOff } from "lucide-react";
 import { type CSSProperties, type ReactNode, useState } from "react";
 import { aspect, cutsOf, proofCut, type Size } from "../sizes.ts";
-import { type Shot, type ShotResult, ShotViewer } from "./Shots.tsx";
+import { type Shot, type ShotResult, ShotViewer, Zoom } from "./Shots.tsx";
 import { cn, MediaFrame, MediaImage } from "./ui.tsx";
 
 /**
@@ -31,15 +31,8 @@ export interface ProofShot {
  */
 export function ProofShots({ shots, files, src, label }: { shots: ProofShot[]; files: string[]; src: (f: string) => string; label?: (s: ProofShot) => ReactNode }) {
   const [open, setOpen] = useState<number | null>(null);
-  const rows = shots.map((s) => {
-    const cuts = cutsOf(files, s.file);
-    return { shot: s, cuts };
-  });
-  const flat: Shot[] = rows.flatMap(({ shot, cuts }) =>
-    cuts.length > 1
-      ? [...cuts].reverse().map((c) => ({ src: src(c.file), caption: `${c.size.name} ${c.size.width}x${c.size.height}: ${shot.caption}`, ...(shot.result ? { result: shot.result } : {}) }))
-      : [{ src: src(shot.file), caption: shot.caption, ...(shot.result ? { result: shot.result } : {}) }],
-  );
+  const rows = shots.map((s) => ({ shot: s, cuts: cutsOf(files, s.file) }));
+  const flat = viewerShots(shots, files, src);
   let n = 0;
   return (
     <>
@@ -94,51 +87,6 @@ export function ProofShots({ shots, files, src, label }: { shots: ProofShot[]; f
       </div>
       {open !== null && <ShotViewer shots={flat} index={open} onIndex={setOpen} onClose={() => setOpen(null)} />}
     </>
-  );
-}
-
-function Zoom({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
-  return (
-    <MediaFrame as="button" type="button" onClick={onClick} aria-label={label} className="group relative w-full cursor-zoom-in transition-colors hover:border-info/60">
-      {children}
-      <span className="pointer-events-none absolute right-2 bottom-2 inline-flex size-8 items-center justify-center rounded-md border border-stage-foreground/15 bg-stage/60 text-stage-foreground backdrop-blur-sm transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100">
-        <Maximize2 className="size-4" />
-      </span>
-    </MediaFrame>
-  );
-}
-
-/** The largest cut of a screenshot of the mirror, or the screenshot itself: what a thumbnail shows. */
-export function thumbOf(files: string[], file: string): string {
-  return cutsOf(files, file).at(-1)?.file ?? file;
-}
-
-/**
- * A row of thumbnails under the proof, one per item with a screenshot. The selected one is outlined and its
- * caption is in full colour; the images themselves are never dimmed or tinted, so a customer's colours stay true.
- */
-export function ProofStrip({ items, selected, onSelect }: { items: { key: string; label: string; thumb: string; icon?: ReactNode }[]; selected: string; onSelect: (key: string) => void }) {
-  return (
-    <div className="flex gap-3 overflow-x-auto border-t border-border p-3">
-      {items.map((it) => {
-        const on = it.key === selected;
-        return (
-          <button key={it.key} type="button" aria-pressed={on} onClick={() => onSelect(it.key)} className="group w-36 shrink-0 cursor-pointer text-left">
-            <MediaImage
-              src={it.thumb}
-              alt=""
-              loading="lazy"
-              className="aspect-video w-full object-cover object-left-top"
-              frameClassName={cn("p-0.5", on ? "border-info ring-2 ring-info ring-offset-1 ring-offset-card" : "group-hover:border-muted-foreground")}
-            />
-            <span className={cn("mt-1.5 flex items-center gap-1.5 text-small", on ? "font-medium text-foreground" : "text-muted-foreground")}>
-              {it.icon}
-              <span className="truncate">{it.label}</span>
-            </span>
-          </button>
-        );
-      })}
-    </div>
   );
 }
 

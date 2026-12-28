@@ -1,8 +1,11 @@
 import type { Context, MiddlewareHandler } from "hono";
 
 /** Counts streamed bytes even when Content-Length is absent or disagrees. */
-export async function readBoundedBody(request: Request, maxBytes: number): Promise<Uint8Array<ArrayBuffer> | null> {
-  if (Number(request.headers.get("content-length")) > maxBytes) return null;
+export async function readBoundedBody(request: Pick<Request, "headers" | "body">, maxBytes: number): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (Number(request.headers.get("content-length")) > maxBytes) {
+    void request.body?.cancel().catch(() => {});
+    return null;
+  }
   const reader = request.body?.getReader();
   let bytes = new Uint8Array(0);
   if (!reader) return bytes;

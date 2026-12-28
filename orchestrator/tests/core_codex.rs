@@ -20,4 +20,5 @@ fn seal_and_open_round_trip_in_the_same_format() {
     assert_eq!(sealed.split('.').count(), 3, "iv.tag.body");
     assert_ne!(sealed, seal(SECRET, AUTH), "a fresh iv each time");
     assert_eq!(open(SECRET, &sealed).unwrap(), AUTH);
+    assert!(open(SECRET, "nope").is_err());
 }

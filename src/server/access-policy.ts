@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parseAccess, RecipeError, type Access } from "../verify/recipe.ts";
 import { accessUses, proxyMode, type AccessPolicy } from "../verify/access.ts";
 import type { Db, Project, Run } from "./db.ts";
-import { GithubError, GithubRateLimited, type Github } from "./github.ts";
+import { GithubError, GithubRateLimited, isRateLimit, type Github } from "./github.ts";
 import { localPolicySource } from "./local.ts";
 
 const POLICY_FILE = ".gespann/verify.yml";
@@ -24,7 +24,7 @@ export class PolicyUnavailable extends Error {
   }
 
   static from(err: unknown): PolicyUnavailable {
-    if (err instanceof GithubRateLimited || (err instanceof GithubError && (err.rateLimited || err.status === 429))) return new PolicyUnavailable(429, "rate limit");
+    if (err instanceof GithubRateLimited || (err instanceof GithubError && isRateLimit(err))) return new PolicyUnavailable(429, "rate limit");
     if (err instanceof GithubError && [401, 403].includes(err.status)) return new PolicyUnavailable(403, "permission denied");
     if ((err instanceof GithubError && [408, 504].includes(err.status)) ||
       (err instanceof Error && ["TimeoutError", "AbortError"].includes(err.name))) return new PolicyUnavailable(504, "timeout");

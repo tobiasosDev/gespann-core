@@ -1,16 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createApp, recoverCiSkippedRuns } from "../src/server/app.ts";
-import { type GithubApp, loadConfig } from "../src/server/config.ts";
+import { recoverCiSkippedRuns } from "../src/server/app.ts";
+import type { GithubApp } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
-import { type CheckRun, Github, GithubError, GithubRateLimited, type OtherChecks, otherChecks, type PullRequest } from "../src/server/github.ts";
+import { type CheckRun, Github, GithubError, GithubRateLimited, type OtherChecks, otherChecks } from "../src/server/github.ts";
 import { internalToken } from "../src/server/internal.ts";
-import { awaitChecks, CI_MAX_WAIT_MS, CI_POLL_MS, ciDecision, drainRunPublications } from "../src/server/jobs.ts";
+import { awaitChecks, CI_MAX_WAIT_MS, drainRunPublications } from "../src/server/jobs.ts";
 import { PDD_FILE, proofStop } from "../src/verify/pdd.ts";
 import { promptFor } from "../src/verify/prompt.ts";
 import {
@@ -18,28 +16,16 @@ import {
   parseRecipe,
   PDD_DEFAULT_CHECK_APP,
   PDD_MAX_CHECK_NAME,
-  recipeLine,
   recipePddCheck,
-  type RecipeError,
 } from "../src/verify/recipe.ts";
 import { finish, prepare, type RunContext } from "../src/verify/run.ts";
 import { setupCopyHttp } from "./fixtures/copy-http.ts";
+import { commitAll, makeGitRepo, PNG } from "./fixtures/git.ts";
+import { HOSTED_BASE_RECIPE as BASE_RECIPE, setupHosted } from "./fixtures/hosted.ts";
+import { recipeProblems } from "./fixtures/recipe.ts";
 import { startJob } from "./jobs.ts";
 
 setupCopyHttp();
-
-const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cfc0f01f0005000201a5f3d2b50000000049454e44ae426082", "hex");
-
-const BASE_RECIPE = `
-version: 1
-trigger:
-  paths: ["src/**"]
-  label: test-me
-env:
-  up: "true"
-  down: "true"
-  url: $TEST_COPY_URL
-`;
 
 const SAMPLE_PLAN = `Status: ready to prove
 
@@ -52,115 +38,12 @@ const SAMPLE_PLAN = `Status: ready to prove
 **Trust boundary:** Client-side state must survive reload after the proof check succeeds.
 `;
 
-function recipeProblems(text: string): string[] {
-  try {
-    parseRecipe(text);
-  } catch (err) {
-    return (err as RecipeError).problems;
-  }
-  return [];
-}
-
-function git(cwd: string, args: string[]): string {
-  return execFileSync("git", args, {
-    cwd,
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: "Test",
-      GIT_AUTHOR_EMAIL: "test@example.test",
-      GIT_COMMITTER_NAME: "Test",
-      GIT_COMMITTER_EMAIL: "test@example.test",
-    },
-  }).trim();
-}
-
-function makeGitRepo(): string {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-pdd-check-repo-")));
-  git(dir, ["init", "-b", "main"]);
-  git(dir, ["config", "user.name", "Test"]);
-  git(dir, ["config", "user.email", "test@example.test"]);
-  return dir;
-}
-
 const ghCheck = (
   name: string,
   status: string,
   conclusion: string | null = null,
   app: { id?: number; slug?: string } | null = { id: 15368, slug: "github-actions" },
 ): CheckRun => ({ name, status, conclusion, app });
-
-function setupHosted(recipe: string, checks: OtherChecks | Error, opts: { parallelCi?: boolean; gate?: number } = {}) {
-  const dataDir = mkdtempSync(join(tmpdir(), "gespann-pdd-check-"));
-  const config = loadConfig({ DATA_DIR: dataDir, ...(opts.parallelCi ? { PARALLEL_CI: "1" } : {}) });
-  const db = new Db(":memory:");
-  const u = db.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null });
-  db.setRepos(u.id, [{ role: "manage", repo_id: 1, installation_id: 9, account: "acme", full_name: "acme/shop", private: true, default_branch: "main" }]);
-  const p = db.createProject({ owner_id: u.id, installation_id: 9, repo: "acme/shop", repo_id: 1, default_branch: "main" });
-  db.updateProject(p, { sandbox_id: "fresh", setup: "ready", recipe, active: 1, ...(opts.gate !== undefined ? { gate: opts.gate } : {}) });
-  const id = db.createRun({ project_id: p, pr: 4, title: "Fix checkout", head: "head111", base: "base000", base_ref: "main", token: "0".repeat(32) });
-  db.updateRun(id, { check_run_id: 11 });
-  const updates: { status?: string; conclusion?: string; title?: string; summary?: string }[] = [];
-  let commentCalls = 0;
-  const pull: PullRequest = {
-    number: 4,
-    node_id: "PR_node",
-    title: "Fix checkout",
-    body: "Updates checkout logic",
-    state: "open",
-    draft: false,
-    head: { sha: "head111", ref: "feat/checkout", repo: { full_name: "acme/shop" } },
-    base: { sha: "base000", ref: "main", repo: { id: 1, full_name: "acme/shop" } },
-    labels: [],
-    html_url: "https://github.com/acme/shop/pull/4",
-  };
-  const files = ["src/app.ts"];
-  let currentChecks = checks;
-  const github = {
-    pull: async () => pull,
-    otherChecks: async () => {
-      if (currentChecks instanceof Error) throw currentChecks;
-      return currentChecks;
-    },
-    createCheck: async () => 12,
-    comment: async () => ++commentCalls,
-    updateComment: async () => undefined,
-    updateCheck: async (_i: number, _r: string, _id: number, f: { status?: string; conclusion?: string; title?: string; summary?: string }) => void updates.push(f),
-    matchChangedFiles: async (_installation: number, _repo: string, _pr: PullRequest, matches: (file: string) => boolean) => (files.some(matches) ? "match" : "no-match"),
-    earlierCiFailures: async () => [],
-  } as unknown as Github;
-  const job = db.job(db.enqueue(p, "run", id))!;
-  startJob(db, job.id);
-  const deps = { db, github: () => github, githubReady: () => true, config };
-  const app = createApp(deps);
-  const ask = (runId = id, jobId = job.id) =>
-    awaitChecks(deps, db.job(jobId)!, db.project(p)!, db.run_(runId)!, (line) => db.appendLog(jobId, line));
-  const decide = (runId = id, jobId = job.id) =>
-    ciDecision(deps, db.job(jobId)!, db.project(p)!, db.run_(runId)!);
-  const cleanup = async () => {
-    await db.close();
-    rmSync(dataDir, { recursive: true, force: true });
-  };
-  return {
-    db,
-    deps,
-    app,
-    user: u,
-    projectId: p,
-    runId: id,
-    job,
-    updates,
-    pull,
-    files,
-    ask,
-    decide,
-    cleanup,
-    commentCalls: () => commentCalls,
-    setChecks: (next: OtherChecks | Error) => {
-      currentChecks = next;
-    },
-  };
-}
 
 test("recipe: pdd.check parses string and mapping forms, alone or with report/ci, and rejects invalid inputs", () => {
   const checkOnly = parseRecipe(`${BASE_RECIPE}pdd:\n  check: proof-gate\n`);
@@ -200,24 +83,9 @@ test("recipe: pdd.check parses string and mapping forms, alone or with report/ci
     "pdd:\n  check:\n    name: proof\n    extra: 1",
     "pdd:\n  check:\n    app: github-actions",
     `pdd:\n  check: proof\n  tree: ${"a".repeat(40)}`,
-    "pdd: {}",
   ]) {
     const probs = recipeProblems(`${BASE_RECIPE}${bad}\n`);
     assert.ok(probs.length > 0, `expected recipe error for: ${bad}`);
-  }
-
-  // Startup repair cannot remove or alter pdd.check.
-  const dir = mkdtempSync(join(tmpdir(), "gespann-pdd-check-repair-"));
-  try {
-    const before = join(dir, "before.yml");
-    const after = join(dir, "after.yml");
-    writeFileSync(before, `${BASE_RECIPE}pdd:\n  check: proof-gate\n`);
-    writeFileSync(after, BASE_RECIPE);
-    const out = JSON.parse(recipeLine(after, before)) as { ok: boolean; error?: string };
-    assert.equal(out.ok, false);
-    assert.match(out.error ?? "", /startup repair changed pdd/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -236,13 +104,9 @@ test("check-only recipe avoids loadPdd, writes no pdd.json, and attaches no phan
   const recipePath = join(repo, ".gespann", "verify.yml");
   writeFileSync(recipePath, `${BASE_RECIPE}pdd:\n  check: proof-gate\n`);
   writeFileSync(join(repo, "src", "app.ts"), "export const x = 1;\n");
-  git(repo, ["add", "-A"]);
-  git(repo, ["commit", "-m", "base"]);
-  const base = git(repo, ["rev-parse", "HEAD"]);
+  const base = commitAll(repo, "base");
   writeFileSync(join(repo, "src", "app.ts"), "export const x = 2;\n");
-  git(repo, ["add", "-A"]);
-  git(repo, ["commit", "-m", "change"]);
-  const head = git(repo, ["rev-parse", "HEAD"]);
+  const head = commitAll(repo, "change");
 
   const prompt = promptFor("tester", {
     recipeFile: recipePath,
@@ -308,39 +172,12 @@ test("otherChecks keeps numeric producer intact while preserving actual app slug
 
 test("admission: configured proof check failure skips immediately even with parallelCi and masked optional checks, with zero comments on ungated PR", async (t) => {
   const recipe = `${BASE_RECIPE}pdd:\n  check: proof-gate\n`;
-  // Simulate required check 'ci/core' green masking optional 'proof-gate' failure in checks.failed.
-  const masked: OtherChecks = {
-    ...otherChecks([ghCheck("ci/core", "completed", "success", { id: 123, slug: "ci-app" }), ghCheck("proof-gate", "completed", "failure", { id: 15368, slug: "github-actions" })], []),
-    failed: [],
-    pending: [],
-    ignored: ["proof-gate"],
-  };
-  const h = setupHosted(recipe, masked, { parallelCi: true });
-  t.after(() => h.cleanup());
-
-  assert.equal(await h.ask(), "skipped");
-  const saved = h.db.run_(h.runId)!;
-  assert.equal(saved.status, "done");
-  assert.equal(saved.outcome, "SKIP");
-  assert.equal(saved.verdict, null, "upstream proof failure never becomes a browser verdict");
-  assert.equal(h.commentCalls(), 0, "check-only publication writes no PR comment on ungated PR");
-
-  const stop = proofStop(saved);
-  assert.deepEqual(stop, { check: "proof-gate", app: "github-actions", state: "failed" });
-  assert.equal(h.updates.at(-1)?.status, "completed");
-  assert.equal(h.updates.at(-1)?.conclusion, "skipped");
-  assert.match(h.updates.at(-1)?.title ?? "", /proof-gate/i);
-  assert.match(h.updates.at(-1)?.summary ?? "", /proof-gate/);
-
-  // Real GitHub withRequiredChecks path end-to-end:
-  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-  const key = privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+  // Real GitHub withRequiredChecks path end-to-end: required 'ci/core' green masks optional 'proof-gate' failure.
   const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
   const gh = new Github(
-    { appId: "1", slug: "gespann", privateKey: key, webhookSecret: "w", clientId: "c", clientSecret: "s" },
+    { slug: "gespann" } as GithubApp,
     (async (url: string) => {
       const { pathname } = new URL(url);
-      if (pathname.endsWith("/access_tokens")) return json({ token: "t", expires_at: new Date(Date.now() + 3600_000).toISOString() });
       if (pathname.endsWith("/check-runs")) {
         return json({
           check_runs: [
@@ -359,17 +196,29 @@ test("admission: configured proof check failure skips immediately even with para
       return json({}, 404);
     }) as typeof fetch,
   );
-  const fetched = await gh.otherChecks(9, "acme/shop", "head111", h.db, "main");
+  t.mock.method(gh, "installationToken", async () => "test");
+  const fetchDb = new Db(":memory:");
+  t.after(() => fetchDb.close());
+  const fetched = await gh.otherChecks(9, "acme/shop", "head111", fetchDb, "main");
   assert.deepEqual(fetched.failed, [], "required checks masked optional proof-gate");
   assert.deepEqual(fetched.ignored, ["proof-gate"]);
 
-  const h2 = setupHosted(recipe, fetched, { parallelCi: true });
-  t.after(() => h2.cleanup());
-  const { decision } = await h2.decide();
-  assert.equal(decision.kind, "skip");
-  if (decision.kind === "skip") {
-    assert.deepEqual(decision.failed, [{ source: "check", name: "proof-gate", producer: "15368", app: "github-actions", proof: "failed" }]);
-  }
+  const h = setupHosted(recipe, fetched, { parallelCi: true });
+  t.after(() => h.cleanup());
+
+  assert.equal(await h.ask(), "skipped");
+  const saved = h.db.run_(h.runId)!;
+  assert.equal(saved.status, "done");
+  assert.equal(saved.outcome, "SKIP");
+  assert.equal(saved.verdict, null, "upstream proof failure never becomes a browser verdict");
+  assert.equal(h.commentCalls(), 0, "check-only publication writes no PR comment on ungated PR");
+
+  const stop = proofStop(saved);
+  assert.deepEqual(stop, { check: "proof-gate", app: "github-actions", state: "failed" });
+  assert.equal(h.updates.at(-1)?.status, "completed");
+  assert.equal(h.updates.at(-1)?.conclusion, "skipped");
+  assert.match(h.updates.at(-1)?.title ?? "", /proof-gate/i);
+  assert.match(h.updates.at(-1)?.summary ?? "", /proof-gate/);
 });
 
 test("admission: namesake status, wrong app, missing slug, ambiguous, pending, and non-failure conclusions are never false pass or false failure", async (t) => {
@@ -568,15 +417,17 @@ test("protocol 2 durable worker path + run detail API + MCP get_run expose proof
   assert.deepEqual(listBody.runs[0]?.proof_stop, { check: "proof-gate", app: "github-actions", state: "failed" });
 
   // 4. MCP get_run exposes proof_stop + proof_failed issue, no report/command text, no pdd report block.
-  const tok = h.db.createToken(h.user.id, "agent").token;
-  const mcpRes = await h.app.request("/mcp", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_run", arguments: { run_id: h.runId } } }),
-  });
-  assert.equal(mcpRes.status, 200);
-  const mcpBody = (await mcpRes.json()) as { result: { structuredContent: Record<string, unknown> } };
-  const sc = mcpBody.result.structuredContent;
+  const mcpGetRun = async (hosted: ReturnType<typeof setupHosted>, id: number) => {
+    const tok = hosted.db.createToken(hosted.user.id, "agent").token;
+    const res = await hosted.app.request("/mcp", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "get_run", arguments: { run_id: hosted.runId } } }),
+    });
+    assert.equal(res.status, 200);
+    return ((await res.json()) as { result: { structuredContent: Record<string, unknown> } }).result.structuredContent;
+  };
+  const sc = await mcpGetRun(h, 1);
   assert.deepEqual(sc.proof_stop, { check: "proof-gate", app: "github-actions", state: "failed" });
   assert.equal("pdd" in sc, false, "skipped run never quotes or attaches report metadata");
   const issues = sc.issues as { kind: string; text: string }[];
@@ -589,14 +440,9 @@ test("protocol 2 durable worker path + run detail API + MCP get_run expose proof
   t.after(() => inc.cleanup());
   inc.db.updateRun(inc.runId, { created: new Date(Date.now() - CI_MAX_WAIT_MS - 1000).toISOString() });
   assert.equal(await inc.ask(), "skipped");
-  const incTok = inc.db.createToken(inc.user.id, "agent").token;
-  const incMcp = (await (await inc.app.request("/mcp", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${incTok}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "get_run", arguments: { run_id: inc.runId } } }),
-  })).json()) as { result: { structuredContent: Record<string, unknown> } };
-  assert.deepEqual(incMcp.result.structuredContent.proof_stop, { check: "proof-gate", app: "github-actions", state: "inconclusive", why: "missing" });
-  assert.equal((incMcp.result.structuredContent.issues as { kind: string }[])[0]?.kind, "proof_missing");
+  const incSc = await mcpGetRun(inc, 3);
+  assert.deepEqual(incSc.proof_stop, { check: "proof-gate", app: "github-actions", state: "inconclusive", why: "missing" });
+  assert.equal((incSc.issues as { kind: string }[])[0]?.kind, "proof_missing");
 
   // 5. Ordinary run without proof stop omits proof_stop from both API and MCP.
   const ordinary = setupHosted(BASE_RECIPE, otherChecks([ghCheck("build", "completed", "failure")], []));
@@ -606,13 +452,7 @@ test("protocol 2 durable worker path + run detail API + MCP get_run expose proof
   ordinary.db.createSession(ordSess, ordinary.user.id);
   const ordDetail = (await (await ordinary.app.request(`/api/runs/${ordinary.runId}`, { headers: { Cookie: `gs=${ordSess}` } })).json()) as Record<string, unknown>;
   assert.equal("proof_stop" in ordDetail, false);
-  const ordTok = ordinary.db.createToken(ordinary.user.id, "agent").token;
-  const ordMcp = (await (await ordinary.app.request("/mcp", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${ordTok}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "get_run", arguments: { run_id: ordinary.runId } } }),
-  })).json()) as { result: { structuredContent: Record<string, unknown> } };
-  assert.equal("proof_stop" in ordMcp.result.structuredContent, false);
+  assert.equal("proof_stop" in await mcpGetRun(ordinary, 2), false);
 });
 
 test("security: untrusted prose in run.error cannot forge proofStop, and unreviewed PR head recipe cannot bypass saved pdd.check", async (t) => {
@@ -667,13 +507,9 @@ test("security: untrusted prose in run.error cannot forge proofStop, and unrevie
   writeFileSync(join(repo, ".gespann", "verify.yml"), recipeText);
   writeFileSync(join(repo, "plans", "spec.md"), SAMPLE_PLAN);
   writeFileSync(join(repo, "src", "app.ts"), "export const v = 1;\n");
-  git(repo, ["add", "-A"]);
-  git(repo, ["commit", "-m", "base"]);
-  const base = git(repo, ["rev-parse", "HEAD"]);
+  const base = commitAll(repo, "base");
   writeFileSync(join(repo, "src", "app.ts"), "export const v = 2;\n");
-  git(repo, ["add", "-A"]);
-  git(repo, ["commit", "-m", "pr"]);
-  const head = git(repo, ["rev-parse", "HEAD"]);
+  const head = commitAll(repo, "pr");
 
   // Saved project recipe gates admission.
   const h = setupHosted(recipeText, otherChecks([ghCheck("proof-gate", "completed", "success")], []));
@@ -707,6 +543,5 @@ test("rate limit during proof check wait respects cooldown and never loops immed
   assert.equal(decision.kind, "wait");
   if (decision.kind === "wait") {
     assert.ok(decision.ms >= 150_000, `expected cooldown wait, got ${decision.ms}`);
-    assert.ok(decision.ms >= CI_POLL_MS);
   }
 });

@@ -1,16 +1,7 @@
 import { expect, test as base } from "@playwright/test";
-import { startDemoServer } from "./demo-server.mjs";
+import { demoFixture } from "./demo-server.mjs";
 
-const test = base.extend({
-  demo: [async ({}, use) => {
-    const demo = await startDemoServer();
-    try {
-      await use(demo);
-    } finally {
-      await demo.close();
-    }
-  }, { scope: "worker" }],
-});
+const test = base.extend({ demo: demoFixture() });
 
 /** Opens the demo run and answers its recording through `answer`. */
 async function openRun({ page, context, demo }, answer) {

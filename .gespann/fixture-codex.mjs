@@ -12,7 +12,7 @@ import { claimRetry, isMixedRetry, mixedRetrySupported, repairRetry, retryArmed,
 import { appGeneration, failingDemoTestFile, readOptional, waitForRelease } from "./restart-state.mjs";
 import { captureMirror, captureViewport, displayWindow, requestedScreens } from "./viewport-proof.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
-import { redisDemo, setupKitNames } from "./fixture-setup.mjs";
+import { setupKitNames } from "./fixture-setup.mjs";
 import { blockedFixture, goalPromptGap, performancePr, readHeadingGoal, readPerformanceGoal, testsDemoPr, testsHeadingFixture } from "./fixture-goal.mjs";
 import { requestSpeedDetail, requestSpeedPath, requestSpeedPulls, requestSpeedSupported, requestSpeedWhat } from "./fixture-request-speed.mjs";
 import { beforeAfterMode, checkoutExpect, checkoutModes, observeCheckout } from "./fixture-checkout.mjs";
@@ -318,15 +318,6 @@ if (args[0] === "app-server") {
   }
   const provider = captureProfile ?? process.env.ACCEPTANCE_SANDBOX_KIND;
   console.log(provider ? `Local Codex fixture (${provider})` : "Local Codex fixture");
-} else if (args[0] === "exec" && args.includes("Reply with OK.")) {
-  const path = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "auth.json");
-  const auth = JSON.parse(readFileSync(path, "utf8"));
-  if (!auth.fixture || auth.tokens?.refresh_token !== "fixture-refresh-token") throw new Error("Invalid fixture refresh token");
-  const claims = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 86400 })).toString("base64url");
-  auth.tokens.access_token = `fixture.${claims}.fixture`;
-  auth.last_refresh = new Date().toISOString();
-  writeFileSync(path, JSON.stringify(auth), { mode: 0o600 });
-  console.log("Fixture Codex refreshed its sign-in.");
 } else if (args[0] === "exec") {
   const output = args[args.indexOf("-o") + 1];
   if (process.env.ACCEPTANCE_SANDBOX_KIND === "fixture-macos") {
@@ -446,27 +437,18 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     const out = join(dirname(work), "out");
     if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(url)) throw new Error("Expected the local demo URL");
     const prompt = readFileSync(0, "utf8");
-    if (prompt.startsWith("You check whether failures are already on the base branch of acceptance-fixture/gespann-demo. The tester of pull request #42 ") ||
-        prompt.startsWith("You show how the base branch of acceptance-fixture/gespann-demo looked before pull request #42.")) {
-      const verdict = await retestCheckoutOnBase(prompt, url, mirror, out);
-      writeFileSync(join(out, "verdict.json"), JSON.stringify(verdict) + "\n");
-      writeFileSync(last, verdict.summary + "\n");
-      process.exit(0);
-    }
-    const quoteScenario = quoteProxySupported && quoteScenarios.find(({ number }) =>
-      prompt.startsWith(`You are the independent tester for pull request #${number} of acceptance-fixture/gespann-demo,`));
-    if (quoteScenario) {
-      const verdict = await checkQuote(quoteScenario, url, work, out);
-      writeFileSync(join(out, "verdict.json"), JSON.stringify(verdict) + "\n");
-      writeFileSync(last, verdict.summary + "\n");
-      process.exit(0);
-    }
     function finishFixture(verdict) {
       writeFileSync(join(out, "verdict.json"), JSON.stringify(verdict) + "\n");
       writeFileSync(last, verdict.summary + "\n");
       process.exit(0);
     }
-    const testsPr = (number) => testsDemoPr(prompt, number);
+    const testsPr = (number, repo) => testsDemoPr(prompt, number, repo);
+    if (prompt.startsWith("You check whether failures are already on the base branch of acceptance-fixture/gespann-demo. The tester of pull request #42 ") ||
+        prompt.startsWith("You show how the base branch of acceptance-fixture/gespann-demo looked before pull request #42.")) {
+      finishFixture(await retestCheckoutOnBase(prompt, url, mirror, out));
+    }
+    const quoteScenario = quoteProxySupported && quoteScenarios.find(({ number }) => testsPr(number));
+    if (quoteScenario) finishFixture(await checkQuote(quoteScenario, url, work, out));
     if (requestSpeedSupported) {
       if (requestSpeedPulls.some(({ number }) => testsPr(number))) {
         finishFixture(await checkRequestSpeed(prompt, url, mirror, out));
@@ -487,21 +469,15 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     if (testsPr(performancePr.number)) {
       finishFixture(await checkPerformance(prompt, url, mirror, work, out));
     }
-    let repairVerdict;
     if (mixedRepairSupported && testsPr(mixedRepairPr.number)) {
-      repairVerdict = await checkMixedRepair(prompt, url, out);
+      finishFixture(await checkMixedRepair(prompt, url, out));
     } else if (setupRepairSupported && (testsPr(setupRepairPr.number) || testsPr(repoRecipeRepairPr.number) || testsPr(startupRepairPr.number))) {
-      repairVerdict = await checkSetupRepair(url, out);
+      finishFixture(await checkSetupRepair(url, out));
     } else if (process.env.ACCEPTANCE_DATA_REPAIR === "1" && testsPr(47)) {
       const check = await checkRelease(url, out, "release-47.png");
-      repairVerdict = { verdict: check.result === "pass" ? "PASS" : "BLOCKED", summary: check.observed, checks: [check], proof: check.proof ?? [] };
+      finishFixture({ verdict: check.result === "pass" ? "PASS" : "BLOCKED", summary: check.observed, checks: [check], proof: check.proof ?? [] });
     }
-    if (repairVerdict) {
-      writeFileSync(join(out, "verdict.json"), JSON.stringify(repairVerdict) + "\n");
-      writeFileSync(last, repairVerdict.summary + "\n");
-      process.exit(0);
-    }
-    const redisPr = prompt.startsWith(`You are the independent tester for pull request #42 of ${redisDemo.full_name},`);
+    const redisPr = testsPr(42, "redis-demo");
     const headingFixture = testsHeadingFixture(prompt);
     if (!headingFixture && !redisPr && !testsPr(46)) {
       finishFixture(blockedFixture("Exercise the change described by the PR.",
@@ -526,7 +502,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     )];
     const issue = issues[0];
     const demoPr = testsPr(42);
-    if (prompt.startsWith("You are the independent tester for pull request #46 of acceptance-fixture/gespann-demo,")) {
+    if (testsPr(46)) {
       const signupUrl = new URL("/signup", url);
       const signup = await fetch(signupUrl);
       const closed = signup.ok && (await signup.text()).includes("<h1>Signups closed</h1>");
@@ -537,10 +513,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
       const flags = candidates.map(({ key }) => ({ flag: key, tested: false, why: "SIGNUPS_ENABLED is an installation operator setting, not a feature flag." }));
       recordOperatorPrompt(workLast, prompt, candidates);
       const summary = closed ? "Signups are closed by default as intended. The operator opt-in was not available on this copy." : "The intended default did not close signups.";
-      const verdict = { verdict: closed ? "PASS" : "FAIL", summary, checks: [{ expect: "Signups are closed by default.", observed: closed ? "The signup page shows Signups closed." : "The signup page did not show Signups closed.", result: closed ? "pass" : "fail", proof: [screenshot] }], ...(flags.length ? { flags } : {}), proof: [screenshot] };
-      writeFileSync(join(out, "verdict.json"), JSON.stringify(verdict) + "\n");
-      writeFileSync(last, summary + "\n");
-      process.exit(0);
+      finishFixture({ verdict: closed ? "PASS" : "FAIL", summary, checks: [{ expect: "Signups are closed by default.", observed: closed ? "The signup page shows Signups closed." : "The signup page did not show Signups closed.", result: closed ? "pass" : "fail", proof: [screenshot] }], ...(flags.length ? { flags } : {}), proof: [screenshot] });
     }
 
     const armed = secondTrySupported && demoPr && readOptional(retryArmed);
@@ -717,10 +690,7 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     const writeProgress = (now) => {
       const input = JSON.stringify({ checks: progressChecks, now });
       // As the prompt asks. The clips are cut by the times this command notes.
-      if (spawnSync("gespann", ["progress", work], { input, timeout: 15_000 }).status === 0) return;
-      const file = join(work, "progress.json");
-      writeFileSync(file + ".part", input + "\n");
-      renameSync(file + ".part", file);
+      execFileSync("gespann", ["progress", work], { input, timeout: 15_000 });
     };
     const progress = (result, observed) => {
       progressChecks[0] = { expect: headings[0].expect, result, focus: true, ...(observed ? { observed } : {}) };

@@ -18,16 +18,12 @@ function page(url, items, wrap = (rows) => rows) {
   return Response.json(wrap(items.slice((number - 1) * size, number * size)), { headers });
 }
 
-export function createCiFixture(saved, demoId) {
+export function createCiFixture(saved) {
   const known = new Set(saved.ciKnownCommits ?? []);
   const seededGreen = new Set(saved.ciGreenHeads ?? []);
   const history = new Map(saved.ciHistory ?? []);
   let limitedUntil = saved.ciLimitedUntil ?? 0;
   const key = (repoId, head) => `${repoId}:${head}`;
-  for (const [head, state] of saved.upstreamOverrides ?? []) {
-    if (!history.has(key(demoId, head))) history.set(key(demoId, head), [state]);
-  }
-  for (const commit of history.keys()) known.add(commit);
   const attempts = (repoId, head) => {
     const commit = key(repoId, head);
     return history.get(commit) ?? (seededGreen.has(commit) ? ["success"] : []);

@@ -1,19 +1,15 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { parseRecipe } from "../src/verify/recipe.ts";
-import { finish, prepare, runCaptured, type RunContext } from "../src/verify/run.ts";
+import { finish, prepare, runCaptured } from "../src/verify/run.ts";
 import { setupCopyHttp } from "./fixtures/copy-http.ts";
+import { runContext } from "./fixtures/run-context.ts";
 
 setupCopyHttp();
 
-function context(t: TestContext): RunContext {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "gespann-lifecycle-")));
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
-  return { root, recipeFile: join(root, "verify.yml"), pr: "1", head: "head", base: "base", run: "0123456789ab", work: join(root, "work"), out: join(root, "out") };
-}
+const context = (t: TestContext) => runContext(t, "gespann-lifecycle-");
 
 const BASE = `
 version: 1

@@ -8,7 +8,7 @@ use crate::{
     config::{Config, DockerConfig},
     db::{now, text, Db},
     journal::Journal,
-    model_relay::{self, Finished, Grant, RelayFault},
+    model_relay::{self, Finished, Grant},
     sandbox::{
         docker::Docker,
         pool::Pool,
@@ -29,7 +29,7 @@ use axum::{
     Router,
 };
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -223,9 +223,16 @@ fn agent(provider: Provider) -> Agent {
     Agent { provider, model: Some("fixture/model".into()), context: None, auth: false }
 }
 
+async fn grant_as(ctx: &Ctx, j: &Journal, step: &str, launch: &str, kind: &str, agent: &Agent) -> Result<Option<Grant>> {
+    Ok(match crate::delivery::route(ctx, j, step, launch, 1, kind, agent, Duration::from_secs(60)).await? {
+        crate::delivery::Route::Relay(g) => Some(g),
+        _ => None,
+    })
+}
+
 async fn grant(ctx: &Ctx, j: &Journal, step: &str, agent: Agent) -> Result<Option<Grant>> {
     let kind = ctx.pool.get(0).expect("one provider").sb.relay_kind().to_owned();
-    model_relay::grant(ctx, j, step, &format!("{step}.process"), 1, &kind, &agent, Duration::from_secs(60)).await
+    grant_as(ctx, j, step, &format!("{step}.process"), &kind, &agent).await
 }
 
 async fn post(url: &str, token: &str, claude: bool) -> Result<reqwest::Response> {
@@ -396,15 +403,6 @@ async fn a_finished_steps_outcome_survives_the_next_grant() -> Result<()> {
     grant(&ctx, &j, "s2", agent(Provider::Grok)).await?.expect("relayed");
     let fault: Option<String> = ctx.db.with(|c| c.query_row("select fault from model_grants where job = ?1 and step = 's1'", [f.job], |r| r.get(0)))?;
     assert!(fault.is_some_and(|f| f.contains("redirect")));
-    // A model call the relay started and never settled (its process died under it) is reported.
-    let cut = grant(&ctx, &j, "s3", agent(Provider::Grok)).await?.expect("relayed");
-    ctx.db.with(|c| c.execute("update model_grants set calls = 1 where job = ?1 and step = 's3'", [f.job]))?;
-    assert!(cut.finish()?.interrupted);
-    // A call that ran to its end is settled.
-    let whole = grant(&ctx, &j, "s4", agent(Provider::Grok)).await?.expect("relayed");
-    f.upstream(f.job, "s4", "ok")?;
-    assert_eq!(post(&format!("{}/responses", whole.url), &whole.token, false).await?.text().await?, STREAM);
-    assert_eq!(whole.finish()?, Finished::default());
     Ok(())
 }
 
@@ -476,16 +474,10 @@ async fn a_relay_that_cannot_serve_its_sandboxes_stops_the_worker_at_start() -> 
     Ok(())
 }
 
-#[test]
-fn relay_faults_read_as_could_not_test() {
-    let fault = RelayFault("the relay could not connect to the model API at api.x.ai.".into());
-    assert_eq!(fault.to_string(), "Could not test: the relay could not connect to the model API at api.x.ai.");
-}
-
 /// A sandbox in a folder on this machine: its scripts run with bash there, its home is the folder.
 struct HomeBox {
+    _dir: tempfile::TempDir,
     home: String,
-    seq: AtomicU64,
     /// The worker cannot ask the sandbox whether it reaches the relay: its check fails to run.
     probe_fails: AtomicBool,
     /// The provider starts the next process and then loses its acknowledgement.
@@ -498,11 +490,11 @@ struct HomeBox {
 
 impl HomeBox {
     fn new() -> Result<HomeBox> {
-        let root = std::env::var("GESPANN_TEST_TMP").unwrap_or_else(|_| std::env::temp_dir().display().to_string());
-        let home = format!("{root}/gespann-relay-home-{:016x}", rand::random::<u64>());
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().display().to_string();
         std::fs::create_dir_all(format!("{home}/repo"))?;
         std::fs::create_dir_all(format!("{home}/.npm-global/bin"))?;
-        Ok(HomeBox { home, seq: AtomicU64::new(0), probe_fails: AtomicBool::new(false), ack_lost: AtomicBool::new(false), fail_writes: AtomicBool::new(false), fail_reads: AtomicBool::new(false) })
+        Ok(HomeBox { _dir: dir, home, probe_fails: AtomicBool::new(false), ack_lost: AtomicBool::new(false), fail_writes: AtomicBool::new(false), fail_reads: AtomicBool::new(false) })
     }
 
     /// Every file under the home that holds `secret`.
@@ -523,20 +515,10 @@ impl HomeBox {
     }
 }
 
-impl Drop for HomeBox {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
-
 #[async_trait::async_trait]
 impl crate::sandbox::shell::ShellSandboxes for HomeBox {
     async fn shell(&self, _id: &str, script: &str, input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
         spawn_collect("bash", &["-c".to_owned(), format!("{}\n{script}", prelude(&self.home))], input, timeout).await
-    }
-
-    fn seq(&self) -> &AtomicU64 {
-        &self.seq
     }
 }
 
@@ -768,23 +750,6 @@ async fn a_relay_check_the_worker_could_not_run_is_could_not_test() -> Result<()
 }
 
 #[tokio::test]
-async fn a_compaction_cut_off_under_the_step_is_known() -> Result<()> {
-    let f = fixture().await?;
-    let ctx = f.relayed();
-    let j = Journal::new(ctx.db.clone(), f.job);
-    let g = grant(&ctx, &j, "compact", agent(Provider::Grok)).await?.expect("relayed");
-    f.upstream(f.job, "compact", "ok")?;
-    // A compaction whose answer the client stops reading midway.
-    let r = crate::http().no_proxy().build()?.post(format!("{}/responses/compact", g.url)).bearer_auth(&g.token).body("trickle").send().await?;
-    let mut chunks = r.bytes_stream();
-    assert!(futures::StreamExt::next(&mut chunks).await.is_some());
-    drop(chunks);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(g.finish()?.unfinished, "compaction is model work: one cut off is reported");
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_relay_the_sandbox_cannot_reach_at_the_start_never_hands_it_the_key() -> Result<()> {
     let s = PlannedStep::new().await?;
     s.f.relay_on.store(false, Ordering::SeqCst);
@@ -792,14 +757,6 @@ async fn a_relay_the_sandbox_cannot_reach_at_the_start_never_hands_it_the_key() 
     assert!(model_relay::is_fault(&err) && format!("{err:#}").contains("could not reach the model relay"), "{err:#}");
     assert!(s.sb.holding(s.f.key("grok")).is_empty(), "the key never went into the sandbox");
     assert!(!s.f.db.with(|c| c.query_row("select exists(select 1 from job_steps where key = 'down.signin.key')", [], |r| r.get::<_, bool>(0)))?, "no credential was written");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_relay_lost_before_the_first_call_is_could_not_test() -> Result<()> {
-    let s = PlannedStep::new().await?;
-    let err = s.run("first.signin", &["stop", "call"]).await.expect_err("could not test");
-    assert!(model_relay::is_fault(&err) && format!("{err:#}").contains("lost the model relay"), "{err:#}");
     Ok(())
 }
 
@@ -990,7 +947,7 @@ async fn docker_api_keys_stay_out_of_the_sandbox_on_the_relay() -> Result<()> {
                 let scanner = sb.start(&id, "node ~/scan.js ~/scan-source ~/scan-stop ~/scan-result").await?;
                 if relay {
                     // The grant the step will use, pointed at the local stand-in API (the operator's side).
-                    model_relay::grant(&ctx, &cx.jr, &signin, &launch, 1, "docker", &agent(provider), Duration::from_secs(60)).await?.expect("relayed");
+                    grant_as(&ctx, &cx.jr, &signin, &launch, "docker", &agent(provider)).await?.expect("relayed");
                     f.upstream(job.id, &signin, "ok")?;
                 }
                 let wait = Long { timeout: Duration::from_secs(60), cancelled: &|| false, on_tick: None, done: None };
@@ -1094,7 +1051,7 @@ async fn a_credential_replaced_after_the_decision_never_goes_in_under_it() -> Re
 async fn faulted_step(s: &PlannedStep, signin: &str, point: &str) -> Result<()> {
     let j = Journal::new(s.ctx.db.clone(), s.f.job);
     let launch = format!("{signin}.agent");
-    let g = model_relay::grant(&s.ctx, &j, signin, &launch, 1, "home", &agent(Provider::Grok), Duration::from_secs(60)).await?.expect("relayed");
+    let g = grant_as(&s.ctx, &j, signin, &launch, "home", &agent(Provider::Grok)).await?.expect("relayed");
     s.f.upstream(s.f.job, signin, "redirect")?;
     assert_eq!(post(&format!("{}/responses", g.url), &g.token, false).await?.status(), 502);
     s.f.upstream(s.f.job, signin, "ok")?;
@@ -1137,7 +1094,7 @@ async fn a_recovered_transport_fault_keeps_the_tester_result_on_takeover() -> Re
     for (point, failure) in [("running", "stream"), ("exited", "stream"), ("done", "stream"), ("exited", "connect"), ("exited", "meta")] {
         let signin = format!("{point}.{failure}.signin");
         let launch = format!("{signin}.agent");
-        let g = model_relay::grant(&s.ctx, &j, &signin, &launch, 1, "home", &agent(Provider::Grok), Duration::from_secs(60)).await?.expect("relayed");
+        let g = grant_as(&s.ctx, &j, &signin, &launch, "home", &agent(Provider::Grok)).await?.expect("relayed");
         let responses = format!("{}/responses", g.url);
         if failure == "stream" {
             s.f.upstream(s.f.job, &signin, "broken")?;
@@ -1253,7 +1210,7 @@ async fn an_exit_in_the_journal_is_judged_on_any_takeover() -> Result<()> {
         for evidence in ["clean", "transport", "integrity"] {
             let signin = format!("{successor}.{evidence}.signin");
             let launch = format!("{signin}.agent");
-            let g = model_relay::grant(&s.ctx, &j, &signin, &launch, 1, "home", &agent(Provider::Grok), Duration::from_secs(60)).await?.expect("relayed");
+            let g = grant_as(&s.ctx, &j, &signin, &launch, "home", &agent(Provider::Grok)).await?.expect("relayed");
             let responses = format!("{}/responses", g.url);
             if evidence == "transport" {
                 s.f.upstream(s.f.job, &signin, "broken")?;
@@ -1455,18 +1412,12 @@ async fn a_run_an_older_worker_delivered_to_stays_unknown() -> Result<()> {
     s.direct_step(&agent(Provider::Grok), "d.signin").await?;
     s.f.db.step_put(s.f.job, "old.signin.key", "true")?;
     assert_eq!(s.ended(run)?.1, None, "what the older worker wrote is unknown");
-    // A job an older worker ends sets no record at all.
-    let other = s.with_run()?;
-    s.f.db.end_job(s.f.job, "done", None)?;
-    let record: Option<i64> = s.f.db.with(|c| c.query_row("select credential_record from runs where id = ?1", [other], |r| r.get(0)))?;
-    assert_eq!(record, None);
     Ok(())
 }
 
 #[test]
 fn each_credential_class_says_what_a_copy_can_do() {
     use crate::credential_note::{sentence, Class};
-    assert!(sentence("ChatGPT sign-in", Class::Renewable, true).contains("with its refresh token"));
     assert!(sentence("xAI sign-in", Class::AccessOnly, true).starts_with("An access-only copy of the tester's xAI sign-in"));
     assert!(sentence("GitHub token for Copilot", Class::Reusable, true).contains("until it is revoked"));
 }

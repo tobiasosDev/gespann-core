@@ -15,7 +15,7 @@ interface HookGroup {
 type HookConfig = { hooks?: Record<string, HookGroup[]> } & Record<string, unknown>;
 
 /** Exactly the commands gespann writes or wrote; any other hook stays, whatever it mentions. */
-const OURS = new Set(Object.values(adapters).flatMap((a) => [...a.hooks.map((h) => h.command), ...a.legacy]));
+const OURS = new Set(Object.values(adapters).flatMap((a) => [a.stopCommand, ...a.legacy]));
 const isOurs = (h: HookEntry) => typeof h.command === "string" && OURS.has(h.command);
 
 function withoutOurs(hooks: Record<string, HookGroup[]>): Record<string, HookGroup[]> {
@@ -32,10 +32,7 @@ export function installHooks(root: string, adapter: Adapter): string {
   const path = join(root, adapter.configPath);
   const config = readJson<HookConfig>(path) ?? {};
   const hooks = withoutOurs(config.hooks ?? {});
-  for (const spec of adapter.hooks) {
-    const entry: HookEntry = { type: "command", command: spec.command, ...(spec.timeout ? { timeout: spec.timeout } : {}) };
-    hooks[spec.event] = [...(hooks[spec.event] ?? []), { hooks: [entry] }];
-  }
+  hooks.Stop = [...(hooks.Stop ?? []), { hooks: [{ type: "command", command: adapter.stopCommand, timeout: 900 }] }];
   writeJson(path, { ...config, hooks });
   return adapter.configPath;
 }

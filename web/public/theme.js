@@ -10,7 +10,6 @@
   var dark = choice ? choice === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
   document.documentElement.classList.toggle("dark", dark);
   if (!choice) return;
-  document.documentElement.dataset.theme = choice;
   var metas = document.querySelectorAll('meta[name="theme-color"]');
   // Each meta keeps its own value for its media query in data-system, so "Same as system" can restore it.
   for (var i = 0; i < metas.length; i++) {

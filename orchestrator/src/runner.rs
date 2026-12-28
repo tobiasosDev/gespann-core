@@ -35,9 +35,6 @@ pub struct Runner {
     /// The key file format of that commit's runner (0: older than the approved key policy); None when the
     /// worker could not read it.
     pub access_format: Option<u32>,
-    /// Lite's runner baked into the sandbox image, built with this worker.
-    #[serde(default)]
-    pub bundled: bool,
     /// Why the worker could not establish the runner, for the run log.
     #[serde(default)]
     pub unknown: Option<String>,
@@ -46,7 +43,7 @@ pub struct Runner {
 impl Runner {
     /// Lite's bundled runner comes from the same build as this worker.
     pub fn bundled(git_ref: &str) -> Runner {
-        Runner { git_ref: git_ref.into(), commit: None, access_format: Some(ACCESS_FORMAT_NUMBER), bundled: true, unknown: None }
+        Runner { git_ref: git_ref.into(), commit: None, access_format: Some(ACCESS_FORMAT_NUMBER), unknown: None }
     }
 
     /// The runner is known to be older than the approved key policy: a property of this installation
@@ -170,7 +167,7 @@ fn cache() -> &'static Cache {
 /// The answer without a read: the verified runner while it is fresh (a commit always is), or, within
 /// `FAILURE_BACKOFF` of a failed read, the runner verified last or an unknown one that says why.
 fn known(key: &(String, String)) -> Option<Runner> {
-    let cache = cache().lock().ok()?;
+    let cache = cache().lock().expect("runner cache");
     let entry = cache.get(key)?;
     if let Some((at, r)) = &entry.verified {
         if is_commit(&key.1) || at.elapsed() < REF_TTL {
@@ -182,7 +179,7 @@ fn known(key: &(String, String)) -> Option<Runner> {
 }
 
 fn fallback(entry: &Entry, git_ref: &str, why: &str) -> Runner {
-    entry.verified.as_ref().map(|(_, r)| r.clone()).unwrap_or_else(|| Runner { git_ref: git_ref.into(), commit: None, access_format: None, bundled: false, unknown: Some(why.into()) })
+    entry.verified.as_ref().map(|(_, r)| r.clone()).unwrap_or_else(|| Runner { git_ref: git_ref.into(), commit: None, access_format: None, unknown: Some(why.into()) })
 }
 
 /// The runner `git_ref` installs from `source`, read on the worker: a commit once per worker, a branch or tag
@@ -191,25 +188,17 @@ fn fallback(entry: &Entry, git_ref: &str, why: &str) -> Runner {
 /// together (the sandbox installs exactly that commit, so its format stays true), and no new read for
 /// `FAILURE_BACKOFF`. Without one the runner is unknown (`unknown` says why) and gets the approved policy.
 pub async fn establish(source: &str, git_ref: &str) -> Runner {
-    if source.is_empty() {
-        return Runner { git_ref: git_ref.into(), commit: None, access_format: None, bundled: false, unknown: Some("no runner source is configured".into()) };
-    }
     let key = (source.to_string(), git_ref.to_string());
     if let Some(r) = known(&key) {
         return r;
     }
-    let lock = match cache().lock() {
-        Ok(mut c) => c.entry(key.clone()).or_default().reading.clone(),
-        Err(_) => std::sync::Arc::default(),
-    };
+    let lock = cache().lock().expect("runner cache").entry(key.clone()).or_default().reading.clone();
     let _one = lock.lock().await;
     if let Some(r) = known(&key) {
         return r;
     }
     let read = read(source, git_ref).await;
-    let Ok(mut c) = cache().lock() else {
-        return read.unwrap_or_else(|e| Runner { git_ref: git_ref.into(), commit: None, access_format: None, bundled: false, unknown: Some(format!("{e:#}")) });
-    };
+    let mut c = cache().lock().expect("runner cache");
     let entry = c.entry(key).or_default();
     match read {
         Ok(r) => {
@@ -229,14 +218,12 @@ pub async fn establish(source: &str, git_ref: &str) -> Runner {
 #[doc(hidden)]
 pub fn expire_cache() {
     let old = |at: &mut Instant| *at = Instant::now().checked_sub(REF_TTL.max(FAILURE_BACKOFF) + Duration::from_secs(1)).unwrap_or(*at);
-    if let Ok(mut c) = cache().lock() {
-        for entry in c.values_mut() {
-            if let Some((at, _)) = entry.verified.as_mut() {
-                old(at);
-            }
-            if let Some((at, _)) = entry.failed.as_mut() {
-                old(at);
-            }
+    for entry in cache().lock().expect("runner cache").values_mut() {
+        if let Some((at, _)) = entry.verified.as_mut() {
+            old(at);
+        }
+        if let Some((at, _)) = entry.failed.as_mut() {
+            old(at);
         }
     }
 }
@@ -260,7 +247,7 @@ async fn read(source: &str, git_ref: &str) -> Result<Runner> {
         None if file(&http, source, &commit, CLI_FILE).await?.is_some() => 0,
         None => bail!("{source} has no commit {commit}"),
     };
-    Ok(Runner { git_ref: git_ref.into(), commit: Some(commit), access_format: Some(access_format), bundled: false, unknown: None })
+    Ok(Runner { git_ref: git_ref.into(), commit: Some(commit), access_format: Some(access_format), unknown: None })
 }
 
 /// One file of the runner at `commit`; None when the repository has no such file there.
@@ -317,31 +304,26 @@ mod tests {
         assert_eq!(git_url("https://github.com/o/r.git"), "https://github.com/o/r.git");
     }
 
-    /// A runner source on loopback: the ref advertisement and raw files, counting each request.
-    async fn source(commit: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
+    /// A runner source on loopback, counting each request and answering via `respond`.
+    async fn serve(delay: Duration, respond: impl Fn(&str) -> (&'static str, String) + Send + Sync + 'static) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/core", listener.local_addr().unwrap());
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (count, commit) = (hits.clone(), commit.to_string());
+        let (count, respond) = (hits.clone(), std::sync::Arc::new(respond));
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else { return };
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let commit = commit.clone();
+                let respond = respond.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 2048];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let path = head.split(' ').nth(1).unwrap_or("").to_string();
-                    let body = if path.starts_with("/core.git/info/refs") {
-                        [pkt("# service=git-upload-pack\n"), "0000".into(), pkt(&format!("{commit} refs/heads/main\n")), "0000".into()].concat()
-                    } else if path == format!("/core/raw/{commit}/src/verify/access.ts") {
-                        "export const ACCESS_FORMAT = 2;\n".into()
-                    } else {
-                        String::new()
-                    };
-                    let status = if body.is_empty() { "404 Not Found" } else { "200 OK" };
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let (status, body) = respond(head.split(' ').nth(1).unwrap_or(""));
                     let _ = sock.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
                 });
             }
@@ -352,7 +334,18 @@ mod tests {
     #[tokio::test]
     async fn jobs_that_start_together_read_the_source_once_and_an_outage_keeps_the_verified_runner() {
         let commit = "e".repeat(40);
-        let (url, hits, server) = source(&commit).await;
+        let c = commit.clone();
+        let (url, hits, server) = serve(Duration::ZERO, move |path| {
+            let body = if path.starts_with("/core.git/info/refs") {
+                [pkt("# service=git-upload-pack\n"), "0000".into(), pkt(&format!("{c} refs/heads/main\n")), "0000".into()].concat()
+            } else if path == format!("/core/raw/{c}/src/verify/access.ts") {
+                "export const ACCESS_FORMAT = 2;\n".into()
+            } else {
+                String::new()
+            };
+            (if body.is_empty() { "404 Not Found" } else { "200 OK" }, body)
+        })
+        .await;
         let runners = futures::future::join_all((0..5).map(|_| establish(&url, "main"))).await;
         for r in &runners {
             assert_eq!((r.commit.as_deref(), r.access_format, r.unknown.as_deref()), (Some(commit.as_str()), Some(ACCESS_FORMAT_NUMBER), None));
@@ -372,31 +365,9 @@ mod tests {
         assert!(other.unknown.is_some() && other.commit.is_none() && other.access_format.is_none(), "{other:?}");
     }
 
-    /// A source that answers every request with 503 after `delay`, counting requests.
-    async fn failing_source(delay: Duration) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/core", listener.local_addr().unwrap());
-        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let count = hits.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else { return };
-                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let _ = sock.read(&mut buf).await;
-                    tokio::time::sleep(delay).await;
-                    let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                });
-            }
-        });
-        (url, hits)
-    }
-
     #[tokio::test]
     async fn jobs_that_start_together_during_a_source_outage_share_one_failed_read_and_back_off() {
-        let (url, hits) = failing_source(Duration::from_millis(150)).await;
+        let (url, hits, _server) = serve(Duration::from_millis(150), |_| ("503 Service Unavailable", String::new())).await;
         let started = Instant::now();
         let runners = futures::future::join_all((0..5).map(|_| establish(&url, "main"))).await;
         assert!(runners.iter().all(|r| r.unknown.is_some() && r.access_format.is_none()), "{runners:?}");
@@ -412,7 +383,7 @@ mod tests {
 
     #[test]
     fn only_a_known_old_installation_or_server_hands_keys_out_the_old_way() {
-        let old = Runner { git_ref: "v0.3.1".into(), commit: Some("d".repeat(40)), access_format: Some(0), bundled: false, unknown: None };
+        let old = Runner { git_ref: "v0.3.1".into(), commit: Some("d".repeat(40)), access_format: Some(0), unknown: None };
         let new = Runner { access_format: Some(ACCESS_FORMAT_NUMBER), ..old.clone() };
         let unknown = Runner { commit: None, access_format: None, unknown: Some("offline".into()), ..old.clone() };
         assert_eq!(key_mode(0, &new), KeyMode::Legacy("the gespann server is older than this worker".into()));

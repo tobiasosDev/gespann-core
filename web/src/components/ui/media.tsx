@@ -23,24 +23,23 @@ const InFrame = createContext(false);
 
 type FrameProps =
   | ({ as?: "div" | "span" } & ComponentProps<"div">)
-  | ({ as: "button" } & ComponentProps<"button">)
-  | ({ as: "a" } & ComponentProps<"a">);
+  | ({ as: "button" } & ComponentProps<"button">);
 
-/** The frame customer media sits in. Give it `as="button"` or `as="a"` when the whole frame opens the media. */
+/** The frame customer media sits in. Give it `as="button"` when the whole frame opens the media. */
 export function MediaFrame({ surface = "mat", className, children, ...props }: FrameProps & { surface?: MediaSurface; children: ReactNode }) {
   const { as = "div", ...rest } = props as FrameProps;
   return createElement(as, { ...rest, "data-media-frame": surface, className: cn(SURFACE[surface], className) }, <InFrame.Provider value>{children}</InFrame.Provider>);
 }
 
 /** Frames the media unless a MediaFrame around it already does. */
-function Framed({ children, frameClassName }: { children: ReactNode; frameClassName: string | undefined }) {
-  return useContext(InFrame) ? children : <MediaFrame className={frameClassName}>{children}</MediaFrame>;
+function Framed({ children }: { children: ReactNode }) {
+  return useContext(InFrame) ? children : <MediaFrame>{children}</MediaFrame>;
 }
 
 /** A customer screenshot or GIF. Its own background stays clear, so the mat shows while it loads or if it fails. */
-export function MediaImage({ frameClassName, className, ...img }: ImgHTMLAttributes<HTMLImageElement> & { alt: string; frameClassName?: string }) {
+export function MediaImage({ className, ...img }: ImgHTMLAttributes<HTMLImageElement> & { alt: string }) {
   return (
-    <Framed frameClassName={frameClassName}>
+    <Framed>
       <img {...img} className={cn("block bg-transparent", className)} />
     </Framed>
   );
@@ -134,7 +133,7 @@ function playWhole(el: HTMLVideoElement) {
  * retries transient load errors, and recovers when a backgrounded iOS tab returns with a broken player.
  * `whole` loads it completely up front (`playWhole`); give each such video a `key` of its own.
  */
-export function MediaVideo({ frameClassName, className, errorClassName, ref, onError, onLoadedMetadata, onCanPlay, src, whole = false, ...video }: ComponentProps<"video"> & { frameClassName?: string; /** Places the line that says it could not load, for a video that fills its frame. */ errorClassName?: string; whole?: boolean }) {
+export function MediaVideo({ className, errorClassName, ref, onError, onLoadedMetadata, onCanPlay, src, whole = false, ...video }: ComponentProps<"video"> & { /** Places the line that says it could not load, for a video that fills its frame. */ errorClassName?: string; whole?: boolean }) {
   const nodeRef = useRef<HTMLVideoElement | null>(null);
   const wholeRef = useRef(whole);
   const loadedRef = useRef<ReturnType<typeof playWhole> | null>(null);
@@ -191,7 +190,7 @@ export function MediaVideo({ frameClassName, className, errorClassName, ref, onE
   };
 
   return (
-    <Framed frameClassName={frameClassName}>
+    <Framed>
       <video
         {...video}
         src={src}
@@ -230,21 +229,6 @@ export function MediaVideo({ frameClassName, className, errorClassName, ref, onE
         </div>
       )}
     </Framed>
-  );
-}
-
-/** Reads how long a recording is without showing it, e.g. for a tab label. */
-export function VideoLength({ src, onLength }: { src: string; onLength: (seconds: number) => void }) {
-  return (
-    <video
-      hidden
-      preload="metadata"
-      src={src}
-      onLoadedMetadata={(e) => {
-        const d = e.currentTarget.duration;
-        if (Number.isFinite(d)) onLength(d);
-      }}
-    />
   );
 }
 

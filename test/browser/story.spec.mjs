@@ -1,22 +1,18 @@
 // The top of a finished run: what the PR is about, its video, and a line per change that plays from its moment.
-import { randomUUID } from "node:crypto";
 import { copyFileSync, mkdirSync } from "node:fs";
 import { expect, test as base } from "@playwright/test";
-import axe from "axe-core";
-import { startDemoServer } from "./demo-server.mjs";
+import { demoFixture, insertRun, openRun as open, seriousAxe } from "./demo-server.mjs";
 
 const at = "2026-11-23T11:00:00.000Z";
 const later = "2026-11-23T11:05:00.000Z";
 
 async function seed({ db, projectId, fixtureDir, proofDir }) {
   const insert = (pr, outcome, verdict, files, chapters, more = {}) => {
-    const row = {
-      project_id: projectId, pr, title: `feat(shop): PR ${pr}`, head: "c".repeat(40), base: "a".repeat(40), base_ref: "main", status: "done", outcome, token: randomUUID().replaceAll("-", ""),
+    const id = insertRun(db, {
+      project_id: projectId, pr, title: `feat(shop): PR ${pr}`, head: "c".repeat(40), base: "a".repeat(40), outcome,
       files: JSON.stringify(files), verdict: JSON.stringify({ verdict: { verdict: outcome, summary: "The tester's own summary.", proof: [], ...verdict }, outcome, problems: [] }),
       ...(chapters ? { progress: JSON.stringify({ at: {}, attempt: 1, checks: [], now: [], chapters }) } : {}), created: at, started: at, finished: later, ...more,
-    };
-    const keys = Object.keys(row);
-    const id = Number(db.sql.prepare(`insert into runs (${keys.join(",")}) values (${keys.map(() => "?").join(",")})`).run(...keys.map((k) => row[k])).lastInsertRowid);
+    });
     mkdirSync(proofDir(id), { recursive: true });
     // Two seconds of WebM under the names the worker gives its videos: Playwright's Chromium has no H.264.
     for (const f of files.filter((x) => x !== "gone.mp4")) copyFileSync(f.endsWith(".mp4") ? new URL("recording.webm", import.meta.url) : new URL("reference-target.png", fixtureDir), `${proofDir(id)}/${f}`);
@@ -49,23 +45,7 @@ async function seed({ db, projectId, fixtureDir, proofDir }) {
   };
 }
 
-const test = base.extend({
-  demo: [async ({}, use) => {
-    const demo = await startDemoServer({ seed });
-    try {
-      await use(demo);
-    } finally {
-      await demo.close();
-    }
-  }, { scope: "worker" }],
-});
-
-async function open(page, context, demo, id, width = 1280) {
-  await page.setViewportSize({ width, height: 900 });
-  await context.addCookies([{ name: "gs", value: demo.session, url: demo.baseURL }]);
-  await page.goto(`${demo.baseURL}/runs/${id}`);
-  await expect(page.locator("section[data-form]")).toBeVisible();
-}
+const test = base.extend({ demo: demoFixture({ seed }) });
 const time = (page) => page.locator("main video").evaluate((v) => v.currentTime);
 const loaded = (page) => expect.poll(() => page.locator("main video").evaluate((v) => v.duration)).toBe(2);
 const rows = (page) => page.getByRole("list", { name: "What changed" }).getByRole("listitem");
@@ -254,12 +234,7 @@ for (const theme of ["light", "dark"]) {
         const small = await page.locator("main [role=group] button, main ul button").evaluateAll((els) => els.filter((e) => e.checkVisibility()).map((e) => e.getBoundingClientRect()).filter((b) => b.width < 44 || b.height < 44).length);
         expect(small, `${state} ${width}: controls under 44 px`).toBe(0);
       }
-      await page.evaluate(axe.source);
-      const found = await page.evaluate(async () => {
-        const { violations } = await window.axe.run({ include: [["#main"]] });
-        return violations.flatMap((v) => v.nodes.filter((n) => ["serious", "critical"].includes(n.impact ?? v.impact)).map((n) => `${v.id}: ${n.target.join(" ")}`));
-      });
-      expect(found, state).toEqual([]);
+      expect(await seriousAxe(page), state).toEqual([]);
     }
   });
 }

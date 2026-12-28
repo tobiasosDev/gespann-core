@@ -184,27 +184,25 @@ docker_image() {
   test "$(docker run --rm "$image" gespann --version)" = "$version"
   docker run --rm "$image" gespann --help
 
+  acceptance_probe() {
+    docker run --rm --network none -e DATA_DIR=/tmp \
+      -v "$PWD/.gespann:/acceptance:ro" \
+      -v "$PWD/.gespann/comment-renderer:/opt/fixture/comment-renderer:ro" \
+      "$image" node "/acceptance/$1"
+  }
+
   echo "the acceptance copy models GitHub authorisation and installation changes"
-  docker run --rm --network none -e DATA_DIR=/tmp \
-    -v "$PWD/.gespann:/acceptance:ro" \
-    -v "$PWD/.gespann/comment-renderer:/opt/fixture/comment-renderer:ro" \
-    "$image" node /acceptance/probe-github-lifecycle.mjs
+  acceptance_probe probe-github-lifecycle.mjs
 
   echo "the acceptance copy supplies aged media closure cases"
-  docker run --rm --network none -e DATA_DIR=/tmp \
-    -v "$PWD/.gespann:/acceptance:ro" \
-    -v "$PWD/.gespann/comment-renderer:/opt/fixture/comment-renderer:ro" \
-    "$image" node /acceptance/probe-media.mjs
+  acceptance_probe probe-media.mjs
 
   echo "the acceptance copy can fail repair restore and SQLite writes"
   docker run --rm --network none -v "$PWD/.gespann:/acceptance:ro" \
     "$image" node /acceptance/probe-repair-failures.mjs
 
   echo "the acceptance copy can pair a trusted fork with a synthetic endpoint key"
-  docker run --rm --network none -e DATA_DIR=/tmp \
-    -v "$PWD/.gespann:/acceptance:ro" \
-    -v "$PWD/.gespann/comment-renderer:/opt/fixture/comment-renderer:ro" \
-    "$image" node /acceptance/probe-fork-endpoint.mjs
+  acceptance_probe probe-fork-endpoint.mjs
 
   echo "the acceptance copy can read the image's capabilities"
   (
@@ -222,10 +220,7 @@ docker_image() {
   )
 
   echo "the acceptance copy serves paginated CI history and rate limits"
-  docker run --rm --network none -e DATA_DIR=/tmp \
-    -v "$PWD/.gespann:/acceptance:ro" \
-    -v "$PWD/.gespann/comment-renderer:/opt/fixture/comment-renderer:ro" \
-    "$image" node /acceptance/probe-ci-history.mjs
+  acceptance_probe probe-ci-history.mjs
 }
 
 # The parts run side by side in this one job: one checkout and one npm ci
@@ -275,7 +270,11 @@ start build
 finish build
 if ((status[build] == 0)); then
   start typecheck
+  # Node shutdown and browser startup have tight deadlines. Keep both away
+  # from the package builds that also compile the CLI on this shared agent.
+  finish tests
   start browser
+  finish browser
   start git_install
   start readme
   start tarball

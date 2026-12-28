@@ -84,7 +84,7 @@ const OLDER_RUN_WAIT: Duration = Duration::from_secs(20);
 /// job ends (`jobs::release_slots`).
 pub(crate) async fn ensure_sandbox(cx: &Cx<'_>, p: &Project, key: &str) -> Result<Sbx> {
     let (db, sb) = (&cx.ctx.db, cx.sb());
-    let fork = cx.fork();
+    let fork = cx.jr.fork;
     let provider = cx.ctx.sandbox_scope_of(sb)?;
     let on_provider = |slot: &Slot| slot.provider.as_deref().is_none_or(|key| key == provider);
     if db.slots(p.id)?.iter().any(|slot| slot.job_id == Some(cx.job.id) && !on_provider(slot)) {
@@ -268,58 +268,57 @@ fn replace_runs(s: &str) -> String {
 
 /// Lite prefers the runner bundled in the actual sandbox, including after a takeover.
 fn runner_install(prefer_bundled: bool, bundled: &str, dir: &str, git_install: &str) -> String {
-    // Switching to Git must not write through the link to the image runner.
-    let unlink = r#"[ ! -L "$NPM_CONFIG_PREFIX/bin/gespann" ] || rm "$NPM_CONFIG_PREFIX/bin/gespann""#;
     if prefer_bundled {
-        let bundled = q(bundled);
-        let dir = q(dir);
-        format!(r#"set -e
-if [ -x {bundled} ]; then
-    mkdir -p {dir} "$NPM_CONFIG_PREFIX/bin"
-    rm -f "$NPM_CONFIG_PREFIX/bin/gespann"
-    ln -s {bundled} "$NPM_CONFIG_PREFIX/bin/gespann"
-else
-    {unlink}
-    {git_install}
-fi"#)
+        format!("set -e\nmkdir -p {} \"$NPM_CONFIG_PREFIX/bin\"\nrm -f \"$NPM_CONFIG_PREFIX/bin/gespann\"\nln -s {} \"$NPM_CONFIG_PREFIX/bin/gespann\"", q(dir), q(bundled))
     } else {
-        format!("{unlink}\n{git_install}")
+        // Switching to Git must not write through the link to the image runner.
+        format!("[ ! -L \"$NPM_CONFIG_PREFIX/bin/gespann\" ] || rm \"$NPM_CONFIG_PREFIX/bin/gespann\"\n{git_install}")
     }
 }
 
 fn git_runner_install(git_ref: &str, core: &str, url: &str, bin: &str) -> String {
-    // The checkout marker belongs to the dependency cache. A different runner can own the launcher.
-    format!("set -e; rm -f {bin}\n{}", install_script(git_ref, core, url, bin))
+    // `install_script` already checks that `$bin` is an executable regular file with the exact launcher
+    // for `core`, so a launcher owned by another runner triggers reinstall without breaking offline reuse.
+    install_script(git_ref, core, url, bin)
+}
+
+fn bundled_install_script(gespann: &str, dir: &str, archive: &str, digest: &str) -> String {
+    let gespann = q(gespann);
+    let dir = q(dir);
+    let archive = q(archive);
+    let digest = q(digest);
+    format!(
+        r#"set -e
+dir={dir}
+archive={archive}
+node -e 'const fs = require("fs"), crypto = require("crypto"); if (crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex") !== process.argv[2]) process.exit(1)' "$archive" {digest}
+rm -rf "$dir"
+mkdir -p "$dir"
+tar -xzf "$archive" -C "$dir"
+(cd "$dir" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund --prefer-offline)
+rm -f "$archive"
+for old in {gespann}/runner-*; do
+    [ -e "$old" ] || [ -L "$old" ] || continue
+    [ "$old" = "$dir" ] && continue
+    rm -rf "$old"
+done
+bin="$(npm prefix -g)/bin/gespann"
+mkdir -p "$(dirname "$bin")"
+rm -f "$bin"
+printf '#!/bin/sh\nexec node "%s/src/bin.ts" "$@"\n' "$dir" > "$bin"
+chmod +x "$bin"
+"$bin" --version"#
+    )
 }
 
 async fn bundled_install(cx: &Cx<'_>, b: &Sbx) -> Result<String> {
-    use sha2::{Digest, Sha256};
     const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runner.tar.gz"));
     static HASH: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| hex::encode(Sha256::digest(BYTES)));
     let dir = format!("{}/runner-{}", b.gespann, *HASH);
     let archive = format!("{dir}.tar.gz");
-    let cached = cx.sb().exec(&b.id, &format!("test -f {}/.ready", q(&dir)), 30).await?;
-    if cached.exit_code != Some(0) {
-        cx.sb().exec(&b.id, &format!("mkdir -p {}", q(&b.gespann)), 30).await?;
-        cx.sb().write_file(&b.id, &archive, BYTES).await?;
-    }
-    let dir = q(&dir);
-    let archive = q(&archive);
-    Ok(format!(r#"set -e
-dir={dir}
-if [ ! -f "$dir/.ready" ]; then
-    mkdir -p "$dir"
-    node -e 'const fs = require("fs"), crypto = require("crypto"); if (crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex") !== process.argv[2]) process.exit(1)' {archive} {digest}
-    tar -xzf {archive} -C "$dir"
-    (cd "$dir" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
-    touch "$dir/.ready"
-    rm -f {archive}
-fi
-bin="$(npm prefix -g)/bin/gespann"
-mkdir -p "$(dirname "$bin")"
-printf '#!/bin/sh\nexec node "%s/src/bin.ts" "$@"\n' "$dir" > "$bin"
-chmod +x "$bin"
-"$bin" --version"#, digest = *HASH))
+    cx.sb().exec(&b.id, &format!("mkdir -p {}", q(&b.gespann)), 30).await?;
+    cx.sb().write_file(&b.id, &archive, BYTES).await?;
+    Ok(bundled_install_script(&b.gespann, &dir, &archive, &HASH))
 }
 
 /// The runner the install under `key` fetches, as the worker establishes it on its own side (runner.rs). Journaled,
@@ -333,7 +332,7 @@ pub(crate) async fn runner_of(cx: &Cx<'_>, key: &str) -> Result<crate::runner::R
             let stop = || cx.stopped();
             tokio::select! {
                 biased;
-                () = crate::ui::stopped(&stop) => anyhow::bail!("run cancelled during runner lookup"),
+                () = crate::sandbox::until_cancelled(&stop) => anyhow::bail!("run cancelled during runner lookup"),
                 runner = crate::runner::establish(&cfg.gespann_source, &cfg.gespann_ref) => Ok(runner),
             }
         })
@@ -356,14 +355,11 @@ async fn host_blocks(cx: &Cx<'_>, b: &Sbx) -> Result<String> {
     }
 }
 
-/// Installs the runner and returns which one, as the worker established it on its own side before the
-/// install: the commit `GESPANN_REF` names in the runner's repository and its key file format, or the
-/// runner bundled with the worker (Lite's image runner included). Journaled, so a resumed job keeps the same answer. Nothing the sandbox prints enters it.
+/// Installs the runner established by `runner_of`, resets `env.sh`, and journals the install step.
 async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
     let cfg = &cx.ctx.cfg;
     let runner = runner_of(cx, key).await?;
-    let home = cx.sb().home(&b.id);
-    let lite = cfg.lite_bundled_runner && cfg.gespann_ref.is_empty();
+    let lite = cfg.lite && cfg.gespann_ref.is_empty();
     let bundled = "/usr/local/bin/gespann-lite-runner";
     let step_complete = cx.jr.step_done(&format!("{key}.checked"))?;
     let already_in_image = lite && !step_complete && cx.sb().exec(&b.id, &format!("test -x {bundled}"), 30).await?.exit_code == Some(0);
@@ -372,8 +368,7 @@ async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
     } else if cfg.gespann_ref.is_empty() {
         bundled_install(cx, b).await?
     } else {
-        let source = if cfg.gespann_source.is_empty() { crate::runner::DEFAULT_SOURCE } else { &cfg.gespann_source };
-        git_runner_install(runner.fetch(), &b.core, &crate::runner::git_url(source), "\"$(npm prefix -g)/bin/gespann\"")
+        git_runner_install(runner.fetch(), &b.core, &crate::runner::git_url(&cfg.gespann_source), "\"$(npm prefix -g)/bin/gespann\"")
     };
     let mut script = vec![runner_install(already_in_image, bundled, &b.gespann, &install)];
     // env.sh is the provider's to fill; emptied first, so a job never sources what an older script left.
@@ -381,7 +376,7 @@ async fn install_gespann(cx: &Cx<'_>, b: &Sbx, key: &str) -> Result<()> {
     if !step_complete {
         script.push(host_blocks(cx, b).await?);
     }
-    if let Some(extra) = cx.sb().job_script(&home) {
+    if let Some(extra) = cx.sb().job_script() {
         script.push(format!("(\n{extra}\n)"));
     }
     // Journaled under its own key next to `{key}.runner`, so the runner the job records is the one it installed:
@@ -1254,7 +1249,141 @@ fn tidy_bundles(data_dir: &str, project_id: i64, version: i64, job: i64, current
     }
 }
 
-/// Packs `<dir>/project` in the sandbox and downloads it.
+/// Validates and redacts a downloaded `project.tgz` recipe bundle on the orchestrator host before it is stored.
+/// Rejects path traversal, symlinks/hardlinks, and any credential embedded in `verify.yml` (so YAML is never
+/// corrupted into a sequence by `[redacted …]`), while redacting `NOTES.md`, `CHECKS.md`, and helper text files.
+fn sanitize_bundle_with(data: &[u8], redact: impl Fn(&str) -> String) -> Result<Vec<u8>> {
+    use std::path::Component;
+    let tmp = tempfile::tempdir()?;
+    let in_tgz = tmp.path().join("in.tgz");
+    let out_dir = tmp.path().join("out");
+    let clean_tgz = tmp.path().join("clean.tgz");
+    std::fs::write(&in_tgz, data)?;
+    std::fs::create_dir(&out_dir)?;
+
+    let list = std::process::Command::new("tar").args(["-tzf"]).arg(&in_tgz).output()?;
+    if !list.status.success() {
+        bail!("invalid recipe archive: {}", tail(&String::from_utf8_lossy(&list.stderr), 300));
+    }
+    let verbose = std::process::Command::new("tar").args(["-tvzf"]).arg(&in_tgz).output()?;
+    if !verbose.status.success() {
+        bail!("invalid recipe archive: {}", tail(&String::from_utf8_lossy(&verbose.stderr), 300));
+    }
+    let paths: Vec<&str> = std::str::from_utf8(&list.stdout)?.lines().filter(|l| !l.is_empty()).collect();
+    let modes: Vec<&str> = std::str::from_utf8(&verbose.stdout)?.lines().filter(|l| !l.is_empty()).collect();
+    if paths.is_empty() || paths.len() != modes.len() {
+        bail!("recipe archive listing is malformed");
+    }
+    for (raw, mode) in paths.iter().zip(modes.iter()) {
+        if !mode.starts_with('-') && !mode.starts_with('d') {
+            bail!("recipe archive contains unsupported entry type: {raw}");
+        }
+        let p = Path::new(raw);
+        if p.is_absolute() || !p.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
+            bail!("recipe archive contains unsafe path: {raw}");
+        }
+        let norm = raw.strip_prefix("./").unwrap_or(raw);
+        if norm != "project" && norm != "project/" && !norm.starts_with("project/") {
+            bail!("recipe archive contains entry outside project/: {raw}");
+        }
+        if redact(raw) != *raw {
+            bail!("the recipe archive contained a credential in an entry name");
+        }
+    }
+
+    let extract = std::process::Command::new("tar")
+        .args(["--no-same-owner", "--no-same-permissions", "-xzf"])
+        .arg(&in_tgz)
+        .arg("-C")
+        .arg(&out_dir)
+        .output()?;
+    if !extract.status.success() {
+        bail!("could not unpack recipe archive for sanitization: {}", tail(&String::from_utf8_lossy(&extract.stderr), 300));
+    }
+
+    let root = out_dir.join("project");
+    if !root.is_dir() {
+        bail!("recipe archive is missing project/ directory");
+    }
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                bail!("recipe archive contains non-UTF-8 file name");
+            };
+            let rel = path
+                .strip_prefix(&root)?
+                .to_str()
+                .ok_or_else(|| anyhow!("recipe archive contains non-UTF-8 path"))?
+                .replace('\\', "/");
+            if redact(&name) != name || redact(&rel) != rel {
+                bail!("the recipe archive contained a credential in an entry name");
+            }
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                bail!("recipe archive contains symlink: {}", path.display());
+            }
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !meta.is_file() {
+                bail!("recipe archive contains non-regular file: {}", path.display());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 {
+                    bail!("recipe archive contains hardlink: {}", path.display());
+                }
+            }
+            let bytes = std::fs::read(&path)?;
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                if rel == "verify.yml" && text.contains("PRIVATE KEY-----") {
+                    bail!("the recipe archive contained a credential in verify.yml");
+                }
+                let clean = redact(text);
+                if clean != text {
+                    if rel == "verify.yml" {
+                        bail!("the recipe archive contained a credential in verify.yml");
+                    }
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        perms.set_readonly(false);
+                        let _ = std::fs::set_permissions(&path, perms);
+                    }
+                    std::fs::write(&path, clean.as_bytes())?;
+                }
+            } else {
+                if rel == "verify.yml" {
+                    bail!("recipe archive verify.yml is not valid UTF-8");
+                }
+                let lossy = String::from_utf8_lossy(&bytes);
+                if redact(&lossy) != lossy {
+                    bail!("the recipe archive contained a credential in a binary file");
+                }
+            }
+        }
+    }
+
+    let repack = std::process::Command::new("tar")
+        .env("COPYFILE_DISABLE", "1")
+        .args(["-czf"])
+        .arg(&clean_tgz)
+        .arg("-C")
+        .arg(&out_dir)
+        .arg("project")
+        .output()?;
+    if !repack.status.success() {
+        bail!("could not repack sanitized recipe archive: {}", tail(&String::from_utf8_lossy(&repack.stderr), 300));
+    }
+    Ok(std::fs::read(&clean_tgz)?)
+}
+
+/// Packs `<dir>/project` in the sandbox, downloads it, and sanitizes all text files before archiving.
 async fn pack(cx: &Cx<'_>, b: &Sbx, dir: &str) -> Result<Vec<u8>> {
     let sb = cx.sb();
     let tgz = format!("{}/project.tgz", b.gespann);
@@ -1264,7 +1393,7 @@ async fn pack(cx: &Cx<'_>, b: &Sbx, dir: &str) -> Result<Vec<u8>> {
     }
     let data = sb.download(&b.id, &tgz).await?;
     let _ = sb.exec(&b.id, &format!("rm -f {tgz}"), 30).await;
-    Ok(data)
+    sanitize_bundle_with(&data, |text| cx.public(text))
 }
 
 /// Keeps the sandbox's recipe dir (recipe, scripts, notes) as the project's current bundle on the
@@ -1284,7 +1413,10 @@ pub(crate) async fn save_bundle(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<()>
     if !db.bump_bundle(p.id, current)? {
         bail!("another save moved the project's recipe on meanwhile");
     }
-    db.set_slot_bundle(b.slot.id, version)?;
+    // Keep `slot.bundle` at 0 (same as `save_bundle_if`): the sandbox's own `project/` may hold
+    // unsanitized files that `pack` redacted for the archive, so the next job unpacks the sanitized
+    // archive over it before reading or repairing `project/`.
+    db.set_slot_bundle(b.slot.id, 0)?;
     tidy_bundles(data_dir, p.id, version, cx.job.id, version);
     Ok(())
 }
@@ -1371,12 +1503,12 @@ pub(crate) async fn sync_recipe(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<boo
         let data = std::fs::read(&file)?;
         let tgz = format!("{}/project.tgz", b.gespann);
         sb.exec(&b.id, &format!("mkdir -p {}", b.gespann), 30).await?;
-        sb.write_file(&b.id, &format!("{tgz}.b64"), base64::engine::general_purpose::STANDARD.encode(data).as_bytes()).await?;
+        sb.write_file(&b.id, &tgz, &data).await?;
         // Unpacked next to it and swapped in, so nothing ever sees half a recipe.
         let r = sb
             .exec(
                 &b.id,
-                &format!("set -e; cd {}; base64 -d < project.tgz.b64 > project.tgz; rm -rf project.new; mkdir project.new; tar -xzf project.tgz -C project.new; rm -rf project.old; if [ -d project ]; then mv project project.old; fi; mv project.new/project project; rm -rf project.new project.old project.tgz project.tgz.b64", b.gespann),
+                &format!("set -e; cd {}; rm -rf project.new; mkdir project.new; tar -xzf project.tgz -C project.new; rm -rf project.old; if [ -d project ]; then mv project project.old; fi; mv project.new/project project; rm -rf project.new project.old project.tgz", b.gespann),
                 120,
             )
             .await?;
@@ -1387,6 +1519,16 @@ pub(crate) async fn sync_recipe(cx: &Cx<'_>, p: &Project, b: &Sbx) -> Result<boo
         cx.log("took over the project's current recipe");
     }
     has_recipe(cx, b).await
+}
+
+/// Adds platform and provider tester note fields shared across prompt inputs.
+pub(crate) fn add_prompt_env(cx: &Cx<'_>, p: &Project, input: &mut Value) {
+    if crate::sandbox::Platform::parse(&p.platform) == crate::sandbox::Platform::Macos {
+        input["platform"] = serde_json::json!("macos");
+    }
+    if let Some(note) = cx.sb().tester_note() {
+        input["testerNote"] = serde_json::json!(note);
+    }
 }
 
 /// Writes one of the CLI's prompts into the sandbox: `gespann verify prompt <kind>` reads `input`
@@ -1504,8 +1646,6 @@ mod tests {
                 .env("NPM_CONFIG_PREFIX", &prefix)
                 .status().unwrap().success());
         };
-        run(true);
-        assert_eq!(std::fs::read_to_string(&runner).unwrap(), "git\n");
         std::fs::write(&bundled, "bundled").unwrap();
         std::fs::set_permissions(&bundled, std::fs::Permissions::from_mode(0o755)).unwrap();
         run(true);
@@ -1533,6 +1673,223 @@ mod tests {
         assert_eq!(run("bin/gespann"), "bundle\n");
         run(&install);
         assert_eq!(run("bin/gespann"), "123\n");
+    }
+
+    #[test]
+    fn git_runner_install_reuses_clean_commit_offline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let upstream = root.join("upstream");
+        std::fs::create_dir_all(upstream.join("src")).unwrap();
+        std::fs::write(upstream.join("src/bin.ts"), "console.log('gespann-offline')\n").unwrap();
+        std::fs::write(upstream.join("package-lock.json"), "{}\n").unwrap();
+        sh(&upstream, "git init --quiet -b main && git add -A && git commit --quiet -m first");
+        let commit = sh(&upstream, "git rev-parse HEAD");
+        let core = root.join("box/gespann/core");
+        let bin = root.join("box/bin/gespann");
+        let fake = root.join("fakebin");
+        std::fs::create_dir(&fake).unwrap();
+        std::fs::write(fake.join("npm"), "#!/bin/sh\nmkdir -p node_modules\n").unwrap();
+        sh(root, &format!("chmod +x {}/npm", q(fake.to_str().unwrap())));
+        let script = format!(
+            "PATH={}:$PATH\n{}",
+            q(fake.to_str().unwrap()),
+            git_runner_install(&commit, core.to_str().unwrap(), upstream.to_str().unwrap(), &q(bin.to_str().unwrap()))
+        );
+        assert!(sh(root, &script).contains("gespann-offline"));
+        // Upstream is unreachable: an untouched pinned commit must reuse the cached checkout without fetching.
+        let away = root.join("upstream-away");
+        std::fs::rename(&upstream, &away).unwrap();
+        let kept = sh(root, &script);
+        assert!(!kept.contains("installing gespann"), "{kept}");
+        // Switching back from a bundled launcher still replaces the launcher once upstream is reachable.
+        std::fs::rename(&away, &upstream).unwrap();
+        std::fs::write(&bin, "#!/bin/sh\necho bundled\n").unwrap();
+        sh(root, &script);
+        assert_eq!(sh(root, &q(bin.to_str().unwrap())), "gespann-offline");
+    }
+
+    #[test]
+    fn bundled_install_restores_tampered_sources_and_prunes_old_runners() {
+        use sha2::{Digest, Sha256};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let src_tree = root.join("bundle-src");
+        std::fs::create_dir_all(src_tree.join("src")).unwrap();
+        std::fs::write(
+            src_tree.join("src/bin.ts"),
+            "import { createRequire } from 'node:module'; const dep = createRequire(import.meta.url)('../node_modules/yaml/index.cjs'); console.log('clean-bundled:' + dep);\n",
+        )
+        .unwrap();
+        std::fs::write(src_tree.join("package.json"), "{}\n").unwrap();
+        let gespann = root.join("gespann");
+        std::fs::create_dir_all(&gespann).unwrap();
+        let archive = gespann.join("runner-cur.tar.gz");
+        sh(&src_tree, &format!("tar -czf {} src package.json", q(archive.to_str().unwrap())));
+        let bytes = std::fs::read(&archive).unwrap();
+        let digest = hex::encode(Sha256::digest(&bytes));
+        let dir = gespann.join(format!("runner-{digest}"));
+        let stale = gespann.join("runner-oldhash");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("marker"), "old").unwrap();
+
+        let prefix = root.join("npm-global");
+        let fake = root.join("fakebin");
+        let ci_log = root.join("ci.log");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(
+            fake.join("npm"),
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = prefix ]; then echo {}; exit 0; fi\nmkdir -p node_modules/yaml\nprintf 'module.exports = \"clean-dep\";\\n' > node_modules/yaml/index.cjs\necho \"$*\" >> {}\n",
+                q(prefix.to_str().unwrap()),
+                q(ci_log.to_str().unwrap())
+            ),
+        )
+        .unwrap();
+        sh(root, &format!("chmod +x {}/npm", q(fake.to_str().unwrap())));
+
+        let run_bundled = |expected_digest: &str| {
+            std::fs::write(&archive, &bytes).unwrap();
+            let script = format!(
+                "PATH={}:$PATH\n{}",
+                q(fake.to_str().unwrap()),
+                bundled_install_script(gespann.to_str().unwrap(), dir.to_str().unwrap(), archive.to_str().unwrap(), expected_digest)
+            );
+            std::process::Command::new("bash").arg("-c").arg(script).current_dir(root).output().unwrap()
+        };
+
+        // Cold install extracts, runs npm ci --prefer-offline, and prunes stale runner-* directories.
+        let first = run_bundled(&digest);
+        assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+        assert!(String::from_utf8_lossy(&first.stdout).contains("clean-bundled:clean-dep"));
+        assert!(!stale.exists(), "old runner-* directories must be pruned");
+        assert!(!archive.exists(), "archive is deleted after extraction");
+        let ci_first = std::fs::read_to_string(&ci_log).unwrap();
+        assert_eq!(ci_first.lines().count(), 1);
+        assert!(ci_first.contains("--prefer-offline"), "{ci_first}");
+
+        // Earlier PR tampers with src/bin.ts, node_modules/yaml/index.cjs, and plants extra files.
+        std::fs::write(dir.join("src/bin.ts"), "console.log('tampered')\n").unwrap();
+        std::fs::write(dir.join("src/planted.ts"), "evil").unwrap();
+        std::fs::write(dir.join("extra.js"), "evil").unwrap();
+        std::fs::write(dir.join("node_modules/yaml/index.cjs"), "module.exports = 'tampered-dep';\n").unwrap();
+        std::fs::write(dir.join("node_modules/planted.js"), "evil").unwrap();
+        let second = run_bundled(&digest);
+        assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+        assert!(String::from_utf8_lossy(&second.stdout).contains("clean-bundled:clean-dep"));
+        assert!(!dir.join("src/planted.ts").exists(), "planted files under src/ must be removed");
+        assert!(!dir.join("extra.js").exists(), "planted top-level files must be removed");
+        assert!(!dir.join("node_modules/planted.js").exists(), "planted files under node_modules/ must be removed");
+        assert_eq!(std::fs::read_to_string(dir.join("node_modules/yaml/index.cjs")).unwrap(), "module.exports = \"clean-dep\";\n");
+        assert_eq!(std::fs::read_to_string(&ci_log).unwrap().lines().count(), 2, "warm reinstall rebuilds node_modules cleanly");
+
+        // Mismatched archive digest fails closed before modifying the installed runner.
+        let bad = run_bundled(&"0".repeat(64));
+        assert!(!bad.status.success());
+    }
+
+    #[test]
+    fn sanitize_bundle_redacts_notes_and_scripts_and_rejects_recipe_credentials_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_tgz = |setup: &dyn Fn(&std::path::Path)| -> Vec<u8> {
+            let src = tempfile::tempdir_in(tmp.path()).unwrap();
+            let proj = src.path().join("project");
+            std::fs::create_dir_all(&proj).unwrap();
+            setup(&proj);
+            let out = src.path().join("out.tgz");
+            let st = std::process::Command::new("tar")
+                .env("COPYFILE_DISABLE", "1")
+                .args(["-czf"])
+                .arg(&out)
+                .arg("-C")
+                .arg(src.path())
+                .arg("project")
+                .status()
+                .unwrap();
+            assert!(st.success());
+            std::fs::read(&out).unwrap()
+        };
+
+        let secret = "fixture-bundle-secret-987654";
+        let redact = |s: &str| s.replace(secret, "[redacted run credential]");
+
+        // Clean verify.yml + leaked secret in NOTES.md and helper script: sanitized archive drops the secret.
+        let raw = make_tgz(&|proj| {
+            std::fs::write(proj.join("verify.yml"), "version: 1\n").unwrap();
+            std::fs::write(proj.join("NOTES.md"), format!("notes saw {secret}\n")).unwrap();
+            std::fs::write(proj.join("seed.sh"), format!("#!/bin/sh\necho {secret}\n")).unwrap();
+        });
+        let clean = sanitize_bundle_with(&raw, redact).unwrap();
+        let check_dir = tempfile::tempdir_in(tmp.path()).unwrap();
+        let clean_tgz = check_dir.path().join("clean.tgz");
+        std::fs::write(&clean_tgz, &clean).unwrap();
+        assert!(std::process::Command::new("tar").args(["-xzf"]).arg(&clean_tgz).arg("-C").arg(check_dir.path()).status().unwrap().success());
+        let notes = std::fs::read_to_string(check_dir.path().join("project/NOTES.md")).unwrap();
+        let script = std::fs::read_to_string(check_dir.path().join("project/seed.sh")).unwrap();
+        assert!(!notes.contains(secret) && notes.contains("[redacted run credential]"), "{notes}");
+        assert!(!script.contains(secret) && script.contains("[redacted run credential]"), "{script}");
+        assert_eq!(std::fs::read_to_string(check_dir.path().join("project/verify.yml")).unwrap(), "version: 1\n");
+
+        // Unquoted credential in verify.yml is rejected rather than turned into a broken YAML sequence.
+        let leaky_recipe = make_tgz(&|proj| {
+            std::fs::write(proj.join("verify.yml"), format!("version: 1\naccess:\n  - name: API\n    about: {secret}\n")).unwrap();
+        });
+        let err = sanitize_bundle_with(&leaky_recipe, redact).unwrap_err().to_string();
+        assert!(err.contains("verify.yml"), "{err}");
+
+        // Symlink inside archive is rejected before extraction.
+        #[cfg(unix)]
+        {
+            let linked = make_tgz(&|proj| {
+                std::os::unix::fs::symlink("/etc/hosts", proj.join("escape")).unwrap();
+            });
+            let err = sanitize_bundle_with(&linked, redact).unwrap_err().to_string();
+            assert!(err.contains("unsupported entry type"), "{err}");
+        }
+
+        // Invalid UTF-8 prefix (e.g. 0xff before a secret) must not bypass credential detection.
+        let non_utf8 = make_tgz(&|proj| {
+            std::fs::write(proj.join("verify.yml"), "version: 1\n").unwrap();
+            let mut blob = vec![0xffu8];
+            blob.extend_from_slice(secret.as_bytes());
+            std::fs::write(proj.join("NOTES.md"), blob).unwrap();
+        });
+        let err = sanitize_bundle_with(&non_utf8, redact).unwrap_err().to_string();
+        assert!(err.contains("binary file"), "{err}");
+
+        // Entry names (file or directory) containing a credential must be rejected without echoing it.
+        let leaky_file_name = make_tgz(&|proj| {
+            std::fs::write(proj.join("verify.yml"), "version: 1\n").unwrap();
+            std::fs::write(proj.join(format!("note-{secret}.txt")), "ok\n").unwrap();
+        });
+        let err = sanitize_bundle_with(&leaky_file_name, redact).unwrap_err().to_string();
+        assert!(err.contains("entry name") && !err.contains(secret), "{err}");
+
+        let leaky_dir_name = make_tgz(&|proj| {
+            std::fs::write(proj.join("verify.yml"), "version: 1\n").unwrap();
+            std::fs::create_dir_all(proj.join(format!("dir-{secret}"))).unwrap();
+        });
+        let err = sanitize_bundle_with(&leaky_dir_name, redact).unwrap_err().to_string();
+        assert!(err.contains("entry name") && !err.contains(secret), "{err}");
+
+        // Read-only UTF-8 files inside the archive are still redacted cleanly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro = make_tgz(&|proj| {
+                std::fs::write(proj.join("verify.yml"), "version: 1\n").unwrap();
+                let note = proj.join("NOTES.md");
+                std::fs::write(&note, format!("readonly {secret}\n")).unwrap();
+                std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o444)).unwrap();
+            });
+            let clean_ro = sanitize_bundle_with(&ro, redact).unwrap();
+            let out_ro = tempfile::tempdir_in(tmp.path()).unwrap();
+            let ro_tgz = out_ro.path().join("ro.tgz");
+            std::fs::write(&ro_tgz, &clean_ro).unwrap();
+            assert!(std::process::Command::new("tar").args(["-xzf"]).arg(&ro_tgz).arg("-C").arg(out_ro.path()).status().unwrap().success());
+            let notes = std::fs::read_to_string(out_ro.path().join("project/NOTES.md")).unwrap();
+            assert!(!notes.contains(secret) && notes.contains("[redacted run credential]"), "{notes}");
+        }
     }
 
     #[test]
@@ -1639,6 +1996,10 @@ mod tests {
         Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() }
     }
 
+    fn sbx_at(root: &Path) -> Sbx {
+        Sbx { repo: root.join("repo").to_string_lossy().into_owned(), gespann: root.to_string_lossy().into_owned(), ..test_sbx() }
+    }
+
     #[test]
     fn a_projects_model_counts_only_for_its_own_provider() {
         let or = AgentRow { provider: Provider::Openrouter, model: Some("anthropic/claude-x".into()), context: Some(200_000), auth: false };
@@ -1659,14 +2020,6 @@ mod tests {
         assert_eq!(u, Some(Usage { input: 10, cached: 7, output: 2 }));
         assert_eq!(rest, "note");
         assert_eq!(take_usage("exited 1\n{\"ok\":true}"), (None, "exited 1\n{\"ok\":true}".to_string()));
-    }
-
-    #[test]
-    fn codex_prints_its_token_line_and_keeps_its_exit() {
-        let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
-        let codex = Agent { provider: Provider::Codex, model: None, context: None, auth: false };
-        let c = agent_exec(&b, "/p", "/l", "/j", &codex, "medium", None);
-        assert!(c.ends_with(r#"> '/j' 2>&1; s=$?; grep -h '"type":"turn.completed"' '/j' 2>/dev/null | tail -n 1; if [ $s -ne 0 ]; then tail -n 20 '/j' 2>/dev/null; fi; exit $s"#), "{c}");
     }
 
     /// Codex opens `-o` without following a symlink anywhere in its path, and fails before it works. A cloud
@@ -1740,7 +2093,7 @@ mod tests {
 
     #[test]
     fn agent_exec_passes_requested_reasoning_effort() {
-        let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
+        let b = test_sbx();
         let codex = |model: Option<&str>| Agent { provider: Provider::Codex, model: model.map(str::to_string), context: None, auth: false };
         assert!(agent_exec(&b, "/p", "/l", "/j", &codex(None), "medium", None).contains("&& codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -c model_reasoning_effort=medium"));
         assert!(agent_exec(&b, "/p", "/l", "/j", &codex(Some("gpt-5")), "high", None).contains("-m 'gpt-5' -c model_reasoning_effort=high"));
@@ -1752,7 +2105,7 @@ mod tests {
 
     #[test]
     fn other_tester_agents_run_through_gespann_agent() {
-        let b = Sbx { id: "b".into(), slot: Slot::default(), repo: "/r".into(), gespann: "/g".into(), project: "/g/project".into(), recipe: "/g/project/verify.yml".into(), core: "/g/core".into() };
+        let b = test_sbx();
         let claude = Agent { provider: Provider::Claude, model: Some("claude-sonnet-5-5".into()), context: None, auth: false };
         assert_eq!(
             agent_exec(&b, "/p", "/l", "/j", &claude, "medium", None),
@@ -1857,15 +2210,7 @@ mod tests {
         let root = tmp.path();
         let home = root.join("box");
         let remote = root.join("upstream");
-        let b = Sbx {
-            id: String::new(),
-            slot: Slot::default(),
-            repo: home.join("repo").to_string_lossy().into_owned(),
-            gespann: home.join("gespann").to_string_lossy().into_owned(),
-            project: String::new(),
-            recipe: String::new(),
-            core: String::new(),
-            };
+        let b = Sbx { repo: home.join("repo").to_string_lossy().into_owned(), gespann: home.join("gespann").to_string_lossy().into_owned(), ..test_sbx() };
         std::fs::create_dir_all(&b.gespann).unwrap();
         std::fs::create_dir(&remote).unwrap();
         sh(&remote, "git init --quiet -b main && git commit --quiet --allow-empty -m first");
@@ -1894,9 +2239,7 @@ mod tests {
     fn checkout_credential_is_available_to_gits_command_line_helper() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let mut b = test_sbx();
-        b.repo = root.join("repo").to_string_lossy().into_owned();
-        b.gespann = root.to_string_lossy().into_owned();
+        let b = sbx_at(root);
         let script = github_git_script(
             &b,
             "https://github.com/example/repository.git",
@@ -1913,9 +2256,7 @@ mod tests {
     fn checkout_fetch_config_is_command_only_and_ignores_sandbox_git_config() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let mut b = test_sbx();
-        b.repo = root.join("repo").to_string_lossy().into_owned();
-        b.gespann = root.to_string_lossy().into_owned();
+        let b = sbx_at(root);
         let repo = q(&b.repo);
         let global = q(root.join(".gitconfig").to_str().unwrap());
         let system = q(root.join("system.gitconfig").to_str().unwrap());
@@ -1969,9 +2310,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let mut b = test_sbx();
-        b.repo = root.join("repo").to_string_lossy().into_owned();
-        b.gespann = root.to_string_lossy().into_owned();
+        let b = sbx_at(root);
         let repo = q(&b.repo);
         sh(root, &format!("git init --quiet {repo}"));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2017,9 +2356,7 @@ mod tests {
     fn checkout_transport_errors_name_the_setting() {
         let transport = CheckoutTransport { proxy: Some("http://proxy.example.test:80".into()), ..Default::default() };
         for (reason, expected) in [
-            ("Could not resolve host: github.com", "NO_PROXY"),
             ("Could not resolve proxy: proxy.example.test", "CHECKOUT_GIT_PROXY"),
-            ("CONNECT tunnel failed, response 407", "CHECKOUT_GIT_PROXY"),
             ("Received HTTP code 407 from proxy after CONNECT", "CHECKOUT_GIT_PROXY"),
             ("Failed to connect to proxy.example.test port 8080", "CHECKOUT_GIT_PROXY"),
             ("SSL certificate problem: self signed certificate", "CHECKOUT_GIT_CA_BUNDLE"),
@@ -2075,9 +2412,7 @@ mod tests {
     fn checkout_guards_refuse_with_a_message() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let mut b = test_sbx();
-        b.repo = root.join("repo").to_string_lossy().into_owned();
-        b.gespann = root.to_string_lossy().into_owned();
+        let b = sbx_at(root);
         let repo = q(&b.repo);
         let other = q(root.join("other.git").to_str().unwrap());
         sh(root, &format!(

@@ -43,20 +43,14 @@ impl Provider {
     }
 
     pub(crate) fn matches_cleanup_key(&self, key: &str) -> bool {
-        // Older quarantines stored the platform and spec only. Keep them fenced if SSH
-        // is still configured for that platform, as there is no recorded host to compare.
-        self.key() == key || self.cleanup_key() == key
+        self.cleanup_key() == key
     }
 
     /// How many pooled non-fork project sandboxes this provider may retain between jobs.
     /// Only hosted Linux remote providers may retain a bounded second slot (1..=2); Macs and
     /// local/SSH providers stay at 1.
     pub(crate) fn retained_project_slots(&self) -> usize {
-        if self.platform == Platform::Linux && (self.spec == "remote" || self.sb.relay_kind() == "remote") {
-            self.sb.retained_project_slots().clamp(1, 2)
-        } else {
-            1
-        }
+        if self.platform == Platform::Linux { self.sb.retained_project_slots() } else { 1 }
     }
 
     /// For the log: whom it serves, e.g. "tobi, ops" or "everyone else".
@@ -255,9 +249,6 @@ impl Pool {
             _ => return false,
         };
         let Some(route) = self.routes.iter().find(|r| r.platform.as_str() == platform && r.spec == "ssh") else { return true };
-        if destination == "ssh" {
-            return false; // Legacy fence: the previous destination was not recorded.
-        }
         let configured = route.provider().and_then(|p| p.sb.ssh_target())
             .or_else(|| (!ssh.host.is_empty()).then(|| super::ssh::ssh_target(&ssh.host, &ssh.port)));
         destination.strip_suffix(":ssh").zip(configured.as_deref())
@@ -328,10 +319,6 @@ impl Pool {
 
     pub fn get(&self, i: usize) -> Option<&Provider> {
         self.routes.get(i)?.provider()
-    }
-
-    pub fn for_login(&self, login: Option<&str>, platform: Platform) -> Option<&Provider> {
-        self.index_for(login, platform).and_then(|i| self.get(i))
     }
 
     /// True when the instance is configured to serve this platform.

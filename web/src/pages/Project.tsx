@@ -1,7 +1,6 @@
-import { canRun } from "../api.ts";
 import { Check, CircleAlert, ExternalLink, Loader2, Play, Sparkles, Wrench, X } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
-import { ago, api, attempt, type ProjectDetail } from "../api.ts";
+import { ago, api, attempt, canRun, type ProjectDetail } from "../api.ts";
 import { AccessCard } from "../components/Access.tsx";
 import { KitsCard } from "../components/Kits.tsx";
 import { WebhookCard } from "../components/Webhook.tsx";
@@ -225,7 +224,6 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
   const keyAgent = p.agent === "claude" ? "Claude Code" : p.agent === "copilot" ? "GitHub Copilot" : p.agent === "grok" ? "Grok" : null;
   const codex: StepState = p.agent_ready ? "done" : !openrouter && p.codex === "pending" ? "running" : "todo";
   const ownerModel = openrouter ? p.openrouter_model : p.codex_model;
-  const crit: StepState = "done";
   const setup: StepState = p.setup === "ready" ? "done" : p.setup === "running" || p.setup === "queued" ? "running" : p.setup === "failed" ? "failed" : "todo";
   const start: StepState = p.active ? "done" : "todo";
   /** Lite: a local repository. Its runs start from the MCP tool verify; there are no PRs, checks or gate. */
@@ -315,7 +313,7 @@ export function Project({ id, tab, onChange }: { id: number; tab: "runs" | "setu
             <Step
               n={2}
               title="What to check"
-              state={crit}
+              state="done"
               summary={
                 suggesting
                   ? suggestJob?.status === "queued"

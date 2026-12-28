@@ -34,10 +34,9 @@ export function Notice({ tone, children, action, className }: { tone: keyof type
  * Nothing here yet, and what to do about it: a title, one sentence, and the one action that fills
  * the space. An empty screen always leads somewhere.
  */
-export function EmptyState({ title, children, action, icon, className }: { title: ReactNode; children?: ReactNode; action?: ReactNode; icon?: ReactNode; className?: string }) {
+export function EmptyState({ title, children, action, className }: { title: ReactNode; children?: ReactNode; action?: ReactNode; className?: string }) {
   return (
     <div className={cn("flex flex-col items-center px-4 py-10 text-center", className)}>
-      {icon && <div className="mb-3 text-muted-foreground">{icon}</div>}
       <p className="text-body font-semibold">{title}</p>
       {children && <p className="mt-1 max-w-prose text-body text-muted-foreground">{children}</p>}
       {action && <div className="mt-4 flex flex-wrap justify-center gap-2">{action}</div>}
@@ -156,8 +155,7 @@ export function ErrorState({
         Sign in again
       </Button>
     ) : null;
-  const primary = !retry && !signIn;
-  const way = back && failure !== "signedOut" ? back(buttonClass({ variant: primary ? "default" : "outline", size })) : null;
+  const way = back && failure !== "signedOut" ? back(buttonClass({ variant: retry ? "outline" : "default", size })) : null;
   // Offline, the browser's words ("Failed to fetch") add nothing; nor does a 404's "run not found" to its heading.
   const small = failure === "offline" || failure === "missing" || failure === "signedOut" ? null : status ? `Status ${status}${detail ? `: ${detail}` : ""}` : detail;
   const content = (

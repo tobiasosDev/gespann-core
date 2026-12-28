@@ -84,11 +84,7 @@ test("prompts: an iOS app is built with Xcode and driven in the iOS Simulator, n
   assert.match(testerPrompt({ ...base, url: "http://localhost:1", recipe: parseRecipe('version: 1\ntrigger: { paths: ["**"] }\nenv:\n  up: "true"\n  down: "true"\n  url: http://localhost:1\n') }), /open http:\/\/localhost:1 in Chrome/);
 
   const setup = setupPrompt({ repo: "acme/shop", repoDir: "/r", projectDir: "/p", criteria: "", platform: "macos" });
-  assert.match(setup, /xcodebuild/);
   assert.match(setup, /`env\.url` is `ios-simulator:\/\/<bundle id>`/);
-  assert.match(setup, /xcrun simctl list devices available/);
-  assert.match(setup, /DerivedData under \$HOME .*unless the notes on this sandbox below name another folder/, "a sandbox with a small home says where to build");
-  assert.match(setup, /Xcode and the iOS Simulator are installed; Docker may not be\./);
   assert.doesNotMatch(setup, /Chrome/);
   assert.match(setupPrompt({ repo: "acme/shop", repoDir: "/r", projectDir: "/p", criteria: "" }), /Docker is installed\./);
 

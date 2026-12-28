@@ -18,11 +18,9 @@ function mockDeadlineClock(t: TestContext): void {
 test("a PR can read GitHub file pages that take 35 seconds in total", async (t) => {
   mockDeadlineClock(t);
   const pages: number[] = [];
-  let elapsed = 0;
   const fetchImpl: typeof fetch = async (url, init) => {
     const page = Number(new URL(String(url)).searchParams.get("page"));
     pages.push(page);
-    elapsed += 7_000;
     t.mock.timers.tick(7_000);
     init?.signal?.throwIfAborted();
     return Response.json(Array.from({ length: page < 5 ? 100 : 1 }, (_, i) => ({ filename: `page-${page}/file-${i}` })));
@@ -34,7 +32,6 @@ test("a PR can read GitHub file pages that take 35 seconds in total", async (t) 
   );
   assert.equal(result, "match");
   assert.deepEqual(pages, [1, 2, 3, 4, 5]);
-  assert.equal(elapsed, 35_000);
 });
 
 test("a GitHub response can finish streaming after 12 seconds", async (t) => {

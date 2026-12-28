@@ -7,7 +7,7 @@ import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
 import type { Github } from "../src/server/github.ts";
-import { recordPrState, syncClosedPrs } from "../src/server/pulls.ts";
+import { syncClosedPrs } from "../src/server/pulls.ts";
 import { seal } from "../src/server/openrouter.ts";
 import { applyEdit, featureTitle, planRelease, rangeOf, releaseMarkdown, releasePage, validDate, type ReleaseContent } from "../src/server/releases.ts";
 import { promptFor } from "../src/verify/prompt.ts";
@@ -63,14 +63,7 @@ function setup() {
 }
 
 function recordMerge(db: Db, project: number, head: string, target: string): void {
-  recordPrState(db, project, {
-    number: 10,
-    state: "closed",
-    merged: true,
-    closed_at: "2026-11-20T10:00:00Z",
-    head: { sha: head },
-    base: { ref: target },
-  });
+  db.setPrClosed(project, 10, { at: "2026-11-20T10:00:00Z", merged: true, title: null, head, baseRef: target });
 }
 
 for (const sameHead of [false, true]) {

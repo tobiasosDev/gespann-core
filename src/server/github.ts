@@ -24,15 +24,10 @@ export interface UserToken {
 export class GithubError extends Error {
   readonly status: number;
   readonly headers?: Headers;
-  readonly rateLimited: boolean;
-  get throttled(): boolean {
-    return this.status === 403 && (this.headers?.get("x-ratelimit-remaining") === "0" || this.headers?.has("retry-after") === true);
-  }
-  constructor(status: number, message: string, headers?: Headers, rateLimited = false) {
+  constructor(status: number, message: string, headers?: Headers) {
     super(`GitHub ${status}: ${message}`);
     this.status = status;
     this.headers = headers;
-    this.rateLimited = rateLimited;
   }
 }
 
@@ -51,11 +46,7 @@ async function request<T>(token: string, method: string, path: string, body?: un
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const text = await res.text();
-  if (!res.ok) {
-    const rateLimited = res.status === 403 && (res.headers.get("x-ratelimit-remaining") === "0"
-      || res.headers.has("retry-after") || /secondary rate limit/i.test(text));
-    throw new GithubError(res.status, `${method} ${path}: ${text.slice(0, 300)}`, res.headers, rateLimited);
-  }
+  if (!res.ok) throw new GithubError(res.status, `${method} ${path}: ${text.slice(0, 300)}`, res.headers);
   onResponse?.(res.headers);
   return (text ? JSON.parse(text) : {}) as T;
 }
@@ -88,8 +79,6 @@ function retryTime(headers: Headers | undefined, now: number): number {
 /** When GitHub says a rate-limited request may be sent again; 0 when it does not say. */
 export const rateLimitUntil = (err: GithubError, now: number): number => Math.max(resetTime(err.headers), retryTime(err.headers, now));
 
-const CI_CACHE_MS = 20_000;
-const CI_CACHE_LIMIT = 1_000;
 const CI_PAGE_SIZE = 100;
 const CI_PAGE_LIMIT = 100;
 
@@ -130,8 +119,6 @@ export interface PullRequest {
   base: { sha: string; ref: string; repo: { full_name: string; id?: number } };
   labels: { name: string }[];
   html_url: string;
-  /** The PR author's relation to the base repository: OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE, ... */
-  author_association?: string;
 }
 
 export interface LinkedIssue {
@@ -174,7 +161,6 @@ export interface CommitStatus {
   creator?: { id?: number };
 }
 
-/** The PR head's other checks: the fast stages that must pass before an agent spends a sandbox on it. */
 export interface CheckIdentity {
   source: "check" | "status";
   name: string;
@@ -198,14 +184,13 @@ export interface CheckObservation {
   conclusion?: string | null;
 }
 
+/** The PR head's other checks: the fast stages that must pass before an agent spends a sandbox on it. */
 export interface OtherChecks {
-  observations?: CheckObservation[];
-  complete?: boolean;
+  observations: CheckObservation[];
+  complete: boolean;
   pending: string[];
   failed: string[];
   passed: string[];
-  /** Checks that explicitly succeeded. Neutral and skipped still satisfy ordinary admission. */
-  successful?: string[];
   /** False when the app may not read commit statuses (permission "Commit statuses: read"); only check runs count then. */
   statuses: boolean;
   /** False when GitHub refused access to check runs. */
@@ -217,7 +202,7 @@ const FAILED = new Set(["failure", "timed_out", "cancelled", "action_required", 
 
 export function otherChecks(runs: CheckRun[], statuses: CommitStatus[] | null, slug?: string, complete = statuses !== null): OtherChecks {
   const observations: CheckObservation[] = [];
-  const out = { observations, complete, pending: [] as string[], failed: [] as string[], passed: [] as string[], successful: [] as string[], statuses: statuses !== null };
+  const out = { observations, complete, pending: [] as string[], failed: [] as string[], passed: [] as string[], statuses: statuses !== null };
   for (const r of runs) {
     if (r.name === CHECK_NAME || (slug && r.app?.slug === slug)) continue;
     observations.push({
@@ -230,7 +215,6 @@ export function otherChecks(runs: CheckRun[], statuses: CommitStatus[] | null, s
     if (r.status !== "completed") out.pending.push(r.name);
     else if (FAILED.has(r.conclusion ?? "")) out.failed.push(r.name);
     else out.passed.push(r.name);
-    if (r.status === "completed" && r.conclusion === "success") out.successful.push(r.name);
   }
   for (const s of statuses ?? []) {
     if (s.context === CHECK_NAME) continue;
@@ -239,7 +223,6 @@ export function otherChecks(runs: CheckRun[], statuses: CommitStatus[] | null, s
     if (s.state === "pending") out.pending.push(s.context);
     else if (FAILED.has(s.state)) out.failed.push(s.context);
     else out.passed.push(s.context);
-    if (s.state === "success") out.successful.push(s.context);
   }
   return out;
 }
@@ -284,15 +267,10 @@ export class Github {
   private readonly tokens = new Map<number, { token: string; expires: number }>();
 
   private readonly ciReads = new Map<string, Promise<OtherChecks>>();
-  private readonly ciCache = new Map<string, { checks: OtherChecks; expires: number }>();
 
   constructor(app: GithubApp, fetchImpl: typeof fetch = fetch) {
     this.app = app;
     this.fetchImpl = fetchImpl;
-  }
-
-  get slug(): string {
-    return this.app.slug;
   }
 
   installUrl(): string {
@@ -531,22 +509,13 @@ export class Github {
     return (r.files ?? []).map((f) => ({ filename: f.filename, status: f.status, ...(f.patch === undefined ? {} : { patch: f.patch }) }));
   }
 
-  /** Repeated jobs for the same commit share CI reads; a failed read never enters the cache. */
+  /** Repeated jobs for the same commit share CI reads in flight. */
   async otherChecks(installationId: number, repo: string, sha: string, db: Db, baseRef?: string, revision?: number): Promise<OtherChecks> {
     const key = JSON.stringify([installationId, repo.toLowerCase(), sha, baseRef, revision]);
-    const cached = this.ciCache.get(key);
-    if (revision === undefined && cached && cached.expires > Date.now()) return cached.checks;
     const active = this.ciReads.get(key);
     if (active) return active;
 
-    const read = this.readOtherChecks(installationId, repo, sha, db, baseRef).then((checks) => {
-      if (revision === undefined) {
-        this.ciCache.delete(key);
-        this.ciCache.set(key, { checks, expires: Date.now() + CI_CACHE_MS });
-        if (this.ciCache.size > CI_CACHE_LIMIT) this.ciCache.delete(this.ciCache.keys().next().value!);
-      }
-      return checks;
-    }).finally(() => this.ciReads.delete(key));
+    const read = this.readOtherChecks(installationId, repo, sha, db, baseRef).finally(() => this.ciReads.delete(key));
     this.ciReads.set(key, read);
     return read;
   }
@@ -582,8 +551,7 @@ export class Github {
         if (!(err instanceof GithubError)) throw err;
         if (isRateLimit(err)) {
           const now = Date.now();
-          const advertised = Math.max(resetTime(err.headers), retryTime(err.headers, now));
-          throw new GithubRateLimited(db.deferCiReads(installationId, now, advertised, true));
+          throw new GithubRateLimited(db.deferCiReads(installationId, now, rateLimitUntil(err, now), true));
         }
         if (page === 1 && (err.status === 403 || err.status === 404)) return null;
         throw err;
@@ -623,8 +591,7 @@ export class Github {
     } catch (err) {
       if (!(err instanceof GithubError) || !isRateLimit(err)) throw err;
       const now = Date.now();
-      const advertised = Math.max(resetTime(err.headers), retryTime(err.headers, now));
-      throw new GithubRateLimited(db.deferCiReads(installationId, now, advertised, true));
+      throw new GithubRateLimited(db.deferCiReads(installationId, now, rateLimitUntil(err, now), true));
     }
   }
 
@@ -747,7 +714,7 @@ export class Github {
     installationId: number,
     repo: string,
     checkId: number,
-    fields: { status?: "queued" | "in_progress" | "completed"; conclusion?: "success" | "failure" | "neutral" | "cancelled" | "skipped"; title?: string; summary?: string; text?: string; detailsUrl?: string },
+    fields: { status?: "queued" | "in_progress" | "completed"; conclusion?: "success" | "failure" | "neutral" | "cancelled" | "skipped"; title?: string; summary?: string; detailsUrl?: string },
   ): Promise<void> {
     const body: Record<string, unknown> = {};
     if (fields.status) body.status = fields.status;
@@ -756,7 +723,7 @@ export class Github {
       body.conclusion = fields.conclusion;
       body.completed_at = new Date().toISOString();
     }
-    if (fields.title) body.output = { title: fields.title, summary: fields.summary ?? "", ...(fields.text ? { text: fields.text } : {}) };
+    if (fields.title) body.output = { title: fields.title, summary: fields.summary ?? "" };
     await this.asInstallation(installationId, "PATCH", `/repos/${repo}/check-runs/${checkId}`, body);
   }
 

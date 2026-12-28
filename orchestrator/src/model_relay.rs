@@ -34,7 +34,7 @@ use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::codex::{seal, Agent};
+use crate::codex::seal;
 use crate::config::Config;
 use crate::db::Db;
 use crate::journal::Journal;
@@ -114,11 +114,6 @@ fn classify(provider: &str, method: &Method, path: &str) -> Option<CallKind> {
         ("grok", &Method::GET, "models" | "api-key") | ("claude", &Method::POST, "v1/messages/count_tokens") | ("claude", &Method::GET, "v1/models") => Some(CallKind::Meta),
         _ => None,
     }
-}
-
-#[cfg(test)]
-fn allowed(provider: &str, method: &Method, path: &str) -> bool {
-    classify(provider, method, path).is_some()
 }
 
 /// The journal key of an agent step's relay outcome (`signin` is the step's sign-in key): `Some(reason)`
@@ -667,9 +662,6 @@ async fn forward(State(relay): State<Arc<Relay>>, Path((job, provider, step, pat
         });
         return ([(header::CONTENT_TYPE, "application/json")], status.to_string()).into_response();
     }
-    if model_call {
-        let _ = relay.db.with(|db| db.execute("update model_grants set reached = 1 where job = ?1 and step = ?2 and token_hash = ?3", params![call.job, call.step, call.hash]));
-    }
     let stream = answer_stream(relay.clone(), call, guarded(upstream.bytes_stream(), None, Arc::new(AtomicBool::new(false))), key, slot);
     reply.body(Body::from_stream(stream)).unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
 }
@@ -919,24 +911,12 @@ pub(crate) fn issue(ctx: &Ctx, j: &Journal, step: &str, launch: &str, kind: &str
     Ok(Grant { url: format!("{base}/model/{}/{provider}/{step}", j.job_id), token, provider: provider.to_owned(), job: j.job_id, step: step.into(), db: ctx.db.clone() })
 }
 
-/// The grant `delivery::route` gives the step, or None when its credential goes in directly (or went in).
-#[allow(clippy::too_many_arguments)]
-pub async fn grant(ctx: &Ctx, j: &Journal, step: &str, launch: &str, owner: i64, kind: &str, agent: &Agent, limit: Duration) -> Result<Option<Grant>> {
-    Ok(match crate::delivery::route(ctx, j, step, launch, owner, kind, agent, limit).await? {
-        crate::delivery::Route::Relay(g) => Some(g),
-        _ => None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn only_model_routes_of_the_grants_provider_pass() {
-        assert!(allowed("endpoint", &Method::POST, "responses"));
-        assert!(allowed("claude", &Method::POST, "v1/messages"));
-        assert!(allowed("grok", &Method::GET, "api-key"));
         for (provider, method, path) in [
             ("endpoint", Method::GET, "responses"),
             ("endpoint", Method::POST, "chat/completions"),
@@ -947,7 +927,7 @@ mod tests {
             ("grok", Method::DELETE, "api-key"),
             ("copilot", Method::POST, "responses"),
         ] {
-            assert!(!allowed(provider, &method, path), "{provider} {method} {path}");
+            assert_eq!(classify(provider, &method, path), None, "{provider} {method} {path}");
         }
     }
 

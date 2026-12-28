@@ -5,10 +5,9 @@ import { cn } from "../../cn.ts";
  * The top of every page: the title (the page's only h1), a line of context under it, and the
  * page's actions. Actions sit right of the title and wrap under it on narrow screens.
  */
-export function PageHeader({ title, meta, actions, back, className }: { title: ReactNode; meta?: ReactNode; actions?: ReactNode; back?: ReactNode; className?: string }) {
+export function PageHeader({ title, meta, actions, className }: { title: ReactNode; meta?: ReactNode; actions?: ReactNode; className?: string }) {
   return (
     <header className={cn("mb-6 space-y-2", className)}>
-      {back && <div className="text-small text-muted-foreground">{back}</div>}
       <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
         <div className="min-w-0 flex-1 basis-72">
           <h1 className="font-display text-display break-words">{title}</h1>

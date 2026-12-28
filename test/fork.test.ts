@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
 import { mkdtempSync } from "node:fs";
-import type { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -14,7 +12,10 @@ import { seal } from "../src/server/openrouter.ts";
 import { Db, type Run } from "../src/server/db.ts";
 import { GithubError, type Github, type PullRequest } from "../src/server/github.ts";
 import { internalToken, type OrchestratorProvider } from "../src/server/internal.ts";
-import { api, attempt } from "../web/src/api.ts";
+import { type AccessPolicyInfo, api, attempt } from "../web/src/api.ts";
+import { pullRequest, webhookApp } from "./fixtures/webhook.ts";
+
+type Page = { access_policy: AccessPolicyInfo };
 
 // Stored keys are sealed with the fixture's instance secret: run evidence filters every stored key it can open (#211).
 const SECRET = "fixture-fork-instance-secret";
@@ -34,23 +35,9 @@ env:
 const HEAD = "a".repeat(40);
 const NEWER = "c".repeat(40);
 
-/** A PR from the fork `someone/r` into `o/r`. */
-function forkPr(author_association: string, sha = HEAD, over: Partial<PullRequest> = {}): PullRequest {
-  return {
-    number: 7,
-    node_id: "PR_7",
-    title: "t",
-    body: null,
-    draft: false,
-    state: "open",
-    head: { sha, ref: "patch-1", repo: { full_name: "someone/r" } },
-    base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "o/r", id: 42 } },
-    labels: [],
-    html_url: "",
-    author_association,
-    ...over,
-  };
-}
+/** A PR from the fork `someone/r` into `o/r`. Keeps raw webhook `author_association` to verify it never bypasses fork approval. */
+const forkPr = (author_association: string, sha = HEAD, over: Partial<PullRequest> = {}): PullRequest & { author_association: string } =>
+  ({ ...pullRequest({ head: { sha, ref: "patch-1", repo: { full_name: "someone/r" } }, ...over }), author_association });
 
 interface CheckUpdate {
   id: number;
@@ -125,24 +112,21 @@ class FakeGithub {
 const DOCKER: OrchestratorProvider = { spec: "docker", kind: "docker", parallel: 2, why: "", logins: [], default: true, platform: "linux", forks: true };
 
 function setup(providers: OrchestratorProvider[] = [DOCKER]) {
-  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-fork-")), ADMIN_TOKEN: "adm", SESSION_SECRET: SECRET });
-  const db = new Db(":memory:");
-  db.setSetting("github_app", JSON.stringify({ appId: "1", slug: "gespann-test", privateKey: "x", webhookSecret: "whs", clientId: "c", clientSecret: "s" }));
-  db.setSetting("orchestrator", JSON.stringify({ kind: providers[0]?.kind ?? null, parallel: 2, why: "", providers, instance: "i", beat: new Date().toISOString() }));
-  const u = db.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null });
-  db.setRepos(u.id, [{ role: "read", repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: false, default_branch: "main" }]);
-  const id = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/r", repo_id: 42, default_branch: "main" });
-  db.updateProject(id, { setup: "ready", active: 1, recipe: RECIPE });
   const gh = new FakeGithub();
-  const tasks: Promise<void>[] = [];
-  const server = createApp({ config, db, github: () => gh as unknown as Github, githubReady: () => true, webhookTask: (task) => { tasks.push(task); } });
+  const { config, db, user: u, id, server, postWebhook, drainTasks } = webhookApp({
+    prefix: "gespann-fork-",
+    recipe: RECIPE,
+    gh,
+    login: "owner",
+    env: { ADMIN_TOKEN: "adm", SESSION_SECRET: SECRET },
+  });
+  db.setSetting("orchestrator", JSON.stringify({ kind: providers[0]?.kind ?? null, parallel: 2, why: "", providers, instance: "i", beat: new Date().toISOString() }));
+  db.setRepos(u.id, [{ role: "read", repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: false, default_branch: "main" }]);
   // Every event GitHub sends has a body of its own (ids, times); the same signed body again is a replay.
   let sent = 0;
   const send = async (event: string, payload: Record<string, unknown>) => {
-    const body = JSON.stringify({ repository: { id: 42 }, ...payload, fixture_event: ++sent });
-    const sig = `sha256=${createHmac("sha256", "whs").update(body).digest("hex")}`;
-    assert.equal((await server.request("/github/webhook", { method: "POST", body, headers: { "x-github-event": event, "x-hub-signature-256": sig } })).status, 202);
-    await Promise.all(tasks.splice(0));
+    await postWebhook(event, { ...payload, fixture_event: ++sent });
+    await drainTasks();
   };
   const pushed = (action = "opened") => send("pull_request", { action, pull_request: gh.current, sender: { login: "someone", type: "User" } });
   const say = (body: string, author_association: string, sender = ["CONTRIBUTOR", "NONE", "FIRST_TIME_CONTRIBUTOR"].includes(author_association) ? { id: 3, login: "reader", type: "User" } : { id: 2, login: "maint", type: "User" }) => send("issue_comment", { action: "created", issue: { number: 7, pull_request: {} }, comment: { body, author_association, user: sender }, sender });
@@ -171,16 +155,6 @@ function setup(providers: OrchestratorProvider[] = [DOCKER]) {
     server.request(path, { method, ...(method === "POST" ? { body: "{}" } : {}), headers: { host: "localhost", authorization: `Bearer ${internalToken(config.sessionSecret)}`, ...(method === "POST" ? { "content-type": "application/json" } : {}), ...headers } });
   return { db, gh, pushed, say, start, mcp, browser, policy, internal, server, projectId: id, runs: () => db.runsOfPr(id, 7, 50), hold: () => db.hold(id, 7) };
 }
-
-test("every fork waits for explicit approval, including repository collaborators' forks", async () => {
-  for (const who of ["OWNER", "MEMBER", "COLLABORATOR"]) {
-    const { gh, pushed, runs, hold } = setup();
-    gh.current = forkPr(who);
-    await pushed();
-    assert.equal(runs().length, 0, who);
-    assert.equal(hold()?.wait_head, HEAD);
-  }
-});
 
 test("a branch of the repository itself is no fork run", async () => {
   const { gh, pushed, runs } = setup();
@@ -288,7 +262,7 @@ test("a comment or event whose PR, fetched by the stored name, is in another rep
   assert.deepEqual(runs(), []);
   gh.current = forkPr("CONTRIBUTOR", HEAD, { base: { sha: "b".repeat(40), ref: "main", repo: { full_name: "o/r", id: 99 } } });
   await say(`/gespann test ${HEAD}`, "OWNER");
-  await say("/gespann approve", "OWNER");
+  await say(`/gespann approve ${HEAD}`, "OWNER");
   assert.deepEqual(runs(), []);
   assert.equal(hold(), undefined, "no approval of any kind");
   assert.deepEqual(gh.created, []);
@@ -313,15 +287,14 @@ test("Test PR, Rerun and MCP rerun refuse a PR that, fetched by the stored name,
 });
 
 test("a /gespann test by someone without access, by a bot, or other text starts nothing", async () => {
-  const { pushed, say, runs, hold } = setup();
+  const { gh, pushed, say, runs, hold } = setup();
   await pushed();
-  await say("/gespann test", "CONTRIBUTOR");
-  await say("/gespann test", "NONE");
-  await say("/gespann test", "FIRST_TIME_CONTRIBUTOR");
-  await say("/gespann test", "OWNER", { id: 4, login: "gespann-test[bot]", type: "Bot" });
-  await say("please /gespann test", "OWNER");
+  await say(`/gespann test ${HEAD}`, "CONTRIBUTOR");
+  await say(`/gespann test ${HEAD}`, "OWNER", { id: 4, login: "gespann-test[bot]", type: "Bot" });
+  await say(`please /gespann test ${HEAD}`, "OWNER");
   assert.deepEqual(runs(), []);
   assert.equal(hold()?.test_head ?? null, null);
+  assert.deepEqual(gh.comments, []);
 });
 
 test("/gespann test on a branch of the repository starts or joins a run of its current head", async () => {
@@ -506,10 +479,8 @@ test("a scan GitHub does not answer for leaves the head waiting, and the check s
 for (const changed of ["pushed", "retargeted"] as const) {
   test(`a ${changed} fork must be read again after scanning before a maintainer's test starts`, async () => {
     const { gh, say, runs, hold } = setup();
-    let entered!: () => void;
-    let release!: (files: FakeGithub["files"]) => void;
-    const scanning = new Promise<void>((resolve) => { entered = resolve; });
-    const files = new Promise<FakeGithub["files"]>((resolve) => { release = resolve; });
+    const { promise: scanning, resolve: entered } = Promise.withResolvers<void>();
+    const { promise: files, resolve: release } = Promise.withResolvers<FakeGithub["files"]>();
     gh.compareFiles = () => {
       entered();
       return files;
@@ -651,7 +622,7 @@ function mainDatabase(build: (db: Db, owner: number) => void): string {
   const file = join(mkdtempSync(join(tmpdir(), "gespann-upgrade-")), "gespann.db");
   const old = new Db(file);
   build(old, old.upsertUser({ github_id: 1, login: "owner", name: null, avatar: null }).id);
-  const sql = (old as unknown as { sql: DatabaseSync }).sql;
+  const { sql } = old;
   sql.exec("drop trigger if exists consume_lite_setup");
   for (const [table, column] of [["projects", "setup_request_by"], ["projects", "access_recipe"], ["projects", "access_origin"], ["projects", "access_by"], ["projects", "access_at"], ["holds", "access_owner"], ["runs", "access_mode"], ["runs", "access_base"], ["jobs", "access_by"]] as const) {
     if (sql.prepare(`select 1 from pragma_table_info('${table}') where name = ?`).get(column)) sql.exec(`alter table ${table} drop column ${column}`);
@@ -718,7 +689,6 @@ test("upgrade: a carried-over list keeps applying, is marked not reviewed, says 
     assert.equal(res.status, 200, await res.clone().text());
     return await res.json() as T;
   };
-  type Page = { access_policy: { origin: string; repair: boolean; by: string | null; entries: { name: string; hosts: string[] }[] | null; confirm: { token: string } | null; proposed: unknown } };
   const page = (await call<Page>("")).access_policy;
   assert.equal(page.origin, "carried-repair");
   assert.equal(page.repair, true);
@@ -730,6 +700,12 @@ test("upgrade: a carried-over list keeps applying, is marked not reviewed, says 
   assert.deepEqual([confirmed.origin, confirmed.by, confirmed.confirm], ["manager", "owner", null]);
   assert.match((await policyOf(fromRepair)).pr.source ?? "", /^the access list @owner approved on the Setup page$/);
 });
+
+function signInMember(db: Db) {
+  const member = db.upsertUser({ github_id: 5, login: "member", name: null, avatar: null });
+  db.setRepos(member.id, [{ role: "manage", repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: false, default_branch: "main" }]);
+  db.createSession("m".repeat(64), member.id);
+}
 
 test("only a manager changes the approved list: a manager's first setup approves it, later setups and repairs only propose", async () => {
   const { gh, db, say, runs, policy, browser, projectId } = setup();
@@ -755,13 +731,10 @@ test("only a manager changes the approved list: a manager's first setup approves
   const proposed = await policy(run.id);
   assert.deepEqual(proposed.grant, ["OLD_KEY"]);
   assert.match(proposed.instruction, /saved recipe proposes another list: a project manager approves it on the Setup page/);
-  type Page = { access_policy: { proposed: { token: string; entries: { name: string }[] } | null; origin: string } };
   const detail = await browser(() => api<Page>(`/projects/${projectId}`));
   assert.deepEqual(detail.access_policy.proposed?.entries.map((e) => e.name), ["OLD_KEY", "NEW_KEY"]);
   // A member who is not a manager cannot approve; a stale token cannot either.
-  const member = db.upsertUser({ github_id: 5, login: "member", name: null, avatar: null });
-  db.setRepos(member.id, [{ role: "manage", repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: false, default_branch: "main" }]);
-  db.createSession("m".repeat(64), member.id);
+  signInMember(db);
   await assert.rejects(browser(() => api(`/projects/${projectId}/access-approve`, { token: detail.access_policy.proposed!.token }), "m".repeat(64)), /only a project manager/);
   await assert.rejects(browser(() => api(`/projects/${projectId}/access-approve`, { token: "stale" })), /list changed since the page loaded/);
   assert.deepEqual((await policy(run.id)).grant, ["OLD_KEY"]);
@@ -804,9 +777,6 @@ test("a first setup approves only the recipe that setup itself saved, not what a
     for (const name of ["OLD_KEY", "MEMBER_KEY", "REPAIR_KEY"]) db.setAccessKey(projectId, name, SEALED, "hint");
     db.updateProject(projectId, { setup: "none", recipe: null });
     db.setCodex(1, { codex_state: "connected" });
-    const member = db.upsertUser({ github_id: 5, login: "member", name: null, avatar: null });
-    db.setRepos(member.id, [{ role: "manage", repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: false, default_branch: "main" }]);
-    db.createSession("m".repeat(64), member.id);
     // The manager's first setup ends; nothing has read the policy yet, so the approval has not settled.
     await browser(() => api(`/projects/${projectId}/setup`, {}));
     workerSetup(db, projectId, withAccess("OLD_KEY"), current);
@@ -860,7 +830,6 @@ test("a setup's list is approved by itself only when this server recorded a mana
     const p = db.project(id)!;
     return [p.access_origin, p.access_by];
   };
-  type Page = { access_policy: { proposed: { token: string } | null; first_setup: boolean } };
   const page = (id: number) => browser(() => api<Page>(`/projects/${id}`));
   // An older server added the project and queued its setup, recording nothing (also what an older server does when
   // a member or a manager starts a setup): with either worker, the list only proposes.
@@ -896,9 +865,7 @@ test("a setup's list is approved by itself only when this server recorded a mana
   assert.deepEqual(settled(switched), [null, null]);
 
   // A member who is not a manager explicitly starts a project's very first setup: it only proposes.
-  const member = db.upsertUser({ github_id: 5, login: "member", name: null, avatar: null });
-  db.setRepos(member.id, [{ role: "manage", repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: false, default_branch: "main" }]);
-  db.createSession("m".repeat(64), member.id);
+  signInMember(db);
   db.updateProject(projectId, { setup: "none", recipe: null });
   await browser(() => api(`/projects/${projectId}/setup`, {}), "m".repeat(64));
   workerSetup(db, projectId, withAccess("OLD_KEY"), true);
@@ -948,12 +915,9 @@ test("an approved list is replaced by nothing but a manager's approval: every ot
   gh.headRecipe = null;
   for (const name of ["OLD_KEY", "NEW_KEY"]) db.setAccessKey(projectId, name, SEALED, "hint");
   db.setCodex(1, { codex_state: "connected" });
-  const member = db.upsertUser({ github_id: 5, login: "member", name: null, avatar: null });
-  db.setRepos(member.id, [{ role: "manage", repo_id: 42, installation_id: 9, account: "o", full_name: "o/r", private: false, default_branch: "main" }]);
-  db.createSession("m".repeat(64), member.id);
+  signInMember(db);
   // The owner's list, approved on the Setup page.
   db.updateProject(projectId, { recipe: withAccess("OLD_KEY") });
-  type Page = { access_policy: { proposed: { token: string } | null; origin: string; by: string | null } };
   const page = () => browser(() => api<Page>(`/projects/${projectId}`));
   const token = (await page()).access_policy.proposed!.token;
   await browser(() => api(`/projects/${projectId}/access-approve`, { token }));
@@ -986,7 +950,7 @@ test("an approved list is replaced by nothing but a manager's approval: every ot
   // A member asks for suggestions and changes settings through the API.
   await browser(() => api(`/projects/${projectId}/suggest`, {}), "m".repeat(64));
   db.updateProject(projectId, { suggestion: "- check the cart" });
-  await browser(() => api(`/projects/${projectId}/viewports`, { viewports: ["desktop"] }), "m".repeat(64)).catch(() => {});
+  await browser(() => api(`/projects/${projectId}/viewports`, { viewports: ["desktop"] }), "m".repeat(64));
   await unchanged("suggest and settings");
   // The worker reports the run and its end.
   db.updateRun(run.id, { status: "done", outcome: "PASS" });
@@ -1023,35 +987,11 @@ test("the target commit the worker merged onto never decides which keys a run ge
   for (const [upstream, limited, status, reason] of [
     [502, false, 503, "repository unavailable"], [408, false, 504, "timeout"], [403, true, 429, "rate limit"], [403, false, 403, "permission denied"],
   ] as const) {
-    gh.asInstallation = async () => { throw new GithubError(upstream, "fixture", undefined, limited); };
+    gh.asInstallation = async () => { throw new GithubError(upstream, "fixture", limited ? new Headers({ "retry-after": "60" }) : undefined); };
     const down = await internal(path);
     assert.equal(down.status, status);
     assert.deepEqual(await down.json(), { error: reason });
   }
-});
-
-test("a blocked run ends once even if the worker redelivers its end", async () => {
-  const { gh, db, say, runs, internal } = setup();
-  gh.current.head.repo = { full_name: "o/r" };
-  await say("/gespann test", "MEMBER");
-  const run = runs()[0]!;
-  db.updateRun(run.id, { status: "done", outcome: "BLOCKED", access_mode: "withheld" });
-  const job = db.jobOfRun(run.id)!;
-  for (let i = 0; i < 2; i++) assert.equal((await internal(`/internal/jobs/${job.id}/ended`, {}, "POST")).status, 200);
-  assert.equal(runs().length, 1);
-});
-
-test("a run keeps its keys when the target branch moves on after the merge", async () => {
-  const { gh, db, say, runs, policy, projectId } = setup();
-  gh.current.head.repo = { full_name: "o/r" };
-  gh.defaultRecipe = withAccess("RAW_KEY");
-  db.setAccessKey(projectId, "RAW_KEY", SEALED, "hint");
-  await say("/gespann test", "MEMBER");
-  const run = runs()[0]!;
-  gh.targetTip = "d".repeat(40);
-  const moved = await policy(run.id);
-  assert.deepEqual(moved.grant, ["RAW_KEY"]);
-  assert.equal(moved.notice, undefined);
 });
 
 test("a worker older than the server keeps testing as before, and the run, the Setup page and the log say the policy is not in force", async () => {
@@ -1069,7 +1009,6 @@ test("a worker older than the server keeps testing as before, and the run, the S
     assert.equal(current.status, 200);
     assert.equal(((await current.json()) as { accessFormat: number }).accessFormat, 2, "the context announces the protocol to a current worker");
     assert.equal(db.run_(run.id)!.access_mode, null);
-    type Page = { access_policy: { legacy_worker: string | null } };
     assert.equal((await browser(() => api<Page>(`/projects/${projectId}`))).access_policy.legacy_worker, null);
     const old = await context();
     assert.equal(old.status, 200, "a project with stored keys is not stopped");

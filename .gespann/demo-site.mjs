@@ -25,16 +25,6 @@ const releaseSeeded = process.env.DEMO_RELEASE_SEEDED === "1";
 const mixedRetrySeeded = process.env.DEMO_MIXED_RETRY === "1";
 const quoteScenario = existsSync(quoteScenarioFile) ? JSON.parse(readFileSync(quoteScenarioFile, "utf8")) : null;
 
-const galleryPages = new Map([
-  ["/delivery", {
-    status: 503,
-    title: "Delivery estimates unavailable",
-    detail: "The demo delivery service has no quote available for this address.",
-    background: "#ffe29a",
-    color: "#3f2e05",
-  }],
-]);
-
 if (process.argv[2] === "check") {
   const response = await fetch(process.env.DEMO_URL);
   if (!response.ok) throw new Error(`Demo site returned HTTP ${response.status}`);
@@ -172,13 +162,12 @@ if (process.argv[2] === "check") {
       }
       return;
     }
-    const page = gallery && galleryPages.get(req.url);
-    if (page) {
-      res.writeHead(page.status, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(`<!doctype html><html lang="en"><meta charset="utf-8"><title>${page.title}</title>
-        <body style="background:${page.background};color:${page.color};font:22px system-ui;margin:72px">
-        <main><p>acceptance-fixture / gespann-demo</p><h1>${page.title}</h1>
-        <p>${page.detail}</p></main></body></html>`);
+    if (gallery && req.url === "/delivery") {
+      res.writeHead(503, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Delivery estimates unavailable</title>
+        <body style="background:#ffe29a;color:#3f2e05;font:22px system-ui;margin:72px">
+        <main><p>acceptance-fixture / gespann-demo</p><h1>Delivery estimates unavailable</h1>
+        <p>The demo delivery service has no quote available for this address.</p></main></body></html>`);
       return;
     }
     if (captureProfile && req.url === "/recording") {

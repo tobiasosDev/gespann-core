@@ -165,8 +165,6 @@ gespann tests PRs from forks too, under these rules:
 - **Never a key.** Every fork run uses the fakes for all outside services, whatever keys the project stored and whatever files the PR changes. The run page, the PR comment and `get_run` say the services were faked because the PR comes from a fork.
 - **Only on isolated sandboxes.** A fork run starts only on a sandbox host that keeps projects apart (`docker` or `remote` sandboxes). An `ssh` host does not test fork PRs unless its operator allows it ([self-host.md](self-host.md#pull-requests-from-forks)).
 
-On a branch in the same repository, `/gespann test` without a SHA starts or joins a test of the current head. A merge override always requires `/gespann approve <full commit SHA>`, including on same-repository PRs. Post either command as its own comment. If an authorized command is malformed or names a stale head, gespann explains why and gives the exact command for the current head.
-
 What remains is the risk GitHub Actions has for outside contributors. A PR's code (a branch's, or an approved fork's) runs in its sandbox while the agent's credential is there for the tester, and it can read it:
 - **Codex sign-in:** the access token. Whoever copies it can use the owner's ChatGPT plan until it runs out, up to the token's lifetime, which is days. Renewing the sign-in does not revoke it. They cannot renew it: the refresh token never enters the sandbox.
 - **Grok sign-in:** the access token, for at most six hours (its whole lifetime) and usually less.
@@ -175,7 +173,7 @@ What remains is the risk GitHub Actions has for outside contributors. A PR's cod
 
 Settings shows where this installation is configured to put a tester API key on each sandbox platform that serves the user. It says the key stays out of a platform only if every recently seen orchestrator serving that platform uses the relay. If any orchestrator seen in the last minute lacks relay version 1, Settings says the placement is unknown. An endpoint is shown as keyless only if all current orchestrators report that it uses no key. The server uses its own clock to date each heartbeat, and an open page drops the claim as soon as any heartbeat it relies on expires.
 
-For an individual run, the job log gets one sentence each time the orchestrator writes a tester credential into the sandbox, naming it and what a copy can do (a key that works until revoked, a sign-in with its refresh token, an access-only copy that expires), or that a write failed partway and it may have been inside. Every such sentence goes into the run's `credential_note`, once each, and stays: a later attempt never takes one away. The orchestrator marks each attempt to write as under way before the credential leaves it, and records that attempt's outcome together with its sentence; a retry is an attempt of its own. `credential_record` is set when the run's job ends: 1 when every job of the run was run only by orchestrators that record this (each start and takeover), every credential write is accounted for and no attempt is still under way, so an empty note means nothing went in; empty (unknown) otherwise: an attempt never accounted for (the orchestrator stopped mid-write, or recording failed), an older orchestrator that held the job at any point, or an older orchestrator that ended it.
+For an individual run, the job log gets one sentence each time the orchestrator writes a tester credential into the sandbox, naming it and what a copy can do (a key that works until revoked, or an access-only copy that expires), or that a write failed partway and it may have been inside. Every such sentence goes into the run's `credential_note`, once each, and stays: a later attempt never takes one away. The orchestrator marks each attempt to write as under way before the credential leaves it, and records that attempt's outcome together with its sentence; a retry is an attempt of its own. `credential_record` is set when the run's job ends: 1 when every job of the run was run only by orchestrators that record this (each start and takeover), every credential write is accounted for and no attempt is still under way, so an empty note means nothing went in; empty (unknown) otherwise: an attempt never accounted for (the orchestrator stopped mid-write, or recording failed), an older orchestrator that held the job at any point, or an older orchestrator that ended it.
 
 Approve only code you have read.
 
@@ -211,6 +209,11 @@ The worker upgrade adds filtering before storage. Historical publications and
 media require separate review. Only media explicitly referenced by the verdict
 can be shared through the run link. Other originals require project access.
 
+When a project key matches a file name, new reports use an alias. The server
+remembers which media links it successfully published in GitHub comments and
+checks. Those links keep working when a key changes, as long as the run still
+shares the media. For older reports with no link history, open the run page
+to get the current links.
 
 A long service log with an unfinished private-key block keeps ambiguous continuation
 lines in a mode-0600 file inside a private run-work directory. Only ordinary

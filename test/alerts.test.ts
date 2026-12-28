@@ -174,10 +174,9 @@ test("confirmation links carry their own proof and expire after a day", () => {
   assert.deepEqual(readConfirmToken(SECRET, token, 2_000), { userId: 7, email: "a@b.example" });
   assert.equal(readConfirmToken(SECRET, token, 1_000 + 25 * 3_600_000), null, "expired");
   assert.equal(readConfirmToken("another-secret", token, 2_000), null, "forged");
-  const [payload, sig] = token.split(".");
+  const [, sig] = token.split(".");
   const other = Buffer.from(JSON.stringify({ u: 8, e: "a@b.example", x: 9e15 })).toString("base64url");
   assert.equal(readConfirmToken(SECRET, `${other}.${sig}`, 2_000), null, "another user's payload with this signature");
-  assert.ok(payload);
 });
 
 test("SMTP_URL and MAIL_FROM: off without a URL, refused when they cannot work", () => {

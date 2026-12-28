@@ -39,14 +39,17 @@ export class OpenRouterError extends Error {
   }
 }
 
-/** Asks OpenRouter whether the key works; returns its label (OpenRouter shows `sk-or-v1-abc...xyz`). */
-export async function checkKey(apiKey: string, f: Fetch = fetch): Promise<{ label: string }> {
-  let res: Response;
+async function ask(f: Fetch, path: string, headers?: Record<string, string>): Promise<Response> {
   try {
-    res = await f(`${OPENROUTER_API}/key`, { headers: { Authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(15_000) });
+    return await f(`${OPENROUTER_API}${path}`, { headers, signal: AbortSignal.timeout(15_000) });
   } catch (err) {
     throw new OpenRouterError(502, `OpenRouter did not answer: ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+/** Asks OpenRouter whether the key works; returns its label (OpenRouter shows `sk-or-v1-abc...xyz`). */
+export async function checkKey(apiKey: string, f: Fetch = fetch): Promise<{ label: string }> {
+  const res = await ask(f, "/key", { Authorization: `Bearer ${apiKey}` });
   if (res.status === 401 || res.status === 403) throw new OpenRouterError(400, "OpenRouter does not accept this key");
   if (!res.ok) throw new OpenRouterError(502, `OpenRouter answered ${res.status}`);
   const body = (await res.json().catch(() => ({}))) as { data?: { label?: unknown } };
@@ -92,12 +95,7 @@ const perMillion = (v: unknown): number | null => {
  * the browser through tools) and read images (screenshots). Public list, no key needed.
  */
 export async function listModels(f: Fetch = fetch): Promise<OpenRouterModel[]> {
-  let res: Response;
-  try {
-    res = await f(`${OPENROUTER_API}/models`, { signal: AbortSignal.timeout(15_000) });
-  } catch (err) {
-    throw new OpenRouterError(502, `OpenRouter did not answer: ${err instanceof Error ? err.message : String(err)}`);
-  }
+  const res = await ask(f, "/models");
   if (!res.ok) throw new OpenRouterError(502, `OpenRouter answered ${res.status}`);
   const body = (await res.json()) as {
     data?: { id?: unknown; name?: unknown; context_length?: unknown; supported_parameters?: unknown; architecture?: { input_modalities?: unknown }; pricing?: { prompt?: unknown; completion?: unknown; input_cache_read?: unknown } }[];

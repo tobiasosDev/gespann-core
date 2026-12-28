@@ -136,8 +136,6 @@ You do not need write access. Fork the repository, push a branch to your fork an
 
    The CLA lets TecMinds GmbH distribute your contribution under the project's licenses and in the hosted service at gespann.app. You keep the copyright to your work.
 
-On a branch in the same repository, a maintainer can use `/gespann test` without a SHA to test the current head. A merge override always needs `/gespann approve <full commit SHA>`. Post the command as its own comment. If an authorized command is malformed or stale, gespann replies with the command for the current head.
-
 When the checks are green, a maintainer reads the change and merges it or asks for changes.
 
 ## Never post secrets or customer data
@@ -159,3 +157,4 @@ snapshot, Docker package revisions and both Linux browser archive manifests.
 The browser installer checks each archive against both the npm-locked browser
 revision and its SHA-256. Fixture and Lite builders select the local images
 produced from their checkout. External image inputs should use a digest.
+When updating Playwright, run the locked CLI's `install --dry-run chromium` for Linux x64 and arm64, update each matching directory, URL and SHA-256 in `lite/sandbox/toolchain/browser-archives.txt`, and build and launch Chromium on both Linux architectures before deployment.

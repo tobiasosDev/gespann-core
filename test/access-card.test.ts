@@ -1,19 +1,15 @@
 // The Setup page's key list (web/src/components/Access.tsx) rendered to HTML: who sees the approve buttons.
 import assert from "node:assert/strict";
-import { after, before, test } from "node:test";
+import { test } from "node:test";
 import { createElement as h } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { createServer, type ViteDevServer } from "vite";
+import { useWebModules } from "./fixtures/web-modules.ts";
 
-let vite: ViteDevServer;
 // Loaded through Vite at runtime; the root tsconfig does not compile JSX, so the component stays untyped here.
 let AccessCard: any;
-
-before(async () => {
-  vite = await createServer({ configFile: false, root: "web", logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false, watch: null }, optimizeDeps: { noDiscovery: true, include: [] } });
-  ({ AccessCard } = await vite.ssrLoadModule("/src/components/Access.tsx"));
+useWebModules(async (load) => {
+  ({ AccessCard } = await load("/src/components/Access.tsx"));
 });
-after(() => vite?.close());
 
 const entry = { name: "STRIPE_KEY", about: "payments", paths: ["billing/**"], hosts: [] };
 const policy = (carried: boolean) => ({

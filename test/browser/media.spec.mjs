@@ -1,18 +1,9 @@
 import { readFileSync } from "node:fs";
 import { expect, test as base } from "@playwright/test";
 import { releasePage } from "../../dist/server/releases.js";
-import { startDemoServer } from "./demo-server.mjs";
+import { demoFixture } from "./demo-server.mjs";
 
-const test = base.extend({
-  demo: [async ({}, use) => {
-    const demo = await startDemoServer();
-    try {
-      await use(demo);
-    } finally {
-      await demo.close();
-    }
-  }, { scope: "worker" }],
-});
+const test = base.extend({ demo: demoFixture() });
 
 // The two mat tokens in web/src/index.css: customer media sit on white by day and on neutral grey by night.
 const MAT = { light: "rgb(255, 255, 255)", dark: "rgb(34, 34, 34)" };
@@ -46,7 +37,6 @@ async function expectOnMat(page, theme, where) {
   for (const m of found) {
     expect.soft({ surface: m.surface, ground: m.ground, own: m.own }, `${where}: ${m.media}`).toEqual({ surface: "mat", ground: MAT[theme], own: CLEAR });
   }
-  test.info().annotations.push({ type: `${theme} ${where}`, description: found.map((m) => `${m.media}: ${m.ground}`).join("; ") });
   return found;
 }
 

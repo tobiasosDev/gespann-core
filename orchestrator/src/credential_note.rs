@@ -24,9 +24,7 @@ use crate::db::Db;
 /// What kind of credential went in, which decides what someone who copied it could do with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
-    /// A sign-in with its refresh token: copied, it can be kept working.
-    Renewable,
-    /// A sign-in without its refresh token (fork runs): it works until it expires.
+    /// A sign-in without its refresh token: it works until it expires.
     AccessOnly,
     /// A key or token that works until it is revoked.
     Reusable,
@@ -35,7 +33,6 @@ pub enum Class {
 impl Class {
     fn name(self) -> &'static str {
         match self {
-            Class::Renewable => "renewable",
             Class::AccessOnly => "access-only",
             Class::Reusable => "reusable",
         }
@@ -49,7 +46,6 @@ pub fn sentence(what: &str, class: Class, written: bool) -> String {
     }
     match class {
         Class::Reusable => format!("The tester's {what} was inside the sandbox during this run: code in the pull request could have read it, and it works until it is revoked."),
-        Class::Renewable => format!("The tester's {what} was inside the sandbox during this run, with its refresh token: code in the pull request could have read it and kept it working."),
         Class::AccessOnly => format!("An access-only copy of the tester's {what} was inside the sandbox during this run: code in the pull request could have read it and used it until it expires."),
     }
 }
@@ -146,7 +142,7 @@ pub fn record_lease(db: &Db, job: i64, restarts: i64) -> Result<()> {
     Ok(())
 }
 
-/// Run by `Db::finish_job_and` in the transaction that ends job `?1`. Over every job of its run that
+/// Run by `Db::finish_job_after` in the transaction that ends job `?1`. Over every job of its run that
 /// started: the run's record is 1 only when each was run by recording workers alone (a lease row for each
 /// of its `restarts` counts, 0 to now), every credential step in its journal has a settled attempt, and no
 /// attempt is pending; otherwise unknown.

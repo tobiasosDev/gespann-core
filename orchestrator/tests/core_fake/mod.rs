@@ -2,9 +2,10 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -26,24 +27,36 @@ pub struct Fake {
     pub writes: Mutex<Vec<String>>,
     pub removed: Mutex<Vec<String>>,
     pub files: Mutex<HashMap<String, String>>,
-    pub capacity: Mutex<Option<(u32, f64)>>,
-    /// An `exec` whose command contains the key writes this (path, text): e.g. Codex refreshing its sign-in.
-    pub exec_writes: Mutex<HashMap<String, (String, String)>>,
-    /// The sandbox of each `exec`.
-    pub exec_ids: Mutex<Vec<String>>,
     /// Every path `read_file` was asked for.
     pub reads: Mutex<Vec<String>>,
     /// `remove` fails while this is set.
     pub fail_remove: AtomicBool,
+    /// Optional scripted `status` replies; when non-empty, each poll pops from the front and repeats the last.
+    pub answers: Mutex<VecDeque<Result<ProcessStatus, String>>>,
+    pub hang_status: bool,
+    pub min_poll: Duration,
 }
 
 impl Fake {
+    pub fn with_answers(answers: Vec<Result<ProcessStatus, String>>) -> Self {
+        Self { answers: Mutex::new(answers.into()), ..Default::default() }
+    }
     pub fn file(&self, path: &str) -> Option<String> {
         self.files.lock().unwrap().get(path).cloned()
     }
     pub fn set_file(&self, path: &str, text: &str) {
         self.files.lock().unwrap().insert(path.to_string(), text.to_string());
     }
+}
+
+/// Starts an axum test router on an ephemeral loopback port and returns its base URL.
+pub async fn serve(app: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    url
 }
 
 #[async_trait]
@@ -76,13 +89,8 @@ impl Sandboxes for Fake {
         self.removed.lock().unwrap().push(id.to_string());
         Ok(())
     }
-    async fn exec(&self, id: &str, command: &str, _: u64) -> Result<CommandResult> {
+    async fn exec(&self, _: &str, command: &str, _: u64) -> Result<CommandResult> {
         self.execs.lock().unwrap().push(command.to_string());
-        self.exec_ids.lock().unwrap().push(id.to_string());
-        let writes: Vec<(String, String)> = self.exec_writes.lock().unwrap().iter().filter(|(k, _)| command.contains(k.as_str())).map(|(_, v)| v.clone()).collect();
-        for (path, text) in writes {
-            self.set_file(&path, &text);
-        }
         if command.starts_with("rm -f ~/.codex/auth.json") {
             self.files.lock().unwrap().remove("/home/user/.codex/auth.json");
         }
@@ -109,6 +117,16 @@ impl Sandboxes for Fake {
     }
     async fn status(&self, _: &str, pid: u64, _: usize) -> Result<ProcessStatus> {
         self.polled.lock().unwrap().push(pid);
+        if self.hang_status {
+            std::future::pending::<()>().await;
+        }
+        let next = {
+            let mut a = self.answers.lock().unwrap();
+            if a.len() > 1 { a.pop_front() } else { a.front().cloned() }
+        };
+        if let Some(next) = next {
+            return next.map_err(|e| anyhow::anyhow!(e));
+        }
         let done = self.finished.load(Ordering::SeqCst) || self.killed.lock().unwrap().contains(&pid);
         let out = self.output.lock().unwrap().clone();
         Ok(ProcessStatus {
@@ -135,12 +153,15 @@ impl Sandboxes for Fake {
         Ok(vec![])
     }
     async fn capacity(&self) -> Result<Option<(u32, f64)>> {
-        Ok(*self.capacity.lock().unwrap())
+        Ok(None)
     }
     async fn start_recording(&self, _: &str, _: &str) -> Result<()> {
         Ok(())
     }
     async fn stop_recording(&self, _: &str) -> Result<()> {
         Ok(())
+    }
+    fn min_poll(&self) -> Duration {
+        self.min_poll
     }
 }

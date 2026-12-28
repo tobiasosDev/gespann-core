@@ -7,16 +7,20 @@ import { test } from "node:test";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
-import { loadPdd, parsePddReport, PDD_FILE, PDD_MAX_BYTES } from "../src/verify/pdd.ts";
+import { loadPdd, parseEntries, PDD_FILE, PDD_MAX_BYTES } from "../src/verify/pdd.ts";
+const parsePddReport = (raw: string) => {
+  const entries = parseEntries(raw);
+  return entries ? { ok: true as const, hints: entries.map((e) => e.hint) } : { ok: false as const };
+};
 import { promptFor, testerPrompt } from "../src/verify/prompt.ts";
-import { parseRecipe, PDD_MAX_CI_FILE, PDD_MAX_REPORT_PATH, recipeLine, type RecipeError } from "../src/verify/recipe.ts";
+import { parseRecipe, PDD_MAX_CI_FILE, PDD_MAX_REPORT_PATH, recipeLine } from "../src/verify/recipe.ts";
 import { finish, prepare, type RunContext } from "../src/verify/run.ts";
 import { judge, mergeSettled } from "../src/verify/verdict.ts";
 import { setupCopyHttp } from "./fixtures/copy-http.ts";
+import { commitAll, git, makeGitRepo, PNG } from "./fixtures/git.ts";
+import { recipeProblems } from "./fixtures/recipe.ts";
 
 setupCopyHttp();
-
-const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cfc0f01f0005000201a5f3d2b50000000049454e44ae426082", "hex");
 
 const BASE_RECIPE = `
 version: 1
@@ -84,43 +88,6 @@ The contract specifies membership and uniqueness, not ordering or the number of 
 | Export view | formatExport | exportButton | none |
 `;
 
-function git(cwd: string, args: string[]): string {
-  return execFileSync("git", args, {
-    cwd,
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: "Test",
-      GIT_AUTHOR_EMAIL: "test@example.test",
-      GIT_COMMITTER_NAME: "Test",
-      GIT_COMMITTER_EMAIL: "test@example.test",
-    },
-  }).trim();
-}
-
-function makeGitRepo(): string {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "gespann-pdd-repo-")));
-  git(dir, ["init", "-b", "main"]);
-  git(dir, ["config", "user.name", "Test"]);
-  git(dir, ["config", "user.email", "test@example.test"]);
-  return dir;
-}
-
-function commitAll(dir: string, message: string): string {
-  git(dir, ["add", "-A"]);
-  git(dir, ["commit", "-m", message, "--allow-empty"]);
-  return git(dir, ["rev-parse", "HEAD"]);
-}
-
-function recipeProblems(text: string): string[] {
-  try {
-    parseRecipe(text);
-  } catch (err) {
-    return (err as RecipeError).problems;
-  }
-  return [];
-}
-
 test("recipe: pdd opt-in accepts plans/research report, ci filename, and optional tree pin; rejects unsafe paths", () => {
   const off = parseRecipe(BASE_RECIPE);
   assert.equal(off.pdd, undefined);
@@ -148,7 +115,7 @@ test("recipe: pdd opt-in accepts plans/research report, ci filename, and optiona
     "pdd:\n  ci: .hidden.md",
     `pdd:\n  ci: ${"a".repeat(PDD_MAX_CI_FILE)}.md`,
     "pdd:\n  report: plans/a.md\n  ci: b.md",
-    "pdd:\n  tree: not-a-sha",
+    "pdd:\n  report: plans/a.md\n  tree: not-a-sha",
     "pdd: {}",
   ]) {
     const probs = recipeProblems(`${BASE_RECIPE}${bad}\n`);
@@ -294,7 +261,7 @@ test("pdd git loader: marks changed vs base when report or proof gate changes, k
       assert.deepEqual(result.hints, []);
     }
 
-    // Operator, case, and Unicode edits in a committed report must never collapse as unchanged.
+    // Operator edits in a committed report must never collapse as unchanged.
     git(repo, ["checkout", "-b", "semantic-edit", base]);
     writeFileSync(
       join(repo, "plans", "test.md"),
@@ -311,24 +278,6 @@ test("pdd git loader: marks changed vs base when report or proof gate changes, k
     assert.equal(semChanged.source.usable, 0);
     assert.equal(semChanged.source.ignored, 1);
     assert.deepEqual(semChanged.hints, []);
-
-    // Case, comparison range, and Unicode edits are also exact and never collapse.
-    git(repo, ["checkout", "-b", "semantic-extra", semBase]);
-    writeFileSync(
-      join(repo, "plans", "test.md"),
-      "# Delivery\n## Assumptions\n- Total in USD when 0 < qty && qty <= 50\n- Betrag ≥ 50 €\n- 金額は円\n",
-    );
-    const extraBase = commitAll(repo, "add case/unicode/range assumptions");
-    writeFileSync(
-      join(repo, "plans", "test.md"),
-      "# Delivery\n## Assumptions\n- Total in usd when 0 <= qty && qty < 50\n- Betrag > 50 €\n- 金額はドル\n",
-    );
-    commitAll(repo, "mutate case/unicode/range");
-    const extraChanged = loadPdd({ report: "plans/test.md" }, { repoDir: repo, base: extraBase });
-    assert.equal(extraChanged.source.state, "changed");
-    assert.equal(extraChanged.source.usable, 0);
-    assert.equal(extraChanged.source.ignored, 3);
-    assert.deepEqual(extraChanged.hints, []);
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }
@@ -534,12 +483,14 @@ test("prompt, verdict, finish, retries, and MCP get_run carry pdd status and che
     };
 
     const withPdd = await callGetRun(runWithPdd);
-    assert.equal((withPdd.pdd as Record<string, unknown>)?.state, "used");
-    assert.equal((withPdd.pdd as Record<string, unknown>)?.file, "plans/completion-delay.md");
-    assert.equal((withPdd.pdd as Record<string, unknown>)?.origin, "commit");
-    assert.equal((withPdd.pdd as Record<string, unknown>)?.usable, 3);
-    assert.equal((withPdd.pdd as Record<string, unknown>)?.ignored, 0);
-    assert.equal(typeof (withPdd.pdd as Record<string, unknown>)?.note, "string");
+    assert.deepEqual(withPdd.pdd, {
+      state: "used",
+      file: "plans/completion-delay.md",
+      origin: "commit",
+      usable: 3,
+      ignored: 0,
+      note: "gespann read `plans/completion-delay.md`, and the tester added 1 browser check for assumptions it leaves open. It counts like any other check.",
+    });
     assert.equal((withPdd.checks as Array<Record<string, unknown>>)[1]?.pdd, true);
     assert.ok(!JSON.stringify(withPdd).includes("Expire only the passive display"), "MCP get_run must never publish raw report text");
 

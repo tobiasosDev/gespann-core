@@ -3,24 +3,69 @@
 
 mod core_fake;
 
+use std::future::Future;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::http::{Method, StatusCode, Uri};
+use axum::routing::{any, post};
+use axum::Router;
 use core_fake::Fake;
 use gespann_orchestrator::agent_auth::grok_access_only;
-use gespann_orchestrator::codex::{give_back, open, seal, with_agent, with_codex, with_codex_for, Agent, Provider};
+use gespann_orchestrator::codex::{give_back, open, seal, with_route, Agent, Provider};
 use gespann_orchestrator::config::{CodexApi, Config};
 use gespann_orchestrator::db::{now, text, Db};
+use gespann_orchestrator::delivery::{route, Route};
 use gespann_orchestrator::journal::Journal;
 use gespann_orchestrator::sandbox::pool::Pool;
+use gespann_orchestrator::sandbox::Sandboxes;
 use gespann_orchestrator::ui::Ui;
 use gespann_orchestrator::{worker, Ctx, Locks};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SECRET: &str = "a-session-secret-of-at-least-32-characters";
+const DEFAULT_STEP_MS: i64 = 2 * 3_600_000;
 
-fn ctx(sb: Arc<Fake>, ui: &str, max_parallel: Option<u32>) -> Arc<Ctx> {
+#[allow(clippy::too_many_arguments)]
+async fn with_agent_for<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, agent: &Agent, step_ms: i64, launch: &str, f: F) -> anyhow::Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    let r = route(ctx, j, key, launch, owner_id, sb.relay_kind(), agent, Duration::from_millis(step_ms.max(0) as u64)).await?;
+    assert!(!matches!(r, Route::Relay(_)), "test helper does not run relayed steps");
+    with_route(ctx, j, key, owner_id, sb, sandbox_id, agent, step_ms, launch, &r, f).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn with_agent<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, agent: &Agent, f: F) -> anyhow::Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    with_agent_for(ctx, j, key, owner_id, sb, sandbox_id, agent, DEFAULT_STEP_MS, "", f).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn with_codex_for<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, step_ms: i64, launch: &str, f: F) -> anyhow::Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    let codex = Agent { provider: Provider::Codex, model: None, context: None, auth: false };
+    with_agent_for(ctx, j, key, owner_id, sb, sandbox_id, &codex, step_ms, launch, f).await
+}
+
+async fn with_codex<T, F, Fut>(ctx: &Ctx, j: &Journal, key: &str, owner_id: i64, sb: &dyn Sandboxes, sandbox_id: &str, f: F) -> anyhow::Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    with_codex_for(ctx, j, key, owner_id, sb, sandbox_id, DEFAULT_STEP_MS, "", f).await
+}
+
+fn ctx(sb: Arc<dyn Sandboxes>, ui: &str, max_parallel: Option<u32>) -> Arc<Ctx> {
     let cfg = Config { session_secret: SECRET.into(), max_parallel, ..Default::default() };
     let pool = Pool::single(sb, worker::Parallel { jobs: max_parallel.unwrap_or(0), why: "test".into() });
     Arc::new(Ctx { db: Db::memory().unwrap(), pool, ui: Ui::new(ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() })
@@ -38,50 +83,28 @@ fn user(db: &Db) -> (i64, i64) {
 
 /// A UI that answers every request with `{}` and remembers the request lines.
 async fn ui_server() -> (String, Arc<Mutex<Vec<String>>>) {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", l.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let seen2 = seen.clone();
-    tokio::spawn(async move {
-        while let Ok((mut s, _)) = l.accept().await {
-            let mut buf = vec![0u8; 8192];
-            let n = s.read(&mut buf).await.unwrap_or(0);
-            let head = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
-            seen2.lock().unwrap().push(head);
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await;
+    let log = seen.clone();
+    let app = Router::new().fallback(any(move |method: Method, uri: Uri| {
+        let log = log.clone();
+        async move {
+            log.lock().unwrap().push(format!("{method} {uri} HTTP/1.1"));
+            ([("content-type", "application/json")], "{}")
         }
-    });
-    (base, seen)
+    }));
+    (core_fake::serve(app).await, seen)
 }
 
-#[tokio::test]
-async fn parallel_jobs_from_config_or_host() {
-    let sb = Arc::new(Fake::default());
-    let p = worker::parallel_jobs(Some(3), sb.as_ref()).await;
+#[test]
+fn parallel_jobs_from_config_or_host() {
+    let p = worker::parallel_from_capacity(Some(3), None, Ok(None));
     assert_eq!((p.jobs, p.why.as_str()), (3, "MAX_PARALLEL_JOBS"));
-    let p = worker::parallel_jobs(None, sb.as_ref()).await;
+    let p = worker::parallel_from_capacity(None, None, Ok(None));
     assert_eq!((p.jobs, p.why.as_str()), (2, "default: the sandbox provider does not report its size"));
-    *sb.capacity.lock().unwrap() = Some((16, 62.7));
-    let p = worker::parallel_jobs(None, sb.as_ref()).await;
+    let p = worker::parallel_from_capacity(None, None, Ok(Some((16, 62.7))));
     assert_eq!((p.jobs, p.why.as_str()), (4, "16 CPUs and 63 GB on the sandbox host, 4 CPUs and 8 GB per job"));
-    *sb.capacity.lock().unwrap() = Some((0, 8.0));
-    let p = worker::parallel_jobs(None, sb.as_ref()).await;
+    let p = worker::parallel_from_capacity(None, None, Ok(Some((0, 8.0))));
     assert_eq!((p.jobs, p.why.as_str()), (2, "default: could not read the sandbox host's size (it reported 0 CPUs and 8 GB)"));
-}
-
-#[tokio::test]
-async fn a_stale_job_of_another_instance_is_adopted() {
-    let c = ctx(Arc::new(Fake::default()), "http://127.0.0.1:1", None);
-    let (_, p) = user(&c.db);
-    let j = c.db.enqueue(p, "run", None).unwrap();
-    assert!(c.db.claim_job(j, "old-instance").unwrap());
-    let before = |secs: i64| (chrono::Utc::now() - chrono::Duration::seconds(secs)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    assert!(c.db.adopt_stale("new-instance", &before(worker::STALE_SECS)).unwrap().is_empty(), "the old one still beats");
-    // The old instance died 61 s ago.
-    c.db.with(|x| x.execute("update jobs set heartbeat = ? where id = ?", rusqlite::params![before(61), j])).unwrap();
-    let got = c.db.adopt_stale("new-instance", &before(worker::STALE_SECS)).unwrap();
-    assert_eq!(got.len(), 1);
-    assert_eq!((got[0].id, got[0].owner.as_deref(), got[0].restarts), (j, Some("new-instance"), 1));
 }
 
 #[tokio::test]
@@ -98,13 +121,7 @@ async fn an_old_device_login_cannot_complete_after_disconnect_or_reconnect() {
         c.db.set_codex(u, &[(state, text("pending")), (&request, text("old-request"))]).unwrap();
         sb.set_file(&format!("/home/user/{path}"), auth);
         let db = c.db.clone();
-        let task = tokio::spawn(async move {
-            if provider == Provider::Codex {
-                gespann_orchestrator::codex::run_login(&c, u).await
-            } else {
-                gespann_orchestrator::agent_auth::run_agent_login(&c, u, provider).await
-            }
-        });
+        let task = tokio::spawn(async move { gespann_orchestrator::agent_auth::run_agent_login(&c, u, provider).await });
         tokio::time::timeout(Duration::from_secs(2), async {
             while sb.starts.load(Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
@@ -150,7 +167,7 @@ async fn the_worker_recovers_its_job_after_finish_rolls_back() {
     let stop = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(worker::run(c.clone(), "me".into(), stop.clone()));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !c.db.job_log(job).unwrap().unwrap().contains("Codex sign-in moved to Settings") {
+        while !c.db.job_log(job).unwrap().unwrap().contains("run gone") {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }).await.expect("the job reached its failure path");
@@ -222,9 +239,6 @@ async fn with_codex_writes_once_and_ignores_the_sandbox_copy() {
     let first = codex_auth(t, t + chrono::Duration::days(5), "original");
     c.db.set_codex(u, &[("codex_state", text("connected")), ("codex_auth", text(seal(SECRET, &first)))]).unwrap();
     let j = Journal::new(c.db.clone(), 9);
-    // Job tasks are spawned: `with_codex` has to be usable inside them.
-    fn assert_send<T: Send>(_: T) {}
-    assert_send(with_codex(&c, &j, "send", u, sb.as_ref(), "box", || async { Ok(()) }));
     let file = "/home/user/.codex/auth.json";
     let refreshed = codex_auth(t + chrono::Duration::seconds(5), t + chrono::Duration::days(6), "replacement");
     let got = with_codex(&c, &j, "a1.tester", u, sb.as_ref(), "box", || async {
@@ -549,6 +563,10 @@ async fn nothing_outside_the_allowlist_of_a_sign_in_reaches_a_fork_sandbox() {
     }
 }
 
+fn add_refresh_sandbox(db: &Db, provider: &str, sandbox_id: &str, lease_until: &str) {
+    db.with(|c| c.execute("insert or replace into refresh_sandboxes (provider, sandbox_id, owner, lease_until, created) values (?, ?, 'old worker', ?, '2000-01-01T00:00:00Z')", rusqlite::params![provider, sandbox_id, lease_until])).unwrap();
+}
+
 #[tokio::test]
 async fn a_refresh_sandbox_is_deleted_only_after_its_lease_with_the_provider_that_made_it() {
     let sb = Arc::new(Fake::default());
@@ -556,7 +574,7 @@ async fn a_refresh_sandbox_is_deleted_only_after_its_lease_with_the_provider_tha
     let now = chrono::Utc::now();
     let all = "9999-01-01T00:00:00.000Z";
     let refresh_box = "previous-version-refresh".to_string();
-    c.db.doom_sandbox("linux:fake", &refresh_box, "old worker", "2000-01-01T00:00:00Z").unwrap();
+    add_refresh_sandbox(&c.db, "linux:fake", &refresh_box, "2000-01-01T00:00:00Z");
     sb.fail_remove.store(true, Ordering::SeqCst);
     assert_eq!(c.db.doomed_sandboxes(all).unwrap(), vec![("linux:fake".to_string(), refresh_box.clone())], "listed with its provider, also across restarts (it is in the database)");
     gespann_orchestrator::codex::sweep_doomed(&c).await;
@@ -568,14 +586,14 @@ async fn a_refresh_sandbox_is_deleted_only_after_its_lease_with_the_provider_tha
 
     // A refresh still running holds its sandbox: the sweep leaves it alone until the lease ends.
     let later = (now + chrono::Duration::minutes(15)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    c.db.doom_sandbox("linux:fake", "busy-box", "codex refresh of user 1", &later).unwrap();
+    add_refresh_sandbox(&c.db, "linux:fake", "busy-box", &later);
     gespann_orchestrator::codex::sweep_doomed(&c).await;
     assert!(!sb.removed.lock().unwrap().contains(&"busy-box".to_string()), "a leased sandbox is not deleted");
-    c.db.end_doom_lease("linux:fake", "busy-box").unwrap();
+    c.db.with(|x| x.execute("update refresh_sandboxes set lease_until = '2000-01-01T00:00:00Z' where provider = 'linux:fake' and sandbox_id = 'busy-box'", [])).unwrap();
     gespann_orchestrator::codex::sweep_doomed(&c).await;
     assert!(sb.removed.lock().unwrap().contains(&"busy-box".to_string()), "deleted once its refresh ended");
     // A provider the instance no longer has: not deleted by another one, and kept for later.
-    c.db.doom_sandbox("linux:ssh", "elsewhere", "codex refresh of user 1", "2000-01-01T00:00:00.000Z").unwrap();
+    add_refresh_sandbox(&c.db, "linux:ssh", "elsewhere", "2000-01-01T00:00:00.000Z");
     gespann_orchestrator::codex::sweep_doomed(&c).await;
     assert!(!sb.removed.lock().unwrap().contains(&"elsewhere".to_string()));
     assert_eq!(c.db.doomed_sandboxes(all).unwrap(), vec![("linux:ssh".to_string(), "elsewhere".to_string())]);
@@ -645,7 +663,7 @@ fn a_database_with_the_earlier_refresh_table_gets_the_current_one() {
     let db = Db::open(path).unwrap();
     let old: i64 = db.with(|c| c.query_row("select count(*) from sqlite_master where name = 'doomed_sandboxes'", [], |r| r.get(0))).unwrap();
     assert_eq!(old, 0, "the earlier table is dropped");
-    db.doom_sandbox("linux:fake", "new", "codex refresh of user 1", "2000-01-01T00:00:00.000Z").unwrap();
+    add_refresh_sandbox(&db, "linux:fake", "new", "2000-01-01T00:00:00.000Z");
     assert_eq!(db.doomed_sandboxes("9999").unwrap(), vec![("linux:fake".to_string(), "new".to_string())]);
 }
 
@@ -701,9 +719,8 @@ fn copilot_and_grok_sign_ins_wait_for_the_orchestrator() {
 async fn with_codex_on_the_own_endpoint_needs_no_sign_in_and_keeps_the_key_off_command_lines() {
     let sb = Arc::new(Fake::default());
     let api = CodexApi { base_url: "http://llm.local/v1".into(), key: Some("sk-local-1".into()), model: None };
-    let cfg = Config { session_secret: SECRET.into(), codex_api: Some(api), ..Default::default() };
-    let pool = Pool::single(sb.clone(), worker::Parallel { jobs: 0, why: "test".into() });
-    let c = Arc::new(Ctx { db: Db::memory().unwrap(), pool, ui: Ui::new("http://127.0.0.1:1", SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
+    let mut c = ctx(sb.clone(), "http://127.0.0.1:1", None);
+    Arc::get_mut(&mut c).unwrap().cfg.codex_api = Some(api);
     let (u, _) = user(&c.db);
     let env = "/home/user/gespann/env.sh";
     sb.set_file(env, "export FROM_PROVIDER=1\n");
@@ -818,15 +835,7 @@ async fn docker_agent_step_gets_only_the_access_login() -> anyhow::Result<()> {
         home: "/home/test".into(),
         ..Default::default()
     }));
-    let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let mut c = Ctx {
-        db: Db::memory()?,
-        pool: Pool::single(sb.clone(), worker::Parallel { jobs: 1, why: "test".into() }),
-        ui: Ui::new("http://127.0.0.1:1", SECRET),
-        cfg,
-        locks: Default::default(),
-        refresh_backoff: Default::default(),
-    };
+    let mut c = ctx(sb.clone(), "http://127.0.0.1:1", Some(1));
     let (u, _) = user(&c.db);
     let id = sb
         .create(CreateOpts {
@@ -852,16 +861,14 @@ async fn docker_agent_step_gets_only_the_access_login() -> anyhow::Result<()> {
             let mut expected = if provider == Provider::Codex { gespann_orchestrator::codex::access_only(&auth)? } else { grok_access_only(&auth)? };
             let server = if renew {
                 let (url, server) = issuer(jwt_exp(t + chrono::Duration::days(8))).await;
-                c.cfg.codex_token_url = Some(url);
+                Arc::get_mut(&mut c).unwrap().cfg.codex_token_url = Some(url);
                 Some(server)
             } else {
                 None
             };
             c.db.set_codex(u, &[(column, text(seal(SECRET, &auth)))])?;
             let agent = Agent { provider, model: None, context: None, auth: provider == Provider::Grok };
-            let start = std::time::Instant::now();
             with_agent(&c, &Journal::new(c.db.clone(), n), "tester", u, sb.as_ref(), &id, &agent, || async {
-                println!("{provider:?} renew={renew} step preparation {:?}", start.elapsed());
                 if renew {
                     expected = gespann_orchestrator::codex::access_only(&open(SECRET, &c.db.codex_auth(u)?.unwrap())?)?;
                 }
@@ -1003,33 +1010,19 @@ async fn a_renewal_lease_left_by_a_crashed_worker_is_reclaimed() {
 }
 
 /// A fake xAI token endpoint answering `status` with `body` after 300 ms; the refresh tokens it was sent.
-async fn xai(status: &'static str, body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/token", l.local_addr().unwrap());
+async fn xai(status: StatusCode, body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let seen2 = seen.clone();
-    tokio::spawn(async move {
-        while let Ok((mut s, _)) = l.accept().await {
-            let seen = seen2.clone();
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                while !String::from_utf8_lossy(&buf).contains("client_id=") {
-                    let n = s.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
-                        return;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-                let request = String::from_utf8_lossy(&buf).into_owned();
-                let token = request.split("&refresh_token=").nth(1).and_then(|t| t.split('&').next()).unwrap_or("").to_string();
-                seen.lock().unwrap().push(token);
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                let _ = s.write_all(format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
-            });
+    let log = seen.clone();
+    let app = Router::new().route("/token", post(move |request: String| {
+        let log = log.clone();
+        async move {
+            let token = request.split("&refresh_token=").nth(1).and_then(|t| t.split('&').next()).unwrap_or("").to_string();
+            log.lock().unwrap().push(token);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            (status, [("content-type", "application/json")], body)
         }
-    });
-    (url, seen)
+    }));
+    (format!("{}/token", core_fake::serve(app).await), seen)
 }
 
 /// A Grok sign-in whose access token runs out in `exp_in`, with refresh token `r-<key>`.
@@ -1038,7 +1031,7 @@ fn grok_login(key: &str, exp_in: chrono::Duration) -> String {
     serde_json::json!({ "https://auth.x.ai::c": { "key": key, "auth_mode": "oidc", "create_time": (now - chrono::Duration::hours(1)).to_rfc3339(), "expires_at": (now + exp_in).to_rfc3339(), "refresh_token": format!("r-{key}"), "email": "t@example.com", "user_id": "u-1", "oidc_issuer": "https://auth.x.ai", "oidc_client_id": "c" } }).to_string()
 }
 
-async fn grok_ctx(status: &'static str, body: &'static str, stored: &str) -> (Arc<Ctx>, i64, Arc<Mutex<Vec<String>>>) {
+async fn grok_ctx(status: StatusCode, body: &'static str, stored: &str) -> (Arc<Ctx>, i64, Arc<Mutex<Vec<String>>>) {
     let mut c = ctx(Arc::new(Fake::default()), "http://127.0.0.1:1", None);
     let (url, seen) = xai(status, body).await;
     Arc::get_mut(&mut c).unwrap().cfg.xai_token_url = url;
@@ -1051,7 +1044,7 @@ async fn grok_ctx(status: &'static str, body: &'static str, stored: &str) -> (Ar
 async fn grok_step(c: &Ctx, job: i64, u: i64) -> anyhow::Result<String> {
     let sb = Arc::new(Fake::default());
     let a = Agent { provider: Provider::Grok, model: None, context: None, auth: true };
-    gespann_orchestrator::codex::with_agent_for(c, &Journal::new(c.db.clone(), job), "a1.tester", u, sb.as_ref(), "box", &a, TESTER_MS, "", || async {
+    with_agent_for(c, &Journal::new(c.db.clone(), job), "a1.tester", u, sb.as_ref(), "box", &a, TESTER_MS, "", || async {
         let inside: serde_json::Value = serde_json::from_str(&sb.file("/home/user/.grok/auth.json").unwrap()).unwrap();
         let e = &inside["https://auth.x.ai::c"];
         assert!(e.get("refresh_token").is_none(), "never a refresh token in the sandbox: {inside}");
@@ -1069,7 +1062,7 @@ fn grok_state(c: &Ctx, u: i64) -> Option<String> {
 
 #[tokio::test]
 async fn two_grok_jobs_renewing_at_once_present_the_refresh_token_once() {
-    let (c, u, seen) = grok_ctx("200 OK", r#"{"access_token":"a-new","refresh_token":"r-rotated","expires_in":21600}"#, &grok_login("a1", chrono::Duration::hours(3))).await;
+    let (c, u, seen) = grok_ctx(StatusCode::OK, r#"{"access_token":"a-new","refresh_token":"r-rotated","expires_in":21600}"#, &grok_login("a1", chrono::Duration::hours(3))).await;
     let (a, b) = tokio::join!(grok_step(&c, 1, u), grok_step(&c, 2, u));
     assert_eq!((a.unwrap(), b.unwrap()), ("a-new".to_string(), "a-new".to_string()));
     assert_eq!(*seen.lock().unwrap(), ["r-a1"], "xAI got the refresh token once");
@@ -1080,7 +1073,7 @@ async fn two_grok_jobs_renewing_at_once_present_the_refresh_token_once() {
 #[tokio::test]
 async fn xai_not_answering_lets_a_still_valid_grok_sign_in_run_and_backs_off() {
     let stored = grok_login("a1", chrono::Duration::hours(3));
-    let (c, u, seen) = grok_ctx("503 Service Unavailable", "{}", &stored).await;
+    let (c, u, seen) = grok_ctx(StatusCode::SERVICE_UNAVAILABLE, "{}", &stored).await;
     assert_eq!(grok_step(&c, 1, u).await.unwrap(), "a1", "3 hours left cover a 25-minute step with margin");
     assert_eq!(grok_step(&c, 2, u).await.unwrap(), "a1");
     assert_eq!(seen.lock().unwrap().len(), 1, "the next job does not ask xAI again within the back-off");
@@ -1094,7 +1087,7 @@ async fn xai_not_answering_lets_a_still_valid_grok_sign_in_run_and_backs_off() {
 
 #[tokio::test]
 async fn a_grok_sign_in_xai_rejects_asks_to_sign_in_again_once() {
-    let (c, u, seen) = grok_ctx("400 Bad Request", r#"{"error":"invalid_grant"}"#, &grok_login("a1", chrono::Duration::hours(1))).await;
+    let (c, u, seen) = grok_ctx(StatusCode::BAD_REQUEST, r#"{"error":"invalid_grant"}"#, &grok_login("a1", chrono::Duration::hours(1))).await;
     assert_eq!(grok_step(&c, 1, u).await.unwrap_err().to_string(), gespann_orchestrator::agent_auth::GROK_REVOKED);
     assert_eq!(grok_state(&c, u).as_deref(), Some("failed"), "Settings shows the sign-in as failed");
     assert_eq!(grok_step(&c, 2, u).await.unwrap_err().to_string(), gespann_orchestrator::agent_auth::GROK_REVOKED);

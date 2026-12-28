@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::boxes::{agent_for, agent_step, ensure_sandbox, fetch_branch, last_json, long, long_prepare, quarantine_teardown, recipe_check, save_bundle, stop_sandbox, with_env, write_prompt, Sbx};
+use super::boxes::{add_prompt_env, agent_for, agent_step, bundle_path, ensure_sandbox, fetch_branch, last_json, long, long_prepare, quarantine_teardown, recipe_check, save_bundle, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
 use super::run::repo_recipe;
 use super::{cut, tail, Cx};
 use crate::db::{opt_text, text, Project};
@@ -76,6 +76,9 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
         let path = format!("{dir}/verify.yml");
         recipe_check(cx, b, &path).await?;
         let recipe = sb.read_file(&b.id, &path).await?.ok_or_else(|| anyhow!("could not read .gespann/verify.yml"))?;
+        if cx.public(&recipe) != recipe || recipe.contains("PRIVATE KEY-----") {
+            bail!(".gespann/verify.yml contained a credential and cannot be saved");
+        }
         db.save_setup_recipe(p.id, cx.job.id, &recipe, &[("setup", text("ready")), ("recipe", text(recipe.clone())), ("setup_error", Value::Null)])?;
         cx.log(&format!("recipe: .gespann/verify.yml of {}", p.default_branch));
         Ok(Some(dir))
@@ -86,13 +89,21 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
     let prompt_file = format!("{}/setup-prompt.txt", b.gespann);
     cx.jr
         .step(&k("prompt"), || async {
+            // Ensure no unsanitized leftovers from an earlier setup or repair sit in `b.project`
+            // before this setup starts (even after token rotation with no `run` job in between).
+            if db.project(p.id)?.is_some_and(|p| p.bundle != 0 && std::path::Path::new(&bundle_path(&cx.ctx.cfg.data_dir, p.id, p.bundle)).exists()) {
+                sync_recipe(cx, p, b).await?;
+            } else {
+                let clean = sb.exec(&b.id, &format!("rm -rf {} && mkdir -p {} 2>&1", q(&b.project), q(&b.project)), 60).await?;
+                if clean.exit_code != Some(0) {
+                    bail!("could not prepare {}: {}", b.project, tail(&clean.stdout, 300));
+                }
+            }
+            // The setup agent is about to rewrite `b.project`; mark the slot unsaved so a failed setup
+            // never leaves unvalidated agent files marked as the project's current bundle.
+            db.set_slot_bundle(b.slot.id, 0)?;
             let mut input = json!({ "repo": p.repo, "repoDir": b.repo, "projectDir": b.project, "criteria": p.criteria });
-            if crate::sandbox::Platform::parse(&p.platform) == crate::sandbox::Platform::Macos {
-                input["platform"] = json!("macos");
-            }
-            if let Some(note) = sb.tester_note() {
-                input["testerNote"] = json!(note);
-            }
+            add_prompt_env(cx, p, &mut input);
             if let Ok(kits @ serde_json::Value::Object(_)) = serde_json::from_str::<serde_json::Value>(&p.kits) {
                 input["kits"] = kits;
             }
@@ -124,17 +135,27 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
         bail!("{}", if r.timed_out { format!("setup took longer than {} minutes", (limit.as_secs_f64() / 60.0).round()) } else { format!("{name} exited {}: {}", super::boxes::js_code(r.exit_code), tail(&r.tail, 800)) });
     }
     let recipe = sb.read_file(&b.id, &b.recipe).await?.filter(|r| !r.is_empty()).ok_or_else(|| anyhow!("{name} wrote no {}", b.recipe))?;
+    if cx.public(&recipe) != recipe || recipe.contains("PRIVATE KEY-----") {
+        bail!("the generated recipe contained a credential and cannot be saved");
+    }
     recipe_check(cx, b, &b.recipe).await?;
-    let notes = sb.read_file(&b.id, &format!("{}/NOTES.md", b.project)).await?;
-    let checks = sb.read_file(&b.id, &format!("{}/CHECKS.md", b.project)).await?.unwrap_or_default().trim().to_string();
+    let notes = sb.read_file(&b.id, &format!("{}/NOTES.md", b.project)).await?.map(|s| cx.public(&s));
+    let checks = cx.public(&sb.read_file(&b.id, &format!("{}/CHECKS.md", b.project)).await?.unwrap_or_default()).trim().to_string();
     let proof_dir = format!("{}/projects/{}", cx.ctx.cfg.data_dir, p.id);
     std::fs::create_dir_all(&proof_dir)?;
-    let proof = async { anyhow::Ok(std::fs::write(format!("{proof_dir}/setup-proof.png"), sb.download(&b.id, &format!("{}/setup-proof.png", b.project)).await?)?) };
+    let proof = async {
+        let bytes = sb.download(&b.id, &format!("{}/setup-proof.png", b.project)).await?;
+        let lossy = String::from_utf8_lossy(&bytes);
+        anyhow::ensure!(cx.public(&lossy) == lossy, "setup-proof.png contained a credential");
+        anyhow::Ok(std::fs::write(format!("{proof_dir}/setup-proof.png"), bytes)?)
+    };
     if proof.await.is_err() {
         cx.log("no setup-proof.png");
     }
     check_copy(cx, b, &k("check"), true, false).await?;
     cx.jr.step(&k("bundle"), || save_bundle(cx, p, b)).await?;
+    // Immediately unpack the sanitized archive back into the warm slot so no raw notes or scripts remain on disk.
+    cx.jr.step(&k("resync"), || sync_recipe(cx, p, b)).await?;
     // Codex's concrete checks become the project's checks unless the team wrote their own.
     let own = db.project(p.id)?.map(|p| p.criteria.trim().to_string()).unwrap_or_default();
     let mut fields = vec![("setup", text("ready")), ("recipe", text(recipe.clone())), ("notes", opt_text(notes)), ("setup_error", Value::Null)];
@@ -148,9 +169,7 @@ async fn run_setup(cx: &Cx<'_>, p: &Project, pre: &str, slot: &mut Option<Sbx>) 
 #[derive(Debug, Deserialize)]
 struct Prepared {
     ok: bool,
-    #[serde(default)]
     url: Option<String>,
-    #[serde(default)]
     error: Option<String>,
 }
 

@@ -71,9 +71,29 @@ async fn settle(db: &Db, want: &[(i64, i64)]) {
     }
 }
 
+struct Worker {
+    stop: tokio_util::sync::CancellationToken,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Worker {
+    async fn start(db: &Db, pool: Pool, name: &str) -> Self {
+        let ui = silent_ui().await;
+        let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
+        let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(worker::run(ctx, name.into(), stop.clone()));
+        Self { stop, task }
+    }
+
+    async fn drain(self) {
+        self.stop.cancel();
+        tokio::time::timeout(Duration::from_secs(5), self.task).await.expect("drains").unwrap().unwrap();
+    }
+}
+
 #[tokio::test]
 async fn each_provider_runs_its_own_number_and_a_full_one_holds_up_no_one_else() {
-    let ui = silent_ui().await;
     let db = Db::memory().unwrap();
     // tobi is on the CI server (room for 1), everyone else on the sandbox service (room for 3).
     user_with_setups(&db, 1, "Tobi", 3);
@@ -81,10 +101,7 @@ async fn each_provider_runs_its_own_number_and_a_full_one_holds_up_no_one_else()
     user_with_setups(&db, 3, "globex", 2);
     let (ci, service) = (Arc::new(Fake::default()), Arc::new(Fake::default()));
     let pool = Pool::new(vec![provider(ci, 1, &["tobi"], false), provider(service, 3, &[], true)]);
-    let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
-    let stop = tokio_util::sync::CancellationToken::new();
-    let task = tokio::spawn(worker::run(ctx.clone(), "me".into(), stop.clone()));
+    let worker = Worker::start(&db, pool, "me").await;
 
     // tobi's provider is full after one; acme and globex share the service's 3, oldest jobs first.
     settle(&db, &[(1, 1), (2, 2), (3, 1)]).await;
@@ -96,50 +113,38 @@ async fn each_provider_runs_its_own_number_and_a_full_one_holds_up_no_one_else()
     assert_eq!((providers[0]["parallel"].as_u64(), providers[0]["logins"][0].as_str(), providers[0]["default"].as_bool()), (Some(1), Some("tobi"), Some(false)));
     assert_eq!((providers[1]["parallel"].as_u64(), providers[1]["default"].as_bool()), (Some(3), Some(true)));
 
-    stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
+    worker.drain().await;
 }
 
 #[tokio::test]
 async fn without_a_default_provider_only_named_users_get_sandboxes() {
-    let ui = silent_ui().await;
     let db = Db::memory().unwrap();
     user_with_setups(&db, 1, "tobi", 2);
     user_with_setups(&db, 2, "acme", 2);
     let pool = Pool::new(vec![provider(Arc::new(Fake::default()), 5, &["tobi"], false)]);
-    let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
-    let stop = tokio_util::sync::CancellationToken::new();
-    let task = tokio::spawn(worker::run(ctx.clone(), "me".into(), stop.clone()));
+    let worker = Worker::start(&db, pool, "me").await;
 
     settle(&db, &[(1, 2), (2, 0)]).await;
 
-    stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
+    worker.drain().await;
 }
 
 #[tokio::test]
 async fn a_long_queue_for_a_full_provider_hides_no_job_of_another() {
-    let ui = silent_ui().await;
     let db = Db::memory().unwrap();
     // More waiting jobs for the full CI server than the worker reads in one page, then one customer job.
     user_with_setups(&db, 1, "tobi", 600);
     user_with_setups(&db, 2, "acme", 1);
     let pool = Pool::new(vec![provider(Arc::new(Fake::default()), 1, &["tobi"], false), provider(Arc::new(Fake::default()), 3, &[], true)]);
-    let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
-    let stop = tokio_util::sync::CancellationToken::new();
-    let task = tokio::spawn(worker::run(ctx.clone(), "me".into(), stop.clone()));
+    let worker = Worker::start(&db, pool, "me").await;
 
     settle(&db, &[(1, 1), (2, 1)]).await;
 
-    stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
+    worker.drain().await;
 }
 
 #[tokio::test]
 async fn a_second_worker_cannot_take_over_while_the_first_still_holds_the_queue() {
-    let ui = silent_ui().await;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db.sqlite");
     let db = file_db(&path);
@@ -151,10 +156,7 @@ async fn a_second_worker_cannot_take_over_while_the_first_still_holds_the_queue(
     first.try_lock().unwrap();
 
     let pool = Pool::single(Arc::new(Fake::default()), worker::Parallel { jobs: 1, why: "test".into() });
-    let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
-    let stop = tokio_util::sync::CancellationToken::new();
-    let task = tokio::spawn(worker::run(ctx, "replacement".into(), stop.clone()));
+    let worker = Worker::start(&db, pool, "replacement").await;
 
     tokio::time::sleep(Duration::from_millis(200)).await;
     let during_pause = db.job(1).unwrap().unwrap().owner;
@@ -164,56 +166,45 @@ async fn a_second_worker_cannot_take_over_while_the_first_still_holds_the_queue(
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }).await.expect("takes over when the original worker exits");
-    stop.cancel();
-    task.await.unwrap().unwrap();
+    worker.drain().await;
     assert_eq!(during_pause.as_deref(), Some("paused"));
     assert_eq!(db.job(2).unwrap().unwrap().status, "queued");
 }
 
 #[tokio::test]
 async fn recovering_jobs_obey_the_provider_cap() {
-    let ui = silent_ui().await;
     let db = Db::memory().unwrap();
     user_with_setups(&db, 1, "owner", 3);
     db.claim_job(1, "old").unwrap();
     db.claim_job(2, "old").unwrap();
     db.release_leases("old").unwrap();
     let pool = Pool::single(Arc::new(Fake::default()), worker::Parallel { jobs: 1, why: "test".into() });
-    let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
-    let stop = tokio_util::sync::CancellationToken::new();
-    let task = tokio::spawn(worker::run(ctx, "me".into(), stop.clone()));
+    let worker = Worker::start(&db, pool, "me").await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while db.job(1).unwrap().unwrap().owner.as_deref() != Some("me") {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }).await.expect("the first job resumes");
     let second = db.job(2).unwrap().unwrap();
-    stop.cancel();
-    task.await.unwrap().unwrap();
+    worker.drain().await;
     assert_eq!((second.owner, second.restarts), (None, 0));
     assert_eq!(db.job(3).unwrap().unwrap().status, "queued");
 }
 
 #[tokio::test]
 async fn a_recent_orphan_reserves_only_one_provider_slot() {
-    let ui = silent_ui().await;
     let db = Db::memory().unwrap();
     user_with_setups(&db, 1, "previous", 1);
     user_with_setups(&db, 2, "waiting", 3);
     db.claim_job(1, "old").unwrap();
     let pool = Pool::single(Arc::new(Fake::default()), worker::Parallel { jobs: 3, why: "test".into() });
-    let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
-    let stop = tokio_util::sync::CancellationToken::new();
-    let task = tokio::spawn(worker::run(ctx, "replacement".into(), stop.clone()));
+    let worker = Worker::start(&db, pool, "replacement").await;
 
     // Before the old lease expires, both free slots fill and the third new job waits.
     settle(&db, &[(1, 1), (2, 2)]).await;
     assert_eq!(db.job(1).unwrap().unwrap().owner.as_deref(), Some("old"));
 
-    stop.cancel();
-    task.await.unwrap().unwrap();
+    worker.drain().await;
 }
 
 fn running_on(db: &Db, platform: &str) -> i64 {
@@ -222,17 +213,13 @@ fn running_on(db: &Db, platform: &str) -> i64 {
 
 #[tokio::test]
 async fn macos_projects_go_to_the_macos_provider_and_wait_without_one() {
-    let ui = silent_ui().await;
     let db = Db::memory().unwrap();
     // acme has two web projects and three iOS apps; the Mac pool has room for one.
     user_with_setups(&db, 1, "acme", 5);
     db.with(|c| c.execute("update projects set platform = 'macos' where id > 2", [])).unwrap();
     let mac = Provider { platform: Platform::Macos, ..provider(Arc::new(Fake::default()), 1, &[], true) };
     let pool = Pool::new(vec![provider(Arc::new(Fake::default()), 5, &[], true), mac]);
-    let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
-    let stop = tokio_util::sync::CancellationToken::new();
-    let task = tokio::spawn(worker::run(ctx.clone(), "me".into(), stop.clone()));
+    let worker = Worker::start(&db, pool, "me").await;
 
     // Both web projects on Linux, one iOS app on the Mac; the other two wait for it, not for Linux's room.
     settle(&db, &[(1, 3)]).await;
@@ -240,22 +227,17 @@ async fn macos_projects_go_to_the_macos_provider_and_wait_without_one() {
     let state: serde_json::Value = serde_json::from_str(&db.setting("orchestrator").unwrap().unwrap()).unwrap();
     assert_eq!(state["parallel"].as_u64(), Some(5), "the top number stays Linux's");
     assert_eq!(state["providers"][1]["platform"].as_str(), Some("macos"));
-    stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
+    worker.drain().await;
 
     // An instance without Mac sandboxes runs the web projects and leaves the iOS apps queued.
     let db = Db::memory().unwrap();
     user_with_setups(&db, 1, "acme", 5);
     db.with(|c| c.execute("update projects set platform = 'macos' where id > 2", [])).unwrap();
     let pool = Pool::new(vec![provider(Arc::new(Fake::default()), 5, &[], true)]);
-    let cfg = Config { session_secret: SECRET.into(), ..Default::default() };
-    let ctx = Arc::new(Ctx { db: db.clone(), pool, ui: Ui::new(&ui, SECRET), cfg, locks: Locks::default(), refresh_backoff: Default::default() });
-    let stop = tokio_util::sync::CancellationToken::new();
-    let task = tokio::spawn(worker::run(ctx.clone(), "me".into(), stop.clone()));
+    let worker = Worker::start(&db, pool, "me").await;
     settle(&db, &[(1, 2)]).await;
     assert_eq!(running_on(&db, "macos"), 0);
-    stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
+    worker.drain().await;
 }
 
 #[tokio::test]
@@ -329,15 +311,7 @@ async fn an_offline_provider_does_not_hold_the_healthy_queue_and_can_recover() {
 
 fn file_db(path: &std::path::Path) -> Db {
     let seed = Db::memory().unwrap();
-    let schema: Vec<String> = seed.with(|c| {
-        c.prepare("select sql from sqlite_master where type = 'table' and sql is not null and name not like 'sqlite_%'")?
-            .query_map([], |r| r.get(0))?.collect()
-    }).unwrap();
-    let connection = rusqlite::Connection::open(path).unwrap();
-    for sql in schema {
-        connection.execute_batch(&sql).unwrap();
-    }
-    drop(connection);
+    seed.with(|c| c.execute("vacuum into ?", [path.to_str().unwrap()])).unwrap();
     Db::open(path.to_str().unwrap()).unwrap()
 }
 

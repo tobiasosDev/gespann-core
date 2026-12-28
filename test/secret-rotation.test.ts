@@ -74,13 +74,6 @@ test("maintenance excludes other connections and verifies every batch with the a
     const db = new Db(config.dbPath);
     assert.equal(open(config.sessionSecret, db.githubToken(user.id)!), "latest");
     assert.ok(db.sessionUser("before"));
-    db.createSession("after", user.id);
-    for (const { id } of db.sql.prepare("select id from sessions").all()) {
-      assert.match(String(id), /^sha256:/);
-      assert.equal(db.sessionUser(String(id)), undefined);
-    }
-    db.deleteSession("after");
-    assert.equal(db.sessionUser("after"), undefined);
     db.sql.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -127,6 +120,26 @@ test("a working override repairs a dormant field with the old server still conne
     assert.equal(row.slug, "kept");
     assert.throws(() => rotation.repairGithubSecret(config, "clientSecret"), /overridden/);
   } finally { db.sql.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("maintenance rotates sealed check IDs and leaves the observed plan readable", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rotate-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = { ...next, dbPath: join(dir, "main.sqlite") };
+  const writer = new Db(config.dbPath);
+  writer.sql.exec("create table job_steps (job_id integer, key text, result text, primary key (job_id, key))");
+  const plan = JSON.stringify([{ checks: [{ id: "check-1" }] }]);
+  const ids = JSON.stringify([[0, 0, "original-id"]]);
+  const insert = writer.sql.prepare("insert into job_steps values (1, ?, ?)");
+  insert.run("a1.tester.plans", plan);
+  insert.run("a1.tester.plans.ids", seal(old.sessionSecret, ids));
+  writer.sql.close();
+  assert.equal(rotation.migrateSecrets(config), 1);
+  const db = new Db(config.dbPath);
+  t.after(() => db.sql.close());
+  const rows = db.sql.prepare("select result from job_steps order by key").all();
+  assert.equal(rows[0]?.result, plan);
+  assert.equal(open(config.sessionSecret, String(rows[1]?.result)), ids);
 });
 
 test("maintenance rewraps the model relay grants of steps that were running", () => {

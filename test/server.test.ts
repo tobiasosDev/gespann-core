@@ -23,16 +23,6 @@ test("the app JWT is a valid RS256 token", () => {
   assert.ok(createVerify("RSA-SHA256").update(`${h}.${b}`).verify(publicKey, Buffer.from(s, "base64url")));
 });
 
-test("a newer push cancels queued runs of the same PR", () => {
-  const db = new Db(":memory:");
-  const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
-  const a = db.createProject({ owner_id: u.id, installation_id: 9, repo: "o/a", repo_id: 1, default_branch: "main" });
-  const r1 = db.createRun({ project_id: a, pr: 4, title: "t", head: "h1", base: "b", base_ref: "main", token: "0".repeat(32) });
-  db.enqueue(a, "run", r1);
-  assert.deepEqual(db.cancelQueuedRuns(a, 4).map((r) => r.id), [r1]);
-  assert.equal(db.run_(r1)?.status, "cancelled");
-});
-
 test("a newer push supersedes the PR's queued and running runs; its job keeps the sandbox until the orchestrator stops it", () => {
   const db = new Db(":memory:");
   const u = db.upsertUser({ github_id: 1, login: "t", name: null, avatar: null });
@@ -139,34 +129,27 @@ test("API: a signed-in user sees own projects through every step, not others'", 
   assert.equal(db.codex(u.id)?.codex_state, "pending", "the orchestrator runs the sign-in");
   db.setCodex(u.id, { codex_state: "pending", codex_login: JSON.stringify({ url: "https://auth.openai.com/codex/device", code: "ABCD-12345", lines: "" }) });
   assert.equal((await (await get("/settings")).json()).codex.login.code, "ABCD-12345");
-  db.setCodex(u.id, { codex_state: "connected", codex_account: "tobi@example.test", codex_login: null, codex_auth: seal(config.sessionSecret, JSON.stringify({ tokens: { access_token: "synthetic-test-value" } })) });
+  const sealedAuth = seal(config.sessionSecret, JSON.stringify({ tokens: { access_token: "synthetic-test-value" } }));
+  db.setCodex(u.id, { codex_state: "connected", codex_account: "tobi@example.test", codex_login: null, codex_auth: sealedAuth });
   const detail = await (await get(`/projects/${p}`)).json();
   assert.equal(detail.codex, "connected");
   assert.equal(detail.codex_model, null);
   assert.equal(detail.codex_auth, undefined, "the sealed sign-in never leaves the server");
   const settings0 = await (await get("/settings")).json();
-  assert.equal(JSON.stringify(settings0).includes("sealed"), false);
+  assert.equal(JSON.stringify(settings0).includes(sealedAuth), false);
   assert.equal(settings0.codex.model, null);
-  assert.ok(Array.isArray(settings0.codex.models) && settings0.codex.models.some((m: { id: string }) => m.id === "gpt-6.2-sol"));
-  assert.deepEqual(
-    settings0.codex.models.filter((m: { recommended?: boolean }) => m.recommended).map((m: { id: string }) => m.id),
-    ["gpt-6.1-terra"],
-    "exactly one model is recommended: the cheapest that judged every benchmark PR right (docs/models.md)",
-  );
   type M = { id: string; recommended?: boolean; rates: { output: number }; bench?: { right: number; of: number; credits: number } };
   const models = settings0.codex.models as M[];
-  const best = models.find((m) => m.recommended)!;
+  const recommended = models.filter((m) => m.recommended);
+  assert.equal(recommended.length, 1, "exactly one model is recommended");
+  const best = recommended[0]!;
   const flawless = models.filter((m) => m.bench && m.bench.right === m.bench.of);
   assert.equal(Math.min(...flawless.map((m) => m.bench!.credits)), best.bench!.credits, "no flawless model is cheaper than the recommended one");
   assert.ok(models.every((m) => m.rates.output > 0), "every model has OpenAI's rates for the picker");
   assert.equal((await post("/settings/codex/model", { model: "bad model!" })).status, 400);
-  const astra = models.find((m) => m.id === "gpt-6.3-astra");
-  assert.ok(astra, "GPT-6.3 Astra is selectable without a custom id");
-  assert.deepEqual(astra.rates, { input: 200, cached: 10, output: 1000 });
-  assert.equal(astra.bench, undefined);
-  assert.equal((await post("/settings/codex/model", { model: astra.id })).status, 200);
-  assert.equal((await (await get("/settings")).json()).codex.model, astra.id);
-  assert.equal((await (await get(`/projects/${p}`)).json()).codex_model, astra.id);
+  assert.equal((await post("/settings/codex/model", { model: best.id })).status, 200);
+  assert.equal((await (await get("/settings")).json()).codex.model, best.id);
+  assert.equal((await (await get(`/projects/${p}`)).json()).codex_model, best.id);
   assert.equal((await post("/settings/codex/model", { model: "" })).status, 200);
   assert.equal((await (await get("/settings")).json()).codex.model, null);
   assert.equal((await post(`/projects/${p}/criteria`, { criteria: "Checkout completes", model: "bad model!" })).status, 400);

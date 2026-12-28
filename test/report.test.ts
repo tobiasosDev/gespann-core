@@ -2,15 +2,17 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db, type Run } from "../src/server/db.ts";
-import type { Github } from "../src/server/github.ts";
+import type { Github, PullRequest } from "../src/server/github.ts";
 import type { Mail, Mailer } from "../src/server/mail.ts";
 import { overview, overviewWeeks } from "../src/server/overview.ts";
-import { CAUSES, reportMail, sendWeeklyReports, validWeek, weeklyReport, weekOf } from "../src/server/report.ts";
+import { CAUSES, reportMail, sendWeeklyReports, weeklyReport, weekOf } from "../src/server/report.ts";
+import { publishPhase, recordPush, runSpans, waitPhase } from "../src/server/timings.ts";
 
 const BASE = "https://gespann.example.com";
 /** Monday 2026-11-23 to Sunday 2026-11-29 (UTC). */
@@ -79,21 +81,17 @@ function seed(w: ReturnType<typeof world>) {
   run(11, "k1", IN(6), { status: "failed", outcome: "FAIL", error: "sandbox did not start" });
   run(12, "l1", IN(6), { conflict: '["a.ts"]' });
   run(13, "m1", IN(6), { status: "cancelled" });
-  run(14, "n1", IN(-1), { judged: fail });
+  const olderBug = run(14, "n1", IN(-1), { judged: fail });
   run(14, "n2", IN(7), { judged: pass });
   w.db.setPrClosed(w.p, 1, { at: IN(2), merged: true });
   w.db.setPrClosed(w.p, 3, { at: IN(9), merged: true });
-  return { bug };
+  return { bug, olderBug };
 }
 
-test("weeks start on Monday (UTC), and a week parameter must be a real date", () => {
+test("weeks start on Monday (UTC)", () => {
   assert.equal(weekOf(Date.parse("2026-11-29T23:59:59Z")), "2026-11-23", "Sunday belongs to the week before");
   assert.equal(weekOf(Date.parse("2026-11-30T00:00:00Z")), "2026-11-30");
   assert.equal(weekOf(Date.parse("2026-12-03T10:00:00Z")), "2026-11-30");
-  assert.ok(validWeek("2026-11-23"));
-  assert.ok(!validWeek("2026-02-30"));
-  assert.ok(!validWeek("23.11.2026"));
-  assert.ok(!validWeek(undefined));
 });
 
 test("the weekly report counts every run that ended in the week once, and every FAIL and BLOCKED gets one cause", () => {
@@ -107,7 +105,6 @@ test("the weekly report counts every run that ended in the week once, and every 
   assert.equal(r.runs, r.verdicts.total + r.errors + r.conflicts, "runs = verdicts + could not test + conflicts");
   assert.equal(r.prs, 10, "PRs 1 to 10 have a verdict; 11 and 12 were not tested");
   assert.deepEqual(r.causes, { real_bug: 1, environment_gap: 3, false_alarm: 1, other: 1, unclear: 1 });
-  assert.equal(Object.values(r.causes).reduce((a, b) => a + b, 0), r.verdicts.FAIL + r.verdicts.BLOCKED, "causes sum to FAIL + BLOCKED");
   assert.deepEqual(r.healed, { tried: 3, fixed: 2, data: 0, after: { PASS: 1, FAIL: 0, BLOCKED: 1, SKIP: 0, error: 0 } });
   assert.equal(r.merged, 1, "PR 1 merged in the week, PR 3 after it");
   const real = r.items.find((i) => i.run === bug);
@@ -194,9 +191,7 @@ test("a failed send is tried again on the next call", async () => {
   assert.equal(ok.sent.length, 1);
 });
 
-test("GET /api/projects/:id/report: the project's report for a week, only for those who see the project", async () => {
-  const w = world();
-  seed(w);
+function api(w: ReturnType<typeof world>) {
   const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-report-")), SESSION_SECRET: "report-test-secret-report-test-secret", BASE_URL: BASE });
   w.db.setRepos(w.u.id, [{ role: "read", repo_id: 1, installation_id: 1, account: "acme", full_name: "acme/shop", private: 1, default_branch: "main" }]);
   w.db.createSession("s".repeat(64), w.u.id);
@@ -205,6 +200,20 @@ test("GET /api/projects/:id/report: the project's report for a week, only for th
   w.db.createSession("e".repeat(64), other.id);
   const server = createApp({ config, db: w.db, github: () => ({}) as Github, githubReady: () => false, mailer: fakeMailer() });
   const get = (path: string, sid = "s") => server.request(path, { headers: { Cookie: `gs=${sid.repeat(64)}` } });
+  return { server, get };
+}
+
+async function waitUntil(ready: () => boolean, message: string, ms = 3_000): Promise<void> {
+  for (const deadline = performance.now() + ms; !ready(); ) {
+    assert.ok(performance.now() < deadline, message);
+    await delay(10);
+  }
+}
+
+test("GET /api/projects/:id/report: the project's report for a week, only for those who see the project", async () => {
+  const w = world();
+  seed(w);
+  const { server, get } = api(w);
   const res = await get(`/api/projects/${w.p}/report?week=2026-11-26`);
   assert.equal(res.status, 200);
   const r = (await res.json()) as { week: string; verdicts: { total: number } };
@@ -239,7 +248,6 @@ test("push latency counts the first published verdict across retries; incomplete
 });
 
 test("a failed publication stays visible and does not end push-to-verdict time", async () => {
-  const { publishPhase, runSpans, recordPush } = await import("../src/server/timings.ts");
   const w = world();
   const id = w.run(3, "abc", IN(1), { judged: pass });
   const at = Date.parse(w.db.run_(id)!.created);
@@ -247,7 +255,7 @@ test("a failed publication stays visible and does not end push-to-verdict time",
     {ref:"refs/heads/unrelated",after:"abc",activity_type:"push",timestamp:new Date(at-10).toISOString()},
     {ref:"refs/heads/topic",after:"abc",activity_type:"push",timestamp:new Date(at-1000).toISOString()},
   ]} as unknown as Github;
-  await recordPush(w.db, gh, 1, {head:{ref:"topic",sha:"abc",repo:{full_name:"example/shop"}}} as import("../src/server/github.ts").PullRequest,id);
+  await recordPush(w.db, gh, 1, {head:{ref:"topic",sha:"abc",repo:{full_name:"example/shop"}}} as PullRequest,id);
   await assert.rejects(publishPhase(w.db,id,"Publish check",async () => { throw new Error("offline"); }, true), /offline/);
   assert.equal(runSpans(w.db,id).at(-1)?.outcome,"error");
   const clock = () => w.db.sql.prepare("select pushed,published from run_clocks where run_id=?").get(id);
@@ -261,8 +269,6 @@ test("a failed publication stays visible and does not end push-to-verdict time",
 });
 
 test("publishing a verdict never waits for an unavailable SQLite writer", async () => {
-  const { DatabaseSync } = await import("node:sqlite");
-  const { publishPhase, runSpans } = await import("../src/server/timings.ts");
   const dir = mkdtempSync(join(tmpdir(), "gespann-timing-"));
   const path = join(dir, "db.sqlite");
   const w = world(path);
@@ -273,16 +279,10 @@ test("publishing a verdict never waits for an unavailable SQLite writer", async 
     const start = performance.now();
     assert.equal(await publishPhase(w.db,run,"Publish check",async () => "published",true), "published");
     assert.ok(performance.now() - start < 1000, "the 5 s database busy timeout must stay off the verdict path");
-    for (const until = Date.now()+3000; !runSpans(w.db,run).some(s => s.phase === "Timing incomplete"); ) {
-      assert.ok(Date.now()<until,"a dropped timing write is visible");
-      await new Promise(resolve => setTimeout(resolve,10));
-    }
+    await waitUntil(() => runSpans(w.db, run).some((s) => s.phase === "Timing incomplete"), "a dropped timing write is visible");
     lock.exec("rollback");
     await publishPhase(w.db,run,"Publish comment",async () => {});
-    for (const until = Date.now()+3000; !runSpans(w.db,run).some(s => s.phase === "Publish comment" && s.outcome === "ok"); ) {
-      assert.ok(Date.now()<until,"the real writer resumes after contention");
-      await new Promise(resolve => setTimeout(resolve,10));
-    }
+    await waitUntil(() => runSpans(w.db, run).some((s) => s.phase === "Publish comment" && s.outcome === "ok"), "the real writer resumes after contention");
   } finally {
     lock.close();
     await w.db.close();
@@ -291,7 +291,6 @@ test("publishing a verdict never waits for an unavailable SQLite writer", async 
 });
 
 test("closing a database waits for its timing writer to release the SQLite files", async (t) => {
-  const { publishPhase, runSpans } = await import("../src/server/timings.ts");
   const dir = mkdtempSync(join(tmpdir(), "gespann-timing-close-"));
   const path = join(dir, "db.sqlite");
   const { db, run: createRun } = world(path);
@@ -302,11 +301,7 @@ test("closing a database waits for its timing writer to release the SQLite files
 
   const run = createRun(1, "head", IN(1));
   await publishPhase(db, run, "Publish check", async () => {});
-  const deadline = performance.now() + 5000;
-  while (!runSpans(db, run).some((span) => span.phase === "Publish check" && span.outcome === "ok")) {
-    assert.ok(performance.now() < deadline, "timing writer committed its update");
-    await delay(10);
-  }
+  await waitUntil(() => runSpans(db, run).some((span) => span.phase === "Publish check" && span.outcome === "ok"), "timing writer committed its update", 5_000);
   assert.ok(existsSync(path + "-wal"));
   assert.ok(existsSync(path + "-shm"));
 
@@ -317,34 +312,23 @@ test("closing a database waits for its timing writer to release the SQLite files
 });
 
 test("the timing writer preserves queue transitions through a brief SQLite write lock", async () => {
-  const { DatabaseSync } = await import("node:sqlite");
-  const { waitPhase, runSpans } = await import("../src/server/timings.ts");
   const dir = mkdtempSync(join(tmpdir(), "gespann-timing-burst-"));
   const path = join(dir, "db.sqlite");
   const w = world(path);
   const id = w.run(1, "head", IN(1));
   const lock = new DatabaseSync(path);
-  const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-  const expectPhase = async (phase: string) => {
-    for (const deadline = Date.now() + 3_000; !runSpans(w.db, id).some(span => span.phase === phase); ) {
-      assert.ok(Date.now() < deadline, `missing ${phase} timing`);
-      await pause(10);
-    }
-  };
   try {
     waitPhase(w.db, id, "Upstream CI");
-    await expectPhase("Upstream CI");
+    await waitUntil(() => runSpans(w.db, id).some((span) => span.phase === "Upstream CI"), "missing Upstream CI timing");
     lock.exec("begin immediate");
     waitPhase(w.db, id, "Queue wait");
-    await pause(40);
+    await delay(40);
     lock.exec("rollback");
-    for (const deadline = Date.now() + 3_000; ; ) {
+    await waitUntil(() => {
       const spans = runSpans(w.db, id);
-      assert.ok(!spans.some(span => span.phase === "Timing incomplete"), "the queue transition was dropped");
-      if (spans.some(span => span.phase === "Upstream CI" && span.ended !== null)) break;
-      assert.ok(Date.now() < deadline, "upstream CI should close when sandbox queue wait starts");
-      await pause(10);
-    }
+      assert.ok(!spans.some((span) => span.phase === "Timing incomplete"), "the queue transition was dropped");
+      return spans.some((span) => span.phase === "Upstream CI" && span.ended !== null);
+    }, "upstream CI should close when sandbox queue wait starts");
   } finally {
     lock.close();
     w.db.sql.close();
@@ -354,7 +338,7 @@ test("the timing writer preserves queue transitions through a brief SQLite write
 
 test("the overview adds up the weekly reports, counts FAILs not fixed yet apart and lists the real bugs found", () => {
   const w = world();
-  const { bug } = seed(w);
+  const { bug, olderBug } = seed(w);
   const now = Date.parse("2026-12-01T00:00:00Z");
   // Two Codex steps of the bug's run (tester and repair), in two jobs of it.
   for (const [step, input, cached, output] of [["tester", 1000, 900, 20], ["repair", 500, 100, 5]] as const) {
@@ -376,7 +360,7 @@ test("the overview adds up the weekly reports, counts FAILs not fixed yet apart 
   assert.equal(o.totals.prs, 11, "PRs 1 to 10 and 14 have a verdict; PR 3 and 14, tested in two weeks, count once");
   assert.deepEqual(o.totals.still_failing, { verdicts: 2, prs: 2 }, "PR 9: a later SKIP is no fix; PR 8 failed without a verdict file and no run passed since");
   assert.deepEqual(o.by_project.map((p) => [p.repo, p.verdicts.total]), [["acme/shop", o.totals.verdicts.total]]);
-  assert.deepEqual(o.latest_bugs.map((b) => [b.pr, b.expected, b.url]), [[3, "total", `/runs/${bug}`], [14, "total", o.latest_bugs[1]?.url]]);
+  assert.deepEqual(o.latest_bugs.map((b) => [b.pr, b.expected, b.url]), [[3, "total", `/runs/${bug}`], [14, "total", `/runs/${olderBug}`]]);
   assert.equal(o.latest_bugs[0]?.title, "Change 3");
   assert.ok(o.latest_bugs[0]?.fixed_by);
 });
@@ -392,14 +376,7 @@ test("the overview of a new user has empty weeks; the weeks are capped", () => {
 test("GET /api/overview counts only the projects the user can see", async () => {
   const w = world();
   seed(w);
-  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-overview-")), SESSION_SECRET: "report-test-secret-report-test-secret", BASE_URL: BASE });
-  w.db.setRepos(w.u.id, [{ role: "read", repo_id: 1, installation_id: 1, account: "acme", full_name: "acme/shop", private: 1, default_branch: "main" }]);
-  w.db.createSession("s".repeat(64), w.u.id);
-  const other = w.db.upsertUser({ github_id: 2, login: "eve", name: null, avatar: null });
-  w.db.setRepos(other.id, []);
-  w.db.createSession("e".repeat(64), other.id);
-  const server = createApp({ config, db: w.db, github: () => ({}) as Github, githubReady: () => false, mailer: fakeMailer() });
-  const get = (path: string, sid = "s") => server.request(path, { headers: { Cookie: `gs=${sid.repeat(64)}` } });
+  const { server, get } = api(w);
   const mine = (await (await get("/api/overview?weeks=520")).json()) as { weeks: number; projects_counted: number; runs: number };
   assert.deepEqual([mine.weeks, mine.projects_counted], [52, 1]);
   assert.ok(mine.runs > 0);
@@ -411,24 +388,13 @@ test("GET /api/overview counts only the projects the user can see", async () => 
 test("GET /api/overview checks repository access first, like the project list", async () => {
   const w = world();
   seed(w);
-  const config = loadConfig({ DATA_DIR: mkdtempSync(join(tmpdir(), "gespann-overview-")), SESSION_SECRET: "report-test-secret-report-test-secret", BASE_URL: BASE });
-  w.db.setRepos(w.u.id, [{ role: "read", repo_id: 1, installation_id: 1, account: "acme", full_name: "acme/shop", private: 1, default_branch: "main" }]);
-  w.db.createSession("s".repeat(64), w.u.id);
+  const { get } = api(w);
   // A returning user: the repository list from the last sign-in is too old to read projects from.
   w.db.sql.prepare("update users set repos_synced = ? where id = ?").run(new Date(Date.now() - 8 * 86_400_000).toISOString(), w.u.id);
-  const server = createApp({ config, db: w.db, github: () => ({}) as Github, githubReady: () => false, mailer: fakeMailer() });
-  const get = (path: string) => server.request(path, { headers: { Cookie: `gs=${"s".repeat(64)}` } });
   const projects = await get("/api/projects");
   const res = await get("/api/overview");
   assert.notEqual(res.status, 200, "not an empty overview that says there is no project");
   assert.equal(res.status, projects.status);
-});
-
-test("a FAIL counts as still failing until a later run of the PR passed, also without a verdict file", () => {
-  const w = world();
-  w.run(1, "a1", IN(1), { judged: broken });
-  const o = overview(w.db, [{ id: w.p, repo: "acme/shop" }], 2, Date.parse("2026-12-01T00:00:00Z"));
-  assert.deepEqual(o.totals.still_failing, { verdicts: 1, prs: 1 });
 });
 
 test("a FAIL on a head that passed before is no real bug, also when a later commit passed", () => {

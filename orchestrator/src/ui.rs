@@ -126,17 +126,9 @@ impl std::error::Error for PolicyError {}
 /// The key protocol this worker speaks (`ACCESS_FORMAT` in src/verify/access.ts): it asks the server for
 /// the approved key policy and writes `{ policy, keys }` for the sandbox runner. Sent with every call, so
 /// the server can tell an older worker, which hands keys out the old way, from this one.
-pub const ACCESS_FORMAT: &str = "2";
-/// `ACCESS_FORMAT` as a number, to compare with what the server and the sandbox runner announce.
 pub const ACCESS_FORMAT_NUMBER: u32 = 2;
 const ACCESS_FORMAT_HEADER: &str = "x-gespann-access-format";
 
-/// Resolves when the job is cancelled or superseded, including during network requests.
-pub(crate) async fn stopped(stop: &(dyn Fn() -> bool + Send + Sync)) {
-    while !stop() {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// One request; the UI answers within this or the attempt counts as a connection error.
@@ -156,7 +148,6 @@ impl Ui {
         self
     }
 
-    /// For tests: give up sooner.
     pub fn with_patience(mut self, patience: std::time::Duration) -> Ui {
         self.patience = patience;
         self
@@ -173,7 +164,7 @@ impl Ui {
         let req = if self.checkout_token.is_some() {
             req.header("x-gespann-assignment", crate::authority::proof(&self.signing_secret, token, if post { "POST" } else { "GET" }, path, &bytes))
         } else { req };
-        let res = req.bearer_auth(token).header(ACCESS_FORMAT_HEADER, ACCESS_FORMAT).send().await.map_err(|e| Failure::Retry(anyhow!("{} {path}: {e}", if post { "POST" } else { "GET" })))?;
+        let res = req.bearer_auth(token).header(ACCESS_FORMAT_HEADER, ACCESS_FORMAT_NUMBER).send().await.map_err(|e| Failure::Retry(anyhow!("{} {path}: {e}", if post { "POST" } else { "GET" })))?;
         let status = res.status();
         let text = res.text().await.map_err(|e| Failure::Retry(anyhow!("{path}: reading the answer: {e}")))?;
         if status.is_success() {
@@ -326,7 +317,11 @@ impl Ui {
     /// One request. Only a missing route can indicate an older server; the caller verifies its context.
     pub async fn access_policy(&self, run_id: i64) -> Result<Option<Value>> {
         let path = format!("/internal/runs/{run_id}/access-policy");
-        let res = self.http.get(format!("{}{path}", self.base)).bearer_auth(&self.token).header(ACCESS_FORMAT_HEADER, ACCESS_FORMAT).send().await?;
+        let req = self.http.get(format!("{}{path}", self.base));
+        let req = if self.checkout_token.is_some() {
+            req.header("x-gespann-assignment", crate::authority::proof(&self.signing_secret, &self.token, "GET", &path, &[]))
+        } else { req };
+        let res = req.bearer_auth(&self.token).header(ACCESS_FORMAT_HEADER, ACCESS_FORMAT_NUMBER).send().await?;
         // A previous server's catch-all GET serves the web app (or its build notice).
         // Its authenticated context must still confirm the previous protocol.
         let html = res.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/html"));
@@ -373,5 +368,68 @@ fn clip(s: &str) -> String {
     match s.char_indices().nth(500) {
         Some((i, _)) => format!("{}…", &s[..i]),
         None => s.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_lc_rs::hmac;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn access_policy_sends_job_assignment_proof_with_split_tokens() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let body = r#"{"pr":{"grant":[],"access":[],"uses":[],"instruction":""},"base":{"grant":[],"access":[],"uses":[],"instruction":""}}"#;
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let mut got = Vec::new();
+            loop {
+                let k = s.read(&mut buf).await.unwrap_or(0);
+                if k == 0 { break; }
+                got.extend_from_slice(&buf[..k]);
+                if got.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+            }
+            let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            let _ = s.write_all(reply.as_bytes()).await;
+            let _ = s.shutdown().await;
+            String::from_utf8_lossy(&got).into_owned()
+        });
+        let control = "c".repeat(40);
+        let checkout = "x".repeat(40);
+        let ui = Ui::new(&base, "legacy").with_internal_tokens(Some(&(control.clone(), checkout)));
+        let job = crate::db::Job {
+            id: 42,
+            project_id: 7,
+            kind: "run".into(),
+            status: "running".into(),
+            run_id: Some(9),
+            owner: Some("worker-1".into()),
+            restarts: 1,
+            ..Default::default()
+        };
+        assert!(crate::authority::job(&job, ui.access_policy(9)).await.unwrap().is_some());
+        let req = srv.await.unwrap();
+        assert!(req.starts_with("GET /internal/runs/9/access-policy "), "{req}");
+        assert!(req.contains(&format!("authorization: Bearer {control}")), "{req}");
+        let header = req
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("x-gespann-assignment").then(|| value.trim())
+            })
+            .expect("x-gespann-assignment header must be sent");
+        let (payload, tag) = header.split_once('.').expect("payload.tag");
+        let key = hmac::Key::new(hmac::HMAC_SHA256, b"legacy");
+        hmac::verify(&key, format!("gespann-request-v1:{control}:{payload}").as_bytes(), &hex::decode(tag).unwrap()).expect("valid HMAC");
+        let decoded: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+        assert_eq!(decoded[0], json!(["job", 42, "worker-1", 1]));
+        assert_eq!(decoded[2], "GET");
+        assert_eq!(decoded[3], "/internal/runs/9/access-policy");
+        assert_eq!(decoded[4], "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     }
 }

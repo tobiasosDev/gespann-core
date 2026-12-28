@@ -1,5 +1,41 @@
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useState, useSyncExternalStore } from "react";
 import { api, ApiError } from "./api.ts";
+
+export function createSignal() {
+  const subs = new Set<() => void>();
+  return {
+    subscribe: (notify: () => void) => {
+      subs.add(notify);
+      return () => {
+        subs.delete(notify);
+      };
+    },
+    emit: () => {
+      for (const n of subs) n();
+    },
+  };
+}
+
+/** Runs a request with a busy flag and an error line, then reloads; true when it worked. */
+export function useAction(reload: () => Promise<void>) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const run = async (fn: () => Promise<unknown>, onError: (e: string | null) => void = setError) => {
+    setBusy(true);
+    onError(null);
+    try {
+      await fn();
+      return true;
+    } catch (err) {
+      onError((err as Error).message);
+      return false;
+    } finally {
+      setBusy(false);
+      await reload();
+    }
+  };
+  return { busy, error, run };
+}
 
 /**
  * Everything the web app reads from outside React: API resources, the address bar and a clock.
@@ -162,7 +198,7 @@ export interface Stale {
 }
 
 let stale: Stale | null = null;
-const staleSubs = new Set<() => void>();
+const staleSignal = createSignal();
 
 function checkStale(): void {
   let next: Stale | null = null;
@@ -175,17 +211,12 @@ function checkStale(): void {
   }
   if (next?.since === stale?.since && next?.offline === stale?.offline) return;
   stale = next;
-  for (const n of staleSubs) n();
-}
-
-function onStale(notify: () => void): () => void {
-  staleSubs.add(notify);
-  return () => staleSubs.delete(notify);
+  staleSignal.emit();
 }
 
 /** Whether the page shows data a reload could not refresh, for the banner that says so. */
 export function useStale(): Stale | null {
-  return useSyncExternalStore(onStale, staleNow, staleNow);
+  return useSyncExternalStore(staleSignal.subscribe, staleNow, staleNow);
 }
 
 export const staleNow = (): Stale | null => stale;
@@ -352,7 +383,7 @@ export function navigate(to: string, replace = false): void {
   // history entry, so Back goes to the page before, not to the same page with the overlay closed.
   if (stateLayers().length) replace = true;
   layersOpen.clear();
-  emitLayers();
+  layerSignal.emit();
   if (replace) history.replaceState(null, "", to);
   else history.pushState(null, "", to);
   window.dispatchEvent(new PopStateEvent("popstate"));
@@ -368,15 +399,11 @@ export function navigate(to: string, replace = false): void {
  */
 const LAYERS = "gespannLayers";
 const layersOpen = new Set<string>();
-const layerSubs = new Set<() => void>();
+const layerSignal = createSignal();
 
 function stateLayers(): string[] {
   const v = (history.state as Record<string, unknown> | null)?.[LAYERS];
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
-}
-
-function emitLayers(): void {
-  for (const n of layerSubs) n();
 }
 
 /** Touch-size screens, where the top bar and the drawer replace the sidebar. */
@@ -387,7 +414,7 @@ export function pushLayer(name: string): boolean {
   if (!narrow() || layersOpen.has(name)) return layersOpen.has(name);
   layersOpen.add(name);
   history.pushState({ ...(history.state as object | null), [LAYERS]: [...stateLayers().filter((n) => n !== name), name] }, "");
-  emitLayers();
+  layerSignal.emit();
   return true;
 }
 
@@ -397,7 +424,7 @@ export function pushLayer(name: string): boolean {
  */
 export function popLayer(name: string, leaving = false): void {
   if (!layersOpen.delete(name)) return;
-  emitLayers();
+  layerSignal.emit();
   if (!leaving && stateLayers().at(-1) === name) history.back();
 }
 
@@ -406,10 +433,7 @@ export function layerOpen(name: string): boolean {
   return layersOpen.has(name);
 }
 
-export function subscribeLayers(notify: () => void): () => void {
-  layerSubs.add(notify);
-  return () => layerSubs.delete(notify);
-}
+export const subscribeLayers = layerSignal.subscribe;
 
 export function useLayerOpen(name: string): boolean {
   return useSyncExternalStore(subscribeLayers, () => layersOpen.has(name), () => false);
@@ -426,7 +450,7 @@ if (typeof window !== "undefined") {
         layersOpen.delete(n);
         closed = true;
       }
-    if (closed) emitLayers();
+    if (closed) layerSignal.emit();
     // Forward onto an overlay's entry: nothing reopens; skip back over it.
     if (want.some((n) => !layersOpen.has(n))) history.back();
   });

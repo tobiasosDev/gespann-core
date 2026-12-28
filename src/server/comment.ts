@@ -56,8 +56,6 @@ const SAME: Status = ["same", "Same on the base"];
 const UNTESTED: Status = ["untested", WORDS.error];
 /** Nothing was tested and the PR's agent updates the branch: grey, as in the app. */
 const CONFLICT: Status = ["skip", WORDS.conflict];
-/** The status icon per state, the same as the app's (`web/src/outcome.ts`, badge per key); test/comment.test.ts compares them. */
-export const BADGES = { pass: VERDICT.PASS[0], fail: VERDICT.FAIL[0], blocked: VERDICT.BLOCKED[0], skip: VERDICT.SKIP[0], error: UNTESTED[0], conflict: CONFLICT[0] } as const;
 const HOME = "https://gespann.app/?utm_source=github&utm_medium=pr_comment";
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 /** GitHub refuses a comment or check summary over 65,536 characters; gespann stays below with room to spare. */
@@ -160,11 +158,8 @@ function table(base: string, checks: Check[]): string[] {
  */
 function openItem(base: string, x: Check, c: CommentInput): string {
   const head = `${icon(base, MARK[x.result] ?? UNKNOWN)} **Expected:** ${checkText(x, 160)}<br>`;
-  if (x.result === "blocked") {
-    const lacks = x.fix?.trim() ? `<br>**${x.inconclusive ? "Next step" : "Missing in the test copy"}:** ${cell(x.fix, 200)}` : "";
-    return `${head}**Seen:** ${cell(x.observed, 260)}${proofLinks(x, c)}${lacks}`;
-  }
-  return `${head}**Seen:** ${cell(x.observed, 260)}${proofLinks(x, c)}`;
+  const lacks = x.result === "blocked" && x.fix?.trim() ? `<br>**${x.inconclusive ? "Next step" : "Missing in the test copy"}:** ${cell(x.fix, 200)}` : "";
+  return `${head}**Seen:** ${cell(x.observed, 260)}${proofLinks(x, c)}${lacks}`;
 }
 
 /** A section of open checks, at most `OPEN_MAX` by name. */
@@ -400,9 +395,6 @@ export function stopCause(error: string): { title: string; what: string } {
 /** What the title needs to know about a run. */
 type TitleInput = Pick<CommentInput, "outcome" | "judged" | "error" | "conflict" | "baseRef">;
 
-/** A run skipped because the PR's other checks failed first (src/server/jobs.ts). */
-export const SKIPPED_FOR_CHECKS = `${WORDS.skip}: other checks failed first`;
-
 /**
  * The outcome in words with the one count that matters: the one source of the comment's title and the check's
  * title, also for a short report that leaves out the details. A run gespann could not finish is never a verdict.
@@ -412,7 +404,7 @@ export function headline(c: TitleInput): { status: Status; text: string } {
   if (c.conflict?.length) return { status: CONFLICT, text: `${WORDS.conflict} with ${c.baseRef}` };
   if (c.judged?.decision) return { status: VERDICT[c.outcome], text: c.judged.decision.headline };
   if (!v) {
-    if (c.outcome === "SKIP") return { status: VERDICT.SKIP, text: /other checks failed/i.test(c.error ?? "") ? SKIPPED_FOR_CHECKS : WORDS.skip };
+    if (c.outcome === "SKIP") return { status: VERDICT.SKIP, text: /other checks failed/i.test(c.error ?? "") ? `${WORDS.skip}: other checks failed first` : WORDS.skip };
     return { status: UNTESTED, text: stopCause(c.error ?? "").title };
   }
   const checks = v.checks;

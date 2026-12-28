@@ -1,21 +1,10 @@
-import { Check, ChevronRight, Clock, GitCommitHorizontal, GitMerge, Hourglass, type LucideIcon, Minus, SkipForward, Square, X } from "lucide-react";
-import { type ReactNode, useId, useState } from "react";
+import { ChevronRight } from "lucide-react";
+import { type ReactNode, useId } from "react";
 import { cn } from "../../cn.ts";
-import { OUTCOMES, type OutcomeIcon as IconName, type OutcomeKey } from "../../outcome.ts";
-
+import { OUTCOMES, type OutcomeKey } from "../../outcome.ts";
 import type { BandForm } from "../../run-state.ts";
-
-const GLYPH: Partial<Record<IconName, LucideIcon>> = {
-  check: Check,
-  cross: X,
-  dash: Minus,
-  skip: SkipForward,
-  split: GitMerge,
-  clock: Clock,
-  hourglass: Hourglass,
-  replaced: GitCommitHorizontal,
-  stop: Square,
-};
+import { GLYPH } from "./outcome.tsx";
+import { useControllable } from "./state.ts";
 
 const SURFACE = {
   ok: "border-ok/30 bg-ok-soft",
@@ -65,7 +54,7 @@ export function VerdictBand({
   const H = level === 1 ? "h1" : "h2";
   const id = useId();
   const tone = form === "untested" ? "muted" : form === "copy" ? "warn" : o.tone;
-  const G = GLYPH[o.icon];
+  const G = o.icon === "live" ? null : GLYPH[o.icon];
   const disc =
     o.icon === "live" ? (
       <span className="grid size-10 shrink-0 place-items-center" aria-hidden="true">
@@ -89,7 +78,6 @@ export function VerdictBand({
     <section
       aria-labelledby={id}
       data-form={form}
-      data-outcome={outcome}
       className={cn(
         "relative min-w-0 overflow-hidden rounded-xl",
         form === "untested" ? "border-2 border-dashed border-input bg-muted" : form === "live" && o.tone !== "info" ? "border border-border bg-card" : cn("border", SURFACE[tone]),
@@ -148,8 +136,7 @@ export function Fold({
   className?: string;
   children: ReactNode;
 }) {
-  const [own, setOwn] = useState(defaultOpen);
-  const shown = open ?? own;
+  const [shown, setShown] = useControllable(open, defaultOpen, onOpenChange);
   return (
     <details
       ref={openForPrint}
@@ -157,9 +144,7 @@ export function Fold({
       open={shown}
       onToggle={(e) => {
         const next = e.currentTarget.open;
-        if (next === shown) return;
-        if (open === undefined) setOwn(next);
-        onOpenChange?.(next);
+        if (next !== shown) setShown(next);
       }}
       className={cn("group min-w-0 scroll-mt-4 rounded-lg border border-border bg-card", className)}
     >

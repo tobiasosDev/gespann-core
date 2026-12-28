@@ -1,7 +1,6 @@
 //! A host you already run, reached over SSH. Each sandbox uses its own directory as `HOME`.
 //! All sandboxes run as the same OS user and share the host's processes, network and devices.
 
-use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
@@ -38,12 +37,11 @@ pub struct SshOptions {
 pub struct Ssh {
     o: SshOptions,
     bin: String,
-    seq: AtomicU64,
 }
 
 impl Ssh {
     pub fn new(o: SshOptions) -> Ssh {
-        Ssh { o, bin: "ssh".into(), seq: AtomicU64::new(0) }
+        Ssh { o, bin: "ssh".into() }
     }
 
     fn args(&self) -> Vec<String> {
@@ -217,10 +215,6 @@ fn removable(id: &str) -> bool {
 impl ShellSandboxes for Ssh {
     async fn shell(&self, id: &str, script: &str, input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
         self.raw(&format!("{}\n{script}", prelude(id)), input, timeout).await
-    }
-
-    fn seq(&self) -> &AtomicU64 {
-        &self.seq
     }
 
     fn shared_screen(&self) -> bool {
@@ -443,9 +437,9 @@ mod tests {
     }
 }
 
-/// `Ssh::public`: the host becomes "the sandbox host" where it stands as a whole name (`user@host`
-/// always; the bare host only when it is an address or a domain, so an alias like `ci` never touches
-/// `npm ci`), and every sandbox directory only its name (`gespann-…` or `gsp-…`), under any
+/// `Ssh::public` hides whole SSH destinations (`user@host`) and bare addresses or domains.
+/// HTTP(S) loopback URLs and short aliases like `ci` in `npm ci` stay intact.
+/// Each sandbox directory keeps only its name (`gespann-…` or `gsp-…`), under any
 /// `SANDBOX_ROOT` (`/home/ci/gespann-sandboxes/gespann-acme-shop-x1` → `gespann-acme-shop-x1`).
 pub fn public_text(host: &str, text: &str) -> String {
     static DIR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -469,14 +463,21 @@ pub fn public_text(host: &str, text: &str) -> String {
 /// Replaces every whole occurrence of the host name `h`: not inside a longer name (before it no
 /// letter, digit, `.`, `_` or `-`; after it none of those, and a dot only as punctuation).
 fn replace_name(text: &str, h: &str) -> String {
+    static WEB_PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[^a-z0-9+.-])https?://\[?\z").expect("regex")
+    });
     let name = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    let address = h.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(h);
+    let loopback = address.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
     let mut out = String::new();
     let mut last = 0;
     for (i, _) in text.match_indices(h) {
-        if i < last {
+        let prefix = &text[..i];
+        // Recipes can point at a local service even when SSH connects over loopback too.
+        if loopback && WEB_PREFIX.is_match(prefix) {
             continue;
         }
-        let before = text[..i].chars().next_back();
+        let before = prefix.chars().next_back();
         let mut after = text[i + h.len()..].chars();
         let next = after.next();
         let whole_before = before.is_none_or(|c| !name(c));
@@ -512,6 +513,23 @@ mod public_tests {
         assert_eq!(p("created sandbox /home/ci/gespann-acme-shop-x1 (ssh)"), "created sandbox gespann-acme-shop-x1 (ssh)");
         assert_eq!(p("sandbox directory /mnt/disk2/sbx/gespann-login-7 is gone"), "sandbox directory gespann-login-7 is gone");
         assert_eq!(p("npm ci failed: exit 1"), "npm ci failed: exit 1");
+    }
+
+    #[test]
+    fn loopback_urls_survive_without_exposing_ssh_destinations() {
+        let url = "http://127.0.0.1:38593/v1";
+        assert_eq!(public_text("127.0.0.1", url), url);
+        let https = "upstream: https://127.0.0.1:8443/v1";
+        assert_eq!(public_text("node@127.0.0.1", https), https);
+        assert_eq!(public_text("node@127.0.0.1", "ssh://127.0.0.1:2222"), "ssh://the sandbox host:2222");
+        assert_eq!(public_text("127.0.0.1", "git+http://127.0.0.1"), "git+http://the sandbox host");
+        let mixed = format!("ssh node@127.0.0.1 on 127.0.0.1, fetch {url}");
+        assert_eq!(public_text("node@127.0.0.1", &mixed), format!("ssh the sandbox host on the sandbox host, fetch {url}"));
+        let v6 = "http://[::1]:8080/";
+        assert_eq!(public_text("node@::1", v6), v6);
+        assert_eq!(public_text("[::1]", v6), v6);
+        assert_eq!(public_text("node@::1", "ssh://[::1]:22"), "ssh://[the sandbox host]:22");
+        assert_eq!(public_text(HOST, "https://192.0.2.1/path"), "https://the sandbox host/path");
     }
 
     #[test]
