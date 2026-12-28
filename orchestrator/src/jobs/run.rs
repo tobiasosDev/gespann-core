@@ -1519,21 +1519,20 @@ fn observed_plans(cx: &Cx<'_>, key: &str) -> Result<Option<Vec<Value>>> {
     Ok(Some(plans))
 }
 
-/// Replaying the append-only history assigns the same alias to each private ID.
-/// Reserve the prefix so a literal check name cannot overwrite a redacted failure.
-fn mask_plan_ids(plans: &mut [Value], filter: impl Fn(&str) -> String) -> Vec<(usize, usize, String)> {
-    const PREFIX: &str = "[private check ";
-    let mut aliases = BTreeMap::new();
+/// An older worker compares the journal to unfiltered final IDs. Give private IDs
+/// stable, job-specific aliases that the tester cannot anticipate in its final plan.
+fn mask_plan_ids(plans: &mut [Value], secret: &str, job: i64, filter: impl Fn(&str) -> String) -> Vec<(usize, usize, String)> {
+    use aws_lc_rs::hmac;
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     let mut ids = Vec::new();
     for (i, plan) in plans.iter_mut().enumerate() {
         let Some(checks) = plan.get_mut("checks").and_then(Value::as_array_mut) else { continue };
         for (j, check) in checks.iter_mut().enumerate() {
             let Some(Value::String(id)) = check.get_mut("id") else { continue };
-            let name = id.trim();
-            if name.starts_with(PREFIX) || filter(id) != *id {
-                let next = aliases.len() + 1;
-                let n = aliases.entry(name.to_owned()).or_insert(next);
-                ids.push((i, j, std::mem::replace(id, format!("{PREFIX}{n}]"))));
+            if filter(id) != *id {
+                let tag = hmac::sign(&key, format!("gespann-plan-id-v1:{job}:{}", id.trim()).as_bytes());
+                let alias = format!("[private check {}]", hex::encode(&tag.as_ref()[..16]));
+                ids.push((i, j, std::mem::replace(id, alias)));
             }
         }
     }
@@ -1541,7 +1540,7 @@ fn mask_plan_ids(plans: &mut [Value], filter: impl Fn(&str) -> String) -> Vec<(u
 }
 
 fn save_plans(cx: &Cx<'_>, key: &str, mut plans: Vec<Value>) -> Result<()> {
-    let ids = mask_plan_ids(&mut plans, |id| cx.jr.text(id));
+    let ids = mask_plan_ids(&mut plans, &cx.ctx.cfg.session_secret, cx.jr.job_id, |id| cx.jr.text(id));
     let json = serde_json::to_string(&plans)?;
     if ids.is_empty() {
         return cx.ctx.db.step_put(cx.jr.job_id, key, &json);
@@ -2782,15 +2781,20 @@ mod tests {
             snapshot("first", "fail"), snapshot("second", "pass"), snapshot(" second ", "pass"),
             snapshot("[private check 1]", "pass"), snapshot("public", "pass"),
         ];
-        let ids = mask_plan_ids(&mut plans, |id| match id.trim() {
+        let filter = |id: &str| match id.trim() {
             "first" | "second" => "[redacted]".to_owned(),
             _ => id.to_owned(),
-        });
-        assert_eq!(ids.len(), 4);
+        };
+        let mut other = plans.clone();
+        let ids = mask_plan_ids(&mut plans, "fixture", 1, filter);
+        mask_plan_ids(&mut other, "fixture", 2, filter);
+        assert_eq!(ids.len(), 3);
         let id = |n: usize| &plans[n]["checks"][0]["id"];
         assert_ne!(id(0), id(1));
         assert_eq!(id(1), id(2));
-        assert_ne!(id(0), id(3));
+        assert_ne!(id(0), &other[0]["checks"][0]["id"]);
+        assert_ne!(id(0), "[private check 1]");
+        assert_eq!(id(3), "[private check 1]");
         assert_eq!(id(4), "public");
     }
 
