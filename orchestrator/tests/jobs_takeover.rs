@@ -168,6 +168,12 @@ impl Sandboxes for FakeSandboxes {
     fn ssh_target(&self) -> Option<String> {
         self.ssh_target.clone()
     }
+    fn public(&self, text: &str) -> String {
+        match &self.ssh_target {
+            Some(host) => gespann_orchestrator::sandbox::ssh::public_text(host, text),
+            None => text.to_owned(),
+        }
+    }
     fn kind(&self) -> &str {
         if self.ssh_target.is_some() { "ssh" } else { "remote" }
     }
@@ -632,14 +638,15 @@ async fn world(kind: &str, refuse: Option<&'static str>) -> World {
 }
 
 async fn world_with_ci(kind: &str, refuse: Option<&'static str>, slow_ci: bool) -> World {
-    world_on_with_ci(kind, refuse, "remote", slow_ci).await
+    world_on_with_ci(kind, refuse, None, slow_ci).await
 }
 
 async fn world_on(kind: &str, refuse: Option<&'static str>, provider: &str) -> World {
-    world_on_with_ci(kind, refuse, provider, false).await
+    world_on_with_ci(kind, refuse, (provider == "ssh").then_some("new-host.test"), false).await
 }
 
-async fn world_on_with_ci(kind: &str, refuse: Option<&'static str>, provider: &str, slow_ci: bool) -> World {
+async fn world_on_with_ci(kind: &str, refuse: Option<&'static str>, ssh_target: Option<&str>, slow_ci: bool) -> World {
+    let provider = if ssh_target.is_some() { "ssh" } else { "remote" };
     let db = Db::memory().unwrap();
     let data = tempfile::tempdir().unwrap();
     let bundle = data.path().join("source.bundle");
@@ -667,7 +674,7 @@ async fn world_on_with_ci(kind: &str, refuse: Option<&'static str>, provider: &s
     .unwrap();
     let sb = Arc::new(FakeSandboxes {
         seen: seen.clone(),
-        ssh_target: (provider == "ssh").then(|| "new-host.test".into()),
+        ssh_target: ssh_target.map(str::to_owned),
         ..Default::default()
     });
     let cfg = Config { base_url: "https://gespann.test".into(), ui_url: url.clone(), data_dir: data.path().to_string_lossy().into(), session_secret: SECRET.into(), gespann_ref: "main".into(), gespann_source: "http://127.0.0.1:9/core".into(), ..Default::default() };
@@ -1418,13 +1425,28 @@ async fn tester_verdict_artifact_redacts_token_object_keys() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_keeps_a_loopback_provider_url_when_ssh_uses_the_same_address() {
+    let w = world_on_with_ci("setup", None, Some("node@127.0.0.1"), false).await;
+    let recipe = "version: 1\nenv:\n  url: http://127.0.0.1:38593/v1\n";
+    let file = format!("{SB}/gespann/project/verify.yml");
+    w.sb.state(|s| s.files.insert(file.clone(), recipe.as_bytes().to_vec()));
+    let job = w.ctx.db.job(1).unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("setup ends");
+    let p = w.ctx.db.project(1).unwrap().unwrap();
+    assert_eq!(p.setup, "ready", "{:?}", p.setup_error);
+    assert_eq!(p.recipe.as_deref(), Some(recipe));
+    w.sb.state(|s| assert_eq!(s.files[&file], recipe.as_bytes()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn setup_rejects_generated_recipe_containing_a_credential() {
-    let w = world("setup", None).await;
+    let w = world_on_with_ci("setup", None, Some("node@127.0.0.1"), false).await;
     let raw_auth: String = w.ctx.db.with(|c| c.query_row("select codex_auth from users where id = 1", [], |r| r.get(0))).unwrap();
     let auth: serde_json::Value = serde_json::from_str(&codex::open(SECRET, &raw_auth).unwrap()).unwrap();
     let access = auth["tokens"]["access_token"].as_str().unwrap().to_string();
     w.sb.state(|s| {
-        s.files.insert(format!("{SB}/gespann/project/verify.yml"), format!("version: 1\naccess:\n  - name: API\n    about: {access}\n").into_bytes());
+        let recipe = format!("version: 1\nenv:\n  url: http://127.0.0.1:38593/v1\naccess:\n  - name: API\n    about: {access}\n");
+        s.files.insert(format!("{SB}/gespann/project/verify.yml"), recipe.into_bytes());
     });
     let job = w.ctx.db.job(1).unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(60), jobs::process(w.ctx.clone(), job)).await.expect("setup ends");
