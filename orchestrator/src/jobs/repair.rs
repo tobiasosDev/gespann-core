@@ -285,7 +285,7 @@ async fn fix(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gaps: &[Value], start
                     if rewritten.trim().is_empty() || rewritten.len() > MAX_PATCH_BYTES {
                         return Ok(None);
                     }
-                    if cx.public(&rewritten) != rewritten {
+                    if patch_has_credential(cx, &rewritten) {
                         cx.log(&format!("omitted {RECIPE_PATCH}: the recipe diff contained a credential"));
                         return Ok(None);
                     }
@@ -363,7 +363,7 @@ pub(crate) async fn keep_fixed(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, bas
         cx.jr
             .step("repair.save", || async move {
                 let recipe = sb.read_file(&b.id, &format!("{snap}/project/verify.yml")).await?.unwrap_or_default();
-                if cx.public(&recipe) != recipe {
+                if cx.public(&recipe) != recipe || recipe.contains("PRIVATE KEY-----") {
                     bail!("the repaired recipe contained a credential and cannot be kept");
                 }
                 let notes = sb.read_file(&b.id, &format!("{snap}/project/NOTES.md")).await?.map(|s| cx.public(&s));
@@ -394,6 +394,56 @@ struct Found {
 /// Where the repair writes this run's data script and its list of states.
 fn data_dir(b: &Sbx) -> String {
     format!("{}/run-data", b.gespann)
+}
+
+/// True when a unified recipe diff contains a credential or private-key material on either side of any hunk.
+/// Diff markers (`-`, `+`, ` `) are stripped from hunk lines so deleted or modified multi-line PEM keys and
+/// secrets cannot evade detection.
+pub(crate) fn patch_has_credential(cx: &Cx<'_>, patch: &str) -> bool {
+    patch_has_credential_with(patch, |s| cx.public(s))
+}
+
+fn patch_has_credential_with(patch: &str, redact: impl Fn(&str) -> String) -> bool {
+    if redact(patch) != patch {
+        return true;
+    }
+    let mut old_side = String::with_capacity(patch.len());
+    let mut new_side = String::with_capacity(patch.len());
+    let mut stripped = String::with_capacity(patch.len());
+    let mut in_header = false;
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            in_header = true;
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            in_header = false;
+            continue;
+        }
+        if in_header || line.starts_with("\\ No newline") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('-') {
+            old_side.push_str(rest);
+            stripped.push_str(rest);
+        } else if let Some(rest) = line.strip_prefix('+') {
+            new_side.push_str(rest);
+            stripped.push_str(rest);
+        } else if let Some(rest) = line.strip_prefix(' ') {
+            old_side.push_str(rest);
+            new_side.push_str(rest);
+            stripped.push_str(rest);
+        } else {
+            old_side.push_str(line);
+            new_side.push_str(line);
+            stripped.push_str(line);
+        }
+    }
+    if redact(&old_side) != old_side || redact(&new_side) != new_side || redact(&stripped) != stripped {
+        return true;
+    }
+    // A partial unified-diff hunk (or `@@` context header) may show only one PEM boundary.
+    patch.contains("PRIVATE KEY-----") || stripped.contains("PRIVATE KEY-----")
 }
 
 /// Rewrites `git diff --no-index -- <backup> <project>` header paths so the diff applies cleanly to `.gespann/`.
@@ -453,5 +503,48 @@ new file mode 100755
         assert!(got.contains("diff --git a/.gespann/fake.sh b/.gespann/fake.sh\n"));
         assert!(got.contains("+++ b/.gespann/fake.sh\n"));
         assert!(got.contains("+fake: /sb/gespann/repo-recipe/should-not-touch-body\n"));
+    }
+
+    #[test]
+    fn patch_has_credential_catches_deleted_added_and_truncated_pem_keys() {
+        let out = crate::output::Output::new(vec!["line-one\nline-two-secret".into()], None);
+        let redact = |s: &str| out.text(s);
+        let begin = ["-----BEGIN", "PRIVATE KEY-----"].join(" ");
+        let end = ["-----END", "PRIVATE KEY-----"].join(" ");
+        let deleted_pem = format!(
+            "diff --git a/.gespann/key.pem b/.gespann/key.pem\n--- a/.gespann/key.pem\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-{begin}\n-MIIEfixtureBody0123456789\n-{end}\n"
+        );
+        assert!(patch_has_credential_with(&deleted_pem, redact), "deleted PEM with `-` markers must be caught");
+
+        // Deleted SQL comment lines (`-- `) start with `--- ` in unified diffs and must never be skipped as file headers.
+        let deleted_sql_comment_pem = format!(
+            "diff --git a/.gespann/seed.sql b/.gespann/seed.sql\n--- a/.gespann/seed.sql\n+++ /dev/null\n@@ -1,3 +0,0 @@\n--- {begin}\n--- MIIEfixtureBody0123456789\n--- {end}\n"
+        );
+        assert!(patch_has_credential_with(&deleted_sql_comment_pem, redact), "deleted SQL-commented PEM (`--- `) must be caught");
+
+        let truncated_pem = format!(
+            "diff --git a/.gespann/verify.yml b/.gespann/verify.yml\n--- a/.gespann/verify.yml\n+++ b/.gespann/verify.yml\n@@ -1,3 +1,3 @@\n {begin}\n-MIIEold0123\n+MIIEnew4567\n"
+        );
+        assert!(patch_has_credential_with(&truncated_pem, redact), "partial PEM hunk without END marker must be caught");
+
+        let deleted_multiline = "\
+diff --git a/.gespann/seed.sh b/.gespann/seed.sh
+--- a/.gespann/seed.sh
++++ b/.gespann/seed.sh
+@@ -1,2 +0,0 @@
+-line-one
+-line-two-secret
+";
+        assert!(patch_has_credential_with(deleted_multiline, redact), "deleted multi-line secret must be caught");
+
+        let clean = "\
+diff --git a/.gespann/verify.yml b/.gespann/verify.yml
+--- a/.gespann/verify.yml
++++ b/.gespann/verify.yml
+@@ -1 +1,2 @@
+ version: 1
++fake: true
+";
+        assert!(!patch_has_credential_with(clean, redact), "clean recipe diff must pass");
     }
 }

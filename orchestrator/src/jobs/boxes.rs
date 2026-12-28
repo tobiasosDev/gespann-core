@@ -1341,6 +1341,9 @@ fn sanitize_bundle_with(data: &[u8], redact: impl Fn(&str) -> String) -> Result<
             }
             let bytes = std::fs::read(&path)?;
             if let Ok(text) = std::str::from_utf8(&bytes) {
+                if rel == "verify.yml" && text.contains("PRIVATE KEY-----") {
+                    bail!("the recipe archive contained a credential in verify.yml");
+                }
                 let clean = redact(text);
                 if clean != text {
                     if rel == "verify.yml" {

@@ -36,6 +36,22 @@ test("file metadata and unknown nested fields receive ordinary filtering", () =>
   assert.equal(JSON.stringify(JSON.parse(filterArtifact("metadata.json", JSON.stringify(value), filter))).includes("fixture-value"), false);
   assert.doesNotMatch(filterArtifact("metadata.json", JSON.stringify(value), filter), /PASS/);
   assert.doesNotMatch(filterArtifact("verdict.json", JSON.stringify({ verdict: "PASS", metadata: value }), filter), /fixture-value/);
+  const ghToken = `ghp_${"A".repeat(36)}`;
+  const withSecretKey = { verdict: "PASS", [ghToken]: "top", metadata: { [ghToken]: "nested", "fixture-value": "v" } };
+  for (const file of ["tester-verdict.json", "verdict.json", "metadata.json"]) {
+    const out = filterArtifact(file, JSON.stringify(withSecretKey), filter);
+    assert.ok(!out.includes(ghToken), `${file} leaked GitHub token key: ${out}`);
+    assert.ok(!out.includes("fixture-value"), `${file} leaked credential key: ${out}`);
+  }
+  const untestedFilter = outputFilter(["untested"]);
+  const judgedWithFlags = { outcome: "BLOCKED", verdict: { verdict: "BLOCKED", summary: "untested flag", untestedFlags: ["cart"], checks: [], proof: [], metadata: { untested: "x" } }, problems: [] };
+  const kept = filterEvidence(judgedWithFlags, untestedFilter, "judged");
+  assert.deepEqual(kept.verdict.untestedFlags, ["cart"]);
+  assert.ok(!("untested" in kept.verdict.metadata));
+  const keptFinish = filterEvidence({ judged: judgedWithFlags, outcome: "BLOCKED" }, untestedFilter, "finish");
+  assert.deepEqual(keptFinish.judged.verdict.untestedFlags, ["cart"]);
+  const keptArtifact = JSON.parse(filterArtifact("verdict.json", JSON.stringify(judgedWithFlags.verdict), untestedFilter)) as Record<string, unknown>;
+  assert.deepEqual(keptArtifact.untestedFlags, ["cart"]);
 });
 
 test("ambiguous key continuations survive privately after the public truncation boundary", async () => {

@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::boxes::{add_prompt_env, agent_for, agent_step, ensure_repo, ensure_sandbox, fetch_bundle, git, js_code, js_num, last_json, long, long_prepare, quarantine_teardown, recipe_check, stop_sandbox, sync_recipe, with_env, write_prompt, Sbx};
 use super::decision::{add_partial, decide, Facts, Receipt, Required, Saved};
-use super::repair::{is_data_gap, keep_fixed, repair, RECIPE_PATCH};
+use super::repair::{is_data_gap, keep_fixed, patch_has_credential, repair, RECIPE_PATCH};
 use super::setup::{confirm_teardown, setup};
 use super::{cut, never, tail, Cx};
 use crate::db::{now, opt_text, text, Db, Project, Run};
@@ -990,7 +990,7 @@ fn decision_files(cx: &Cx<'_>, run: &Run, judged: &Value, mut files: Vec<String>
         files.push("tester-verdict.json".into());
     }
     if let Some(patch) = recipe_patch {
-        if cx.public(patch) != patch {
+        if patch_has_credential(cx, patch) {
             cx.log(&format!("omitted {RECIPE_PATCH}: the recipe diff contained a credential"));
         } else {
             let pending = dest.join(".recipe-patch.tmp");

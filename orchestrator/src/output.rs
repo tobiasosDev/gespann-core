@@ -96,7 +96,6 @@ impl Output {
         match value {
             Value::String(text) => {
                 let typed = match path {
-                    "progress.checks[].id" | "verdict.checks[].id" => !text.trim().is_empty(),
                     "verdict.verdict" | "judged.outcome" => matches!(text.as_str(), "PASS" | "FAIL" | "BLOCKED" | "SKIP"),
                     "progress.checks[].result" | "verdict.checks[].result" => matches!(text.as_str(), "pass" | "fail" | "blocked" | "not_applicable"),
                     "verdict.references[].result" | "verdict.goals[].result" => matches!(text.as_str(), "met" | "missed" | "blocked"),
@@ -110,17 +109,48 @@ impl Output {
                 for item in items { self.json(item, &format!("{path}[]")); }
             }
             Value::Object(fields) => {
-                for (name, field) in fields {
+                let entries = std::mem::take(fields);
+                for (name, mut field) in entries {
                     // Unknown keys cannot construct a schema path.
                     let child = if name.contains(['.', '[', ']']) { "metadata".into() }
                         else if path == "judged" && name == "verdict" { "verdict".into() }
                         else { format!("{path}.{name}") };
-                    self.json(field, &child);
+                    self.json(&mut field, &child);
+                    let key = if is_schema_key(path, &name) { name } else { self.text(&name) };
+                    fields.insert(key, field);
                 }
             }
             _ => {}
         }
     }
+}
+
+fn is_schema_key(path: &str, name: &str) -> bool {
+    matches!(
+        (path, name),
+        ("judged", "decision" | "verdict" | "outcome" | "problems" | "notes" | "flagNotes" | "access" | "data" | "pdd" | "measured" | "measure")
+            | ("verdict", "verdict" | "summary" | "headline" | "lead" | "changes" | "checks" | "goals" | "references" | "flags" | "untestedFlags" | "proof" | "decision")
+            | ("verdict.checks[]", "id" | "expect" | "observed" | "result" | "proof" | "fix" | "gap" | "pre_existing" | "focus" | "same" | "change_failure" | "inconclusive" | "compare" | "before" | "flag" | "state" | "pdd" | "area")
+            | ("verdict.checks[].before", "observed" | "proof")
+            | ("verdict.changes[]", "title" | "detail" | "checks")
+            | ("verdict.goals[]", "issue" | "url" | "goal" | "observed" | "result" | "proof")
+            | ("verdict.references[]", "image" | "from" | "target" | "why" | "observed" | "result" | "proof")
+            | ("verdict.flags[]", "flag" | "tested" | "how" | "exception" | "why")
+            | ("judged.access[]", "name" | "about" | "real" | "recorded" | "withheld" | "block" | "why")
+            | ("judged.data[]", "what" | "source")
+            | ("judged.pdd", "state" | "file" | "origin" | "usable" | "ignored")
+            | ("judged.measured", "what" | "expect" | "method" | "url" | "path" | "headers" | "data" | "requests" | "concurrency" | "p50" | "p99" | "ok" | "total" | "statuses" | "otherOrigin")
+            | ("judged.measure", "what" | "expect" | "method" | "path" | "requests" | "concurrency" | "pr" | "base" | "why" | "supported" | "line")
+            | ("judged.measure.pr" | "judged.measure.base", "p50" | "p99" | "ok" | "total")
+            | ("judged.decision" | "verdict.decision", "v" | "row" | "confirmed" | "outcome" | "headline" | "fix" | "lines" | "changed" | "proof" | "attempts")
+            | ("judged.decision.attempts[]" | "verdict.decision.attempts[]", "n" | "tester" | "finish" | "doc" | "counts" | "partial")
+            | ("judged.decision.attempts[].partial[]" | "verdict.decision.attempts[].partial[]", "id" | "expect" | "observed" | "result" | "proof" | "fix" | "gap" | "pre_existing" | "focus" | "same" | "change_failure" | "inconclusive" | "compare" | "before" | "flag" | "state" | "pdd" | "area" | "issue" | "url" | "goal" | "image" | "from" | "target" | "why")
+            | ("progress", "at" | "attempt" | "sandboxDone" | "checks" | "now" | "chapters")
+            | ("progress.at", "sandbox" | "copy" | "read" | "checks" | "verdict")
+            | ("progress.checks[]", "id" | "expect" | "result" | "active" | "observed" | "at" | "started" | "focus" | "state")
+            | ("progress.now[]", "at" | "text")
+            | ("progress.chapters[]", "id" | "expect" | "ms")
+    ) || (path == "judged.measured.statuses" && name.len() == 3 && name.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Authentication files also contain labels and timestamps. Only collect credential fields.
@@ -193,5 +223,50 @@ mod tests {
         for version in [include_str!("../../test/process/fixtures/pass-comment.md"), include_str!("../../test/process/fixtures/fail-comment.md")] {
             assert_eq!(filter.text(version), version);
         }
+    }
+
+    #[test]
+    fn json_object_keys_containing_credentials_or_tokens_are_redacted() {
+        let github = format!("ghp_{}", "A".repeat(36));
+        let fixture = ["fake", "credential", "marker"].join("-");
+        let secret = fixture.as_str();
+        let filter = Output::new(vec![secret.to_string()], None);
+        let mut verdict = serde_json::json!({
+            "verdict": "PASS",
+            "checks": [],
+            "proof": [],
+            github.clone(): "top",
+            "metadata": {
+                github.clone(): "nested",
+                secret: "secret-key",
+                "id": "keep-or-filter"
+            }
+        });
+        filter.json(&mut verdict, "verdict");
+        let serialized = verdict.to_string();
+        assert_eq!(verdict["verdict"], "PASS");
+        assert!(!serialized.contains(&github), "GitHub token key leaked: {serialized}");
+        assert!(!serialized.contains(secret), "credential key leaked: {serialized}");
+        assert!(serialized.contains("[redacted GitHub token]"), "{serialized}");
+        assert!(serialized.contains("[redacted run credential]"), "{serialized}");
+
+        // Protocol keys like `untestedFlags` must survive even when a secret is a substring (`untested`),
+        // while a credential smuggled inside `checks[].id` must still be redacted.
+        let mut with_flags = serde_json::json!({
+            "verdict": "BLOCKED",
+            "summary": "untested flag",
+            "untestedFlags": ["cart"],
+            "checks": [{ "id": secret, "expect": "e", "observed": "o", "result": "pass" }],
+            "proof": []
+        });
+        Output::new(vec!["untested".into(), secret.into()], Some("run")).json(&mut with_flags, "verdict");
+        assert_eq!(with_flags["untestedFlags"], serde_json::json!(["cart"]), "untestedFlags key must stay intact: {with_flags}");
+        assert!(!with_flags.to_string().contains(secret), "checks[].id leaked credential: {with_flags}");
+        let mut progress = serde_json::json!({
+            "at": {}, "attempt": 1, "now": [],
+            "checks": [{ "id": secret, "expect": "e", "result": "pass" }]
+        });
+        Output::new(vec![secret.into()], Some("run")).json(&mut progress, "progress");
+        assert!(!progress.to_string().contains(secret), "progress.checks[].id leaked credential: {progress}");
     }
 }

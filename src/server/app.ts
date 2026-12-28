@@ -932,7 +932,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       const pubErr = db.publicationError(r.id);
       return {
         ...safe,
-        ...(stop ? { proof_stop: filterEvidence(stop, filter, "metadata") } : {}),
+        ...(stop ? { proof_stop: filterEvidence(stop, filter, "values") } : {}),
         publicationError: pubErr ? filter(pubErr) : pubErr,
         waitingForChecks: ciWait.has(r.id),
         clip: (JSON.parse(r.files) as string[]).includes("change.mp4"),
@@ -980,23 +980,23 @@ export function createApp(d: AppDeps): Hono<Env> {
       viewport_presets: VIEWPORTS,
       /** The instance runs macOS sandboxes (the orchestrator says so); without them a macOS project's jobs wait. */
       macos_available: servesMacos(orchestratorState(db)),
-      branches: filterEvidence(projectBranches(p), projectFilter, "metadata"),
-      recipe_branches: filterEvidence(recipeTrigger(p.recipe)?.branches ?? [], projectFilter, "metadata"),
+      branches: filterEvidence(projectBranches(p), projectFilter, "values"),
+      recipe_branches: filterEvidence(recipeTrigger(p.recipe)?.branches ?? [], projectFilter, "values"),
       proof: existsSync(join(config.dataDir, "projects", String(p.id), "setup-proof.png")),
-      access: filterEvidence(accessOf(p), projectFilter, "metadata"),
+      access: filterEvidence(accessOf(p), projectFilter, "values"),
       access_policy: {
         ...policyView,
-        entries: policyView.entries ? filterEvidence(policyView.entries, projectFilter, "metadata") : null,
-        proposed: policyView.proposed ? { ...policyView.proposed, entries: filterEvidence(policyView.proposed.entries, projectFilter, "metadata") } : null,
+        entries: policyView.entries ? filterEvidence(policyView.entries, projectFilter, "values") : null,
+        proposed: policyView.proposed ? { ...policyView.proposed, entries: filterEvidence(policyView.proposed.entries, projectFilter, "values") } : null,
       },
-      kits: { ...kitsView, used: filterEvidence(kitsView.used, projectFilter, "metadata") },
-      trackerPolicy: p.owner_id === me(c).id ? filterEvidence(trackerPolicy, projectFilter, "metadata") : null,
+      kits: { ...kitsView, used: filterEvidence(kitsView.used, projectFilter, "values") },
+      trackerPolicy: p.owner_id === me(c).id ? filterEvidence(trackerPolicy, projectFilter, "values") : null,
       trackerNotice: jira && jira.jira_url && jira.jira_token && !trackerPolicy.jiraProjects.length
         ? "Jira is connected. To read issues without a Jira remote link, add their project keys in Setup → Tracker access → Jira project keys."
         : null,
       hasLegacyJiraProjects: legacyProjects.length > 0,
       /** The outgoing webhook without its URL path or secret; null when there is none. */
-      webhook: filterEvidence(webhookView(db.webhook(p.id)), projectFilter, "metadata"),
+      webhook: filterEvidence(webhookView(db.webhook(p.id)), projectFilter, "values"),
       runs: runRows(p.id, db.runs(p.id)),
       /** All of the project's runs by how they ended, so the list can say how many it does not show yet. */
       run_counts: db.runCounts(p.id),
