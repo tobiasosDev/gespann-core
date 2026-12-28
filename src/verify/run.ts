@@ -610,14 +610,16 @@ function groupsStillRunning(groups: ProcessGroup[]): ProcessGroup[] {
 /**
  * The services among `groups` that still run, for the flag-switch notes. A piped group's log readers outlive its
  * command by a moment, so its leader (the command itself) decides; teardown still stops the whole group.
- * When `ps` cannot answer (timed out, missing, or a `ps` without `-p`), the leader still decides, by `running`: a
- * leader that exited while `ps` blocked this thread is a zombie nobody reaped yet, and answers a signal 0.
+ * Keep the event loop free to reap exiting leaders while ps runs. If ps times out on a host without
+ * /proc, an unreaped leader still answers signal 0 and would hide a service exit.
  */
-function servicesStillRunning(groups: ProcessGroup[]): ProcessGroup[] {
+async function servicesStillRunning(groups: ProcessGroup[]): Promise<ProcessGroup[]> {
   const piped = groups.filter((g) => g.piped);
-  const ps = piped.length ? spawnSync("ps", ["-o", "pid=,stat=", "-p", piped.map((g) => g.pid).join(",")], { encoding: "utf8", timeout: 200 }) : undefined;
+  const ps = piped.length ? await runCaptured("ps", ["-o", "pid=,stat=", "-p", piped.map((g) => g.pid).join(",")], {
+    cwd: process.cwd(), env: process.env, timeout: 200, killGrace: 0,
+  }) : undefined;
   // procps exits 1 when none of the processes exists, which the signal 0 says just as well.
-  const leaders = ps?.status === 0 ? new Set(ps.stdout.split("\n").flatMap((line) => {
+  const leaders = ps?.status === 0 && !ps.error ? new Set(ps.stdout.split("\n").flatMap((line) => {
     const m = /^\s*(\d+)\s+([^Z\s])/.exec(line);
     return m ? [Number(m[1])] : [];
   })) : undefined;
@@ -1221,7 +1223,7 @@ export async function finish(ctx: RunContext, r: Recipe, waitMs = 10 * 60_000, f
     await sleep(Math.min(250, left(until)));
   }
   // Before teardown stops them: whether a service gespann started went away after the last flag switch.
-  const flagNotes = flagSwitchNotes(ctx.work);
+  const flagNotes = await flagSwitchNotes(ctx.work);
   if (flagScanFailed(ctx)) flagNotes.push("gespann could not scan the PR diff for feature flags; only flags the tester found in the code were judged.");
   const file = join(ctx.out, "verdict.json");
   let raw: string | null;
@@ -1383,8 +1385,8 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
     writeFileSync(join(ctx.work, ACCESS_FILE), `${JSON.stringify(noted, null, 2)}\n`);
   }
   // The services gespann started, before and after the switch: the result notes a switch that stopped or replaced one.
-  const switches = afterLastSwitch(ctx.work);
-  const before = servicesStillRunning(load(ctx)?.services ?? []);
+  const switches = await afterLastSwitch(ctx.work);
+  const before = await servicesStillRunning(load(ctx)?.services ?? []);
   log(ctx, `▶ flag ${key} ${state}`);
   // A switch that restarts the app leaves it running: no pipes it could hold.
   const res = await runCaptured("bash", ["-c", r.flags.switch], { cwd: ctx.root, env: { ...env(ctx), GESPANN_FLAG: key, GESPANN_FLAG_STATE: state }, timeout: 10 * 60_000 });
@@ -1392,7 +1394,7 @@ export async function switchFlag(ctx: RunContext, r: Recipe, key: string, state:
   if (output) appendFileSync(logFile(ctx), output);
   const ok = !res.error && res.status === 0;
   log(ctx, `${ok ? "✓" : "✗"} flag ${key} ${state}${ok ? "" : ` (exit ${res.status ?? res.signal ?? res.error?.message})`}`);
-  const running = servicesStillRunning(before);
+  const running = await servicesStillRunning(before);
   const stopped = [...new Set(before.filter((g) => !running.some((x) => x.pid === g.pid)).map((g) => g.name))];
   const done: FlagSwitch = { flag: key, state, ok, stopped, running };
   writeJson(join(ctx.work, FLAG_SWITCHES), [...switches, done]);
@@ -1426,11 +1428,11 @@ function readFlagSwitches(work: string): FlagSwitch[] {
 }
 
 /** The switches so far, the last one with the services that were running after it and are gone now. */
-function afterLastSwitch(work: string): FlagSwitch[] {
+async function afterLastSwitch(work: string): Promise<FlagSwitch[]> {
   const switches = readFlagSwitches(work);
   const last = switches.at(-1);
   if (last) {
-    const alive = servicesStillRunning(last.running);
+    const alive = await servicesStillRunning(last.running);
     const gone = last.running.filter((g) => !alive.some((a) => a.pid === g.pid)).map((g) => g.name);
     last.later = [...new Set([...(last.later ?? []), ...gone])];
   }
@@ -1443,8 +1445,8 @@ function afterLastSwitch(work: string): FlagSwitch[] {
  * otherwise, and it changes no outcome: a process does not tell which dependencies the app used before and after a
  * switch (a proxied or faked service, a real one), nor whether the switch stopped it, so gespann only says when.
  */
-function flagSwitchNotes(work: string): string[] {
-  const notes = afterLastSwitch(work).flatMap((s) => [...(s.stopped.length ? [duringNote(s)] : []), ...(s.later?.length ? [laterNote(s)] : [])]);
+async function flagSwitchNotes(work: string): Promise<string[]> {
+  const notes = (await afterLastSwitch(work)).flatMap((s) => [...(s.stopped.length ? [duringNote(s)] : []), ...(s.later?.length ? [laterNote(s)] : [])]);
   return [...new Set(notes)];
 }
 
