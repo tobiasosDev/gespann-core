@@ -367,6 +367,11 @@ export function runCaptured(file: string, args: string[], opts: { cwd: string; e
   if (!left(deadline)) return Promise.resolve({ status: null, signal: null, error: timeoutError(file), stdout: "", stderr: "" });
   return new Promise((resolveRun) => {
     const child = spawn(file, args, { cwd: opts.cwd, env: opts.env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    // Resource exhaustion can fail spawn before Node has created the pipes.
+    if (!child.stdout || !child.stderr) {
+      child.once("error", (error) => resolveRun({ status: null, signal: null, error, stdout: "", stderr: "" }));
+      return;
+    }
     const [out, err] = [new Tail(max), new Tail(max)];
     child.stdout.on("data", (b: Buffer) => out.push(b));
     child.stderr.on("data", (b: Buffer) => err.push(b));
@@ -617,7 +622,7 @@ async function servicesStillRunning(groups: ProcessGroup[]): Promise<ProcessGrou
   const piped = groups.filter((g) => g.piped);
   const ps = piped.length ? await runCaptured("ps", ["-o", "pid=,stat=", "-p", piped.map((g) => g.pid).join(",")], {
     cwd: process.cwd(), env: process.env, timeout: 200, killGrace: 0,
-  }) : undefined;
+  }).catch(() => undefined) : undefined;
   // procps exits 1 when none of the processes exists, which the signal 0 says just as well.
   const leaders = ps?.status === 0 && !ps.error ? new Set(ps.stdout.split("\n").flatMap((line) => {
     const m = /^\s*(\d+)\s+([^Z\s])/.exec(line);

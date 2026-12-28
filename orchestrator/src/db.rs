@@ -920,7 +920,7 @@ impl Db {
             if let Some(after) = ended_after.filter(|after| *after > at.as_str()) {
                 tx.execute("update outbox set next_try = ? where id = last_insert_rowid()", [after])?;
             }
-            tx.execute("delete from job_steps where job_id = ? and (key = ? or key glob 'a[0-9]*.tester.plans')", rusqlite::params![id, crate::journal::OUTPUT_CREDENTIALS])?;
+            tx.execute("delete from job_steps where job_id = ? and (key = ? or key glob 'a[0-9]*.tester.plans.ids')", rusqlite::params![id, crate::journal::OUTPUT_CREDENTIALS])?;
             if let Some((kind, payload)) = also {
                 tx.execute("insert into outbox (kind, payload, created, next_try) values (?, ?, ?, ?)", rusqlite::params![kind, payload, at, at])?;
             }
@@ -1772,6 +1772,13 @@ impl Db {
     }
     pub fn step_put(&self, job_id: i64, key: &str, json: &str) -> Result<()> {
         self.with(|c| c.execute("insert or replace into job_steps (job_id, key, result) values (?, ?, ?)", rusqlite::params![job_id, key, json]).map(|_| ()))
+    }
+    /// A takeover must see the same generation of the plan and its sealed IDs.
+    pub fn save_observed_plans(&self, job_id: i64, key: &str, json: &str, sealed_ids: &str) -> Result<()> {
+        self.with(|c| c.execute(
+            "insert or replace into job_steps (job_id, key, result) values (?1, ?2, ?3), (?1, ?2 || '.ids', ?4)",
+            rusqlite::params![job_id, key, json, sealed_ids],
+        ).map(|_| ()))
     }
     pub fn proc_get(&self, job_id: i64, key: &str) -> Result<Option<Proc>> {
         self.with(|c| {

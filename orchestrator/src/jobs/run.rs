@@ -1503,11 +1503,40 @@ fn plan_snapshot(progress: &Value, original: &Value) -> Option<Value> {
     Some(json!({ "checks": checks }))
 }
 
-/// Workers before sealed plans wrote JSON arrays. Keep those readable on takeover.
+/// Older workers replay the JSON array verbatim. Only the IDs that needed redaction
+/// live separately, sealed and indexed by snapshot and check (both append-only).
 fn observed_plans(cx: &Cx<'_>, key: &str) -> Result<Option<Vec<Value>>> {
     let Some(stored) = cx.ctx.db.step_get(cx.jr.job_id, key)? else { return Ok(None) };
-    let json = if stored.starts_with('[') { stored } else { cx.ctx.cfg.open_stored_secret(&stored)? };
-    Ok(Some(serde_json::from_str(&json)?))
+    let mut plans: Vec<Value> = serde_json::from_str(&stored)?;
+    if let Some(sealed) = cx.ctx.db.step_get(cx.jr.job_id, &format!("{key}.ids"))? {
+        let ids: Vec<(usize, usize, String)> = serde_json::from_str(&cx.ctx.cfg.open_stored_secret(&sealed)?)?;
+        for (plan, check, id) in ids {
+            let field = plans.get_mut(plan).and_then(|p| p.get_mut("checks")?.get_mut(check)?.get_mut("id"))
+                .context("missing observed check ID")?;
+            *field = Value::String(id);
+        }
+    }
+    Ok(Some(plans))
+}
+
+fn save_plans(cx: &Cx<'_>, key: &str, mut plans: Vec<Value>) -> Result<()> {
+    let mut ids = Vec::new();
+    for (i, plan) in plans.iter_mut().enumerate() {
+        let Some(checks) = plan.get_mut("checks").and_then(Value::as_array_mut) else { continue };
+        for (j, check) in checks.iter_mut().enumerate() {
+            let Some(Value::String(id)) = check.get_mut("id") else { continue };
+            let safe = cx.jr.text(id);
+            if safe != *id {
+                ids.push((i, j, std::mem::replace(id, safe)));
+            }
+        }
+    }
+    let json = serde_json::to_string(&plans)?;
+    if ids.is_empty() {
+        return cx.ctx.db.step_put(cx.jr.job_id, key, &json);
+    }
+    let sealed = crate::codex::seal(&cx.ctx.cfg.session_secret, &serde_json::to_string(&ids)?);
+    cx.ctx.db.save_observed_plans(cx.jr.job_id, key, &json, &sealed)
 }
 
 /// Keep observed plans in the job journal so a takeover or a missing final file cannot erase them.
@@ -1522,8 +1551,7 @@ async fn read_tester(cx: &Cx<'_>, b: &Sbx, live_run: Option<i64>, file: &str, ke
         let mut observed = observed_plans(cx, key)?.unwrap_or_default();
         if observed.last() != Some(&plan) {
             observed.push(plan);
-            let sealed = crate::codex::seal(&cx.ctx.cfg.session_secret, &serde_json::to_string(&observed)?);
-            cx.ctx.db.step_put(cx.jr.job_id, key, &sealed)?;
+            save_plans(cx, key, observed)?;
             crate::timing::checks(attempt, raw.as_deref());
         }
     }

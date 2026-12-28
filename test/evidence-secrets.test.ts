@@ -83,6 +83,23 @@ test("the project list, a project, its runs and a run load with every kind of st
   assert.match(project.jobs.find((j) => j.kind === "setup")!.log, /\[redacted run credential/);
 });
 
+test("get_run filters object keys in older stored verdicts before flattening them", async (t) => {
+  const { db, server, run, owner } = setup(t);
+  const check = { expect: "saved", observed: "visible", result: "pass", [PLAIN.access]: "extra", "meta.data": { [PLAIN.output]: 1 } };
+  db.updateRun(run, { verdict: JSON.stringify({ outcome: "PASS", problems: [], verdict: { verdict: "PASS", summary: "saved", checks: [check], proof: [] } }) });
+  const { token } = db.createToken(owner.id, "mcp-check");
+  const res = await server.request("/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_run", arguments: { run_id: run } } }),
+  });
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  assert.match(body, /visible/);
+  assert.equal(body.includes(PLAIN.access), false);
+  assert.equal(body.includes(PLAIN.output), false);
+});
+
 test("the project list sends of the newest run only the fields it shows", async (t) => {
   const { db, run, pages } = setup(t);
   db.updateRun(run, { conflict: JSON.stringify(["src/checkout.ts"]) });

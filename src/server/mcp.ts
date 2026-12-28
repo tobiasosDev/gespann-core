@@ -410,7 +410,9 @@ const TOOLS: Tool[] = [
     },
     call: (a, v, d) => {
       const { run, project } = runOf(d, v, a);
-      const judged = judgedOf(run);
+      const filter = d.db.evidence(run.id);
+      // Validate the stored shape before flattening checks and decisions into the MCP response.
+      const judged = filterEvidence(judgedOf(run), filter, "judged");
       const files = filesOf(run);
       const stop = proofStop(run);
       const allSpans = runSpans(d.db, run.id);
@@ -471,7 +473,7 @@ const TOOLS: Tool[] = [
             }
           : {}),
       };
-      return json(filterEvidence(result, d.db.evidence(run.id)));
+      return json(filterEvidence(result, filter));
     },
   },
   {

@@ -842,6 +842,10 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
     assert_eq!(cache, "hit", "the prepare span is in SQLite before the tester or worker exits");
     let journal = w.ctx.db.step_get(1, "a1.tester.plans").unwrap().unwrap();
     assert!(!journal.contains(&check_id), "the journal must not expose the ID");
+    let rollback: Vec<serde_json::Value> = serde_json::from_str(&journal).unwrap();
+    assert_eq!(rollback[0]["checks"][0]["result"], "fail", "an older worker must still see the failure");
+    let sealed_ids = w.ctx.db.step_get(1, "a1.tester.plans.ids").unwrap().unwrap();
+    assert!(!sealed_ids.contains(&check_id));
     assert!(!w.ctx.db.run(1).unwrap().unwrap().progress.unwrap().contains(&check_id));
     until("the first worker records check timing", 60, || {
         w.ctx.db.with(|c| c.query_row("select count(*) from timing_writes", [], |r| r.get::<_, i64>(0))).unwrap() >= 1
@@ -871,7 +875,7 @@ async fn a_run_taken_over_mid_test_attaches_to_its_tester_and_repeats_nothing() 
     let snapshots = w.sb.state(|s| s.files.get(&format!("{dir}/work/progress-observed.json")).cloned()).unwrap();
     let snapshots: serde_json::Value = serde_json::from_slice(&snapshots).unwrap();
     assert_eq!(snapshots, serde_json::json!([{"checks":[planned]}]));
-    assert!(w.ctx.db.step_get(1, "a1.tester.plans").unwrap().is_none());
+    assert!(w.ctx.db.step_get(1, "a1.tester.plans.ids").unwrap().is_none());
     let (observations, open): (i64,i64) = w.ctx.db.with(|c| c.query_row(
         "select count(*),sum(ended is null) from run_spans where run_id=1 and attempt=1 and phase='Tester'", [], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap();
     assert_eq!((observations,open), (2,1), "the first worker never ended its span; takeover kept both observations");

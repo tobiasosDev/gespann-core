@@ -76,8 +76,7 @@ function scan(config: Config, db: Db, write: boolean, overrides: boolean, prefli
   changed += batches(db, "project_access", "sealed", "1", (v) => rewrap(config, "project access", v), write, preflight);
   for (const col of ["url", "secret"]) changed += batches(db, "project_webhooks", col, "1", (v) => rewrap(config, `project webhook ${col}`, v), write, preflight);
   if (db.sql.prepare("select 1 from sqlite_master where type = 'table' and name = 'job_steps'").get()) {
-    // Older workers kept plain JSON arrays. Only active, sealed tester plans need rewrapping.
-    changed += batches(db, "job_steps", "result", "key glob 'a[0-9]*.tester.plans' and substr(result, 1, 1) != '['", (v) => rewrap(config, "observed tester plan", v), write, preflight);
+    changed += batches(db, "job_steps", "result", "key glob 'a[0-9]*.tester.plans.ids'", (v) => rewrap(config, "observed check IDs", v), write, preflight);
     changed += batches(db, "job_steps", "result", "(key = 'output.credentials' or key glob 'output.checkout.*')", (v) => rewrap(config, "active job output filter", v), write, preflight);
   }
   // The orchestrator's model relay grants (one per relayed step): a revoked grant keeps '' in both columns.
