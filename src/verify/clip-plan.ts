@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FOOTAGE, type FootageEvent } from "./footage.ts";
-import { epochBounds } from "./mirror-video.ts";
+import { type Crop, cropFilters, epochBounds, type Segment } from "./mirror-video.ts";
 
 /**
  * Plans the clips of a run from what the recording shows, not from the check times alone. A clip keeps the
@@ -70,7 +70,9 @@ export type Scan = (from: number, to: number) => Frames;
 
 interface Browser { opened: number; page?: number; closed?: number; hidden: boolean }
 interface Checked { id?: string; expect: string; state?: string; focus: boolean; times: Range[] }
-interface Footage { browsers: Browser[]; checks: Checked[] }
+/** The app's page on the screen, in shares of its width and height. */
+export interface View { from: number; to: number; x: number; y: number; w: number; h: number }
+interface Footage { browsers: Browser[]; checks: Checked[]; views?: View[] }
 
 /** A check by its ID, which it keeps when the tester rewords it. */
 const keyOf = (c: { id?: string; expect: string; state?: string }) => `${c.state ?? ""}\n${c.id ?? c.expect}`;
@@ -78,6 +80,7 @@ const keyOf = (c: { id?: string; expect: string; state?: string }) => `${c.state
 /** The events as seconds of the recording, whose first frame was at `epoch` (ms). */
 export function readFootage(raw: string, epoch: number): Footage {
   const browsers: Browser[] = [];
+  const views: View[] = [];
   const checks = new Map<string, Checked>();
   const secs = (ms: number) => (ms - epoch) / 1000;
   for (const line of raw.split("\n")) {
@@ -88,7 +91,12 @@ export function readFootage(raw: string, epoch: number): Footage {
       continue;
     }
     const last = browsers.at(-1);
-    if (e.kind === "browser") browsers.push({ opened: secs(e.at), hidden: e.hidden === true });
+    const view = views.at(-1);
+    if (view?.to === Infinity && (e.kind === "browser" || e.kind === "view" || e.kind === "closed")) view.to = secs(e.at);
+    if (e.kind === "view") {
+      const { w, h } = e.screen;
+      views.push({ from: secs(e.at), to: Infinity, x: e.x / w, y: e.y / h, w: e.w / w, h: e.h / h });
+    } else if (e.kind === "browser") browsers.push({ opened: secs(e.at), hidden: e.hidden === true });
     else if (e.kind === "page" && last) last.page ??= secs(e.at);
     else if (e.kind === "closed" && last) last.closed ??= secs(e.at);
     else if (e.kind === "check" && typeof e.expect === "string" && Number.isFinite(e.start) && e.end >= e.start) {
@@ -99,7 +107,7 @@ export function readFootage(raw: string, epoch: number): Footage {
       checks.set(keyOf(e), c);
     }
   }
-  return { browsers, checks: [...checks.values()] };
+  return { browsers, checks: [...checks.values()], views };
 }
 
 function changed(a: Uint8Array, b: Uint8Array): number {
@@ -378,6 +386,40 @@ export function editFilter({ gaps, holds }: Pick<ClipPlan, "gaps" | "holds">): s
   return `${drop && `select='not(${drop})',`}${back || on ? `setpts='PTS+(0${back}${on})/TB',` : ""}`;
 }
 
+/**
+ * The size and ffmpeg filters of a video that shows only the app's page: no desktop, no browser bars. `parts` are
+ * the seconds of the recording the video keeps, and the filters count in the recording's seconds too. Null when no
+ * page is known in them. A stretch without a known page (a browser the tester opened by hand) shows the screen.
+ */
+export function viewFilter(views: View[], parts: Range[], slack: number, width: number, height: number): { w: number; h: number; filters: string } | null {
+  const crops = views.flatMap((v, i): { from: number; to: number; crop: Crop }[] => {
+    const even = (n: number) => 2 * Math.floor(Math.round(n) / 2);
+    const w = even(v.w * width), h = even(v.h * height);
+    if (![v.x, v.y, w, h].every(Number.isFinite) || v.x < 0 || v.y < 0 || w < 16 || h < 16) return [];
+    const crop: Crop = [w, h, Math.min(Math.round(v.x * width), width - w), Math.min(Math.round(v.y * height), height - h)];
+    if (crop[2] < 0 || crop[3] < 0) return [];
+    // The clock may be off, and a closing browser stays a moment. A page that changes its size does both at once.
+    const before = views[i - 1], after = views[i + 1];
+    const from = before?.to === v.from ? v.from : Math.max(v.from - slack, before ? (before.to + v.from) / 2 : 0);
+    const to = after?.from === v.to ? v.to : Math.min(v.to + slack + 1, after ? (v.to + after.from) / 2 : Infinity);
+    return [{ from, to, crop }];
+  });
+  const seen = crops.filter((c) => parts.some(([a, b]) => c.from < b && c.to > a));
+  if (!seen.length) return null;
+  const w = Math.max(...seen.map((c) => c.crop[0])), h = Math.max(...seen.map((c) => c.crop[1]));
+  const track: Segment[] = [];
+  const add = (at: number, crop: Crop | null) => {
+    if (track.at(-1)?.at === at) track.pop();
+    if (!track.length || track.at(-1)!.crop?.join() !== crop?.join()) track.push({ at, crop });
+  };
+  add(0, null);
+  for (const c of crops) {
+    add(Math.max(0, c.from), c.crop);
+    if (c.to < Infinity) add(c.to, null);
+  }
+  return { w, h, filters: cropFilters({ id: "view", w, h }, track, width, height, true) };
+}
+
 /** The seconds a clip is shorter than its window. */
 export const saved = ({ gaps, holds }: Pick<ClipPlan, "gaps" | "holds">): number => gaps.reduce((s, [a, b]) => s + b - a, 0) - holds.reduce((s, h) => s + h.seconds, 0);
 
@@ -424,7 +466,8 @@ function readMarks(progress: string): Marks {
  * `gespann clip-plan`: writes one line per clip to `planFile`, `<name> <start> <length> <saved> <filters>`,
  * and `recording.mp4 <start>` for the whole test. videos_script (orchestrator/src/sandbox/scripts.rs) reads
  * them; a clip without a line keeps the window of the check times. `chapter <seconds> <check>` says where a
- * check starts in the clip of the change.
+ * check starts in the clip of the change. `<planFile>.<name>.view` has the size of a video that shows only the
+ * app's page, and on its second line the filters for it.
  */
 export function writeClipPlan(o: { work: string; raw: string; clock: string; planFile: string; duration: number; width: number; height: number; clips: Clip[]; whole: boolean }): void {
   const scan = ffmpegScan(o.raw, o.width, o.height);
@@ -433,7 +476,7 @@ export function writeClipPlan(o: { work: string; raw: string; clock: string; pla
   const spread = bounds ? bounds[1] - bounds[0] : 1000;
   const slack = Math.min(1.2, 0.2 + spread / 1000);
   // Between the bounds: a recorder starts within a moment, while it may take seconds to stop.
-  const footage = bounds ? readFootage(read(join(o.work, FOOTAGE)), bounds[0] + Math.min(500, spread / 2)) : { browsers: [], checks: [] };
+  const footage = bounds ? readFootage(read(join(o.work, FOOTAGE)), bounds[0] + Math.min(500, spread / 2)) : { browsers: [], checks: [], views: [] };
   // The iOS Simulator already shows the app when the recording starts.
   const idleStart = !/"url"\s*:\s*"ios-simulator:/.test(read(join(o.work, "prepared.json")));
   const plans = planClips(o.clips, footage, readMarks(read(join(o.work, "progress.json"))), o.duration, slack, scan, idleStart);
@@ -441,6 +484,19 @@ export function writeClipPlan(o: { work: string; raw: string; clock: string; pla
   const change = o.clips.find((c) => c.pick === "change")?.name;
   // One line each, and no longer than the orchestrator keeps a check's text (MAX_TEXT in verify.rs).
   for (const { at, id, expect } of plans.find((p) => p.name === change)?.chapters ?? []) lines.push(`chapter ${at.toFixed(3)} ${JSON.stringify({ ...(id ? { id } : {}), expect: expect.slice(0, 300) })}`);
+  const showPage = (name: string, parts: Range[]) => {
+    const view = viewFilter(footage.views ?? [], parts, slack, o.width, o.height);
+    if (view) writeFileSync(`${o.planFile}.${name}.view`, `${view.w} ${view.h}\n${view.filters}\n`);
+  };
+  for (const c of o.clips) {
+    const p = plans.find((plan) => plan.name === c.name);
+    if (!p) showPage(c.name, [[c.start, c.start + c.length]]);
+    else {
+      const starts = [0, ...p.gaps.map((g) => g[1])], ends = [...p.gaps.map((g) => g[0]), p.length];
+      showPage(c.name, starts.map((a, i): Range => [p.start + a, p.start + ends[i]!]));
+    }
+  }
+  if (o.whole) showPage("recording.mp4", [[0, o.duration]]);
   try {
     const start = o.whole ? firstShown(footage, o.duration, slack, scan, idleStart) : null;
     if (start !== null) lines.push(`recording.mp4 ${start.toFixed(3)}`);

@@ -4,8 +4,9 @@ import { createRequire } from "node:module";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { CLI_BIN } from "./kits.ts";
-import { screenshot } from "./run.ts";
-import { sizeOfFile } from "./sizes.ts";
+import { MARKER } from "./mirror.ts";
+import { type Box, screenshot } from "./run.ts";
+import { findMarker, grabScreen, sizeOfFile } from "./sizes.ts";
 import { noteFootage } from "./footage.ts";
 import { writeProgress } from "./timings.ts";
 
@@ -524,6 +525,58 @@ export function loadPlaywright(
   return null;
 }
 
+/** Kiosk mode, so that Chrome shows no bar about its flags and no hint how to leave the full screen (`fillScreen`). */
+function screenArgs(viewport: { width: number; height: number }, headless: boolean): string[] {
+  const { width, height } = (headless ? null : readDisplaySize()) ?? { width: viewport.width, height: viewport.height + 90 };
+  return [...(headless ? [] : ["--kiosk", "--disable-infobars"]), "--window-position=0,0", `--window-size=${width},${height}`];
+}
+
+/** Takes the browser's bars off the screen. A desktop that refuses keeps them, and the videos cut them off. */
+async function fillScreen(send: (method: string, params?: Record<string, unknown>) => Promise<unknown>): Promise<void> {
+  try {
+    const { windowId } = (await send("Browser.getWindowForTarget")) as { windowId: number };
+    await send("Browser.setWindowBounds", { windowId, bounds: { windowState: "fullscreen" } });
+  } catch {
+    // the window stays as it is
+  }
+}
+
+/** How far inside the page the marker sits: a bar above the page drops its shadow on the first rows. */
+const MARKER_INSET = 24;
+
+interface PageOnScreen { x: number; y: number; screen: { w: number; h: number } }
+
+/** Finds the browser's page on the screen by a marker painted on its empty first page; null when it does not show. */
+async function findPage(driver: BrowserDriver): Promise<PageOnScreen | null> {
+  const paint = `(() => {
+    const c = document.body.appendChild(document.createElement("canvas"));
+    c.width = ${MARKER.length}; c.height = 1;
+    Object.assign(c.style, { position: "fixed", left: "${MARKER_INSET}px", top: "${MARKER_INSET}px" });
+    const g = c.getContext("2d");
+    const image = g.createImageData(${MARKER.length}, 1);
+    image.data.set(${JSON.stringify(MARKER.flatMap((c) => [...c, 255]))});
+    g.putImageData(image, 0, 0);
+  })()`;
+  try {
+    await driver.evaluate(paint);
+    let last = "";
+    // The window may still move while it fills the screen: the same place twice.
+    for (let i = 0; i < 12; i++) {
+      await new Promise((r) => setTimeout(r, 150));
+      const grab = grabScreen(process.env.DISPLAY as string);
+      const at = grab && findMarker(grab.rgb, grab.w, grab.h);
+      const key = at ? `${at.x},${at.y}` : "";
+      if (grab && at && key === last) return { x: at.x - MARKER_INSET, y: at.y - MARKER_INSET, screen: { w: grab.w, h: grab.h } };
+      last = key;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await driver.evaluate("document.body.innerHTML = ''; 0").catch(() => {});
+  }
+}
+
 async function createPlaywrightDriver(
   pw: any,
   viewport: { width: number; height: number },
@@ -536,7 +589,7 @@ async function createPlaywrightDriver(
     "--disable-features=PasswordManager",
     ...(kioskDisplay
       ? ["--kiosk", "--window-position=0,0", `--window-size=${kioskDisplay.width},${kioskDisplay.height}`]
-      : ["--window-position=0,0", `--window-size=${viewport.width},${viewport.height + 90}`]),
+      : screenArgs(viewport, headless)),
   ];
   let browser: any;
   try {
@@ -546,8 +599,23 @@ async function createPlaywrightDriver(
     if (!executablePath) throw err;
     browser = await pw.chromium.launch({ headless, executablePath, args: launchArgs });
   }
-  const context = await browser.newContext({ viewport: kioskDisplay ? null : viewport, ignoreHTTPSErrors: true });
+  // Playwright sizes a headed window to its viewport, with the browser's bars around it. The page fills the screen
+  // instead, and has its size from the same override Playwright would use.
+  const ownSize = !headless && !kioskDisplay;
+  const context = await browser.newContext({ viewport: kioskDisplay || ownSize ? null : viewport, ignoreHTTPSErrors: true });
+  let size = viewport;
+  const sized = new Map<any, Promise<any>>();
+  const setSize = async (p: any): Promise<void> => {
+    if (!sized.has(p)) sized.set(p, context.newCDPSession(p));
+    await (await sized.get(p)).send("Emulation.setDeviceMetricsOverride", { ...size, deviceScaleFactor: 1, mobile: false });
+  };
   const page = await context.newPage();
+  if (ownSize) {
+    await setSize(page);
+    await fillScreen((method, params) => sized.get(page)!.then((session) => session.send(method, params)));
+    // A page the app opens in a new tab has the same size.
+    context.on("page", (p: any) => void setSize(p).catch(() => {}));
+  }
 
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
@@ -645,7 +713,9 @@ async function createPlaywrightDriver(
   return {
     kind: "playwright",
     async setViewport(width, height) {
-      await page.setViewportSize({ width, height });
+      if (!ownSize) return await page.setViewportSize({ width, height });
+      size = { width, height };
+      await setSize(page);
     },
     async goto(url, timeoutMs) {
       await page.goto(url, { waitUntil: "domcontentloaded", timeout: timeoutMs });
@@ -826,7 +896,7 @@ async function createCdpDriver(
     "--disable-features=PasswordManager",
     ...(kioskDisplay
       ? ["--kiosk", "--window-position=0,0", `--window-size=${kioskDisplay.width},${kioskDisplay.height}`]
-      : ["--window-position=0,0", `--window-size=${viewport.width},${viewport.height + 90}`]),
+      : screenArgs(viewport, headless)),
     ...(headless ? ["--headless=new"] : []),
     "about:blank",
   ];
@@ -930,6 +1000,7 @@ async function createCdpDriver(
   await send("DOM.enable");
   if (!kioskDisplay) {
     await send("Emulation.setDeviceMetricsOverride", { width: viewport.width, height: viewport.height, deviceScaleFactor: 1, mobile: false });
+    if (!headless) await fillScreen(send);
   }
 
   const evalJson = async <T>(expression: string): Promise<T> => {
@@ -1424,17 +1495,18 @@ async function captureProof(
   shotName: string,
   headless: boolean,
   expectVisibleContent = false,
+  page?: Box,
 ): Promise<boolean> {
   const full = join(out, safeShotName(shotName));
   mkdirSync(out, { recursive: true });
   await driver.waitForShotReady(expectVisibleContent);
   if (!headless && process.env.DISPLAY) {
-    if (screenshot(full)) {
+    if (screenshot(full, page)) {
       if (expectVisibleContent && capturedFilesLookBlank(full)) {
         for (let attempt = 0; attempt < 2; attempt++) {
           await new Promise((r) => setTimeout(r, 1000));
           await driver.flushPaint();
-          if (screenshot(full) && !capturedFilesLookBlank(full)) return true;
+          if (screenshot(full, page) && !capturedFilesLookBlank(full)) return true;
         }
       }
       return true;
@@ -1565,10 +1637,22 @@ export async function runBatch(
   noteFootage(work, { kind: "browser", at: Date.now(), ...(headless ? { hidden: true } : {}) });
   const driver = pw ? await createPlaywrightDriver(pw, viewport, headless, kioskDisplay) : await createCdpDriver(viewport, headless, kioskDisplay);
 
+  const found = headless || onMirror || !process.env.DISPLAY ? null : await findPage(driver);
+  let shownPage: Box | undefined;
+  const notePage = (width: number, height: number) => {
+    if (!found) return;
+    const { x, y, screen } = found;
+    shownPage = { x, y, w: Math.min(width, screen.w - x), h: Math.min(height, screen.h - y) };
+    noteFootage(work, { kind: "view", at: Date.now(), ...shownPage, screen });
+  };
+  notePage(viewport.width, viewport.height);
+
   let paged = false;
   const run = async (step: BatchStep): Promise<unknown> => {
     try {
-      return await runOneStep(driver, step, baseUrl, prepared.url, work, timeoutMs);
+      const value = await runOneStep(driver, step, baseUrl, prepared.url, work, timeoutMs);
+      if (step.action === "resize" && step.width && step.height) notePage(step.width, step.height);
+      return value;
     } finally {
       // A page that failed to load is on the screen too, and is what the check found.
       if (!paged && step.action === "goto") {
@@ -1583,7 +1667,7 @@ export async function runBatch(
       try {
         for (const step of plan.setup) await run(step);
       } catch (err) {
-        await captureProof(driver, out, "setup-error.png", headless).catch(() => false);
+        await captureProof(driver, out, "setup-error.png", headless, false, shownPage).catch(() => false);
         const elements = await driver.elementHints();
         return {
           ok: false,
@@ -1641,9 +1725,9 @@ export async function runBatch(
       const expectVisibleContent = textExcerpt.trim().length > 10;
       let shotOk: boolean | undefined;
       if (shotName) {
-        shotOk = await captureProof(driver, out, shotName, headless, expectVisibleContent);
+        shotOk = await captureProof(driver, out, shotName, headless, expectVisibleContent, shownPage);
       } else if (stepError || failedAsserts.length) {
-        await captureProof(driver, out, `${entry.id.replace(/[^A-Za-z0-9._-]+/g, "-")}-error.png`, headless, expectVisibleContent).catch(() => false);
+        await captureProof(driver, out, `${entry.id.replace(/[^A-Za-z0-9._-]+/g, "-")}-error.png`, headless, expectVisibleContent, shownPage).catch(() => false);
       }
 
       const mirrorWarnings = await driver.mirrorWarnings();
