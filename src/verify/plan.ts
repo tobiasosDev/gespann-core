@@ -28,16 +28,18 @@ export function triggered(t: Trigger, pr: PullRequest): TriggerDecision {
   return hit ? { run: true, reason: `${hit} changed` } : { run: false, reason: "no changed file matches trigger.paths" };
 }
 
-/** Files that never change the running app: tests, docs, CI configs and repo metadata. */
+/** Files that never change the running app: tests, docs, benchmarks, snapshots, CI configs and repo metadata. */
 const NON_RUNTIME = [
-  /(^|\/)(test|tests|__tests__|__mocks__|fixtures|spec)\//i,
-  /\.(test|spec)\.[^/]+$/i,
-  /_test\.go$/i,
+  /(^|\/)(test|tests|__tests__|__mocks__|fixtures|spec|bench|benches|benchmarks|eval|evals|golden|golden-run|golden_run)\//i,
+  /\.(test|spec|bench|stories)\.[^/]+$/i,
+  /_(test|bench)\.(go|rs|ts|tsx|js|jsx|py)$/i,
+  /\.snap$/i,
   /(^|\/)test_[^/]+\.py$/i,
   /(^|\/)docs?\//i,
   /\.mdx?$/i,
   /(^|\/)(README|CHANGELOG|CONTRIBUTING|SECURITY|LICENSE|CLA|AGENTS|CLAUDE|CODEOWNERS)(\.[^/]+)?$/i,
-  /^\.(github|buildkite|vscode|idea)\//i,
+  /^\.(github|buildkite|circleci|gitlab|dependabot|vscode|idea)\//i,
+  /^(\.gitlab-ci\.ya?ml|\.travis\.yml|renovate\.json5?)$/i,
   /^\.(gitignore|gitattributes|editorconfig|prettierrc|prettierignore|eslintignore|dockerignore|npmrc|nvmrc)$/i,
 ];
 

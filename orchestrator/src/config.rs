@@ -192,6 +192,8 @@ pub struct Config {
     pub recipe_max: Option<f64>,
     /// `JOB_MAX_MINUTES`: the most a job's prepare and agent steps take together. None: `DEFAULT_JOB_MAX_MINUTES`.
     pub job_max: Option<f64>,
+    /// `GESPANN_PRE_TRIAGE`: fast low-effort SKIP triage before `prepare` on non-UI diffs (default true in `from`).
+    pub pre_triage: bool,
 }
 
 /// The longest `timeout` a recipe may set, in minutes, unless `RECIPE_MAX_MINUTES` says otherwise.
@@ -427,6 +429,7 @@ impl Config {
             cancel_grace: None,
             recipe_max: minutes(&get("RECIPE_MAX_MINUTES"), "RECIPE_MAX_MINUTES")?,
             job_max: minutes(&get("JOB_MAX_MINUTES"), "JOB_MAX_MINUTES")?,
+            pre_triage: get("GESPANN_PRE_TRIAGE").trim() != "0",
         })
     }
 

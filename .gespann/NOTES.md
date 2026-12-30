@@ -46,6 +46,8 @@ Select **GitHub Copilot** in Settings and connect the invented token `github_pat
 
 In Rust-only profiles, Git fetches the seeded demo repositories over a loopback HTTPS Git endpoint. The disposable SSH host or HTTP sandbox fixture maps github.com to its own loopback and installs a generated certificate into its system CA bundle. Clean worker checkout keeps the production GitHub URL and certificate verification. Private demo repositories require the short-lived, repository-scoped token issued by the fixture API. Revoking it blocks subsequent Git requests. The public core repository still works anonymously. To exercise it, add extra-demo from Projects and wait for Recipe ready.
 
+The HTTPS fixture forwards Content-Encoding to Git so it can decode gzip upload-pack requests when cloning the seeded demo. The Git probe exercises a multi-branch clone and fetches a separate PR head.
+
 For media closure checks, open local demo PR #54 or #55 under `/fixture/github/acceptance-fixture/gespann-demo/pull/`. Seed the aged cancelled run, then send its aged closure and sweep media. PR #54 starts with a private reference and partial proof absent from the published files list. Both should disappear. PR #55 returns the same repository name with a different repository ID in both the signed closure and the lookup. Its original run should keep its proof. Each page lists the files still on disk.
 
 To exercise the shared Codex endpoint key guard, use the offline **HTTP sandbox service** profile and open `/fixture/restart`. Restart the worker with the fixture endpoint key, wait for it to be ready, then open local demo PR #42 and select **Use fork with trusted author**. The GitHub UI sends the real fork job to the worker, which loads a synthetic key for a loopback endpoint. Check that the run explains the shared-key refusal before a sandbox starts. Turn the key off in the same controls to exercise the normal eligible-fork path. The setting is available only with the offline fixture and on revisions with the pre-sandbox guard.
@@ -361,6 +363,12 @@ On revisions with repository roles, use the Default fixture and project 1. All G
 - As `acceptance-mail` (reader), open Runs, a run's checks, screenshot and video. On Setup expand **Screenshot after setup**, open it full screen and close it. Open release notes. Project editing and starting tests are unavailable.
 - As `acceptance-writer` (GitHub push without admin), start PR #42. Create release notes covering 2026-11-20 and publish them. Project setup and adding extra-demo require admin.
 - Open `/fixture/upgrade-session` to restore an authenticated pre-upgrade writer with an unknown grant. Without signing in, open project 1 and start PR #42. Reload and verify writer access persists and setup stays read-only. Restart the copy to seed another unresolved session.
+
+### Pre-boot non-runtime skip and pre-prepare triage
+
+In the default fixture with local Codex:
+- Test demo PR #60 (**Benchmark port parsing**, changing only `bench/ports.ts` with passing CI and no labels) from `/projects/1/runs`. Confirm it finishes as **SKIP** without starting a sandbox (`Queue wait`, `Upstream CI`, `Publish check`).
+- Test demo PR #61 (**Restart the development database**, changing only `ops/restart-dev-db.sh` with passing CI and no labels) from `/projects/1/runs`. The local Codex fixture answers pre-prepare triage with a `skip` decision; confirm **SKIP** and the explanation about the local database restart script are published before Copy up (`Prepare` never runs).
 
 ## iOS Setup on a symlinked Mac home
 

@@ -332,6 +332,7 @@ const WRITES: &[(&str, &str, &str)] = &[
     ("jobs::run::attempt_tester", "sends write_file keys_file", "the project's own service keys (see READS), never on forks"),
     ("jobs::run::carry_settled", "sends write_file & format ! (\"{dir}/work/settled.json\")", "the first test's settled verdict"),
     ("jobs::run::keep_first", "sends write_file & format ! (\"{to}/verdict.json\")", "a combined verdict"),
+    ("jobs::run::pre_prepare_triage", "sends write_file & prompt_file", "pre-prepare triage prompt containing PR text and diff, no secrets"),
     ("jobs::run::publish_merged", "sends write_file & format ! (\"{to}/verdict.json\")", "a combined verdict"),
     ("jobs::run::make_videos", "sends write_file & intro", "the replay's title card"),
     ("jobs::run::make_videos", "sends write_file & outro", "the replay's end card"),

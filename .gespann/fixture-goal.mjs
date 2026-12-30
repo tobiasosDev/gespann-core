@@ -15,6 +15,24 @@ export const performancePr = {
   },
 };
 
+export const benchmarkSkipPr = {
+  number: 60,
+  title: "Benchmark port parsing",
+  body: "Add a local benchmark for port parsing.",
+  files: {
+    "bench/ports.ts": "export const ports = [3000, 3001];\n",
+  },
+};
+
+export const preTriageSkipPr = {
+  number: 61,
+  title: "Restart the development database",
+  body: "Add a local helper script to restart the development database.",
+  files: {
+    "ops/restart-dev-db.sh": "#!/bin/sh\nset -eu\ndocker compose restart db\n",
+  },
+};
+
 // This local tester implements the summary instructions for the seeded demo scenarios.
 export function readsPrGoal(prompt) {
   return /^\d+\.\s.*what the PR sets out to achieve.*whether the copy can show it/m.test(prompt) &&

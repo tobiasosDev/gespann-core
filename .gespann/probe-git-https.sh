@@ -10,9 +10,19 @@ for repo in gespann-demo extra-demo gespann-core; do
   git init -q --bare --initial-branch=main "$ACCEPTANCE_GIT_PUBLIC_ROOT/$repo.git"
 done
 git init -q --initial-branch=main "$ACCEPTANCE_STATE_DIR/source"
-git -C "$ACCEPTANCE_STATE_DIR/source" -c user.name=Fixture -c user.email=fixture@example.test commit -qm seed --allow-empty
+source_repo="$ACCEPTANCE_STATE_DIR/source"
+git -C "$source_repo" config user.name Fixture
+git -C "$source_repo" config user.email fixture@example.test
+git -C "$source_repo" commit -qm seed --allow-empty
+# Enough distinct wants to make Git gzip its upload-pack request (>1 KiB).
+git -C "$source_repo" checkout -qb topic
+for ((i=1; i<=24; i++)); do
+  git -C "$source_repo" commit -qm "seed $i" --allow-empty
+  git -C "$source_repo" branch "demo-$i"
+done
+git -C "$source_repo" commit -qm "PR only" --allow-empty
 for repo in gespann-demo extra-demo gespann-core; do
-  git -C "$ACCEPTANCE_STATE_DIR/source" push -q "$ACCEPTANCE_GIT_PUBLIC_ROOT/$repo.git" main refs/heads/main:refs/pull/42/head
+  git -C "$source_repo" push -q "$ACCEPTANCE_GIT_PUBLIC_ROOT/$repo.git" main 'refs/heads/demo-*:refs/heads/demo-*' HEAD:refs/pull/42/head
 done
 
 origin=https://github.com
@@ -72,7 +82,7 @@ for repo in gespann-demo extra-demo; do
   token=$(fixture_operation issue "$repo_id")
   git_with_token clone -q "$url" "$ACCEPTANCE_STATE_DIR/$repo"
   git_with_token -C "$ACCEPTANCE_STATE_DIR/$repo" fetch -q origin refs/pull/42/head
-  test "$(git -C "$ACCEPTANCE_STATE_DIR/$repo" rev-parse HEAD)" = "$(git -C "$ACCEPTANCE_STATE_DIR/$repo" rev-parse FETCH_HEAD)"
+  test "$(git -C "$source_repo" rev-parse HEAD)" = "$(git -C "$ACCEPTANCE_STATE_DIR/$repo" rev-parse FETCH_HEAD)"
   wrong_repo=extra-demo
   if [[ "$repo" == extra-demo ]]; then wrong_repo=gespann-demo; fi
   test "$(status -u "x-access-token:$token" "$origin/acceptance-fixture/$wrong_repo.git/info/refs?service=git-upload-pack")" = 404
