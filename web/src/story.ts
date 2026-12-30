@@ -67,7 +67,9 @@ export function storyOf(r: Pick<RunDetail, "verdict" | "files" | "progress">): S
   const v = r.verdict?.verdict;
   const checks = v?.checks ?? [];
   const chapters = r.files.includes(CLIP) ? (r.progress?.chapters ?? []) : [];
-  const start = chapters.length ? Math.min(...chapters.map((x) => x.ms)) : 0;
+  // A check whose start nobody saw has no chapter and may be on the screen before the first one: then nothing is skipped.
+  const unseen = (r.progress?.checks ?? []).some((c) => c.focus && c.result && !c.started);
+  const start = chapters.length && !unseen ? Math.min(...chapters.map((x) => x.ms)) : 0;
   /**
    * The clip may come from either test of the run, and both number their checks on their own: the text decides, and
    * the ID only where no other check has the chapter's text (the tester reworded this one).

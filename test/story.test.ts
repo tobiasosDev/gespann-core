@@ -93,6 +93,9 @@ test("a line plays from its first moment, one that does not work from where it b
   const at = (r: RunDetail) => storyOf(r).rows.map((x) => x.at);
   assert.deepEqual(at(run(checks, { changes }, chapters)), [0, 55.8, 2.5], "a chapter without an ID goes by its text, and what comes before the first check does not count");
   assert.equal(storyOf(run(checks, { changes }, chapters)).start, 7);
+  const unseen = run(checks, { changes }, chapters);
+  (unseen.progress as { checks?: object[] }).checks = [{ expect: "Fast", result: "pass", focus: true }];
+  assert.deepEqual([storyOf(unseen).start, at(unseen)[0]], [0, 7], "a check whose start nobody saw may come before the first moment: nothing is skipped");
   assert.deepEqual(at(run(checks, { changes })), [null, null, null], "no chapters, no moments");
   assert.deepEqual(at(run(checks, { changes }, chapters, ["recording.mp4"])), [null, null, null], "the clip is gone, and its moments with it");
 });
