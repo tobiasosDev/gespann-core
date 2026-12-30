@@ -347,6 +347,7 @@ test("files answer byte ranges, which Safari on iOS needs to play a video", asyn
   const full = await app.request("/v");
   assert.equal(full.status, 200);
   assert.equal(full.headers.get("accept-ranges"), "bytes");
+  assert.equal(full.headers.get("content-encoding"), "identity", "a reverse proxy does not gzip a video, which would drop its length");
   const etag = full.headers.get("etag");
   const lastModified = full.headers.get("last-modified");
   assert.ok(etag, "ETag validator is set");

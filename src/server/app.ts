@@ -169,15 +169,19 @@ export function githubApp(config: Config, db: Db): GithubApp | null {
 /**
  * Serves a file from disk, streamed. Answers byte ranges (206) with ETag and Last-Modified
  * validators, which Safari on iOS (AVFoundation) needs to stitch partial ranges reliably.
+ * Videos name an encoding so that a reverse proxy does not gzip them (Traefik ignores `no-transform`): that drops
+ * their length, a CDN then answers its first range request with 200, and the browser jumps to the start on every seek.
  */
 export function sendFile(c: Context, path: string, cache: string): Response {
   if (!existsSync(path)) return c.text("Not found", 404);
   const stat = statSync(path);
   const size = stat.size;
+  const type = TYPES[extname(path).toLowerCase()] ?? "application/octet-stream";
   const etag = `"${size}-${Math.trunc(stat.mtimeMs)}"`;
   const lastModified = stat.mtime.toUTCString();
   const headers: Record<string, string> = {
-    "Content-Type": TYPES[extname(path).toLowerCase()] ?? "application/octet-stream",
+    "Content-Type": type,
+    ...(type.startsWith("video/") ? { "Content-Encoding": "identity" } : {}),
     "Cache-Control": cache,
     "X-Content-Type-Options": "nosniff",
     "Accept-Ranges": "bytes",
