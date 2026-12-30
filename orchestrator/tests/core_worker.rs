@@ -2,6 +2,7 @@
 //! outbox, `settings.orchestrator`, and the drain on shutdown. Also `with_codex` and `with_agent` around a Codex step.
 
 mod core_fake;
+mod support;
 
 use std::future::Future;
 use std::sync::atomic::Ordering;
@@ -444,7 +445,6 @@ fn fixture_cli(access: &str) -> tempfile::TempDir {
 /// Codex 0.172.0 does when OpenAI rejects the refresh token), "down" answers with an error (OpenAI
 /// unreachable). Each renewal appends the refresh token it was given to `presented` in its folder.
 fn fixture_cli_mode(access: &str, mode: &str) -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("codex");
     let script = r#"#!/usr/bin/env python3
@@ -472,8 +472,7 @@ for line in sys.stdin:
         with open(path,"w") as f: json.dump(auth,f)
         print('{"id":2,"result":{}}', flush=True)
 "#;
-    std::fs::write(&path, script.replace("ACCESS_FIXTURE", access).replace("MODE_FIXTURE", mode)).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    support::write_executable(&path, &script.replace("ACCESS_FIXTURE", access).replace("MODE_FIXTURE", mode));
     dir
 }
 

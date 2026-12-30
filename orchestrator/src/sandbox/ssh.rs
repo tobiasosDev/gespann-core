@@ -393,13 +393,10 @@ mod tests {
 
     #[tokio::test]
     async fn ssh_finds_and_removes_keyed_and_legacy_sandboxes() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let bin = root.join("ssh");
-        std::fs::write(&bin, "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\nexec /bin/sh -c \"$last\"\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::support::write_executable(&bin, "#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\nexec /bin/sh -c \"$last\"\n");
         let mut ssh = Ssh::new(SshOptions {
             host: "fixture".into(),
             port: String::new(),

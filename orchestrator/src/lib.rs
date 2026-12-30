@@ -129,3 +129,7 @@ mod tests {
         assert!(trace.lines().any(|l| l == "kex=X25519MLKEM768"), "{trace}");
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
