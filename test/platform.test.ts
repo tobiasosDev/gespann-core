@@ -96,6 +96,7 @@ test("prompts: an iOS app is built with Xcode and driven in the iOS Simulator, n
 test("gespann shot: a Mac captures the booted iOS Simulator first, then the desktop", () => {
   assert.deepEqual(screenshotTries("/o/a.png", "darwin"), ['xcrun simctl io booted screenshot --type=png "/o/a.png"', 'screencapture -x -t png "/o/a.png"']);
   assert.match(screenshotTries("/o/a.png", "linux", ":7")[0] ?? "", /^import -display :7 /);
+  assert.match(screenshotTries("/o/a.png", "linux", ":7", { x: 3, y: 85, w: 1440, h: 900 })[0] ?? "", / -crop 1440x900\+3\+85 /);
 });
 
 test("prepare: the copy is a web address or an iOS app on the booted simulator", () => {

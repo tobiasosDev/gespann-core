@@ -179,11 +179,14 @@ fi"#)
         r#"plan() { l="$(grep "^$1 " "$plans" 2>/dev/null | head -n 1)"; if [ -n "$l" ]; then cs="$(printf '%s\n' "$l" | cut -d' ' -f2)"; cl="$(printf '%s\n' "$l" | cut -d' ' -f3)"; removed="$(printf '%s\n' "$l" | cut -d' ' -f4)"; edits="$(printf '%s\n' "$l" | cut -d' ' -f5)"; else cs="$2"; cl="$3"; removed="$4"; edits="$5"; fi; }"#.to_string(),
         // enc <file> <from> <seconds or -> <w> <h> <@viewport, overview, or -> <crf>: one encode of part of the
         // recording, with the cards when they work. `.part`, not `.mp4`: a half file is never collected.
+        // page <file> <from>: the size and filters that show only the app's page in it (`gespann clip-plan`), as
+        // $vw, $vh and $view. They count in the recording's seconds, an encode from its own start.
+        r#"page() { view="$(sed -n 2p "$plans.$1.view" 2>/dev/null)"; [ -n "$view" ] || return 1; read -r vw vh < "$plans.$1.view"; view="setpts=PTS+$2/TB,$view,setpts=PTS-$2/TB,"; }"#.to_string(),
         "cs=; cl=; edits=; removed=0; ge=; gl=0".to_string(),
         r#"enc() {"#.to_string(),
         r#"  f="$1"; ss="$2"; len=; [ "$3" = - ] || len="-t $3"; w="$4"; h="$5"; crf="$7"; pre="#.to_string(),
         r#"  rm -f "$f.part""#.to_string(),
-        format!(r#"  case "$6" in -) pre="[0:v]{CAP},";; @*) id="${{6#@}}"; pre="$(cat "$tracks-$id.filter" 2>/dev/null)" && [ -n "$pre" ] || return 1; pre="[0:v]null[$id-in];$pre;[$id-out]";; overview) pre="[0:v]{CAP},scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2,";; *) return 1;; esac"#),
+        format!(r#"  v=; case "$6" in -) pre="[0:v]{CAP},"; if page "$f" "$ss"; then v="$plans.$f.view"; w="$vw"; h="$vh"; pre="$pre$view"; fi;; @*) id="${{6#@}}"; pre="$(cat "$tracks-$id.filter" 2>/dev/null)" && [ -n "$pre" ] || return 1; pre="[0:v]null[$id-in];$pre;[$id-out]";; overview) pre="[0:v]{CAP},scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2,";; *) return 1;; esac"#),
         r#"  case "$f" in change*.mp4) pre="$pre$edits";; esac"#.to_string(),
         r#"  if [ "$brand" = 1 ] && [ -n "$w" ] && [ -n "$h" ]; then"#.to_string(),
         r#"    iw=$((w * 6 / 10)); ih=$((h * 3 / 10)); ow=$((w * 9 / 10)); oh=$((h * 6 / 10))"#.to_string(),
@@ -197,7 +200,8 @@ fi"#)
         r#"  elif [ "$brand" = 1 ]; then echo "not branded $f: ffmpeg names no video size"; fi"#.to_string(),
         // Without the cards the frames stay variable too: an mp4 is written at a constant rate otherwise, every frame repeated up to the source's.
         format!(r#"  printf '%s\n' "${{pre}}format=yuv420p[v]" > "$graph" || return 1; for m in {MODES}; do ffmpeg -nostdin -loglevel error -y -ss "$ss" $len -i "$raw" "$graph_opt" "$graph" -map '[v]' -an $m {x264} "$f.part" && test -s "$f.part" && mv "$f.part" "$f" && return 0; done"#),
-        r#"  rm -f "$f.part"; return 1"#.to_string(),
+        // The app's page could not be cut out: better the whole screen than no video.
+        r#"  rm -f "$f.part"; [ -n "$v" ] || return 1; rm -f "$v"; echo "$f shows the whole screen: the page could not be cut out"; enc "$@""#.to_string(),
         "}".to_string(),
     ];
     if whole {
@@ -243,7 +247,8 @@ track() {{
             // The clip of the change and every size cut out of it from one decode of that part; when that
             // fails, each on its own as before.
             let outs: Vec<Out> = std::iter::once(Out { file: c.name.clone(), w: "${W}".into(), h: "${H}".into(), viewport: None, crf: 26 }).chain(sizes.iter().map(|z| size_out(&z.change, z))).collect();
-            lines.push(format!("if within \"$cs\"; then {}if {}; then sized=1; {found}; else {}; fi; fi", track("\"$cs\"", "\"$cl\""), encs("\"$cs\"", "\"$cl\"", &outs, &i, &o, "${edits}"), clip(c, &format!(" && {{ {found}; }}"))));
+            // A page of its own size on the screen (no mirror ran) is cut out by `enc` alone.
+            lines.push(format!("if within \"$cs\"; then {}if [ ! -s \"$plans.change.mp4.view\" ] && {}; then sized=1; {found}; else {}; fi; fi", track("\"$cs\"", "\"$cl\""), encs("\"$cs\"", "\"$cl\"", &outs, &i, &o, "${edits}"), clip(c, &format!(" && {{ {found}; }}"))));
         }
     }
     for c in flags {
@@ -324,14 +329,14 @@ pub fn plan_script(out: &str, work: &str, change: Option<&Cut>, flags: &[Cut], w
         .map(|(c, pick)| format!(" {}", q(&format!("{}:{pick}:{}:{}", c.name, c.start, c.length)))).collect();
     [
         format!("cd {} 2>/dev/null || exit 0", q(out)),
-        format!("plans={}; rm -f \"$plans\"", q(&format!("{work}/{PLAN}"))),
+        format!("plans={}; rm -f \"$plans\" \"$plans\".*.view", q(&format!("{work}/{PLAN}"))),
         find_raw(work),
         r#"info="$(ffmpeg -nostdin -hide_banner -i "$raw" 2>&1)""#.to_string(),
         LENGTH.to_string(),
         SIZE.to_string(),
         r#"{ [ -n "$d" ] && [ -n "$W" ]; } || exit 0"#.to_string(),
         format!(
-            r#"why="$(gespann clip-plan {} "$raw" recording.mp4.start "$plans" "$d" "$W" "$H"{windows}{} 2>&1 >/dev/null)" || {{ rm -f "$plans"; why="clip plan: $(printf '%s\n' "$why" | tail -n 1)"; }}"#,
+            r#"why="$(gespann clip-plan {} "$raw" recording.mp4.start "$plans" "$d" "$W" "$H"{windows}{} 2>&1 >/dev/null)" || {{ rm -f "$plans" "$plans".*.view; why="clip plan: $(printf '%s\n' "$why" | tail -n 1)"; }}"#,
             q(work), if whole { " --whole" } else { "" },
         ),
         r#"why="$(printf '%s\n' "$why" | sed -n 's/^clip plan: //p' | tail -n 1 | cut -c1-200)"; [ -z "$why" ] || echo "no clip plan: $why""#.to_string(),
@@ -471,7 +476,7 @@ fn gif_fn() -> Vec<String> {
         "gif() {".to_string(),
         r#"  gn="$1"; gs="$2"; gt=; [ "$3" = - ] || gt="-t $3""#.to_string(),
         r#"  [ -n "$d" ] || { echo "no gif: ffmpeg names no length for $gn"; return 0; }"#.to_string(),
-        r#"  edit="$ge"; lost="$gl""#.to_string(),
+        r#"  edit="$ge"; lost="$gl"; if page "$gn" "$gs"; then edit="$view$edit"; fi"#.to_string(),
         r#"  gx="$(awk -v lost="$lost" -v d="$d" -v s="$gs" -v l="$3" 'BEGIN { e = d - s; if (l != "-" && l + 0 < e) e = l + 0; x = (e - lost) / 16; if (x < 2) x = 2; printf "%.2f", x }')""#.to_string(),
         // A screen mostly stands still: the palette counts only what changes, and only changed rectangles are stored.
         r#"  for a in "720 8" "560 6" "400 5"; do"#.to_string(),

@@ -80,6 +80,17 @@ export function removeStaleSizeCrops(file: string, names: string[] = []): void {
   }
 }
 
+/** The whole screen as raw RGB. */
+export function grabScreen(display: string): { rgb: Buffer; w: number; h: number } | null {
+  const grab = spawnSync("ffmpeg", ["-nostdin", "-hide_banner", "-f", "x11grab", "-i", display, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], {
+    env: { ...process.env, DISPLAY: display },
+    maxBuffer: 128 * 1024 * 1024,
+    timeout: 20_000,
+  });
+  const screen = streamSize(grab.stderr?.toString() ?? "");
+  return grab.status === 0 && screen && grab.stdout.length === screen.w * screen.h * 3 ? { rgb: grab.stdout, ...screen } : null;
+}
+
 /** Captures the mirror once for the full screenshot and every crop. False asks the caller to take a normal screenshot. */
 export function cutSizes(file: string, display: string, stage: string): boolean {
   const full = resolve(file);
@@ -90,14 +101,10 @@ export function cutSizes(file: string, display: string, stage: string): boolean 
   if (!existsSync(layoutFile)) return false;
   const layout = parseLayout(readFileSync(layoutFile, "utf8"));
   if (!layout?.frames.length) return false;
-  const grab = spawnSync("ffmpeg", ["-nostdin", "-hide_banner", "-f", "x11grab", "-i", display, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], {
-    env: { ...process.env, DISPLAY: display },
-    maxBuffer: 128 * 1024 * 1024,
-    timeout: 20_000,
-  });
-  const screen = streamSize(grab.stderr?.toString() ?? "");
-  if (grab.status !== 0 || !screen || grab.stdout.length !== screen.w * screen.h * 3) return false;
-  const origin = findMarker(grab.stdout, screen.w, screen.h);
+  const grab = grabScreen(display);
+  if (!grab) return false;
+  const screen = { w: grab.w, h: grab.h };
+  const origin = findMarker(grab.rgb, screen.w, screen.h);
   if (!origin) return false;
   const crops = cropsOf(layout, origin, screen);
   if (!crops.length) return false;
@@ -106,7 +113,7 @@ export function cutSizes(file: string, display: string, stage: string): boolean 
   const stagedFull = join(stage, "full.tmp.png");
   const args = ["-nostdin", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", `${screen.w}x${screen.h}`, "-i", "-", "-filter_complex", filter, "-map", "[all]", "-frames:v", "1", stagedFull];
   names.forEach((n, i) => args.push("-map", `[c${i}]`, "-frames:v", "1", join(stage, n)));
-  const cut = spawnSync("ffmpeg", args, { input: grab.stdout, timeout: 20_000 });
+  const cut = spawnSync("ffmpeg", args, { input: grab.rgb, timeout: 20_000 });
   if (cut.status !== 0 || !existsSync(stagedFull) || names.some((n) => !existsSync(join(stage, n)))) return false;
   renameSync(stagedFull, full);
   for (const n of names) renameSync(join(stage, n), join(out, n));

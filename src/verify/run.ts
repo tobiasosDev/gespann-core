@@ -1512,11 +1512,21 @@ export function isCopyUrl(url: string): boolean {
   return Boolean(httpUrl(url) ?? tcpUrl(url) ?? simulatorBundle(url));
 }
 
-/** How `screenshot` tries to capture the screen, first try first. */
-export function screenshotTries(file: string, platform: NodeJS.Platform = process.platform, display = process.env.DISPLAY || ":0"): string[] {
+/** A part of the screen, in pixels. */
+export interface Box { x: number; y: number; w: number; h: number }
+
+/** How `screenshot` tries to capture the screen, or only the app's `page` on it, first try first. */
+export function screenshotTries(file: string, platform: NodeJS.Platform = process.platform, display = process.env.DISPLAY || ":0", page?: Box): string[] {
   const q = JSON.stringify(resolve(file));
   // A Mac: the booted iOS Simulator's screen (what the tester drives), else the whole desktop.
   if (platform === "darwin") return [`xcrun simctl io booted screenshot --type=png ${q}`, `screencapture -x -t png ${q}`];
+  if (page) {
+    const { x, y, w, h } = page;
+    return [
+      `import -display ${display} -window root -crop ${w}x${h}+${x}+${y} +repage ${q}`,
+      `ffmpeg -loglevel error -y -f x11grab -i ${display} -frames:v 1 -vf crop=${w}:${h}:${x}:${y}:exact=1 ${q}`,
+    ];
+  }
   return [
     `import -display ${display} -window root -trim +repage ${q}`,
     `scrot -o ${q}`,
@@ -1530,15 +1540,15 @@ export function screenshotTries(file: string, platform: NodeJS.Platform = proces
  * Simulator. The empty screen around a browser window smaller than the screen (a phone size) is cut off.
  * With the mirror on screen, every size is also saved on its own (`<file>.size-<id>.png`, sizes.ts).
  */
-export function screenshot(file: string): boolean {
+export function screenshot(file: string, page?: Box): boolean {
   const work = join(dirname(resolve(file)), "..", "work");
   const end = existsSync(join(work, "context.json")) ? localSpan(work, "Screenshot", basename(file)) : null;
-  const ok = capture(file);
+  const ok = capture(file, page);
   end?.(ok);
   return ok;
 }
 
-function capture(file: string): boolean {
+function capture(file: string, page?: Box): boolean {
   const full = resolve(file);
   const out = dirname(full);
   mkdirSync(out, { recursive: true });
@@ -1548,7 +1558,7 @@ function capture(file: string): boolean {
   const mac = process.platform === "darwin";
   try {
     if (!mac && cutSizes(full, display, stage)) return true;
-    for (const t of screenshotTries(staged, process.platform, display)) {
+    for (const t of screenshotTries(staged, process.platform, display, page)) {
       rmSync(staged, { force: true });
       const r = spawnSync("bash", ["-c", t], { env: { ...process.env, DISPLAY: display }, timeout: 20_000 });
       if (r.status !== 0 || !existsSync(staged)) continue;

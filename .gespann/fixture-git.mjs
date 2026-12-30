@@ -52,7 +52,19 @@ function git(args, input) {
 export function pushDemoHead(previous, providerChange = false, flagMode = null) {
   const args = ["--git-dir", demo];
   let page = git([...args, "show", `${previous}:index.html`]);
-  if (flagMode === "without") page = page.replace(/<script>function featureEnabled\(key\)[\s\S]*?<\/script>/, "");
+  if (flagMode) page = page.replace(/<style id="batch-resize">[\s\S]*?<\/style>/, "");
+  if (flagMode === "batch") {
+    page = page.replace("<body ", `<style id="batch-resize">
+      body { margin:0 !important; box-sizing:border-box; height:100vh; border:10px solid #34d399; padding:5vw }
+      main::after { font-size:32px }
+      @media (width:1440px) and (height:900px) { main::after { content:"1440 × 900" } }
+      @media (width:390px) and (height:844px) {
+        body { border-color:#fbbf24; background:#312e81 !important }
+        main::after { content:"390 × 844" }
+      }
+    </style><body `);
+  }
+  if (flagMode === "without" || flagMode === "batch") page = page.replace(/<script>function featureEnabled\(key\)[\s\S]*?<\/script>/, "");
   if (flagMode === "with" && !page.includes("function featureEnabled(key)")) {
     const original = git([...args, "show", "refs/heads/fixture-flag-head:index.html"]);
     const script = original.match(/<script>function featureEnabled\(key\)[\s\S]*?<\/script>/)?.[0];

@@ -1899,7 +1899,7 @@ async fn make_videos(cx: &Cx<'_>, b: &Sbx, run: &Run, dir: &str, n: u32, kept: O
                 _ => gaps,
             };
             // A plan this job did not hear of would move the clip away from its chapters.
-            let drop_plan = if plan.is_none() { format!("rm -f {}; ", q(&format!("{dir}/work/{PLAN}"))) } else { String::new() };
+            let drop_plan = if plan.is_none() { { let p = q(&format!("{dir}/work/{PLAN}")); format!("rm -f {p} {p}.*.view; ") } } else { String::new() };
             let script = with_env(b, &format!("{drop_plan}{}", videos_script_with_gaps(&format!("{dir}/out"), &format!("{dir}/work"), &intro, &outro, change.as_ref(), &flags, &sizes, whole, keep_whole_if_clipped, &gaps)));
             match long(cx, b, &format!("{key}.run"), &script, deadline.saturating_duration_since(tokio::time::Instant::now()), cancelled).await {
                 Ok(r) => {

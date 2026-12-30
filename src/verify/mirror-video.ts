@@ -6,8 +6,8 @@ import { MIRROR_LAYOUT_HEARTBEAT_MS, type DisplayLayout, type LayoutEvent } from
 const CAP = "select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.099)'";
 
 export interface VideoTile { id: string; w: number; h: number }
-type Crop = [w: number, h: number, x: number, y: number];
-interface Segment { at: number; crop: Crop | null }
+export type Crop = [w: number, h: number, x: number, y: number];
+export interface Segment { at: number; crop: Crop | null }
 
 function timeline(file: string): LayoutEvent[] {
   try {
@@ -64,13 +64,15 @@ function segments(events: LayoutEvent[], tile: VideoTile, width: number, height:
   return track;
 }
 
-function filterGraph({ id, w, h }: VideoTile, track: Segment[], width: number, height: number): string {
-  const input = `[${id}-in]${CAP}`;
+/**
+ * The filters that show `track`, one part of the screen after the other, as a `w` x `h` video. A mirror frame has
+ * the video's shape and fills it; with `fit` each part keeps its own shape.
+ */
+export function cropFilters({ id, w, h }: VideoTile, track: Segment[], width: number, height: number, fit = false): string {
   const overview = `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2`;
   if (track.length === 1) {
     const crop = track[0]!.crop;
-    const fit = crop ? `crop=${crop.join(":")}:exact=1,scale=${w}:${h}` : overview;
-    return `${input},${fit},setsar=1[${id}-out]`;
+    return `${crop ? `crop=${crop.join(":")}:exact=1,${fit ? overview : `scale=${w}:${h}`}` : overview},setsar=1`;
   }
 
   // Update one crop at the original presentation time. No split/concat buffers,
@@ -81,9 +83,11 @@ function filterGraph({ id, w, h }: VideoTile, track: Segment[], width: number, h
   // Send the scale dimensions explicitly: older filter links retain their initial
   // dimensions even when the crop emits a new frame size.
   const even = (n: number) => Math.max(2, 2 * Math.floor(n / 2));
-  const size = (crop: Crop | null) => crop ? [w, h] : [
-    even(Math.min(w, h * width / height)), even(Math.min(h, w * height / width)),
-  ];
+  const size = (crop: Crop | null) => {
+    if (crop && !fit) return [w, h];
+    const [cw, ch] = crop ?? full;
+    return [even(Math.min(w, h * cw / ch)), even(Math.min(h, w * ch / cw))];
+  };
   const commands = track.slice(1).map(({ at, crop }) => {
     const [sw, sh] = size(crop);
     const cuts = (crop ?? full).map((value, i) => `${cropTarget} ${["w", "h", "x", "y"][i]} ${value}`);
@@ -92,7 +96,7 @@ function filterGraph({ id, w, h }: VideoTile, track: Segment[], width: number, h
   const initial = track[0]!.crop;
   const [sw, sh] = size(initial);
   const pad = `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:eval=frame`;
-  return `${input},sendcmd=c='${commands}',${cropTarget}=${(initial ?? full).join(":")}:exact=1,${scaleTarget}=w=${sw}:h=${sh}:eval=frame,${pad},setsar=1[${id}-out]`;
+  return `sendcmd=c='${commands}',${cropTarget}=${(initial ?? full).join(":")}:exact=1,${scaleTarget}=w=${sw}:h=${sh}:eval=frame,${pad},setsar=1`;
 }
 
 /** Align the mirror's layout timeline with the video clock and plan each cut. */
@@ -116,7 +120,7 @@ export function trackMirrorVideo(timelineFile: string, clockFile: string, prefix
       }
     }
     const planned = Array.from(track, ([at, crop]) => ({ at, crop }));
-    writeFileSync(`${prefix}-${tile.id}.filter`, filterGraph(tile, planned, width, height));
+    writeFileSync(`${prefix}-${tile.id}.filter`, `[${tile.id}-in]${CAP},${cropFilters(tile, planned, width, height)}[${tile.id}-out]`);
     if (planned.some(({ crop }) => crop === null)) writeFileSync(`${prefix}-${tile.id}.overview`, "");
   }
 }

@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { type Clip, editFilter, type Frames, firstShown, isEmpty, type Marks, planClips, readFootage, type Scan, saved } from "../src/verify/clip-plan.ts";
+import { type Clip, editFilter, type Frames, firstShown, isEmpty, type Marks, planClips, readFootage, type Scan, saved, viewFilter } from "../src/verify/clip-plan.ts";
 import { FOOTAGE, type FootageEvent } from "../src/verify/footage.ts";
 import { writeProgress } from "../src/verify/timings.ts";
 
@@ -257,4 +257,30 @@ test("the command plans a recording whose recorder writes a frame only on a chan
   const [start, length] = [Number(lines[0]![1]), Number(lines[0]![2])];
   assert.ok(start < 20 && start + length > 20.5, `the change at 20 s is in the clip: ${lines[0]!.join(" ")}`);
   near(Number(lines[2]![1]), 8, 0.4, "the whole test starts with the first picture");
+});
+
+/** A desktop in green with the app's page in red on it, then in blue at a phone's size. */
+test("the videos show the app's page alone, also after it changes its size", { skip: spawnSync("ffmpeg", ["-version"]).status !== 0 && "requires ffmpeg" }, () => {
+  const screen = { w: 640, h: 360 };
+  const view = (t: number, w: number, h: number): FootageEvent => ({ kind: "view", at: t * 1000, since: (t - 0.3) * 1000, x: 20, y: 40, w, h, screen });
+  const { views } = events(at("browser", 1), view(2, 480, 300), at("page", 2.5), view(6, 100, 200), at("closed", 9));
+  const shot = (parts: [number, number][], from: number, seek = 0) => {
+    const v = viewFilter(views!, parts, 0.2, 640, 360)!;
+    const rgb = execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=0x00ff00:s=640x360:r=10:d=12", "-vf",
+      `drawbox=20:40:480:300:red:fill:enable='lt(t,6)',drawbox=20:40:100:200:blue:fill:enable='gte(t,6)',format=yuv444p,trim=start=${seek},${v.filters},trim=start=${from},format=rgb24`, "-frames:v", "1", "-f", "rawvideo", "-"]);
+    assert.equal(rgb.length, v.w * v.h * 3);
+    const px = (x: number, y: number) => [...rgb.subarray((y * v.w + x) * 3, (y * v.w + x) * 3 + 3)].map((c) => (c > 128 ? 1 : 0)).join("");
+    return { size: [v.w, v.h], px };
+  };
+  const wide = shot([[3, 8]], 4);
+  assert.deepEqual(wide.size, [480, 300]);
+  assert.deepEqual([wide.px(4, 4), wide.px(475, 295)], ["100", "100"], "no desktop at the edges");
+  // The page changes its size at 6 s; until 6.2 s nobody can tell which it has.
+  assert.deepEqual([shot([[3, 8]], 6.1).px(4, 4), shot([[3, 8]], 6.1).px(240, 150)], ["000", "001"], "the next picture is the whole phone");
+  const phone = shot([[3, 8]], 7);
+  assert.deepEqual([phone.px(240, 150), phone.px(10, 150), phone.px(470, 150)], ["001", "000", "000"], "the phone's page stands in the middle");
+  const opening = shot([[6, 8]], 0, 6);
+  assert.deepEqual([opening.size, opening.px(4, 4), opening.px(240, 150)], [[480, 300], "000", "001"], "a clip that starts right then opens with it too");
+  assert.deepEqual(shot([[6.5, 8]], 7).size, [100, 200], "a clip of the phone alone has its size");
+  assert.equal(viewFilter(views!, [[11, 12]], 0.2, 640, 360), null, "no page is known there");
 });

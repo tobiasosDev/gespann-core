@@ -352,6 +352,16 @@ fn clips_follow_the_plan_and_fall_back_to_their_windows() {
     assert_eq!(args.trim(), format!("clip-plan {w} recording.mp4 recording.mp4.start {w}/clips.plan 40 320 180 change.mp4:change:2:30 change-flag-off.mp4:off:5:6 change-flag-on.mp4:on:20:7 --whole"));
     assert!(!std::path::Path::new(&format!("{w}/clips.plan")).exists());
 
+    // A clip with a page on the screen has the page's size; one whose page cannot be cut out shows the screen.
+    let said = run(r#"echo 'recording.mp4 6.500' > "$5"
+  printf '%s\n' '160 90' 'crop=160:90:20:40,setsar=1' > "$5.change.mp4.view"
+  printf '%s\n' '160 90' 'crop=broken' > "$5.recording.mp4.view""#, Some(&change), &[], &sizes);
+    let size = |f: &str| String::from_utf8_lossy(&sh(&format!("ffprobe -v error -show_entries stream=width,height -of csv=p=0 {}", q(&format!("{o}/{f}")))).stdout).trim().to_string();
+    assert_eq!((size("change.mp4"), size(GIF), size("recording.mp4")), ("160,90".into(), "160,90".into(), "320,180".into()), "{said}");
+    near("change.mp4", 30.0);
+    near("recording.mp4", 33.5);
+    assert!(said.contains("recording.mp4 shows the whole screen"), "{said}");
+
     // A plan that failed half way counts as none, and the job log gets the reason.
     let said = run("echo 'change.mp4 9.000 1.000 0.000 ' > \"$5\"; echo 'a warning' >&2; echo 'unknown command clip-plan' >&2; return 1;", Some(&change), &flags, &[]);
     assert!(said.contains("no clip plan: unknown command clip-plan\n") && !said.contains("planned "), "{said}");

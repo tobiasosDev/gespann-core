@@ -41,6 +41,11 @@ job log says why, and a clip keeps the window from its first check to its last. 
 then still skip long gaps between timed focus checks, and the stretches of more than two seconds in which
 nothing on the screen moved. The clip therefore says nothing about how fast the app is.
 
+The videos and the GIF show only the app's page, without the desktop or the browser's bars. `gespann batch`
+opens the browser over the whole screen, finds its page there and notes the place in `work/footage.jsonl`, again
+after each `resize`; its screenshots are cut the same way. A page smaller than the others in a clip stands in the
+middle. The mirror and a browser the tester drives by hand are shown with the whole screen.
+
 The worker saves where each focus check starts in the finished clip (`progress.chapters`). The
 run page jumps to those moments.
 
