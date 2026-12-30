@@ -500,6 +500,36 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     // is reported, when the project's recipe is still the version it started from.
     let mut keep: Option<i64> = None;
     if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
+        if let Some(skip) = pre_prepare_triage(cx, p, run, b, &first_dir, pr, &cancelled).await? {
+            if cancelled() {
+                return stop(cx, b, run).await;
+            }
+            cx.note("pre_triage.log", &format!("skipped before build: {}", skip.summary)).await;
+            let judged = json!({
+                "outcome": "SKIP",
+                "verdict": {
+                    "verdict": "SKIP",
+                    "goal": skip.goal,
+                    "summary": skip.summary,
+                    "changes": [],
+                    "checks": [],
+                    "proof": [],
+                },
+                "problems": [],
+            });
+            let files = cx.jr.step("pre_triage.files", || async { Ok(decision_files(cx, run, &judged, vec![], None)) }).await?;
+            let input = FinalInput {
+                judged: Some(judged),
+                col: Collected { files, complete: true, ..Default::default() },
+                outcome: Some("SKIP".into()),
+                notes: vec![],
+                unread: pr.unread.clone(),
+                uncollected: None,
+                recipe_patch: None,
+            };
+            save_run(cx, run, input).await?;
+            return publish_finished(cx, p, run, b, true, None).await;
+        }
         a = attempt(cx, p, run, b, &first, &dir, pr, 1, None, None, None).await?;
         first_videos = a.videos.take();
         let startup = if !a.counts && a.clean && !cancelled() { startup_failure(cx, &first)? } else { None };
@@ -1724,11 +1754,199 @@ async fn read_facts(
     })
 }
 
+/// Outcome of the lightweight pre-prepare triage when a non-UI diff needs no live copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PreTriageSkip {
+    goal: String,
+    summary: String,
+}
+
+/// True when any changed file obviously affects UI, templates, styles, static assets, or the recipe.
+/// Such PRs bypass pre-prepare triage at zero cost and go straight to building the copy.
+fn has_obvious_ui_or_recipe_file(files: &[String]) -> bool {
+    const UI_EXTS: &[&str] = &[
+        ".tsx", ".jsx", ".css", ".scss", ".sass", ".less", ".html", ".htm", ".vue", ".svelte",
+        ".astro", ".swift", ".storyboard", ".xib", ".svg", ".ejs", ".hbs", ".pug", ".twig", ".erb",
+    ];
+    const UI_SEGMENTS: &[&str] = &[
+        "public/", "views/", "templates/", "components/", "pages/", "frontend/", "web/src/",
+    ];
+    files.iter().any(|raw| {
+        let f = raw.trim().trim_start_matches('/').to_ascii_lowercase();
+        if f.is_empty() {
+            return false;
+        }
+        if f == ".gespann" || f.starts_with(".gespann/") {
+            return true;
+        }
+        if UI_EXTS.iter().any(|ext| f.ends_with(ext)) {
+            return true;
+        }
+        UI_SEGMENTS.iter().any(|seg| f.starts_with(seg) || f.contains(&format!("/{seg}")))
+    })
+}
+
+/// Parses a pre-prepare triage reply. Fail-open: only an explicit `{"decision":"skip","summary":"..."}`
+/// with a non-empty summary triggers a pre-build skip; anything else proceeds to `prepare`.
+fn parse_triage_decision(raw: &str) -> Option<PreTriageSkip> {
+    let parse_obj = |s: &str| -> Option<PreTriageSkip> {
+        let v: Value = serde_json::from_str(s.trim()).ok()?;
+        let decision = v.get("decision")?.as_str()?.trim();
+        if !decision.eq_ignore_ascii_case("skip") {
+            return None;
+        }
+        let summary = v.get("summary")?.as_str()?.trim();
+        if summary.is_empty() {
+            return None;
+        }
+        let goal = v.get("goal").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        Some(PreTriageSkip { goal: cut(goal, 300), summary: cut(summary, 600) })
+    };
+    let trimmed = raw.trim();
+    let unfenced = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|s| s.strip_suffix("```"))
+        .unwrap_or(trimmed);
+    if let Some(skip) = parse_obj(unfenced) {
+        return Some(skip);
+    }
+    for line in trimmed.lines().rev() {
+        if let Some(skip) = parse_obj(line) {
+            return Some(skip);
+        }
+    }
+    let start = trimmed.rfind('{')?;
+    let end = trimmed[start..].rfind('}')?;
+    parse_obj(&trimmed[start..=start + end])
+}
+
+/// Fast low-effort check before `prepare` on non-UI diffs so internal/ops/backend/script/deps PRs
+/// skip in ~15 seconds instead of running a 10–25 minute Docker build first. Always fail-open.
+async fn pre_prepare_triage(
+    cx: &Cx<'_>,
+    p: &Project,
+    run: &Run,
+    b: &Sbx,
+    first_dir: &str,
+    pr: &Context,
+    cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<Option<PreTriageSkip>> {
+    if !cx.ctx.cfg.pre_triage || !pr.references.is_empty() || cancelled() {
+        return Ok(None);
+    }
+    cx.jr
+        .step("pre_triage.result", || async move {
+            let sb = cx.sb();
+            let names = sb
+                .exec(
+                    &b.id,
+                    &format!(
+                        "cd {} && git -c core.quotePath=false diff --name-only {}...{}",
+                        b.repo,
+                        q(&run.base),
+                        q(&run.head)
+                    ),
+                    30,
+                )
+                .await;
+            let Ok(names) = names else { return Ok(None) };
+            if names.exit_code != Some(0) {
+                return Ok(None);
+            }
+            let files: Vec<String> = names.stdout.lines().map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+            if files.is_empty() || has_obvious_ui_or_recipe_file(&files) {
+                return Ok(None);
+            }
+            let diff = sb
+                .exec(
+                    &b.id,
+                    &format!(
+                        "cd {} && git diff --stat {}...{} && echo '---DIFF---' && git diff {}...{} | head -c 40000",
+                        b.repo,
+                        q(&run.base),
+                        q(&run.head),
+                        q(&run.base),
+                        q(&run.head)
+                    ),
+                    30,
+                )
+                .await;
+            let Ok(diff) = diff else { return Ok(None) };
+            if diff.exit_code != Some(0) || cancelled() {
+                return Ok(None);
+            }
+            let work = format!("{first_dir}/work");
+            let prompt_file = format!("{work}/triage-prompt.txt");
+            let last_file = format!("{work}/triage-last.txt");
+            let log_file = format!("{work}/triage.jsonl");
+            if sb.exec(&b.id, &format!("mkdir -p {}", q(&work)), 30).await.is_err() {
+                return Ok(None);
+            }
+            let prompt = format!(
+                "You are performing a fast pre-build triage for {repo} PR #{pr_num}.\n\
+Decide whether this PR can be SKIPPED before building and booting the test copy.\n\n\
+Rule:\n\
+- Answer SKIP ONLY when the diff changes purely internal backend, worker, CLI, ops, scripts, benchmarks, golden-run/eval harnesses, tests, CI, tooling, docs, or dependency/advisory housekeeping with NO user-observable UI change and NO user-facing API behaviour change (and CI covers it).\n\
+- Whenever there is ANY user-observable UI change, ANY user-facing API behaviour change, or ANY doubt, answer TEST.\n\
+- Do NOT run shell commands, do NOT open browsers, do NOT edit files. Reply with ONLY one raw JSON object on a single line:\n\
+  {{\"decision\":\"skip\",\"goal\":\"<one sentence>\",\"summary\":\"<1-2 sentences explaining why no UI or user-facing API behaviour changed>\"}}\n\
+  or\n\
+  {{\"decision\":\"test\",\"goal\":\"<one sentence>\"}}\n\n\
+## PR description\n{pr_text}\n\n\
+{issues_section}\
+## Changed files ({count})\n{file_list}\n\n\
+## Diff\n{diff_body}\n",
+                repo = p.repo,
+                pr_num = run.pr,
+                pr_text = cut(&pr.pr_text, 6000),
+                issues_section = if pr.issues_md.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("## Linked issues\n{}\n\n", cut(&pr.issues_md, 3000))
+                },
+                count = files.len(),
+                file_list = files.iter().take(100).cloned().collect::<Vec<_>>().join("\n"),
+                diff_body = diff.stdout,
+            );
+            if sb.write_file(&b.id, &prompt_file, prompt.as_bytes()).await.is_err() {
+                return Ok(None);
+            }
+            let Ok(agent) = agent_for(cx, p).await else { return Ok(None) };
+            let span = crate::timing::Span::start(0, "Pre-prepare triage");
+            let res = agent_step(
+                cx,
+                b,
+                p.owner_id,
+                &agent,
+                "pre_triage.signin",
+                "pre_triage.agent",
+                [&prompt_file, &last_file, &log_file],
+                "low",
+                Long { timeout: Duration::from_secs(90), cancelled, on_tick: None, done: None },
+            )
+            .await;
+            let Ok(res) = res else {
+                span.end("error");
+                return Ok(None);
+            };
+            if res.timed_out || cancelled() {
+                span.end("timeout");
+                return Ok(None);
+            }
+            let reply = sb.read_file(&b.id, &last_file).await.ok().flatten().unwrap_or(res.tail);
+            let decision = parse_triage_decision(&reply);
+            span.end(if decision.is_some() { "skip" } else { "test" });
+            Ok(decision)
+        })
+        .await
+}
+
 /// Copy up, tester, then always finish: verdict and teardown, even when the copy or the tester failed.
-#[allow(clippy::too_many_arguments)]
 /// `data`: the data script the repair wrote for this run, set up on the copy before the tester starts.
 /// `claims`: the test on the base branch, of these checks only (`on_base`), with the PR attempt dir for batch-plan reuse; leaves the run's progress alone.
 /// `settled`: what the first test settled and its dir, for a second test that runs only what the copy blocked (`settle`).
+#[allow(clippy::too_many_arguments)]
 async fn attempt(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str, dir: &str, pr: &Context, n: u32, data: Option<&str>, claims: Option<(&[Value], Option<&Value>, &str)>, settled: Option<(&Settled, &str)>) -> Result<Attempt> {
     let sb = cx.sb();
     let k = |s: &str| format!("a{n}.{s}");
@@ -3127,5 +3345,33 @@ mod fallback_tests {
         assert_eq!(tester_effort(Some(4097), false), "medium");
         assert_eq!(tester_effort(None, false), "medium");
         assert_eq!(tester_effort(Some(600), true), "medium");
+    }
+
+    #[test]
+    fn pre_triage_bypasses_ui_and_recipe_files_and_parses_fail_open() {
+        use super::{has_obvious_ui_or_recipe_file, parse_triage_decision, PreTriageSkip};
+
+        assert!(has_obvious_ui_or_recipe_file(&["web/src/App.tsx".into()]));
+        assert!(has_obvious_ui_or_recipe_file(&["styles/main.css".into()]));
+        assert!(has_obvious_ui_or_recipe_file(&["public/logo.png".into()]));
+        assert!(has_obvious_ui_or_recipe_file(&[".gespann/verify.yml".into()]));
+        assert!(has_obvious_ui_or_recipe_file(&["Bitkit/Views/Home.swift".into()]));
+        assert!(!has_obvious_ui_or_recipe_file(&[
+            "ops/restart-dev-db.sh".into(),
+            "core/src/worker.rs".into(),
+            "scripts/bench/ports.ts".into(),
+        ]));
+
+        assert_eq!(
+            parse_triage_decision(r#"{"decision":"skip","goal":"Restart dev DB","summary":"Ops script only; CI covers it."}"#),
+            Some(PreTriageSkip { goal: "Restart dev DB".into(), summary: "Ops script only; CI covers it.".into() })
+        );
+        assert_eq!(
+            parse_triage_decision("```json\n{\"decision\":\"skip\",\"goal\":\"Bump deps\",\"summary\":\"Internal lockfile update.\"}\n```"),
+            Some(PreTriageSkip { goal: "Bump deps".into(), summary: "Internal lockfile update.".into() })
+        );
+        assert_eq!(parse_triage_decision(r#"{"decision":"test","goal":"Changes checkout API"}"#), None);
+        assert_eq!(parse_triage_decision(r#"{"decision":"skip","goal":"Empty summary","summary":"   "}"#), None);
+        assert_eq!(parse_triage_decision("not json at all"), None);
     }
 }

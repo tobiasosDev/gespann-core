@@ -1503,6 +1503,17 @@ impl Db {
         Ok(self.retained_slot_ids(project_id, provider, 1)?.into_iter().next())
     }
 
+    /// True when another job of the same project is already queued and waiting for a sandbox.
+    pub(crate) fn has_queued_for_project(&self, project_id: i64, exclude_job: i64) -> Result<bool> {
+        self.with(|c| {
+            c.query_row(
+                "select exists(select 1 from jobs where project_id = ? and id != ? and status = 'queued')",
+                rusqlite::params![project_id, exclude_job],
+                |r| r.get(0),
+            )
+        })
+    }
+
     /// Moves an idle slot into the durable deletion queue without a window in which another job
     /// can take it. For legacy forks, the caller has already confirmed the provider; the binding
     /// is recorded in the deletion queue in the same transaction.
@@ -2562,6 +2573,10 @@ mod tests {
         db.bind_legacy_slot(other.id, "macos:remote:b").unwrap();
 
         assert_eq!(db.primary_slot_id(p, "linux:remote:a").unwrap(), Some(s1.id));
+        assert_eq!(db.has_queued_for_project(p, j1).unwrap(), true);
+        db.end_job(j2, "done", None).unwrap();
+        db.end_job(j3, "done", None).unwrap();
+        assert_eq!(db.has_queued_for_project(p, j1).unwrap(), false);
         assert_eq!(db.retained_slot_ids(p, "linux:remote:a", 1).unwrap(), vec![s1.id]);
         assert_eq!(db.retained_slot_ids(p, "linux:remote:a", 2).unwrap(), vec![s1.id, s2.id]);
         assert_eq!(db.retained_slot_ids(p, "macos:remote:b", 2).unwrap(), vec![other.id]);

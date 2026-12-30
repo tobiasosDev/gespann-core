@@ -989,8 +989,9 @@ async fn wait_stop(cx: &Cx<'_>, stop: &Stop) -> Option<Result<(), String>> {
     }
 }
 
-/// Only the primary slot on a multi-slot provider stays warm-idle; retained secondary slots,
-/// forks and overflow slots stop immediately so they pay no extra idle VM time and can seed caches.
+/// Only the primary slot on a multi-slot provider stays warm-idle, and only when the job built a copy
+/// (or another job of the same project is already queued). Secondary slots, forks, overflow slots,
+/// SKIP runs, conflicts, and runs that never ran `prepare` stop immediately so they pay zero idle VM time.
 fn should_stop_immediately(cx: &Cx<'_>, slot: &Slot) -> bool {
     if cx.retained_project_slots() <= 1 {
         return false;
@@ -1001,7 +1002,27 @@ fn should_stop_immediately(cx: &Cx<'_>, slot: &Slot) -> bool {
     let Ok(scope) = cx.ctx.sandbox_scope_of(cx.sb()) else {
         return true;
     };
-    !matches!(cx.ctx.db.primary_slot_id(slot.project_id, &scope), Ok(Some(primary)) if primary == slot.id)
+    if !matches!(cx.ctx.db.primary_slot_id(slot.project_id, &scope), Ok(Some(primary)) if primary == slot.id) {
+        return true;
+    }
+    if let Some(run_id) = cx.job.run_id {
+        // Another job for this project is already queued: keep the primary slot warm for instant handoff.
+        if cx.ctx.db.has_queued_for_project(slot.project_id, cx.job.id).unwrap_or(false) {
+            return false;
+        }
+        // A SKIP, merge conflict, or run that never prepared built nothing worth keeping warm-idle.
+        if let Ok(Some(run)) = cx.ctx.db.run(run_id) {
+            if run.outcome.as_deref() == Some("SKIP") || run.conflict.is_some() {
+                return true;
+            }
+        }
+        let prepared = cx.ctx.db.step_get(cx.job.id, "a1.prepare").ok().flatten().is_some()
+            || cx.ctx.db.proc_get(cx.job.id, "a1.prepare").ok().flatten().is_some();
+        if !prepared {
+            return true;
+        }
+    }
+    false
 }
 
 /// Once cleanup has failed, the slot remains reserved until the independent retry confirms it.
