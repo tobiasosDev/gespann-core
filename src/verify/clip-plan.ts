@@ -46,6 +46,8 @@ const CELL = 16;
 /** ffmpeg evaluates every cut for every frame. */
 const MAX_GAPS = 60;
 const BUDGET_MS = 90_000;
+/** Seconds kept clear of a page's change of size at most: a recorder's clock is hardly further off. */
+const MAX_MARGIN = 0.6;
 /** How far into a recording its first page is looked for. */
 const START_SCAN = 300;
 
@@ -71,7 +73,7 @@ export type Scan = (from: number, to: number) => Frames;
 interface Browser { opened: number; page?: number; closed?: number; hidden: boolean }
 interface Checked { id?: string; expect: string; state?: string; focus: boolean; times: Range[] }
 /** The app's page on the screen, in shares of its width and height. */
-export interface View { from: number; to: number; x: number; y: number; w: number; h: number }
+export interface View { since?: number; from: number; to: number; x: number; y: number; w: number; h: number }
 interface Footage { browsers: Browser[]; checks: Checked[]; views?: View[] }
 
 /** A check by its ID, which it keeps when the tester rewords it. */
@@ -95,7 +97,7 @@ export function readFootage(raw: string, epoch: number): Footage {
     if (view?.to === Infinity && (e.kind === "browser" || e.kind === "view" || e.kind === "closed")) view.to = secs(e.at);
     if (e.kind === "view") {
       const { w, h } = e.screen;
-      views.push({ from: secs(e.at), to: Infinity, x: e.x / w, y: e.y / h, w: e.w / w, h: e.h / h });
+      views.push({ ...(e.since === undefined ? {} : { since: secs(e.since) }), from: secs(e.at), to: Infinity, x: e.x / w, y: e.y / h, w: e.w / w, h: e.h / h });
     } else if (e.kind === "browser") browsers.push({ opened: secs(e.at), hidden: e.hidden === true });
     else if (e.kind === "page" && last) last.page ??= secs(e.at);
     else if (e.kind === "closed" && last) last.closed ??= secs(e.at);
@@ -392,6 +394,9 @@ export function editFilter({ gaps, holds }: Pick<ClipPlan, "gaps" | "holds">): s
  * page is known in them. A stretch without a known page (a browser the tester opened by hand) shows the screen.
  */
 export function viewFilter(views: View[], parts: Range[], slack: number, width: number, height: number): { w: number; h: number; filters: string } | null {
+  // A page takes a moment to change its size, and the clock may be off: until then the last picture stays.
+  const margin = Math.min(slack, MAX_MARGIN);
+  const still: Range[] = [];
   const crops = views.flatMap((v, i): { from: number; to: number; crop: Crop }[] => {
     const even = (n: number) => 2 * Math.floor(Math.round(n) / 2);
     const w = even(v.w * width), h = even(v.h * height);
@@ -400,8 +405,9 @@ export function viewFilter(views: View[], parts: Range[], slack: number, width: 
     if (crop[2] < 0 || crop[3] < 0) return [];
     // The clock may be off, and a closing browser stays a moment. A page that changes its size does both at once.
     const before = views[i - 1], after = views[i + 1];
-    const from = before?.to === v.from ? v.from : Math.max(v.from - slack, before ? (before.to + v.from) / 2 : 0);
-    const to = after?.from === v.to ? v.to : Math.min(v.to + slack + 1, after ? (v.to + after.from) / 2 : Infinity);
+    if (before?.to === v.from) still.push([(v.since ?? v.from) - margin, v.from + margin]);
+    const from = before?.to === v.from ? v.from + margin : Math.max(v.from - slack, before ? (before.to + v.from) / 2 : 0);
+    const to = after?.from === v.to ? v.to + margin : Math.min(v.to + slack + 1, after ? (v.to + after.from) / 2 : Infinity);
     return [{ from, to, crop }];
   });
   const seen = crops.filter((c) => parts.some(([a, b]) => c.from < b && c.to > a));
@@ -417,7 +423,9 @@ export function viewFilter(views: View[], parts: Range[], slack: number, width: 
     add(Math.max(0, c.from), c.crop);
     if (c.to < Infinity) add(c.to, null);
   }
-  return { w, h, filters: cropFilters({ id: "view", w, h }, track, width, height, true) };
+  // Some recorders write a frame only when the screen changes: the first one after a pause is repeated until then.
+  const pause = still.length ? `fps=10,select='isnan(prev_selected_t)+not(${still.map(([a, b]) => `gte(t,${a.toFixed(3)})*lt(t,${b.toFixed(3)})`).join("+")})',` : "";
+  return { w, h, filters: pause + cropFilters({ id: "view", w, h }, track, width, height, true) };
 }
 
 /** The seconds a clip is shorter than its window. */

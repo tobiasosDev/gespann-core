@@ -10,6 +10,14 @@ case "$1" in
     git_server=$!
     # A real, distinguishable host display. The built-in SSH provider starts each
     # sandbox's own Xvfb and the production shell prelude selects its DISPLAY.
+    # Give the default private display room around the batch viewport. Keep explicit sizes.
+    if grep -q 'function findPage(' /app/dist/verify/batch.js 2>/dev/null; then
+      cat > /opt/fixture/bin/Xvfb <<'SCRIPT'
+#!/bin/bash
+exec /usr/bin/Xvfb "${@/#1440x900x24/1920x1080x24}"
+SCRIPT
+      chmod +x /opt/fixture/bin/Xvfb
+    fi
     Xvfb :99 -screen 0 800x600x24 -nolisten tcp &
     for ((attempt=0; attempt<100; attempt++)); do
       if DISPLAY=:99 xdpyinfo >/dev/null 2>&1; then break; fi

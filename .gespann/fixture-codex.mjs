@@ -575,6 +575,39 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
     const ownedDisplay = captureProfile === "docker" ||
       (captureProfile === "ssh" && process.env.DISPLAY &&
         readOptional(join(homedir(), ".gespann-display"))?.trim() === process.env.DISPLAY);
+    if (demoPr && page.includes('<style id="batch-resize">')) {
+      if (!ownedDisplay || mirror || viewports.length || !displayWindow().includes("--window-size=1920,1080")) {
+        finishFixture(blockedFixture("Record the desktop and phone in one batch.", "Use the default SSH fixture with no screen sizes selected."));
+      }
+      const plan = {
+        setup: [{ action: "goto", url: "/" }],
+        checks: ["desktop", "phone"].map((id) => ({
+          id, focus: true, expect: `The ${id} page displays ${expectedHeading}.`,
+          steps: [
+            ...(id === "phone" ? [{ action: "resize", width: 390, height: 844 }] : []),
+            { action: "wait", ms: 2000 },
+          ],
+          assert: [{ selector: "h1", equals: expectedHeading }],
+          shot: `${id}.png`,
+        })),
+      };
+      const batch = spawnSync("gespann", ["batch", work, out, "--url", url, "--viewport", "1440x900"], {
+        input: JSON.stringify(plan), encoding: "utf8", timeout: 60000,
+      });
+      if (batch.error || !batch.stdout) throw batch.error ?? new Error(batch.stderr);
+      const report = JSON.parse(batch.stdout);
+      if (report.setupError || report.checks.some((check) => !check.shotOk)) {
+        finishFixture(blockedFixture("Capture both batch screenshots.", report.setupError ?? "Batch could not save both screenshots."));
+      }
+      const checks = report.checks.map(({ id, expect, result, observed, shot, shotOk }) => ({
+        id, expect, result, observed, focus: true, proof: shotOk ? [shot] : [],
+      }));
+      await waitForRelease("tester", generation);
+      finishFixture({
+        verdict: report.ok ? "PASS" : "FAIL", checks, proof: checks.flatMap((check) => check.proof),
+        summary: report.ok ? "The new heading appears on desktop and phone." : "The heading check failed during the resize test.",
+      });
+    }
     let display = "";
     if (viewports.length && captureProfile === "ssh" && ownedDisplay) {
       const info = execFileSync("xdpyinfo", [], { encoding: "utf8", timeout: 5000 });

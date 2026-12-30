@@ -14,8 +14,8 @@ export type FootageEvent =
   | { kind: "browser"; at: number; hidden?: boolean }
   /** The browser's first page has loaded, or failed to; until then it shows about:blank. */
   | { kind: "page"; at: number }
-  /** Where the app's page is on a screen of `screen` pixels, from this moment until the browser closes. The videos show only that. */
-  | { kind: "view"; at: number; x: number; y: number; w: number; h: number; screen: { w: number; h: number } }
+  /** Where the app's page is on a screen of `screen` pixels, from this moment until the browser closes. The videos show only that. `since`: when the page began to change to this size. */
+  | { kind: "view"; at: number; since?: number; x: number; y: number; w: number; h: number; screen: { w: number; h: number } }
   | { kind: "closed"; at: number };
 
 export function noteFootage(work: string, event: FootageEvent): void {

@@ -369,6 +369,9 @@ flags:
     else
       printf '%s\n' 'Skip the OpenRouter checks on this revision.'
     fi
+    if grep -q 'function findPage(' src/verify/batch.ts 2>/dev/null; then
+      printf '%s\n' 'For batch recording, clear demo Screen sizes, choose Use bordered page for batch resize on local PR #42 and test it in Default fixture. Inspect both PNGs, the clip and the comment GIF. See NOTES.md.'
+    fi
     if [ -f src/verify/sizes.ts ] && [ -f src/verify/mirror.ts ]; then
       printf '%s\n' 'For per-size screenshots and recordings, use the Built-in SSH profile (or External worker on Rust-only revisions), select Small phone and Large desktop, and choose Use PR without flag changes on the local PR #42 page. Run PR #42 and inspect its media and PR comment. See NOTES.md.'
     elif [ -f src/verify/mirror.ts ]; then

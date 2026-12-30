@@ -1639,19 +1639,26 @@ export async function runBatch(
 
   const found = headless || onMirror || !process.env.DISPLAY ? null : await findPage(driver);
   let shownPage: Box | undefined;
-  const notePage = (width: number, height: number) => {
+  const notePage = (width: number, height: number, since?: number) => {
     if (!found) return;
     const { x, y, screen } = found;
     shownPage = { x, y, w: Math.min(width, screen.w - x), h: Math.min(height, screen.h - y) };
-    noteFootage(work, { kind: "view", at: Date.now(), ...shownPage, screen });
+    noteFootage(work, { kind: "view", at: Date.now(), ...(since === undefined ? {} : { since }), ...shownPage, screen });
   };
   notePage(viewport.width, viewport.height);
 
   let paged = false;
   const run = async (step: BatchStep): Promise<unknown> => {
     try {
+      const since = Date.now();
       const value = await runOneStep(driver, step, baseUrl, prepared.url, work, timeoutMs);
-      if (step.action === "resize" && step.width && step.height) notePage(step.width, step.height);
+      if (found && step.action === "resize" && step.width && step.height) {
+        await driver.evaluate(WAIT_PAINT_RAF_JS).catch(() => {});
+        await new Promise((r) => setTimeout(r, 150));
+        notePage(step.width, step.height, since);
+        // The videos hold their picture while the page changes its size: nothing else happens until then.
+        await new Promise((r) => setTimeout(r, 500));
+      }
       return value;
     } finally {
       // A page that failed to load is on the screen too, and is what the check found.

@@ -748,7 +748,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         } else if (hasBaseControl && (baseAction === "arm" || baseAction === "disarm")) {
           if (baseAction === "arm") writeFileSync(failBaseReadFile, "1");
           else rmSync(failBaseReadFile, { force: true });
-        } else if (hasSizeControl && ["without", "with"].includes(form.get("fixture-flag"))) {
+        } else if (hasSizeControl && ["without", "with", "batch"].includes(form.get("fixture-flag"))) {
           const before = pr.head.sha;
           pr.head.sha = pushDemoHead(before, false, form.get("fixture-flag"));
           ci.remember(pull.id, pr.head.sha, true);
@@ -847,7 +847,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
         ${baseControls}
         ${supportsFork && pull === demoPull ? `<section><h2>Fork fixture</h2><p>Head repository: ${escape(pr.head.repo.full_name)}; author association: ${escape(pr.author_association)}.</p><form method="post" action="${pullPath}"><button name="fork" value="branch">Use branch PR</button><button name="fork" value="trusted">Use fork with trusted author</button><button name="fork" value="untrusted">Use fork with untrusted author</button></form></section>` : ""}
         ${supportsFork && existsSync("/app/dist/server/scan.js") && pull === demoPull ? `<section><h2>Fork scan fixture</h2><p>Push a new head with a selectable diff.</p><form method="post" action="${pullPath}"><button name="scan" value="clean">Push clean diff</button><button name="scan" value="suspicious">Push suspicious diff</button><button name="scan" value="malicious">Push malicious diff</button></form></section>` : ""}
-        ${hasSizeControl ? `<form method="post" action="${pullPath}"><p>Choose the PR change for screen-size or flag-state media.</p><button name="fixture-flag" value="without">Use PR without flag changes</button> <button name="fixture-flag" value="with">Restore flag changes</button></form>` : ""}
+        ${hasSizeControl ? `<form method="post" action="${pullPath}"><p>Choose the PR change for screen-size or flag-state media.</p><button name="fixture-flag" value="without">Use PR without flag changes</button> ${existsSync("/app/dist/verify/batch.js") ? '<button name="fixture-flag" value="batch">Use bordered page for batch resize</button> ' : ""}<button name="fixture-flag" value="with">Restore flag changes</button></form>` : ""}
         ${hasAccessControl ? `<form method="post" action="${pullPath}"><p>PR #42 initially leaves the provider client unchanged.</p><button name="push" value="provider">Change provider client</button></form>` : ""}
         ${prControls}
         ${testControls}

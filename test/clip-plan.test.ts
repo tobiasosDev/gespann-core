@@ -262,7 +262,7 @@ test("the command plans a recording whose recorder writes a frame only on a chan
 /** A desktop in green with the app's page in red on it, then in blue at a phone's size. */
 test("the videos show the app's page alone, also after it changes its size", { skip: spawnSync("ffmpeg", ["-version"]).status !== 0 && "requires ffmpeg" }, () => {
   const screen = { w: 640, h: 360 };
-  const view = (t: number, w: number, h: number): FootageEvent => ({ kind: "view", at: t * 1000, x: 20, y: 40, w, h, screen });
+  const view = (t: number, w: number, h: number): FootageEvent => ({ kind: "view", at: t * 1000, since: (t - 0.3) * 1000, x: 20, y: 40, w, h, screen });
   const { views } = events(at("browser", 1), view(2, 480, 300), at("page", 2.5), view(6, 100, 200), at("closed", 9));
   const shot = (parts: [number, number][], from: number) => {
     const v = viewFilter(views!, parts, 0.2, 640, 360)!;
@@ -275,6 +275,8 @@ test("the videos show the app's page alone, also after it changes its size", { s
   const wide = shot([[3, 8]], 4);
   assert.deepEqual(wide.size, [480, 300]);
   assert.deepEqual([wide.px(4, 4), wide.px(475, 295)], ["100", "100"], "no desktop at the edges");
+  // The page changes its size at 6 s; until 6.2 s nobody can tell which it has.
+  assert.deepEqual([shot([[3, 8]], 6.1).px(4, 4), shot([[3, 8]], 6.1).px(240, 150)], ["000", "001"], "the next picture is the whole phone");
   const phone = shot([[3, 8]], 7);
   assert.deepEqual([phone.px(240, 150), phone.px(10, 150), phone.px(470, 150)], ["001", "000", "000"], "the phone's page stands in the middle");
   assert.deepEqual(shot([[6.5, 8]], 7).size, [100, 200], "a clip of the phone alone has its size");
