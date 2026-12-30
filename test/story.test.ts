@@ -95,13 +95,14 @@ test("a line plays from its first moment, one that does not work from where it b
   assert.equal(storyOf(run(checks, { changes }, chapters)).start, 7);
   const start = (...live: object[]) => {
     const r = run(checks, { changes }, chapters);
-    (r.progress as { checks?: object[] }).checks = live;
+    Object.assign(r.progress as object, { checks: live, attempt: 2 });
     return storyOf(r).start;
   };
   const first = { expect: "x", result: "pass", focus: true, started: "2026-12-30T06:00:10Z", at: "2026-12-30T06:00:12Z" };
   const fast = { expect: "Fast", result: "pass", focus: true };
   assert.equal(start({ ...fast, at: "2026-12-30T06:00:10Z" }, first), 0, "a check whose start nobody saw is on the screen before the first moment");
   assert.equal(start(first, { ...fast, at: "2026-12-30T06:00:14Z" }), 7, "one after it hides nothing");
+  assert.equal(start(), 0, "a second test that never ran keeps the first one's clip");
   assert.equal(start({ expect: "Another test's", result: "pass" }), 0, "the clip is the first test's, and what it left out is not known");
   assert.deepEqual(at(run(checks, { changes })), [null, null, null], "no chapters, no moments");
   assert.deepEqual(at(run(checks, { changes }, chapters, ["recording.mp4"])), [null, null, null], "the clip is gone, and its moments with it");
