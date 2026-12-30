@@ -574,6 +574,8 @@ login: { path: /login, user: dev@example.test, password: pw }
   const setup = setupPrompt({ repo: "o/r", repoDir: "/r", projectDir: "/p", criteria: "" });
   assert.match(setup, /NOTES\.md: .* which user flows the repo's own end-to-end tests cover and whether CI runs them on every PR/);
   assert.match(setup, /CHECKS\.md: .*Leave out sign-in on its own and smoke tests of flows the repo's own end-to-end tests already cover/);
+  assert.match(setup, /git rev-parse HEAD:<dir>/);
+  assert.match(setup, /fixed path under `\$GESPANN_WORK` \(not a random `mktemp -d`/);
   assert.match(suggestPrompt("o/r", "/r", "/out", ""), /Leave out sign-in on its own/);
 });
 
