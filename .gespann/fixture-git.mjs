@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
-import { performancePr } from "./fixture-goal.mjs";
+import { benchmarkSkipPr, performancePr, preTriageSkipPr } from "./fixture-goal.mjs";
 import { requestSpeedBaseDelay, requestSpeedFile, requestSpeedPulls, requestSpeedSource, requestSpeedSupported } from "./fixture-request-speed.mjs";
 import { smokeFiles } from "./fixture-ci.mjs";
 import { mixedRepairPages, mixedRepairPr, mixedRepairSupported, releaseSummary, repoRecipeRepairPr, setupReleaseFile, setupRepairPr, setupRepairSupported, startupRecipe, startupRepairPr } from "./fixture-repair.mjs";
@@ -184,7 +184,7 @@ function seedScenarioPulls(base, dataHead) {
       },
     });
   }
-  scenarios.push(performancePr);
+  scenarios.push(performancePr, benchmarkSkipPr, preTriageSkipPr);
   if (requestSpeedSupported) scenarios.push(...requestSpeedPulls);
   const root = git([...args, "ls-tree", base]).split("\n");
   return Object.fromEntries(scenarios.map(({ number, title, files }) => {

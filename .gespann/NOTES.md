@@ -360,6 +360,12 @@ On revisions with repository roles, use the Default fixture and project 1. All G
 - As `acceptance-writer` (GitHub push without admin), start PR #42. Create release notes covering 2026-11-20 and publish them. Project setup and adding extra-demo require admin.
 - Open `/fixture/upgrade-session` to restore an authenticated pre-upgrade writer with an unknown grant. Without signing in, open project 1 and start PR #42. Reload and verify writer access persists and setup stays read-only. Restart the copy to seed another unresolved session.
 
+### Pre-boot non-runtime skip and pre-prepare triage
+
+In the default fixture with local Codex:
+- Test demo PR #60 (**Benchmark port parsing**, changing only `bench/ports.ts` with passing CI and no labels) from `/projects/1/runs`. Confirm it finishes as **SKIP** without starting a sandbox (`Queue wait`, `Upstream CI`, `Publish check`).
+- Test demo PR #61 (**Restart the development database**, changing only `ops/restart-dev-db.sh` with passing CI and no labels) from `/projects/1/runs`. The local Codex fixture answers pre-prepare triage with a `skip` decision; confirm **SKIP** and the explanation about the local database restart script are published before Copy up (`Prepare` never runs).
+
 ## iOS Setup on a symlinked Mac home
 
 Choose **HTTP sandbox service** at `/fixture/profiles`, sign in as `acceptance-tester`, and open **Setup** for `gespann-demo` (project 1). Select **iOS app** and start Setup. Check the Setup log for **Codex: Prepared the local demo recipe.** and wait for **Recipe ready**. The simulated Mac puts each home under `/tmp/gespann`, a symlink to the profile's persistent drive. Fixture Codex refuses symlinks in its output path. This exercises Setup without Xcode or a simulator. Set `MACOS_SANDBOX_JSON` to an object with `url` and `token` for a real remote Mac service. `CODEX_AUTH_JSON` selects real Codex.

@@ -8,7 +8,7 @@ import { createCiFixture } from "./github-ci-history.mjs";
 import { mediaPulls } from "./fixture-media.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
 import { redisDemo } from "./fixture-setup.mjs";
-import { performancePr } from "./fixture-goal.mjs";
+import { benchmarkSkipPr, performancePr, preTriageSkipPr } from "./fixture-goal.mjs";
 import { requestSpeedPulls } from "./fixture-request-speed.mjs";
 import { beforeAfterMode, checkoutModes } from "./fixture-checkout.mjs";
 import { quoteScenarios } from "./fixture-quote.mjs";
@@ -160,7 +160,7 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   });
   const [demoPull, ...otherPulls] = pulls;
   const quotePulls = new Map(quoteScenarios.filter(({ number }) => commits.quoteHeads[number]).map((scenario) => [scenario.number, scenario]));
-  const scenarioPulls = new Map([mixedRepairPr, setupRepairPr, repoRecipeRepairPr, startupRepairPr, performancePr, ...requestSpeedPulls].filter(({ number }) => commits.scenarioHeads[number]).map((scenario) => [scenario.number, scenario]));
+  const scenarioPulls = new Map([mixedRepairPr, setupRepairPr, repoRecipeRepairPr, startupRepairPr, performancePr, benchmarkSkipPr, preTriageSkipPr, ...requestSpeedPulls].filter(({ number }) => commits.scenarioHeads[number]).map((scenario) => [scenario.number, scenario]));
   for (const { id, pr } of pulls) {
     ci.remember(id, commits.base);
     ci.remember(id, pr.base.sha);
@@ -168,6 +168,9 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
   }
   for (const head of [commits.operatorHead, commits.dataHead, commits.release, ...Object.values(commits.quoteHeads), ...Object.values(commits.scenarioHeads)]) {
     ci.remember(demoPull.id, head);
+  }
+  for (const pr of [benchmarkSkipPr, preTriageSkipPr]) {
+    ci.remember(demoPull.id, commits.scenarioHeads[pr.number], true);
   }
   for (const repo of repositories) {
     if (typeof saved.visibility?.[repo.full_name] === "boolean") repo.private = saved.visibility[repo.full_name];

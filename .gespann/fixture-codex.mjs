@@ -13,7 +13,7 @@ import { appGeneration, failingDemoTestFile, readOptional, waitForRelease } from
 import { captureMirror, captureViewport, displayWindow, requestedScreens } from "./viewport-proof.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
 import { setupKitNames } from "./fixture-setup.mjs";
-import { blockedFixture, goalPromptGap, performancePr, readHeadingGoal, readPerformanceGoal, testsDemoPr, testsHeadingFixture } from "./fixture-goal.mjs";
+import { blockedFixture, goalPromptGap, performancePr, preTriageSkipPr, readHeadingGoal, readPerformanceGoal, testsDemoPr, testsHeadingFixture } from "./fixture-goal.mjs";
 import { requestSpeedDetail, requestSpeedPath, requestSpeedPulls, requestSpeedSupported, requestSpeedWhat } from "./fixture-request-speed.mjs";
 import { beforeAfterMode, checkoutExpect, checkoutModes, observeCheckout } from "./fixture-checkout.mjs";
 import { cloudIssue } from "./jira-cloud-fixture.mjs";
@@ -372,6 +372,17 @@ if (args[0] === "app-server") {
     } else {
       throw new Error(`Unsupported Lite fixture Codex job: ${job}`);
     }
+    process.exit(0);
+  }
+  if (job === "triage-last.txt") {
+    const prompt = readFileSync(0, "utf8");
+    const internal = prompt.includes(`acceptance-fixture/gespann-demo PR #${preTriageSkipPr.number}.`) &&
+      prompt.includes("ops/restart-dev-db.sh");
+    reply(JSON.stringify(internal ? {
+      decision: "skip",
+      goal: "Make it easier to restart the development database.",
+      summary: "Only the local database restart script changed. It has no effect on the UI or public API.",
+    } : { decision: "test", goal: "Check the change on the running copy." }) + "\n");
     process.exit(0);
   }
   const openRouter = await requestOpenRouterAction(args.slice(1), job);
