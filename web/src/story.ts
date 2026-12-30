@@ -72,7 +72,7 @@ export function storyOf(r: Pick<RunDetail, "verdict" | "files" | "progress">): S
   const live = r.progress?.checks ?? [];
   const seen = live.flatMap((c) => (c.focus && c.result && c.started ? [c.started] : [])).sort()[0] ?? "";
   const hidden = live.some((c) => c.focus && c.result && !c.started && (c.at ?? "") <= seen);
-  const older = (live.length > 0 || (r.progress?.attempt ?? 1) > 1) && !live.some((c) => chapters.some((x) => same(x.expect) === same(c.expect)));
+  const older = (live.length > 0 || (r.progress?.attempt ?? 1) > 1) && !live.some((c) => c.result && chapters.some((x) => same(x.expect) === same(c.expect)));
   const start = chapters.length && !hidden && !older ? Math.min(...chapters.map((x) => x.ms)) : 0;
   /**
    * The clip may come from either test of the run, and both number their checks on their own: the text decides, and
