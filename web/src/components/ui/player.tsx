@@ -123,6 +123,10 @@ export function ChapterPlayer({
     el.defaultPlaybackRate = rate;
     if (el.playbackRate !== rate) el.playbackRate = rate;
   };
+  /** The browser's own controls (full screen, a retry) can go before the start. A jump lands a little beside its time. */
+  const keepStart = (el: HTMLVideoElement) => {
+    if (el.currentTime < skip - 0.1) el.currentTime = skip;
+  };
   const nextSpeed = () => {
     const next = SPEEDS[(SPEEDS.indexOf(speed) + 1) % SPEEDS.length] ?? 1;
     setSpeed(next);
@@ -133,7 +137,7 @@ export function ChapterPlayer({
     if (!el) return;
     setOpened(true);
     // The browser's own play button starts where the video stands.
-    if (el.currentTime < skip) el.currentTime = skip;
+    keepStart(el);
     // An iPhone puts only the video itself in full screen, by its own call.
     if (typeof el.requestFullscreen === "function") void el.requestFullscreen().catch(() => undefined);
     else el.webkitEnterFullscreen?.();
@@ -184,7 +188,9 @@ export function ChapterPlayer({
           }}
           onDurationChange={(e) => Number.isFinite(e.currentTarget.duration) && setLength(Math.max(0, e.currentTarget.duration - skip))}
           onTimeUpdate={(e) => opened && moved(Math.max(0, e.currentTarget.currentTime - skip))}
+          onSeeking={(e) => opened && keepStart(e.currentTarget)}
           onPlay={(e) => {
+            keepStart(e.currentTarget);
             setRate(e.currentTarget, speed);
             setOpened(true);
             setPlaying(true);

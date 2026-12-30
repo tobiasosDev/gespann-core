@@ -118,6 +118,9 @@ test("the video starts at the first change, without the logo and the browser bef
   const first = page.locator("main video").evaluate((v) => new Promise((done) => v.addEventListener("playing", () => done(v.currentTime), { once: true })));
   await page.getByRole("button", { name: "Watch the change" }).click();
   expect(await first).toBeGreaterThanOrEqual(0.4);
+  // As the browser's own bar in full screen would.
+  const back = await page.locator("main video").evaluate((v) => new Promise((done) => { v.pause(); v.currentTime = 0; setTimeout(() => done(v.currentTime), 300); }));
+  expect(back).toBeGreaterThanOrEqual(0.3);
   await expect(rows(page).nth(0).getByRole("button")).toHaveAttribute("aria-current", "true");
 });
 
