@@ -50,6 +50,7 @@ export function RunStory({ r, story, src, quiet }: { r: RunDetail; story: Story;
         action={source.chapters || source.state ? "Watch the change" : "Watch the test"}
         quiet={quiet}
         startAt={startAt}
+        skip={source.chapters ? story.start : 0}
         onChapter={(i) => {
           const rows = moments[i]?.rows ?? [];
           setChapter((rows.find((x) => x.key === asked.current) ?? rows[0])?.key ?? null);

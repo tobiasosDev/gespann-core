@@ -15,7 +15,7 @@ export interface StoryRow {
   title: string;
   detail: string | null;
   state: StoryState;
-  /** Seconds into the clip of the change; null when the video has no moment for it. */
+  /** Seconds into the clip of the change, from `Story.start`; null when the video has no moment for it. */
   at: number | null;
   /** The card or row of its first check that did not pass, else of its first check: the link when there is no moment. */
   item: string | null;
@@ -28,6 +28,8 @@ export interface Story {
   rows: StoryRow[];
   /** The screen sizes the first change that does not work names: the page shows that size first. */
   sizes: Size[];
+  /** Seconds of the clip of the change before its first check (the logo, a browser that opens): the page never plays them. */
+  start: number;
 }
 
 /** The screenshot a video opens with, and the part of it to close in on. */
@@ -65,6 +67,7 @@ export function storyOf(r: Pick<RunDetail, "verdict" | "files" | "progress">): S
   const v = r.verdict?.verdict;
   const checks = v?.checks ?? [];
   const chapters = r.files.includes(CLIP) ? (r.progress?.chapters ?? []) : [];
+  const start = chapters.length ? Math.min(...chapters.map((x) => x.ms)) : 0;
   /**
    * The clip may come from either test of the run, and both number their checks on their own: the text decides, and
    * the ID only where no other check has the chapter's text (the tester reworded this one).
@@ -79,7 +82,7 @@ export function storyOf(r: Pick<RunDetail, "verdict" | "files" | "progress">): S
     // A change that does not work leads to the check that says so; one that works starts where it is first shown.
     const lead = state === "works" || state === "untested" ? own : own.filter((i) => stateOf(checks[i] as Check) === state);
     const moments = lead.map((i) => momentOf(checks[i] as Check)).filter((ms): ms is number => ms !== null);
-    return { key, title, detail, state, at: moments.length ? Math.min(...moments) / 1000 : null, item: lead[0] === undefined ? null : `check-${lead[0] + 1}` };
+    return { key, title, detail, state, at: moments.length ? (Math.min(...moments) - start) / 1000 : null, item: lead[0] === undefined ? null : `check-${lead[0] + 1}` };
   };
 
   // Lines of runs from before changes named their checks say nothing about how they went: the focus checks do.
@@ -119,7 +122,7 @@ export function storyOf(r: Pick<RunDetail, "verdict" | "files" | "progress">): S
 
   const broken = rows.find((x) => x.state === "broken" && x.item?.startsWith("check-"));
   const first = broken && checks[Number(broken.item?.slice(6)) - 1];
-  return { headline: v?.headline?.trim() || null, lead: v?.lead?.trim() || null, rows, sizes: first ? sizesNamed(first.expect, first.observed) : [] };
+  return { headline: v?.headline?.trim() || null, lead: v?.lead?.trim() || null, rows, sizes: first ? sizesNamed(first.expect, first.observed) : [], start: start / 1000 };
 }
 
 /**

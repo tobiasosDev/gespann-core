@@ -5,6 +5,7 @@
 - The run page opens with what the PR is about: a headline in plain words, one video, and a line per change that says whether it works and plays the video from its moment. A change nobody tested says so. The checks, the test setup and the log are folded below.
 - The video of the change shows only the change: no empty browser tab, no desktop, no waiting. The result of each check stays on screen long enough to read, and a check the tester repeated out of sight is shown from the time it was visible.
 - Jumping in a run's video works the first time someone opens it. Behind a CDN and a compressing reverse proxy, every jump went back to the start.
+- The video of the change starts at the first change on the run page: the logo and anything else before it are skipped, and the times count from there.
 - On a computer, the run page loads videos completely before you play them, so they play and jump without buffering. Files over 32 MB still stream.
 - A server module can add building blocks: stand-ins for outside services that recipes name in `uses`. A call a stand-in does not cover fails and blocks the run instead of passing. ([docs/kits.md](docs/kits.md#blocks-from-the-host))
 - The run page, the PR comment and `get_run` also name the `mail` and `oauth` building blocks as fakes.

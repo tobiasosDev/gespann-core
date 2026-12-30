@@ -88,7 +88,7 @@ test("a line plays the video from its moment and is marked while it runs", async
   await open(page, context, demo, demo.seeded.fail);
   await loaded(page);
   const second = rows(page).nth(1).getByRole("button");
-  await expect(second).toContainText("Play from 0:01");
+  await expect(second).toContainText("Play from 0:00");
   await second.click();
   await expect.poll(() => time(page)).toBeGreaterThanOrEqual(1.1);
   await expect(second).toHaveAttribute("aria-current", "true");
@@ -104,11 +104,21 @@ test("the bar works by keyboard and says which change it stands on", async ({ pa
   const bar = page.getByRole("slider", { name: "Position in the video" });
   await bar.focus();
   await page.keyboard.press("ArrowRight");
-  await expect(bar).toHaveAttribute("aria-valuetext", "0:02 of 0:02: The total falls");
+  await expect(bar).toHaveAttribute("aria-valuetext", "0:01 of 0:01: The total falls");
   await page.keyboard.press("ArrowLeft");
-  await expect(bar).toHaveAttribute("aria-valuetext", "0:00 of 0:02");
+  await expect(bar).toHaveAttribute("aria-valuetext", "0:00 of 0:01: The cart takes a coupon");
   await page.getByRole("button", { name: /^Speed 1 times/ }).click();
   expect(await page.locator("main video").evaluate((v) => v.playbackRate)).toBe(1.5);
+});
+
+test("the video starts at the first change, without the logo and the browser before it", async ({ page, context, demo }) => {
+  await open(page, context, demo, demo.seeded.pass);
+  await loaded(page);
+  await expect(rows(page).nth(0).getByRole("button")).toContainText("Play from 0:00");
+  const first = page.locator("main video").evaluate((v) => new Promise((done) => v.addEventListener("playing", () => done(v.currentTime), { once: true })));
+  await page.getByRole("button", { name: "Watch the change" }).click();
+  expect(await first).toBeGreaterThanOrEqual(0.4);
+  await expect(rows(page).nth(0).getByRole("button")).toHaveAttribute("aria-current", "true");
 });
 
 test("the whole test is one choice away, and a line leads back to the change", async ({ page, context, demo }) => {

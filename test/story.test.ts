@@ -91,7 +91,8 @@ test("a line plays from its first moment, one that does not work from where it b
   const chapters = [{ id: "a", expect: "x", ms: 7000 }, { id: "b", expect: "x", ms: 62_800 }, { expect: "  check  C ", ms: 9500 }];
   const changes = [{ title: "one", checks: ["c", "a"] }, { title: "two", checks: ["a", "b"] }, { title: "three", checks: ["c"] }];
   const at = (r: RunDetail) => storyOf(r).rows.map((x) => x.at);
-  assert.deepEqual(at(run(checks, { changes }, chapters)), [7, 62.8, 9.5], "a chapter without an ID goes by its text");
+  assert.deepEqual(at(run(checks, { changes }, chapters)), [0, 55.8, 2.5], "a chapter without an ID goes by its text, and what comes before the first check does not count");
+  assert.equal(storyOf(run(checks, { changes }, chapters)).start, 7);
   assert.deepEqual(at(run(checks, { changes })), [null, null, null], "no chapters, no moments");
   assert.deepEqual(at(run(checks, { changes }, chapters, ["recording.mp4"])), [null, null, null], "the clip is gone, and its moments with it");
 });
@@ -149,15 +150,15 @@ test("a change no check shows keeps its line, and a list without a failure never
 test("after a second test a moment belongs to the check with its text, not to another one with its ID", () => {
   const checks = [check("a", "pass"), { ...check("a-2", "pass"), expect: "The mail arrives" }];
   const changes = [{ title: "one", checks: ["a"] }, { title: "two", checks: ["a-2"] }];
-  assert.deepEqual(storyOf(run(checks, { changes }, [{ id: "a", expect: "The mail arrives", ms: 5000 }])).rows.map((x) => x.at), [null, 5]);
-  assert.deepEqual(storyOf(run(checks, { changes }, [{ id: "a", expect: "Reworded since", ms: 5000 }])).rows.map((x) => x.at), [5, null]);
+  assert.deepEqual(storyOf(run(checks, { changes }, [{ id: "a", expect: "The mail arrives", ms: 5000 }])).rows.map((x) => x.at), [null, 0]);
+  assert.deepEqual(storyOf(run(checks, { changes }, [{ id: "a", expect: "Reworded since", ms: 5000 }])).rows.map((x) => x.at), [0, null]);
 });
 
 test("two changes with one moment are one part of the bar, in the worse state", () => {
   const checks = [check("a", "pass"), check("b", "fail"), check("c", "pass")];
   const chapters = [{ id: "a", expect: "Check a", ms: 5000 }, { id: "b", expect: "Check b", ms: 5000 }, { id: "c", expect: "Check c", ms: 1000 }];
   const s = storyOf(run(checks, { changes: ["a", "b", "c"].map((id) => ({ title: id, checks: [id] })) }, chapters));
-  assert.deepEqual(momentsOf(s.rows).map((m) => [m.at, m.rows.map((x) => x.title), m.state]), [[1, ["c"], "works"], [5, ["a", "b"], "broken"]]);
+  assert.deepEqual(momentsOf(s.rows).map((m) => [m.at, m.rows.map((x) => x.title), m.state]), [[0, ["c"], "works"], [4, ["a", "b"], "broken"]]);
 });
 
 test("the close-up holds the area, stays inside the image and never magnifies a small area too far", () => {

@@ -187,7 +187,7 @@ export function Run({ id }: { id: number }) {
   /** The tester's report leads the page: what the PR is about, the video, a line per change. Not when nothing was judged. */
   const reported = !live && !conflict && (!!v || (band.key !== "error" && r.files.length > 0));
   // A report gespann did not accept is the tester's claim: its video stands, its words and marks do not.
-  const story: Story = band.form === "untested" ? { headline: null, lead: null, rows: [], sizes: [] } : storyOf(r);
+  const story: Story = band.form === "untested" ? { headline: null, lead: null, rows: [], sizes: [], start: 0 } : storyOf(r);
   const hasVideo = sourcesOf(r.files, r.base_ref).length > 0;
   const livePlan = r.status === "running" && r.progress?.checks.length ? r.progress : null;
   const logLines = r.log.split("\n").filter(Boolean);
