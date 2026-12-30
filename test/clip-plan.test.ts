@@ -264,10 +264,10 @@ test("the videos show the app's page alone, also after it changes its size", { s
   const screen = { w: 640, h: 360 };
   const view = (t: number, w: number, h: number): FootageEvent => ({ kind: "view", at: t * 1000, since: (t - 0.3) * 1000, x: 20, y: 40, w, h, screen });
   const { views } = events(at("browser", 1), view(2, 480, 300), at("page", 2.5), view(6, 100, 200), at("closed", 9));
-  const shot = (parts: [number, number][], from: number) => {
+  const shot = (parts: [number, number][], from: number, seek = 0) => {
     const v = viewFilter(views!, parts, 0.2, 640, 360)!;
     const rgb = execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=0x00ff00:s=640x360:r=10:d=12", "-vf",
-      `drawbox=20:40:480:300:red:fill:enable='lt(t,6)',drawbox=20:40:100:200:blue:fill:enable='gte(t,6)',format=yuv444p,${v.filters},trim=start=${from},format=rgb24`, "-frames:v", "1", "-f", "rawvideo", "-"]);
+      `drawbox=20:40:480:300:red:fill:enable='lt(t,6)',drawbox=20:40:100:200:blue:fill:enable='gte(t,6)',format=yuv444p,trim=start=${seek},${v.filters},trim=start=${from},format=rgb24`, "-frames:v", "1", "-f", "rawvideo", "-"]);
     assert.equal(rgb.length, v.w * v.h * 3);
     const px = (x: number, y: number) => [...rgb.subarray((y * v.w + x) * 3, (y * v.w + x) * 3 + 3)].map((c) => (c > 128 ? 1 : 0)).join("");
     return { size: [v.w, v.h], px };
@@ -279,6 +279,8 @@ test("the videos show the app's page alone, also after it changes its size", { s
   assert.deepEqual([shot([[3, 8]], 6.1).px(4, 4), shot([[3, 8]], 6.1).px(240, 150)], ["000", "001"], "the next picture is the whole phone");
   const phone = shot([[3, 8]], 7);
   assert.deepEqual([phone.px(240, 150), phone.px(10, 150), phone.px(470, 150)], ["001", "000", "000"], "the phone's page stands in the middle");
+  const opening = shot([[6, 8]], 0, 6);
+  assert.deepEqual([opening.size, opening.px(4, 4), opening.px(240, 150)], [[480, 300], "000", "001"], "a clip that starts right then opens with it too");
   assert.deepEqual(shot([[6.5, 8]], 7).size, [100, 200], "a clip of the phone alone has its size");
   assert.equal(viewFilter(views!, [[11, 12]], 0.2, 640, 360), null, "no page is known there");
 });

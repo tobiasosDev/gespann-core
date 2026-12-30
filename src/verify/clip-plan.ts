@@ -424,7 +424,7 @@ export function viewFilter(views: View[], parts: Range[], slack: number, width: 
     if (c.to < Infinity) add(c.to, null);
   }
   // Some recorders write a frame only when the screen changes: the first one after a pause is repeated until then.
-  const pause = still.length ? `fps=10,select='isnan(prev_selected_t)+not(${still.map(([a, b]) => `gte(t,${a.toFixed(3)})*lt(t,${b.toFixed(3)})`).join("+")})',` : "";
+  const pause = still.length ? `fps=10,select='not(${still.map(([a, b]) => `gte(t,${a.toFixed(3)})*lt(t,${b.toFixed(3)})`).join("+")})',` : "";
   return { w, h, filters: pause + cropFilters({ id: "view", w, h }, track, width, height, true) };
 }
 
