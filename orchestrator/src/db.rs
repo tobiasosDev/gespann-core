@@ -2573,10 +2573,10 @@ mod tests {
         db.bind_legacy_slot(other.id, "macos:remote:b").unwrap();
 
         assert_eq!(db.primary_slot_id(p, "linux:remote:a").unwrap(), Some(s1.id));
-        assert_eq!(db.has_queued_for_project(p, j1).unwrap(), true);
+        assert!(db.has_queued_for_project(p, j1).unwrap());
         db.end_job(j2, "done", None).unwrap();
         db.end_job(j3, "done", None).unwrap();
-        assert_eq!(db.has_queued_for_project(p, j1).unwrap(), false);
+        assert!(!db.has_queued_for_project(p, j1).unwrap());
         assert_eq!(db.retained_slot_ids(p, "linux:remote:a", 1).unwrap(), vec![s1.id]);
         assert_eq!(db.retained_slot_ids(p, "linux:remote:a", 2).unwrap(), vec![s1.id, s2.id]);
         assert_eq!(db.retained_slot_ids(p, "macos:remote:b", 2).unwrap(), vec![other.id]);
