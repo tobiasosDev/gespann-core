@@ -2,6 +2,7 @@
 //! of jobs at once, and a full one holds up nobody on another.
 
 mod core_fake;
+mod support;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -320,12 +321,10 @@ async fn start_with_stub(
     provider: &str,
     script: &str,
 ) -> (Db, tokio::process::Child) {
-    use std::os::unix::fs::PermissionsExt;
     let bin_dir = dir.path().join("bin");
     std::fs::create_dir(&bin_dir).unwrap();
     let bin = bin_dir.join(provider);
-    std::fs::write(&bin, format!("#!/bin/sh\n{script}")).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    support::write_executable(&bin, &format!("#!/bin/sh\n{script}"));
     let db = file_db(&dir.path().join("gespann.sqlite"));
     user_with_setups(&db, 1, "owner", 4);
     let log = std::fs::File::create(dir.path().join("orchestrator.log")).unwrap();

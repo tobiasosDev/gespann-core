@@ -655,8 +655,7 @@ impl PlannedStep {
     async fn new() -> Result<PlannedStep> {
         let f = fixture().await?;
         let sb = Arc::new(HomeBox::new()?);
-        std::fs::write(format!("{}/.npm-global/bin/gespann", sb.home), PLANNED_AGENT)?;
-        std::fs::set_permissions(format!("{}/.npm-global/bin/gespann", sb.home), std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        crate::support::write_executable(std::path::Path::new(&format!("{}/.npm-global/bin/gespann", sb.home)), PLANNED_AGENT);
         let ctx = f.ctx(sb.clone(), Some(f.relay_url()), 3741, None);
         Ok(PlannedStep { f, sb, ctx })
     }

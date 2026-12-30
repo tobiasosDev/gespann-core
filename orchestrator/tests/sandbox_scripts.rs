@@ -1,5 +1,7 @@
 //! Golden and execution tests for sandbox shell scripts (fixtures/scripts.json).
 
+mod support;
+
 use gespann_orchestrator::sandbox::scripts::*;
 use serde_json::Value;
 
@@ -61,15 +63,13 @@ fn install_script_matches() {
 /// The sandbox's screen starts at the size a run asks for, keeps a matching one, and stop forgets the size.
 #[test]
 fn screen_script_starts_keeps_and_resizes_the_screen() {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     let dir = tempfile::tempdir().unwrap();
     let bin = tempfile::tempdir().unwrap();
     let d = dir.path().to_str().unwrap().to_string();
     // A stand-in Xvfb: reports display 42 + its start count on fd 3, notes its size and stays up.
     let xvfb = bin.path().join("Xvfb");
-    std::fs::write(&xvfb, format!("#!/bin/bash\nn=$(( $(wc -l < {d}/starts 2>/dev/null || echo 0) + 42 ))\necho \"$5\" >> {d}/starts\necho $n >&3\nexec sleep 30\n")).unwrap();
-    std::fs::set_permissions(&xvfb, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable(&xvfb, &format!("#!/bin/bash\nn=$(( $(wc -l < {d}/starts 2>/dev/null || echo 0) + 42 ))\necho \"$5\" >> {d}/starts\necho $n >&3\nexec sleep 30\n"));
     let path = format!("{}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default());
     let run = |script: String| {
         let out = Command::new("bash").arg("-c").arg(script).env("PATH", &path).env("DISPLAY", ":77").output().unwrap();
