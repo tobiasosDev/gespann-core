@@ -9,6 +9,13 @@ export PATH="/opt/gespann-ci/node24/bin:/usr/local/bin:${HOME}/.cargo/bin:${PATH
 if [ -z "${RUSTUP_HOME:-}" ] && [ -d /opt/rustup/toolchains ]; then export RUSTUP_HOME=/opt/rustup; fi
 cd "$(git rev-parse --show-toplevel)"
 echo "--- toolchain"
+# rust-toolchain.toml pins the Rust version. rustup 1.28+ does not install it on its own, so install it
+# once if the shared rustup lacks it; a failure here is reported and cargo's own error follows.
+pinned_rust="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+if command -v rustup >/dev/null 2>&1 && [ -n "$pinned_rust" ] && ! rustup toolchain list | grep -q "^${pinned_rust}"; then
+  rustup toolchain install "$pinned_rust" --profile minimal --component clippy --component rustfmt \
+    || echo "Could not install the pinned Rust toolchain ${pinned_rust}; see rust-toolchain.toml."
+fi
 cargo --version
 node --version
 previous_release=bade2dc3168b1aa58fe327ab35a2f8dbcdb0a90f

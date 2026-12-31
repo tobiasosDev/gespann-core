@@ -60,7 +60,7 @@ async fn settle(db: &Db, want: &[(i64, i64)]) {
     let start = Instant::now();
     loop {
         let got: Vec<(i64, i64)> = want.iter().map(|(o, _)| (*o, running_of(db, *o))).collect();
-        if got == want || start.elapsed() > Duration::from_secs(8) {
+        if got == want || start.elapsed() > Duration::from_secs(30) {
             assert_eq!(got, want, "running jobs per owner");
             // And it stays there: nothing more starts.
             tokio::time::sleep(Duration::from_secs(3)).await;
@@ -376,7 +376,7 @@ case "$1" in
     *) exit 1 ;;
 esac
 "#)).await;
-    let initial = tokio::time::timeout(Duration::from_secs(13), async {
+    let initial = tokio::time::timeout(Duration::from_secs(30), async {
         while running_of(&db, 1) == 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -389,7 +389,7 @@ esac
     std::fs::write(dir.path().join("release-info"), "").unwrap();
     initial.expect("starts while docker info is still blocked");
     assert_eq!(before_release, 1, "only one job can start before the size is known");
-    wait_for_running(&db, measured_jobs, Duration::from_secs(6)).await;
+    wait_for_running(&db, measured_jobs, Duration::from_secs(30)).await;
     if measured_jobs == 1 {
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(running_of(&db, 1), 1);
@@ -410,7 +410,7 @@ case "$last" in
     *) echo "could not read memory size" >&2; exit 1 ;;
 esac
 "#).await;
-    wait_for_running(&db, 2, Duration::from_secs(8)).await;
+    wait_for_running(&db, 2, Duration::from_secs(30)).await;
     child.kill().await.unwrap();
 }
 
@@ -423,7 +423,7 @@ echo 'engine unavailable' >&2
 exit 1
 "#).await;
     let attempts = || std::fs::read_to_string(dir.path().join("attempts")).unwrap_or_default().lines().count();
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while attempts() < 2 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

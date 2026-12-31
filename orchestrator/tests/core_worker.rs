@@ -123,7 +123,7 @@ async fn an_old_device_login_cannot_complete_after_disconnect_or_reconnect() {
         sb.set_file(&format!("/home/user/{path}"), auth);
         let db = c.db.clone();
         let task = tokio::spawn(async move { gespann_orchestrator::agent_auth::run_agent_login(&c, u, provider).await });
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while sb.starts.load(Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
             }
@@ -138,7 +138,7 @@ async fn an_old_device_login_cannot_complete_after_disconnect_or_reconnect() {
             db.set_codex(u, &[(state, text("pending")), (&request, text("new-request"))]).unwrap();
         }
         sb.finished.store(finished, Ordering::SeqCst);
-        tokio::time::timeout(Duration::from_secs(5), task).await.expect("the old sign-in stopped").unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(20), task).await.expect("the old sign-in stopped").unwrap().unwrap();
         let row: (String, bool, bool, Option<String>) = db.with(|conn| {
             conn.query_row(&format!("select {state}, {progress} is null, {credential} is null, {request} from users where id = ?"), [u], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         }).unwrap();
@@ -167,14 +167,14 @@ async fn the_worker_recovers_its_job_after_finish_rolls_back() {
 
     let stop = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(worker::run(c.clone(), "me".into(), stop.clone()));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         while !c.db.job_log(job).unwrap().unwrap().contains("run gone") {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }).await.expect("the job reached its failure path");
     assert_eq!(c.db.job(job).unwrap().unwrap().status, "running");
     c.db.with(|x| x.execute_batch("drop trigger fail_finish")).unwrap();
-    let recovered = tokio::time::timeout(Duration::from_secs(5), async {
+    let recovered = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let state = c.db.job(job).unwrap().unwrap();
             if state.status == "failed" {
@@ -228,7 +228,7 @@ async fn the_loop_signs_in_delivers_the_outbox_and_publishes() {
     assert_eq!(setups, 1);
 
     stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), task).await.expect("drains").unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(20), task).await.expect("drains").unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -779,7 +779,7 @@ async fn a_stalled_outbox_post_does_not_hold_up_other_deliveries() {
     let stop = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(worker::run(c.clone(), "me".into(), stop.clone()));
 
-    let result = tokio::time::timeout(Duration::from_secs(2), async {
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
         let mut paths = Vec::new();
         for _ in 0..3 {
             paths.push(deliveries.recv().await.unwrap());

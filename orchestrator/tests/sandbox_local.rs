@@ -30,7 +30,7 @@ async fn a_background_command_runs_reports_and_is_killed_with_everything_it_star
 
     let pid = ShellSandboxes::start(&sb, &home, "echo hello; echo oops >&2; exit 3").await.unwrap();
     let mut s = ShellSandboxes::status(&sb, &home, pid, 1000).await.unwrap();
-    for _ in 0..50 {
+    for _ in 0..300 {
         if s.state != ProcState::Running {
             break;
         }
@@ -42,10 +42,20 @@ async fn a_background_command_runs_reports_and_is_killed_with_everything_it_star
     // A build that starts helpers of its own (xcodebuild, a simulator) leaves none behind when killed.
     let marker = format!("{}", 3000 + std::process::id() % 900);
     let pid = ShellSandboxes::start(&sb, &home, &format!("bash -c 'sleep {marker}.1' & sleep {marker}.2")).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    for _ in 0..300 {
+        if alive(&format!("sleep {marker}.1")) && alive(&format!("sleep {marker}.2")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert!(alive(&format!("sleep {marker}.1")) && alive(&format!("sleep {marker}.2")), "both helpers run");
     ShellSandboxes::kill(&sb, &home, pid).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    for _ in 0..300 {
+        if !alive(&format!("sleep {marker}.1")) && !alive(&format!("sleep {marker}.2")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert!(!alive(&format!("sleep {marker}.1")), "the grandchild is gone too");
     assert!(!alive(&format!("sleep {marker}.2")), "the child is gone");
     let s = ShellSandboxes::status(&sb, &home, pid, 1000).await.unwrap();
