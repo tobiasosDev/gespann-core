@@ -397,10 +397,34 @@ const MIRROR_WARNINGS_JS = `(() => {
   for (const f of m.frames || []) {
     const label = f?.v ? (f.v.name + ' ' + f.v.width + 'x' + f.v.height) : 'viewport';
     if (f?.foreign) add(label + ': left the copy (' + f.foreign + ')');
-    else if (f?.overflow) add(label + ': page is ' + f.overflow + ' px wide and scrolls sideways');
+    else {
+      // Measure now: the mirror's own 700 ms timer can lag a page that hydrates just before the check ends.
+      let wide = f?.overflow || 0;
+      try {
+        const doc = f?.ready ? f.el.contentDocument : null;
+        if (doc) {
+          const se = doc.scrollingElement || doc.documentElement;
+          wide = se.scrollWidth > f.el.contentWindow.innerWidth + 1 ? se.scrollWidth : 0;
+        }
+      } catch {}
+      if (wide) add(label + ': page is ' + wide + ' px wide and scrolls sideways');
+    }
   }
   return out;
 })()`;
+
+/** Reads the mirror's warnings until two reads 250 ms apart agree, so a page that hydrates late is judged once it settles. */
+async function settledMirrorWarnings(read: () => Promise<string[]>): Promise<string[]> {
+  let last = await read();
+  for (let i = 0; i < 4; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    const next = await read();
+    const same = next.length === last.length && next.every((w, n) => w === last[n]);
+    last = next;
+    if (same) break;
+  }
+  return last;
+}
 
 async function pollUntil(check: () => Promise<boolean>, waitMs: number, intervalMs = 120): Promise<boolean> {
   if (await check()) return true;
@@ -838,7 +862,9 @@ async function createPlaywrightDriver(
       }
     },
     async mirrorWarnings() {
-      return (await page.evaluate(MIRROR_WARNINGS_JS).catch(() => [])) as string[];
+      const hasMirror = await page.evaluate(() => Boolean((window as unknown as { gespannMirror?: unknown }).gespannMirror)).catch(() => false);
+      const read = async () => (await page.evaluate(MIRROR_WARNINGS_JS).catch(() => [])) as string[];
+      return hasMirror ? await settledMirrorWarnings(read) : await read();
     },
     async waitForShotReady(expectVisibleContent) {
       const hasMirror = await page.evaluate(() => Boolean((window as unknown as { gespannMirror?: unknown }).gespannMirror)).catch(() => false);
@@ -1255,7 +1281,9 @@ async function createCdpDriver(
       return await evalJson<string | null>(`(() => { try { return ${activeDocJs}.doc.querySelector(${JSON.stringify(selector)})?.innerText ?? null; } catch { return null; } })()`).catch(() => null);
     },
     async mirrorWarnings() {
-      return await evalJson<string[]>(MIRROR_WARNINGS_JS).catch(() => []);
+      const hasMirror = await evalJson<boolean>("Boolean(window.gespannMirror)").catch(() => false);
+      const read = async () => await evalJson<string[]>(MIRROR_WARNINGS_JS).catch(() => [] as string[]);
+      return hasMirror ? await settledMirrorWarnings(read) : await read();
     },
     async waitForShotReady(expectVisibleContent) {
       const hasMirror = await evalJson<boolean>("Boolean(window.gespannMirror)").catch(() => false);
