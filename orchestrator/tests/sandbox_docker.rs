@@ -89,12 +89,24 @@ async fn round_trip(sb: &Docker, id: &str) -> anyhow::Result<()> {
     sb.kill(id, h).await?;
     // A background command that runs on until it is killed, with a child in its process group.
     let pid = sb.start(id, "sleep 300 & echo started; wait").await?;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let s = sb.status(id, pid, 16_000).await?;
+    let mut s = sb.status(id, pid, 16_000).await?;
+    for _ in 0..100 {
+        if s.stdout == "started\n" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        s = sb.status(id, pid, 16_000).await?;
+    }
     assert_eq!((s.state, s.stdout.as_str()), (ProcState::Running, "started\n"));
     sb.kill(id, pid).await?;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let s = sb.status(id, pid, 16_000).await?;
+    let mut s = sb.status(id, pid, 16_000).await?;
+    for _ in 0..100 {
+        if s.state != ProcState::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        s = sb.status(id, pid, 16_000).await?;
+    }
     assert_ne!(s.state, ProcState::Running);
     // bookworm-slim has no ps; count sleep processes through /proc instead.
     let r = sb.exec(id, "for c in /proc/[0-9]*/cmdline; do tr '\\0' ' ' < \"$c\" 2>/dev/null; echo; done | grep -c '^sleep 300' || true", 30).await?;

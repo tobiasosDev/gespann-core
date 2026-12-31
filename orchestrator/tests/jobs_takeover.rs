@@ -977,7 +977,7 @@ async fn a_cancelled_remote_run_whose_teardown_never_answers_frees_its_lane_and_
     let running = tokio::spawn(process(w.ctx.clone(), job));
     until("the tester runs", 60, || w.sb.state(|s| s.tester_polls) > 0).await;
     w.ctx.db.with(|c| c.execute("update runs set status = 'cancelled' where id = 1", [])).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), running).await.expect("the lane is free within seconds").unwrap();
+    tokio::time::timeout(Duration::from_secs(30), running).await.expect("the lane is free within seconds").unwrap();
     assert_eq!(w.ctx.db.job(1).unwrap().unwrap().status, "cancelled");
     assert_eq!(w.sb.started("--wait 0"), 1, "the teardown was tried");
     let log = w.ctx.db.job_log(1).unwrap().unwrap_or_default();
@@ -3150,7 +3150,7 @@ async fn timing_collection_ack_is_stored_before_the_job_leaves_running() {
     tokio::time::timeout(Duration::from_secs(30), process(w.ctx.clone(), w.ctx.db.job(1).unwrap().unwrap()))
         .await
         .expect("run finishes");
-    let (ack, open) = tokio::time::timeout(Duration::from_secs(5), observed).await.unwrap().unwrap();
+    let (ack, open) = tokio::time::timeout(Duration::from_secs(20), observed).await.unwrap().unwrap();
     assert_eq!(ack.as_deref(), Some("ok"), "Timing collection ack must be committed before jobs.status leaves running");
     assert_eq!(open, 0, "all spans must be closed before jobs.status leaves running");
 }

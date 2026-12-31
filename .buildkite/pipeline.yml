@@ -22,3 +22,11 @@ steps:
     label: Orchestrator (Rust)
     command: .buildkite/jobs/orchestrator.sh
     timeout_in_minutes: 35
+    # Retry once only when the agent was lost or stopped (infrastructure). Test and build
+    # failures (exit 1, cargo's 101) are never retried.
+    retry:
+      automatic:
+        - exit_status: -1
+          limit: 1
+        - signal_reason: agent_stop
+          limit: 1
