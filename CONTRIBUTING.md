@@ -4,7 +4,7 @@ Thank you for helping. gespann is source available under [FSL-1.1-ALv2](LICENSE)
 
 ## Set up and run the checks
 
-You need Node 24 (at least 22.18) and a stable Rust toolchain with clippy. The CLI docs check reads shell blocks and inline examples. An inline command missing from help gets a warning because prose can mention agent-only commands.
+You need Node 24 (at least 22.18) and Rust with clippy. [rust-toolchain.toml](rust-toolchain.toml) pins the Rust version, so rustup uses it in this repository and new lints in a newer release cannot break the build. Raise the pin in its own change. The CLI docs check reads shell blocks and inline examples. An inline command missing from help gets a warning because prose can mention agent-only commands.
 
 ```bash
 npm install
@@ -13,6 +13,13 @@ npm run build                                        # server to dist/, React ap
 node scripts/check-cli-docs.mjs                     # documented commands and flags appear in the built help
 cargo test --manifest-path orchestrator/Cargo.toml   # the orchestrator (Rust)
 cargo clippy --manifest-path orchestrator/Cargo.toml --all-targets -- -D warnings
+```
+
+To run clippy before every push, save this as `.git/hooks/pre-push` and make it executable (optional):
+
+```bash
+#!/usr/bin/env bash
+exec cargo clippy --manifest-path orchestrator/Cargo.toml --all-targets --locked -- -D warnings
 ```
 
 Buildkite runs these steps from [.buildkite/jobs/check.sh](.buildkite/jobs/check.sh) and [.buildkite/jobs/orchestrator.sh](.buildkite/jobs/orchestrator.sh), plus a secret scan of new commits and `npm audit` for runtime dependencies. Run them before you push. [README.md](README.md#develop) shows how to start the UI and the orchestrator locally.

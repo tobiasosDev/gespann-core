@@ -48,12 +48,10 @@ jobs:
         with:
           node-version: "24"
 
-      # Stable Rust with clippy, as the agents' shared rustup toolchain.
+      # The Rust version pinned in rust-toolchain.toml, as on the agents' shared rustup.
       - name: Rust toolchain
         if: env.FORK == 'true'
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy
-          rustup default stable
+        run: rustup toolchain install --profile minimal --component clippy --component rustfmt "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
 
       - name: Audit, lint, typecheck, tests, build
         if: env.FORK == 'true'
