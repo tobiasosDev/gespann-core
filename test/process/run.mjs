@@ -420,7 +420,9 @@ for (const event of ["cancel", "supersede"]) {
           }
         },
         beforeStop(id) {
-          if (!cancelling || id !== w.sb.testers[0].id) return;
+          // Only the cancelled job's stops count. With "final stop" the next run takes this same disk, finishes
+          // within milliseconds and stops it too; that stop is the new run's own.
+          if (!cancelling || id !== w.sb.testers[0].id || w.sb.testers[1]) return;
           stops++;
           if (stops === (held === "final stop" ? 2 : held === "metered stop" ? 1 : 0)) {
             blocked = true;
