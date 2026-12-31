@@ -489,9 +489,11 @@ for (const state of ["open", "closed"] as const) {
       const { db, gh, webhook, path, id, config } = setup();
       const run = db.createRun({ project_id: id, pr: 7, title: "test", head: HEAD, base: pr().base.sha, base_ref: "main", token: "race" });
       db.updateProject(id, { active: 0 });
-      const old = { ...pr(), state: state === "open" ? "closed" : "open", updated_at: "2026-12-01T00:00:00Z" };
+      // Relative to now: the webhook refuses an event older than WEBHOOK_KEEP_DAYS, and then nothing reads the PR.
+      const at = Date.now() - 60_000;
+      const old = { ...pr(), state: state === "open" ? "closed" : "open", updated_at: new Date(at).toISOString() };
       if (old.state === "closed") db.setPrClosed(id, 7, { at: old.updated_at, merged: false });
-      const current = { ...pr(), state, updated_at: "2026-12-01T00:00:01Z" };
+      const current = { ...pr(), state, updated_at: new Date(at + 1000).toISOString() };
       const worker = new Worker(`
         const { parentPort, workerData: w } = require("node:worker_threads");
         (async () => {
