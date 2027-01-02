@@ -359,6 +359,13 @@ export interface OrchestratorBeat {
   latest: number;
 }
 
+/**
+ * A quick check of one pushed branch of a GitHub repository, without a pull request (branch-check.ts).
+ * Its run has a `branch` like a lite run, and a `pr` number above this one, which no pull request
+ * reaches: looking a pull request up by number never finds a check's runs, and the other way round.
+ */
+export const BRANCH_CHECK_PR = 1_000_000_000;
+
 const SCHEMA = `
 create table if not exists settings (key text primary key, value text not null);
 create table if not exists github_ci_backoff (
@@ -780,7 +787,7 @@ export class Db {
     this.sql.exec(`
       drop trigger if exists queue_run_notice;
       create trigger queue_run_notice after update of status on runs
-      when old.status != new.status and new.status = 'done' and new.outcome is not null
+      when old.status != new.status and new.status = 'done' and new.outcome is not null and new.pr <= ${BRANCH_CHECK_PR}
       begin
         insert into run_notices (run_id) values (new.id) on conflict do nothing;
       end`);
@@ -1337,12 +1344,15 @@ export class Db {
   }
 
   /**
-   * The `pr` number of a lite branch: the one its earlier runs have, else one more than the
-   * project's highest, so every branch keeps its own number like a pull request.
+   * The `pr` number of a run's branch: the one its earlier runs have, else one more than the
+   * project's highest, so every branch keeps its own number like a pull request. A GitHub
+   * project's numbers start where no pull request gets to (branch-check.ts).
    */
   prForBranch(projectId: number, branch: string): number {
     const known = this.one<{ pr: number }>("select pr from runs where project_id = ? and branch = ? order by id desc limit 1", projectId, branch);
-    return known?.pr ?? (this.one<{ n: number | null }>("select max(pr) n from runs where project_id = ?", projectId)?.n ?? 0) + 1;
+    if (known) return known.pr;
+    const highest = this.one<{ n: number | null }>("select max(pr) n from runs where project_id = ?", projectId)?.n ?? 0;
+    return Math.max(highest, this.project(projectId)?.source ? 0 : BRANCH_CHECK_PR) + 1;
   }
 
   /** `private` defaults to true: a project counts as private until GitHub says the repository is public. */
@@ -1791,7 +1801,7 @@ export class Db {
       this.sql.exec(`insert into run_publications (run_id, tries, due)
         select r.id, 1, strftime('%Y-%m-%dT%H:%M:%fZ', r.created, '+120 seconds')
         from runs r join projects p on p.id = r.project_id
-        where r.status = 'queued' and p.source is null and r.check_run_id is null
+        where r.status = 'queued' and p.source is null and r.branch is null and r.check_run_id is null
           and not exists (select 1 from jobs where run_id = r.id)
         on conflict do nothing`);
       this.run(`insert into jobs (project_id, run_id, kind, status, created)
@@ -2000,10 +2010,12 @@ export class Db {
   }
 
   /** Minutes from queued to finished of the project's last `limit` finished runs, newest first. */
-  runMinutes(projectId: number, limit = 20): number[] {
+  runMinutes(projectId: number, limit = 20, branchChecks = false): number[] {
     return this.all<{ m: number }>(
-      "select (julianday(finished) - julianday(created)) * 1440 m from runs where project_id = ? and status = 'done' and finished is not null order by id desc limit ?",
+      "select (julianday(finished) - julianday(created)) * 1440 m from runs where project_id = ? and (pr > ?) = ? and status = 'done' and finished is not null order by id desc limit ?",
       projectId,
+      BRANCH_CHECK_PR,
+      Number(branchChecks),
       limit,
     )
       .map((r) => Number(r.m))
@@ -2256,7 +2268,7 @@ export class Db {
   prsToSync(): { project_id: number; pr: number }[] {
     return this.all(
       `select distinct r.project_id, r.pr from runs r join projects p on p.id = r.project_id
-       where p.source is null and not exists (select 1 from pulls u where u.project_id = r.project_id and u.pr = r.pr and u.merged = 1)
+       where p.source is null and r.branch is null and not exists (select 1 from pulls u where u.project_id = r.project_id and u.pr = r.pr and u.merged = 1)
        order by r.project_id, r.pr`,
     );
   }
@@ -2286,7 +2298,15 @@ export class Db {
   /** Finished GitHub runs eligible for the on-disk media sweep. Lite branches never close. */
   runsForMediaSweep(): (Pick<Run, "id" | "project_id" | "pr" | "files"> & Pick<Project, "repo" | "repo_id" | "installation_id">)[] {
     return this.all(
-      "select r.id, r.project_id, r.pr, r.files, p.repo, p.repo_id, p.installation_id from runs r join projects p on p.id = r.project_id where p.source is null and r.status in ('done', 'failed', 'cancelled') order by r.id",
+      "select r.id, r.project_id, r.pr, r.files, p.repo, p.repo_id, p.installation_id from runs r join projects p on p.id = r.project_id where p.source is null and r.branch is null and r.status in ('done', 'failed', 'cancelled') order by r.id",
+    );
+  }
+
+  /** Quick checks of a GitHub branch that ended before `before` and may still hold media: no pull request closes them. */
+  branchChecksWithMedia(before: string): Pick<Run, "id" | "files">[] {
+    return this.all(
+      "select r.id, r.files from runs r join projects p on p.id = r.project_id where p.source is null and r.branch is not null and r.media_cleared is null and r.status in ('done', 'failed', 'cancelled') and r.finished < ? order by r.id",
+      before,
     );
   }
 
@@ -2307,7 +2327,7 @@ export class Db {
 
   /** Runs of the project that ended (with a verdict or without) in [from, to), oldest first. */
   endedRuns(projectId: number, from: string, to: string): Run[] {
-    return this.all<Run>("select * from runs where project_id = ? and status in ('done', 'failed') and finished >= ? and finished < ? order by id", projectId, from, to);
+    return this.all<Run>(`select * from runs where project_id = ? and pr <= ${BRANCH_CHECK_PR} and status in ('done', 'failed') and finished >= ? and finished < ? order by id`, projectId, from, to);
   }
 
   /**
@@ -2319,7 +2339,7 @@ export class Db {
     if (!projectIds.length) return [];
     const ids = projectIds.map(() => "?").join(", ");
     return this.all<OverviewRun>(
-      `select id, project_id, pr, title, head, status, outcome, conflict, finished, case when finished >= ? and finished < ? then verdict end as verdict from runs where project_id in (${ids}) and status != 'cancelled' and (project_id, pr) in (select project_id, pr from runs where project_id in (${ids}) and status in ('done', 'failed') and finished >= ? and finished < ?) order by id`,
+      `select id, project_id, pr, title, head, status, outcome, conflict, finished, case when finished >= ? and finished < ? then verdict end as verdict from runs where project_id in (${ids}) and status != 'cancelled' and (project_id, pr) in (select project_id, pr from runs where project_id in (${ids}) and pr <= ${BRANCH_CHECK_PR} and status in ('done', 'failed') and finished >= ? and finished < ?) order by id`,
       from,
       to,
       ...projectIds,
@@ -2547,7 +2567,7 @@ const RUN_RESULT = "(case when status in ('running', 'queued', 'cancelled') then
 export const ATTENTION_RUNS = `select r.id, r.project_id, r.pr, r.title, r.branch, r.status, r.outcome, r.conflict, r.created, r.finished
   from runs r
   join (select g.project_id, g.pr, max(g.id) as id from runs g
-        where g.project_id in (select value from json_each(?)) and g.status != 'cancelled'
+        where g.project_id in (select value from json_each(?)) and g.status != 'cancelled' and g.pr <= ${BRANCH_CHECK_PR}
           and not exists (select 1 from pulls u where u.project_id = g.project_id and u.pr = g.pr)
         group by g.project_id, g.pr) l on l.id = r.id
   where ${RUN_RESULT} in ('fail', 'blocked', 'error')

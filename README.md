@@ -214,6 +214,7 @@ A project that writes PDD Kit plans or research reports can name one in the reci
 - **Merge gate:** PRs labeled `gespann` on selected branches stay in draft until the test passes or an authorized person releases them. Switching the merge gate off releases failed checks on open PRs and keeps the test results. How to release a held PR: [troubleshooting](docs/troubleshooting.md#the-merge-gate-holds-a-pr-as-draft).
 - **Runs page:** reopened PRs return to the active list. A periodic sync catches missed events.
 - **Run timing:** the run page shows where each attempt spent its time. The weekly report shows median and p90 push-to-verdict time.
+- **Quick branch check** (early, off by default): a coding agent gets feedback on a pushed branch before there is a pull request, and keeps working meanwhile: [docs/branch-check.md](docs/branch-check.md).
 - **Webhook:** a project can send a signed JSON summary to your address when a run fails, is blocked or passes, to post it into chat or open a ticket: [docs/webhooks.md](docs/webhooks.md).
 - **Weekly report:** the project's Weekly report page shows test activity, verdicts and why runs failed or were blocked, as described in [docs/measure.md](docs/measure.md). Monday emails need activity, configured mail delivery, and an owner with an email address. They are on by default; the owner can turn them off in **Settings**.
 

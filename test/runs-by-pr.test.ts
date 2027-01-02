@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
-import { counts, groupByPr, keepWithOlder, mergeRuns, result, type RunLike, total, usualSeconds } from "../web/src/runs.ts";
+import { changesIn, counts, groupByPr, keepWithOlder, mergeRuns, result, type RunLike, total, usualSeconds } from "../web/src/runs.ts";
 import { createApp } from "../src/server/app.ts";
 import { loadConfig } from "../src/server/config.ts";
 import { Db } from "../src/server/db.ts";
@@ -345,4 +345,9 @@ test("API: the project says how many runs it has, and /runs pages through the re
   const theirs = await server.request(`/api/projects/${p}/runs`, { headers: { Cookie: `gs=${"o".repeat(64)}`, "x-gespann": "1" } });
   assert.equal(theirs.status, 404);
   assert.equal((await server.request(`/api/projects/${p}/runs`, { headers: { "x-gespann": "1" } })).status, 401);
+});
+
+test("a list says how many pull requests and how many branches it holds", () => {
+  const list = (prs: number, branches: number) => changesIn([...Array(prs).fill({ latest: {} }), ...Array(branches).fill({ latest: { branch: "b" } })]);
+  assert.deepEqual([list(0, 0), list(1, 0), list(4, 1), list(0, 1), list(0, 2)], ["0 pull requests", "1 pull request", "4 pull requests and 1 branch", "1 branch", "2 branches"]);
 });

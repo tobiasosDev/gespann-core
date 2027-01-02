@@ -110,6 +110,8 @@ struct State {
     base_result: Option<serde_json::Value>,
     /// Files listed in the base attempt's out directory (`00000000ba5e/out`).
     base_files: Vec<String>,
+    /// The checkout of a quick check ends on another commit than the one asked for.
+    stale_branch: bool,
     /// The second test's finish writes no result.
     no_second: bool,
     /// The database, to see what the job wrote while a command starts.
@@ -407,6 +409,8 @@ impl Sandboxes for FakeSandboxes {
         } else if command.contains("rev-parse --verify") {
             // main moved on since GitHub's base commit of the PR.
             ok(&format!("{}\n", "d".repeat(40)))
+        } else if command.contains("rev-parse HEAD") && command.contains(&"a".repeat(40)) && !self.state(|s| s.stale_branch) {
+            ok(&format!("{}\n", "a".repeat(40)))
         } else if command.contains("rev-parse HEAD") {
             ok(&format!("{}\n", "c".repeat(40)))
         } else if command.contains("0123456789ab/out") && command.contains("wc -c") {
@@ -3153,4 +3157,58 @@ async fn timing_collection_ack_is_stored_before_the_job_leaves_running() {
     let (ack, open) = tokio::time::timeout(Duration::from_secs(20), observed).await.unwrap().unwrap();
     assert_eq!(ack.as_deref(), Some("ok"), "Timing collection ack must be committed before jobs.status leaves running");
     assert_eq!(open, 0, "all spans must be closed before jobs.status leaves running");
+}
+
+/// A quick check of a branch (docs/branch-check.md): the run has a branch in a GitHub project.
+async fn branch_check(set: impl FnOnce(&mut State)) -> World {
+    let w = world("run", None).await;
+    w.ctx.db.with(|c| c.execute("update runs set branch='feat/pay', pr=1000000001, check_run_id=null where id=1", [])).unwrap();
+    w.sb.state(|s| {
+        s.tester_done = true;
+        set(s);
+    });
+    run_job(&w).await;
+    w
+}
+
+/// One short test of the branch itself: nothing is merged, repaired, filmed or run on the base.
+fn assert_tested_once_alone(w: &World) {
+    assert_eq!(w.sb.executed("merge --quiet"), 0, "nothing is merged");
+    assert_eq!(w.sb.executed("refs/pull/"), 0, "there is no pull request to fetch");
+    assert_eq!(w.sb.executed("+refs/heads/feat/pay:refs/remotes/origin/feat/pay"), 1);
+    assert_eq!(w.sb.started("verify prepare"), 1, "one copy, and none of the base");
+    assert_eq!(w.sb.started("codex exec"), 1, "one tester, no triage and no repair");
+    assert_eq!(w.sb.state(|s| s.recordings), 0, "no video");
+    assert_eq!(w.ctx.db.run(1).unwrap().unwrap().base, "b".repeat(40), "judged against the commit the branch left the base at");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quick_check_tests_the_pushed_commit_alone_and_once() {
+    let w = branch_check(|s| s.first = Some(compare_only_pr_verdict())).await;
+    assert_tested_once_alone(&w);
+    let run = w.ctx.db.run(1).unwrap().unwrap();
+    assert_eq!((run.status.as_str(), run.outcome.as_deref()), ("done", Some("PASS")), "{:?}", run.error);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quick_check_reports_a_gap_of_the_copy_instead_of_repairing_it() {
+    let w = branch_check(|s| s.gap = true).await;
+    assert_tested_once_alone(&w);
+    assert_eq!(w.ctx.db.run(1).unwrap().unwrap().outcome.as_deref(), Some("BLOCKED"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quick_check_excuses_no_failure_it_did_not_see_on_the_base() {
+    let w = branch_check(|s| s.claim = Some(true)).await;
+    assert_tested_once_alone(&w);
+    assert_eq!(w.ctx.db.run(1).unwrap().unwrap().outcome.as_deref(), Some("FAIL"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quick_check_never_judges_another_commit() {
+    let w = branch_check(|s| s.stale_branch = true).await;
+    assert_eq!(w.sb.started("codex exec"), 0);
+    let run = w.ctx.db.run(1).unwrap().unwrap();
+    assert_ne!(run.outcome.as_deref(), Some("PASS"));
+    assert!(run.error.unwrap_or_default().contains("could not check feat/pay out"), "the run says why");
 }

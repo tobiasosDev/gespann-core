@@ -3,7 +3,7 @@ import { type ReactNode, useState } from "react";
 import { ago, api, attempt, changeLabel, duration, plural, type RunRow, type RunsPage } from "../api.ts";
 import { debounce, navigate, useResource } from "../live.ts";
 import { Link, RunStatus } from "../nav.tsx";
-import { type ClosedPr, counts, groupByPr, keepWithOlder, mergeRuns, type PrGroup, type PrState, result, type RunResult, total, usualSeconds } from "../runs.ts";
+import { changesIn, type ClosedPr, counts, groupByPr, keepWithOlder, mergeRuns, type PrGroup, type PrState, result, type RunResult, total, usualSeconds } from "../runs.ts";
 import { Button, Card, cn, EmptyState, ErrorState, Input, LinkButton, Loading, Mono, Notice, Select, Toolbar } from "./ui.tsx";
 
 const SQUARE: Record<RunResult, string> = {
@@ -59,14 +59,14 @@ function Progress({ run, usual }: { run: RunRow; usual: number | null }) {
   );
 }
 
-const SECTION: Record<PrState, (n: number) => ReactNode> = {
-  running: (n) => plural(n, "pull request"),
-  attention: (n) => `${plural(n, "pull request")} whose latest run failed or was blocked`,
-  error: (n) => `${plural(n, "pull request")} gespann broke off before the tester gave a verdict; open the run for the reason, then test again`,
-  conflict: (n) => `${plural(n, "pull request")} not tested: ${n === 1 ? "it does" : "they do"} not merge onto the base until ${n === 1 ? "its" : "their"} agent updates the branch`,
-  passing: (n) => plural(n, "pull request"),
-  cancelled: (n) => `${plural(n, "pull request")} whose runs were all cancelled`,
-  closed: (n) => `${plural(n, "pull request")} no longer open; ${n === 1 ? "its" : "their"} runs stay for reference`,
+const SECTION: Record<PrState, (n: number, what: string) => ReactNode> = {
+  running: (_, what) => what,
+  attention: (_, what) => `${what} whose latest run failed or was blocked`,
+  error: (_, what) => `${what} gespann broke off before the tester gave a verdict; open the run for the reason, then test again`,
+  conflict: (n, what) => `${what} not tested: ${n === 1 ? "it does" : "they do"} not merge onto the base until ${n === 1 ? "its" : "their"} agent updates the branch`,
+  passing: (_, what) => what,
+  cancelled: (_, what) => `${what} whose runs were all cancelled`,
+  closed: (n, what) => `${what} no longer open; ${n === 1 ? "its" : "their"} runs stay for reference`,
 };
 const TITLE: Record<PrState, string> = { running: "Running", attention: "Needs a look", error: "Could not test", conflict: "Merge conflict", passing: "Passing", cancelled: "Cancelled", closed: "Merged or closed" };
 
@@ -82,7 +82,7 @@ function Section({ state, groups, heading }: { state: PrState; groups: PrGroup<R
     <tbody className={state === "running" ? "hidden panel:table-row-group" : undefined}>
       <tr className="border-b border-border">
         <th colSpan={7} scope="colgroup" className="px-4 pt-4 pb-2 text-left font-semibold">
-          {named ? heading : TITLE[state]} <span className="ml-1.5 font-normal text-muted-foreground">{named ? plural(groups.length, "pull request") : SECTION[state](groups.length)}</span>
+          {named ? heading : TITLE[state]} <span className="ml-1.5 font-normal text-muted-foreground">{named ? changesIn(groups) : SECTION[state](groups.length, changesIn(groups))}</span>
         </th>
       </tr>
       {groups.map((g) => (
@@ -277,7 +277,7 @@ export function PrRuns({ projectId, runs: newest, counts: all, closed, header, b
               <thead className="text-left text-small whitespace-nowrap text-muted-foreground">
                 <tr className="border-b border-border">
                   <th className="w-28 px-4 py-2 font-medium">Latest</th>
-                  <th className="px-4 py-2 font-medium">{runs.some((r) => r.branch) ? "Branch" : "Pull request"}</th>
+                  <th className="px-4 py-2 font-medium">{runs.every((r) => r.branch) ? "Branch" : runs.some((r) => r.branch) ? "Pull request or branch" : "Pull request"}</th>
                   <th className="w-36 px-4 py-2 font-medium">Runs, oldest first</th>
                   <th className="hidden w-24 px-4 py-2 font-medium 2xl:table-cell">Commit</th>
                   <th className="hidden w-24 px-4 py-2 text-right font-medium md:table-cell">Took</th>
@@ -294,7 +294,7 @@ export function PrRuns({ projectId, runs: newest, counts: all, closed, header, b
             <p aria-live="polite">
               {busy
                 ? `Looking for ${what}${typed ? ` matching “${typed}”` : ""}…`
-                : `${more ? `Showing the newest ${n(runs.length)} of ${n(Math.max(matching, runs.length))} ${what}` : `All ${n(runs.length)} ${what}`}${search ? ` matching “${search}”` : ""}, in ${n(groups.length)} ${branches ? (groups.length === 1 ? "branch" : "branches") : groups.length === 1 ? "pull request" : "pull requests"}.`}
+                : `${more ? `Showing the newest ${n(runs.length)} of ${n(Math.max(matching, runs.length))} ${what}` : `All ${n(runs.length)} ${what}`}${search ? ` matching “${search}”` : ""}, in ${changesIn(groups)}.`}
             </p>
             {more && !busy && (
               <Button variant="outline" className="w-full text-foreground sm:w-auto" disabled={loading} onClick={() => void loadOlder()}>

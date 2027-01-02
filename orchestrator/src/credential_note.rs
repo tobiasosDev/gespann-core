@@ -42,11 +42,11 @@ impl Class {
 /// The sentence for `what` (e.g. "OpenRouter API key"); `written` false: a write that failed partway.
 pub fn sentence(what: &str, class: Class, written: bool) -> String {
     if !written {
-        return format!("Writing the tester's {what} into the sandbox failed partway: it may have been inside, where code in the pull request could have read it.");
+        return format!("Writing the tester's {what} into the sandbox failed partway: it may have been inside, where the code under test could have read it.");
     }
     match class {
-        Class::Reusable => format!("The tester's {what} was inside the sandbox during this run: code in the pull request could have read it, and it works until it is revoked."),
-        Class::AccessOnly => format!("An access-only copy of the tester's {what} was inside the sandbox during this run: code in the pull request could have read it and used it until it expires."),
+        Class::Reusable => format!("The tester's {what} was inside the sandbox during this run: the code under test could have read it, and it works until it is revoked."),
+        Class::AccessOnly => format!("An access-only copy of the tester's {what} was inside the sandbox during this run: the code under test could have read it and used it until it expires."),
     }
 }
 

@@ -459,7 +459,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
                     }
                     Ok(())
                 }).await?;
-                cx.note("recipe.repo.log", "recipe: .gespann/verify.yml of this PR").await;
+                cx.note("recipe.repo.log", if run.is_branch_check(p) { "recipe: .gespann/verify.yml of this branch" } else { "recipe: .gespann/verify.yml of this PR" }).await;
                 Some(dir)
             }
             None => recover_recipe(cx, p, run, &mut b, true).await?,
@@ -500,7 +500,10 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     // is reported, when the project's recipe is still the version it started from.
     let mut keep: Option<i64> = None;
     if let Some(pr) = pr.as_ref().filter(|_| !cancelled()) {
-        if let Some(skip) = pre_prepare_triage(cx, p, run, b, &first_dir, pr, &cancelled).await? {
+        // The agent asked for this check: it is never skipped, and a quick check has no second attempt.
+        let quick = run.is_branch_check(p);
+        let skip = if quick { None } else { pre_prepare_triage(cx, p, run, b, &first_dir, pr, &cancelled).await? };
+        if let Some(skip) = skip {
             if cancelled() {
                 return stop(cx, b, run).await;
             }
@@ -536,10 +539,10 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
         let gaps = if a.counts { copy_gaps(a.judged.as_ref()) } else { vec![] };
         let retry_only = p.confirmed_gate && a.counts && gaps.is_empty() && retry_copy(a.judged.as_ref());
         // The repository's own recipe changes through PRs only: repair runs on the run's copy and emits a suggested diff.
-        if (startup.is_some() || gaps.iter().any(|g| !is_data_gap(g))) && from_repo.is_some() {
+        if (startup.is_some() || gaps.iter().any(|g| !is_data_gap(g))) && from_repo.is_some() && !quick {
             cx.log("the recipe comes from .gespann/ in the repository; trying a run-only fix to suggest recipe-patch.diff");
         }
-        if (startup.is_some() || !gaps.is_empty() || retry_only) && a.clean && !cancelled() {
+        if (startup.is_some() || !gaps.is_empty() || retry_only) && a.clean && !quick && !cancelled() {
             for g in &gaps {
                 cx.log(&format!("blocked by the copy, not the change: {} → {}", g["expect"].as_str().unwrap_or(""), g["fix"].as_str().unwrap_or("")));
             }
@@ -680,7 +683,7 @@ async fn run_in_sandbox(cx: &Cx<'_>, p: &Project, run: &Run) -> Result<()> {
     // Only screenshots may follow a terminal verdict. A failure investigation
     // or a speed comparison must still finish before the decision.
     let claims = review_claims(a.judged.as_ref(), p.confirmed_gate);
-    let pictures = a.counts && a.clean && a.outcome == "PASS"
+    let pictures = a.counts && a.clean && a.outcome == "PASS" && !run.is_branch_check(p)
         && only_pictures(&claims, timed)
         && !cx.jr.step_done("base.checkout")?;
     let comparison = async {
@@ -950,6 +953,36 @@ fn classify_for_gate(j: &mut Value, attempts: &[Facts]) {
     j["decision"]["confirmed"] = confirmed.into();
 }
 
+/// The decision's own words for a quick check: it has no pull request, and its agent asks for it again instead of
+/// a Rerun button. What the tester wrote stays as it is.
+fn say_branch(j: &mut Value) {
+    let said = |text: &str| {
+        let mut text = text.to_owned();
+        for (from, to) in [
+            ("Use Rerun on the run page", "Ask for the check again"),
+            ("use Rerun on the run page", "ask for the check again"),
+            ("Use Rerun", "Ask for the check again"),
+            ("use Rerun", "ask for the check again"),
+            ("this PR", "this branch"),
+            ("the PR", "the branch"),
+        ] {
+            text = text.replace(from, to);
+        }
+        text
+    };
+    let d = &mut j["decision"];
+    for key in ["headline", "fix"] {
+        if let Some(text) = d[key].as_str().map(said) {
+            d[key] = text.into();
+        }
+    }
+    for line in d["lines"].as_array_mut().into_iter().flatten() {
+        if let Some(text) = line.as_str().map(said) {
+            *line = text.into();
+        }
+    }
+}
+
 /// Decides once (`decision`), writes the run's `verdict.json` from it (S-7) and saves the run in one step under the job's
 /// lease (`finished`), together with the old journal keys a rolled-back worker reads (T-6). Without facts (no attempt
 /// reached `finish`, or merge conflicts) the run is saved as before.
@@ -968,8 +1001,12 @@ async fn save_run(cx: &Cx<'_>, run: &Run, input: FinalInput) -> Result<()> {
             .jr
             .step("decision", || async {
                 let mut saved = decide(&attempts, judged.take().unwrap_or_default(), &run.base_ref, &notes, uncollected.as_deref());
-                if db.project(run.project_id)?.is_some_and(|p| p.confirmed_gate) {
+                let project = db.project(run.project_id)?;
+                if project.as_ref().is_some_and(|p| p.confirmed_gate) {
                     classify_for_gate(&mut saved.judged, &attempts);
+                }
+                if project.is_some_and(|p| run.is_branch_check(&p)) {
+                    say_branch(&mut saved.judged);
                 }
                 Ok(saved)
             })
@@ -1061,6 +1098,12 @@ async fn on_base(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, dir: &str, pr: &C
     // A speed claim the PR's tester measured is timed on the base too, in this sandbox (`compare_measure`).
     let measure = if !a.counts || a.outcome == "FAIL" { None } else { base_measure(a.judged.as_ref()) };
     let Some(judged) = a.judged.as_ref().filter(|_| !claims.is_empty() || measure.is_some()) else { return Ok(a) };
+    if run.is_branch_check(p) {
+        // Nothing runs on the base: a failure the tester put down to it stays a failure.
+        let (judged, _) = resolve_on_base(judged, None, &run.base_ref, "a quick check of a branch does not test the base", p.confirmed_gate);
+        let outcome = judged["outcome"].as_str().unwrap_or("FAIL").to_owned();
+        return Ok(Attempt { judged: Some(judged), outcome, ..a });
+    }
     let measured = measure.is_some();
     let sb = cx.sb();
     crate::timing::boundary(ON_BASE, "Base comparison", None);
@@ -1234,6 +1277,12 @@ fn fetch_command(repo: &str, run: &Run, tracking: &str) -> String {
     )
 }
 
+/// A quick check has no pull request: only its branch is fetched.
+fn branch_fetch_command(repo: &str, run: &Run) -> String {
+    let branch = run.branch.as_deref().unwrap_or_default();
+    format!("-C {} fetch --quiet origin {}", q(repo), q(&format!("+refs/heads/{branch}:refs/remotes/origin/{branch}")))
+}
+
 /// The run log line for a run whose keys follow the pull request's own recipe, as before the approved key policy.
 fn legacy_line(why: &str) -> String {
     format!("key rules from the pull request still apply in this run: {why}, so the approved key policy is not in force and this run's own recipe decides which stored keys it uses and where they go. Upgrade every part of gespann to the same release (docs/self-host.md#upgrading).")
@@ -1340,6 +1389,9 @@ pub(crate) fn repo_recipe_script(repo: &str, dir: &str) -> String {
 async fn merge_and_read(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx) -> Result<(Context, String)> {
     let sb = cx.sb();
     let merge_fut = cx.jr.step("merge", || async move {
+        if run.is_branch_check(p) {
+            return checkout_branch(cx, p, run, b).await;
+        }
         // The PR is tested on its base branch as it is now. GitHub's base commit of a PR stays where it was
         // at the last push, so a rerun after newer merges would otherwise test the PR without them.
         let tracking = format!("refs/remotes/origin/{}", run.base_ref);
@@ -1403,6 +1455,31 @@ async fn merge_and_read(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx) -> Result<
     let (base, c): (Result<String>, Result<Context>) = tokio::join!(merge_fut, context_step(cx, run));
     let base = base?;
     Ok((c?, base))
+}
+
+/// A quick check tests its branch as it was pushed, without the base's newer commits: the checkout is the
+/// run's own commit, and its base the commit the branch left the base at, which the server recorded.
+async fn checkout_branch(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx) -> Result<String> {
+    let sb = cx.sb();
+    ensure_repo(cx, b, p).await?;
+    git(cx, b, p, &branch_fetch_command(&b.repo, run), 600).await?;
+    // The branch may have moved on or been rewritten since: the recorded commits by their ids.
+    for commit in [&run.head, &run.base] {
+        let found = sb.exec(&b.id, &format!("git -C {} cat-file -e {}", b.repo, q(&format!("{commit}^{{commit}}"))), 30).await?;
+        if found.exit_code != Some(0) {
+            git(cx, b, p, &format!("-C {} fetch --quiet origin {}", q(&b.repo), q(commit)), 600).await?;
+        }
+    }
+    let checkout = sb.exec(&b.id, &branch_checkout_script(&b.repo, &run.head), 120).await?;
+    if checkout.exit_code != Some(0) || checkout.stdout.trim().lines().last() != Some(run.head.as_str()) {
+        bail!("could not check {} out at {}: {}", run.branch.as_deref().unwrap_or_default(), cut(&run.head, 12), tail(&checkout.stdout, 500));
+    }
+    Ok(run.base.clone())
+}
+
+/// Ends with the commit that is checked out, so a check never judges another version.
+fn branch_checkout_script(repo: &str, head: &str) -> String {
+    format!("cd {repo} && git checkout --quiet --force --detach {} 2>&1 && git clean -fdq 2>&1 && git rev-parse HEAD", q(head))
 }
 
 /// The context read to identify a previous server is reused during checkout.
@@ -2545,6 +2622,9 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
                 "issues": issues,
                 "viewports": viewports,
             });
+            if run.is_branch_check(p) {
+                input["branch"] = json!(run.branch);
+            }
             if let Some(m) = mirror {
                 input["mirror"] = json!(m);
             }
@@ -2571,7 +2651,8 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     let record_key = k("record");
     let record_fut = cx.jr.step(&record_key, || async move {
         // The base test proves with screenshots; its video would only take the place of the PR's.
-        if claims.is_some() {
+        // A quick check reports to an agent, which reads screenshots.
+        if claims.is_some() || run.is_branch_check(p) {
             return Ok(false);
         }
         sb.mark_recording_time(&b.id, &format!("{dir}/work/recording.before")).await;
@@ -2623,7 +2704,7 @@ async fn attempt_tester(cx: &Cx<'_>, p: &Project, run: &Run, b: &Sbx, gid: &str,
     // Base comparisons replay already-specified steps mechanically, and small clean PRs (<=4 KB diff,
     // no linked issues, no reference targets, no feature flags, not a retest) need only low reasoning
     // effort; larger or higher-complexity PRs keep medium effort to preserve bug-finding depth.
-    let effort = if claims.is_some() {
+    let effort = if claims.is_some() || run.is_branch_check(p) {
         "low"
     } else if !retest && pr.issues.is_empty() && pr.references.is_empty() {
         let diff_path = format!("{dir}/work/diff.patch");
@@ -3078,6 +3159,17 @@ mod tests {
             assert!(!is_reference(f), "{f}");
         }
         assert!(is_given("private-reference-1.png") && is_given("reference-2.jpg") && !is_given("private-x.png"));
+    }
+
+    #[test]
+    fn a_quick_checks_decision_speaks_of_the_branch_and_of_no_rerun_button() {
+        let mut j = json!({"verdict":{"summary":"the PR text"},"decision":{"headline":"Failed: the PR does not match the target image","fix":"If this PR changes the build, check that first, then use Rerun on the run page.","lines":["Use Rerun."]}});
+        say_branch(&mut j);
+        assert_eq!(j["decision"], json!({"headline":"Failed: the branch does not match the target image","fix":"If this branch changes the build, check that first, then ask for the check again.","lines":["Ask for the check again."]}));
+        assert_eq!(j["verdict"]["summary"], "the PR text", "the tester's words stay");
+        let mut none = json!({"decision":{"headline":"Passed: 1 check","fix":null,"lines":[]}});
+        say_branch(&mut none);
+        assert_eq!(none["decision"]["fix"], Value::Null);
     }
 
     #[test]

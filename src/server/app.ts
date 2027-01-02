@@ -41,6 +41,7 @@ import { appManifest, CHECK_NAME, convertManifest, Github, githubUnavailable, ty
 import { capFor, firstRunFor, type ServerModule, supportEmail } from "./extension.ts";
 import { jiraBaseUrl, type JiraSite, jiraSite, type Lookup } from "./jira.ts";
 import { hostSizeFor, jiraNet, mountInternal, NO_MACOS, orchestratorPresent, orchestratorState, readBeats, sandboxPlacement, serverReadiness, servesMacos, unservedBy } from "./internal.ts";
+import { isBranchCheck, readBranchTarget } from "./branch-check.ts";
 import { completeRead, proofWaitOf, publishRun, unreadCiSkip } from "./jobs.ts";
 import { linearWorkspace } from "./linear.ts";
 import { LiteError, queueLite, rereadTarget } from "./local.ts";
@@ -415,6 +416,7 @@ export function createApp(d: AppDeps): Hono<Env> {
         return !!u && await access(u, true) === "ok";
       } } : {}),
       ...(d.githubReady() ? { pull: (p: Project, pr: number) => readRunSnapshot(d, p, pr), queueRun: (p: Project, pr: PullRequest) => queueRun(d, p, pr, false, true, undefined, "userId" in viewer ? viewer.userId : undefined), installUrl: () => d.github().installUrl() } : {}),
+      ...(d.githubReady() && !config.lite && config.branchCheckRepos.length ? { branchChecks: { repos: config.branchCheckRepos, target: (p: Project, input: { branch?: unknown; base?: unknown }) => readBranchTarget(d.github(), p, input) } } : {}),
       ...(liteUser ? { lite: { root: config.liteRoot, ownerId: liteUser.id, codexReady: agentReady } } : {}),
     };
     const out = await mcpRespond(body, viewer, deps);
@@ -1281,6 +1283,7 @@ export function createApp(d: AppDeps): Hono<Env> {
       }
       return c.json({ runId: queueLite(db, p, t, run.summary ?? run.title ?? "").run.id });
     }
+    if (isBranchCheck(p, run)) throw new HttpError(409, "a branch check has no pull request to test again: the agent asks for it again with the MCP tool check_branch");
     const runId = await queueCurrentRun(d, p, run.pr, me(c).id);
     return c.json({ runId });
   });

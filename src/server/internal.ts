@@ -1,3 +1,4 @@
+import { isBranchCheck, withoutPullRequest } from "./branch-check.ts";
 import { waitPhase } from "./timings.ts";
 import { outputFilter } from "../verify/output.ts";
 import { seal } from "./openrouter.ts";
@@ -425,7 +426,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
     const { p, run } = found;
-    if (p.source) return c.json({ pull: null });
+    if (withoutPullRequest(p, run)) return c.json({ pull: null });
     const pr = await d.github().pull(p.installation_id, p.repo, run.pr).catch(() => null);
     return c.json({ pull: pr ? { state: pr.state, merged: !!pr.merged, head: pr.head.sha } : null });
   });
@@ -434,7 +435,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
     const { p, run } = found;
-    if (p.source) return c.json({ skipped: false });
+    if (withoutPullRequest(p, run)) return c.json({ skipped: false });
     return withPrLock(p, run.pr, () => retryRunSnapshot(async () => {
       const result = await readPrState(d, p, run.pr, run.id).catch((err: unknown) => {
         if (err instanceof StaleRunSnapshot) throw err;
@@ -454,7 +455,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     // A worker that does not announce protocol 2 saves every CI skip as a plain SKIP. It gets the legacy
     // handler: the server applies the wait or the skip (BLOCKED, failed checks) under the worker's claim.
     const legacy = route === "legacy" || protocol !== CI_DECISION_PROTOCOL;
-    if (p.source) return c.json(legacy ? { step: "go" } : { kind: "go" });
+    if (withoutPullRequest(p, run)) return c.json(legacy ? { step: "go" } : { kind: "go" });
     if (legacy && run.status === "done" && (run.outcome === "SKIP" || run.outcome === "BLOCKED")) return c.json({ step: "skipped" });
     const log = (s: string) => db.appendLog(job.id, s);
     const result = await ciDecision(d, job, p, run);
@@ -511,7 +512,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
     const { p, run } = found;
-    if (p.source) return c.json({});
+    if (withoutPullRequest(p, run)) return c.json({});
     const { title, summary } = await c.req.json<{ title?: string; summary?: string }>();
     // Progress only: the run goes on when GitHub does not take it. A head a person approved keeps its neutral check.
     await pendingCheck(d, p, run, { status: "in_progress", title: String(title ?? ""), summary: String(summary ?? "") });
@@ -586,6 +587,8 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     // `accessFormat` tells a current worker that this server serves the approved key policy.
     // The calling agent's summary stands in for the PR text; the Jira issues the branch or summary names set the goal.
     if (found.p.source) return c.json({ ...(await liteIssues(d, found.p, found.run)), prText: liteContext(found.run), accessFormat: ACCESS_FORMAT });
+    // A quick check has no pull request to read: the calling agent's summary is all the tester gets.
+    if (isBranchCheck(found.p, found.run)) return c.json({ prText: liteContext(found.run), issues: [], issuesMd: "", references: [], unread: null, accessFormat: ACCESS_FORMAT });
     try {
       const linear = found.run.fork === 1 ? null : linearKeyOf(d, found.p);
       const jira = found.run.fork === 1 ? null : jiraOf(d, found.p);
@@ -608,7 +611,7 @@ export function mountInternal(app: Hono<Env>, d: AppDeps): void {
     const found = runOf(c);
     if (!found) return notFound(c, "run");
     // No check, no comment, no gate: the calling agent reads the result over MCP.
-    if (found.p.source) return c.json({});
+    if (withoutPullRequest(found.p, found.run)) return c.json({});
     const body = await c.req.json<{ jobId?: number }>();
     const job = body.jobId === undefined ? undefined : db.job(Number(body.jobId));
     if (body.jobId !== undefined && (!job || job.run_id !== found.run.id || job.project_id !== found.p.id)) {

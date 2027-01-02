@@ -35,6 +35,8 @@ export interface Config {
   webhookAllowPrivate?: boolean;
   /** `PARALLEL_CI=1`: start runs in parallel with pending CI checks (still skips immediately if another check already failed). */
   parallelCi: boolean;
+  /** `BRANCH_CHECK_REPOS`: repositories (`owner/repo`, lowercase) whose agents may ask for a quick check of a branch (docs/branch-check.md); empty turns it off. */
+  branchCheckRepos: string[];
   /** `SMTP_URL` and `MAIL_FROM`; an empty `smtpUrl` sends no mail (mail.ts). */
   mail: { smtpUrl: string; from: string };
   /**
@@ -133,6 +135,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     jiraAllowPrivate: /^(1|true|yes)$/i.test((env.JIRA_ALLOW_PRIVATE ?? "").trim()),
     webhookAllowPrivate: /^(1|true|yes)$/i.test((env.WEBHOOK_ALLOW_PRIVATE ?? "").trim()),
     parallelCi: /^(1|true|yes)$/i.test((env.PARALLEL_CI ?? "").trim()),
+    branchCheckRepos: branchCheckRepos(env.BRANCH_CHECK_REPOS),
     mail: mailSettings(env),
     lite,
     liteRoot: resolve(liteRoot),
@@ -158,6 +161,14 @@ function isLoopbackUrl(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** `BRANCH_CHECK_REPOS`: comma-separated `owner/repo` names. */
+function branchCheckRepos(value: string | undefined): string[] {
+  const repos = (value ?? "").split(",").map((r) => r.trim().toLowerCase()).filter(Boolean);
+  const wrong = repos.find((r) => !/^[\w.-]+\/[\w.-]+$/.test(r));
+  if (wrong) throw new Error(`BRANCH_CHECK_REPOS: ${wrong} is not owner/repo`);
+  return repos;
 }
 
 /** `SUPPORT_EMAIL`: a plain address or unset. */

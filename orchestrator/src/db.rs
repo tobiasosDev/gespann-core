@@ -59,6 +59,16 @@ pub struct Run {
     /// The target commit the server recorded when it queued the run: the server decides the run's keys from
     /// the files changed since it. None from a server older than the approved key policy.
     pub access_base: Option<String>,
+    /// The branch a lite run or a quick check tests; None for a pull request.
+    pub branch: Option<String>,
+}
+
+impl Run {
+    /// A quick check of a GitHub branch without a pull request (docs/branch-check.md): the branch alone, one
+    /// short test, no repair, no comparison with the base and no video.
+    pub fn is_branch_check(&self, p: &Project) -> bool {
+        p.source.is_none() && self.branch.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -352,6 +362,7 @@ fn run_row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
         conflict: r.get("conflict")?,
         // The UI adds the column; before it, no run came from a fork (the UI refused them).
         fork: r.get::<_, Option<i64>>("fork").ok().flatten().unwrap_or(0) != 0,
+        branch: r.get::<_, Option<String>>("branch").ok().flatten().filter(|b| !b.is_empty()),
         // The server adds the column with the approved key policy.
         access_base: r.get::<_, Option<String>>("access_base").ok().flatten(),
     })

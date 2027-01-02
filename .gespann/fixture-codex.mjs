@@ -458,6 +458,20 @@ node --input-type=module -e 'import { storeRelease } from "./release-47.mjs"; st
         prompt.startsWith("You show how the base branch of acceptance-fixture/gespann-demo looked before pull request #42.")) {
       finishFixture(await retestCheckoutOnBase(prompt, url, mirror, out));
     }
+    // A quick check of a branch has no pull request: the prompt names the branch and carries the short rules.
+    if (prompt.startsWith("You are the independent tester for branch demo-pr-42 of acceptance-fixture/gespann-demo, commit ")) {
+      const expect = "The demo page displays Demo PR #42.";
+      if (!prompt.includes("QUICK CHECK of branch demo-pr-42")) finishFixture(blockedFixture(expect, "The prompt lacks the rules of a quick check."));
+      const answer = await fetch(url);
+      const shown = answer.ok && (await answer.text()).includes("<h1>Demo PR #42</h1>");
+      const screenshot = "demo-branch.png";
+      capture(url, join(out, screenshot));
+      const summary = shown ? "The branch shows its new heading." : "The branch does not show its new heading.";
+      finishFixture({
+        verdict: shown ? "PASS" : "FAIL", summary, proof: [screenshot],
+        checks: [{ expect, observed: summary, result: shown ? "pass" : "fail", focus: true, proof: [screenshot] }],
+      });
+    }
     const quoteScenario = quoteProxySupported && quoteScenarios.find(({ number }) => testsPr(number));
     if (quoteScenario) finishFixture(await checkQuote(quoteScenario, url, work, out));
     if (requestSpeedSupported) {
