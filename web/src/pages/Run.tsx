@@ -11,7 +11,7 @@ import { cn } from "../cn.ts";
 import { holdInView, navigate, setHash, useHash, useResource, useTick } from "../live.ts";
 import { internal, Link } from "../nav.tsx";
 import { pddCopy } from "../pdd.ts";
-import { type Action, bandOf, conflictHelp, errorSteps, named as nameCount, type Note, type Span } from "../run-state.ts";
+import { type Action, bandOf, conflictHelp, errorSteps, isBranchCheck, named as nameCount, type Note, type Span } from "../run-state.ts";
 import { proofCut, sizeOfFile, sizesNamed } from "../sizes.ts";
 import { CLIP, sourcesOf, type Story, storyOf } from "../story.ts";
 
@@ -245,7 +245,7 @@ export function Run({ id }: { id: number }) {
   /** The sizes a check names ("[Small phone 375x667] ..."): its proof shows that size. */
   const namedOf = (it: Item) => sizesNamed(it.check?.expect ?? it.title, it.observed);
   const lost = (it: Item) => it.proof.filter((f) => isImageName(f) && !has(f));
-  const clearedWhy = r.media_cleared_reason === "superseded" ? "after a newer run reported for this pull request" : "after the pull request closed";
+  const clearedWhy = r.media_cleared_reason === "superseded" ? "after a newer run reported for this pull request" : isBranchCheck(r) ? "some days after the check" : "after the pull request closed";
   const missingText = (it: Item) =>
     r.media_cleared
       ? `The screenshots were deleted ${ago(r.media_cleared)}, ${clearedWhy}. The result stands.`
@@ -838,7 +838,7 @@ export function Run({ id }: { id: number }) {
             Screenshots and recordings were deleted {ago(r.media_cleared)}, {clearedWhy}. The verdict stands.
           </p>
         )}
-        {group(band.form === "untested" ? "Reported as failed" : "What failed", failed, band.form === "untested" ? "What the tester reported. gespann did not accept the report, so these are no verdict on the PR." : slim ? "Fix it and push, and gespann tests the new head." : undefined)}
+        {group(band.form === "untested" ? "Reported as failed" : "What failed", failed, band.form === "untested" ? "What the tester reported. gespann did not accept the report, so these are no verdict on the change." : slim ? isBranchCheck(r) ? "Fix it and push, then the agent asks for a new check." : "Fix it and push, and gespann tests the new head." : undefined)}
         {group("Blocked", blocked, "The tester could not finish these in the test copy; each says what it lacked where the tester named it.")}
         {group(`Already broken on ${r.base_ref}`, onBase, `These fail on ${r.base_ref} too, without this PR, so they do not count against it.`)}
         {look.length === 0 && !passed.length && !hasVideo && !flagShots.length && !loose.length && (

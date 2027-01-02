@@ -367,7 +367,7 @@ function fixAction(r: RunDetail, blocked: Check[]): Action | null {
 }
 
 /** A quick check of a GitHub branch (docs/branch-check.md): there is no pull request to open, and only the agent asks for it again. */
-const isBranchCheck = (r: RunDetail) => !r.project.source && !!r.branch;
+export const isBranchCheck = (r: RunDetail) => !r.project.source && !!r.branch;
 
 /** The band's words for a pull request, said of a branch. */
 const ofBranch = (text: string) => text.replace(/\b(pull request|PR)\b/g, "branch");

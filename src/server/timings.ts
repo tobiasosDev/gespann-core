@@ -1,6 +1,6 @@
 import { BestEffortWriter } from "../best-effort-writer.ts";
 import { applyTiming, type Event } from "./timing-store.ts";
-import type { Db } from "./db.ts";
+import { BRANCH_CHECK_PR, type Db } from "./db.ts";
 import type { Github, PullRequest } from "./github.ts";
 
 export const TIMING_SCHEMA = `
@@ -47,6 +47,8 @@ export function runSpans(db: Db, run: number): RunSpan[] {
         .all(run) as unknown as RunSpan[]),
     );
     const r = db.run_(run);
+    // A quick check's branch is checked out and never merged; the worker has one name for the step.
+    if (r && r.pr > BRANCH_CHECK_PR) for (const s of rows) if (s.phase === "Checkout and merge") s.phase = "Checkout";
     const admitted = r?.started ?? r?.finished;
     const ended = !!r?.finished && !db.sql.prepare("select 1 from jobs where run_id=? and status='running' limit 1").get(run);
     for (const s of rows) {

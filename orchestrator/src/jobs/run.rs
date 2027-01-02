@@ -953,6 +953,36 @@ fn classify_for_gate(j: &mut Value, attempts: &[Facts]) {
     j["decision"]["confirmed"] = confirmed.into();
 }
 
+/// The decision's own words for a quick check: it has no pull request, and its agent asks for it again instead of
+/// a Rerun button. What the tester wrote stays as it is.
+fn say_branch(j: &mut Value) {
+    let said = |text: &str| {
+        let mut text = text.to_owned();
+        for (from, to) in [
+            ("Use Rerun on the run page", "Ask for the check again"),
+            ("use Rerun on the run page", "ask for the check again"),
+            ("Use Rerun", "Ask for the check again"),
+            ("use Rerun", "ask for the check again"),
+            ("this PR", "this branch"),
+            ("the PR", "the branch"),
+        ] {
+            text = text.replace(from, to);
+        }
+        text
+    };
+    let d = &mut j["decision"];
+    for key in ["headline", "fix"] {
+        if let Some(text) = d[key].as_str().map(said) {
+            d[key] = text.into();
+        }
+    }
+    for line in d["lines"].as_array_mut().into_iter().flatten() {
+        if let Some(text) = line.as_str().map(said) {
+            *line = text.into();
+        }
+    }
+}
+
 /// Decides once (`decision`), writes the run's `verdict.json` from it (S-7) and saves the run in one step under the job's
 /// lease (`finished`), together with the old journal keys a rolled-back worker reads (T-6). Without facts (no attempt
 /// reached `finish`, or merge conflicts) the run is saved as before.
@@ -971,8 +1001,12 @@ async fn save_run(cx: &Cx<'_>, run: &Run, input: FinalInput) -> Result<()> {
             .jr
             .step("decision", || async {
                 let mut saved = decide(&attempts, judged.take().unwrap_or_default(), &run.base_ref, &notes, uncollected.as_deref());
-                if db.project(run.project_id)?.is_some_and(|p| p.confirmed_gate) {
+                let project = db.project(run.project_id)?;
+                if project.as_ref().is_some_and(|p| p.confirmed_gate) {
                     classify_for_gate(&mut saved.judged, &attempts);
+                }
+                if project.is_some_and(|p| run.is_branch_check(&p)) {
+                    say_branch(&mut saved.judged);
                 }
                 Ok(saved)
             })
@@ -3125,6 +3159,17 @@ mod tests {
             assert!(!is_reference(f), "{f}");
         }
         assert!(is_given("private-reference-1.png") && is_given("reference-2.jpg") && !is_given("private-x.png"));
+    }
+
+    #[test]
+    fn a_quick_checks_decision_speaks_of_the_branch_and_of_no_rerun_button() {
+        let mut j = json!({"verdict":{"summary":"the PR text"},"decision":{"headline":"Failed: the PR does not match the target image","fix":"If this PR changes the build, check that first, then use Rerun on the run page.","lines":["Use Rerun."]}});
+        say_branch(&mut j);
+        assert_eq!(j["decision"], json!({"headline":"Failed: the branch does not match the target image","fix":"If this branch changes the build, check that first, then ask for the check again.","lines":["Ask for the check again."]}));
+        assert_eq!(j["verdict"]["summary"], "the PR text", "the tester's words stay");
+        let mut none = json!({"decision":{"headline":"Passed: 1 check","fix":null,"lines":[]}});
+        say_branch(&mut none);
+        assert_eq!(none["decision"]["fix"], Value::Null);
     }
 
     #[test]

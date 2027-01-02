@@ -9,6 +9,7 @@ import { loadConfig } from "../src/server/config.ts";
 import { BRANCH_CHECK_PR, Db } from "../src/server/db.ts";
 import { type Github, GithubError } from "../src/server/github.ts";
 import { sweepMedia } from "../src/server/retention.ts";
+import { runSpans } from "../src/server/timings.ts";
 import { promptFor, testerPrompt, type TesterInput } from "../src/verify/prompt.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
 
@@ -129,6 +130,13 @@ test("a finished quick check reaches nobody but the agent: no GitHub, no notice,
   const r = await call("get_run", { run_id: id });
   assert.deepEqual([r.outcome, r.branch, r.merge_gate.on, r.issues[0].kind], ["FAIL", "feat/pay", false, "check_failed"]);
   assert.match((await call("rerun", { run_id: id })).error, /call check_branch again/);
+  const span = (run: number) => db.sql.prepare("insert into run_spans (run_id, attempt, source_key, phase, started, ended, elapsed_ms, outcome) values (?, 1, 'm', 'Checkout and merge', 1, 2, 1, 'ok')").run(run);
+  const pull = db.createRun({ project_id: shop, pr: 9, title: "PR", head: HEAD, base: MAIN, base_ref: "main", token: "9".repeat(32) });
+  span(id);
+  span(pull);
+  const phases = (run: number) => runSpans(db, run).map((s) => s.phase);
+  assert.ok(phases(id).includes("Checkout") && !phases(id).includes("Checkout and merge"), "nothing was merged");
+  assert.ok(phases(pull).includes("Checkout and merge"));
 });
 
 test("screenshots of a quick check go after the retention days, without asking GitHub", async (t) => {

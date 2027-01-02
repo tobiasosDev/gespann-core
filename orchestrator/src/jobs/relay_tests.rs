@@ -1286,7 +1286,7 @@ impl PlannedStep {
 async fn a_credential_in_the_sandbox_is_recorded_when_it_is_written() -> Result<()> {
     let s = PlannedStep::new().await?;
     let run = s.with_run()?;
-    let sentence = "The tester's xAI API key was inside the sandbox during this run: code in the pull request could have read it, and it works until it is revoked.";
+    let sentence = "The tester's xAI API key was inside the sandbox during this run: the code under test could have read it, and it works until it is revoked.";
     s.direct_step(&agent(Provider::Grok), "d.signin").await?;
     // A takeover that replays the step says it once.
     s.direct_step(&agent(Provider::Grok), "d.signin").await?;
