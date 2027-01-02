@@ -253,3 +253,15 @@ test("the run API lists the PR's newer run, the same head's runs and a fork push
   db.setHold(p, 7, { test_head: "d" });
   assert.equal(runHistory(db, project, third).awaitingApproval, null);
 });
+
+test("a quick check of a branch names no pull request, and offers neither a link to one nor a rerun", () => {
+  const checks = { PASS: [c("pass")], FAIL: [c("fail")], BLOCKED: [c("blocked", { fix: "A worker." })], SKIP: [] };
+  for (const verdict of ["PASS", "FAIL", "BLOCKED", "SKIP"] as const) {
+    const pr = run({}, { verdict, checks: checks[verdict] }), b = bandOf({ ...pr, pr: 1_000_000_001, branch: "feat/pay" });
+    assert.deepEqual([b.key, b.word, b.outcome], [bandOf(pr).key, bandOf(pr).word, bandOf(pr).outcome], "the same result");
+    assert.doesNotMatch(`${b.kicker} ${b.short ?? ""}`, /\bPR\b|pull request/, verdict);
+    assert.ok(![b.primary, ...b.secondary].some((a) => a?.kind === "pr" || a?.kind === "rerun"), verdict);
+  }
+  const broken = bandOf(run({ status: "failed", branch: "feat/pay", error: "the copy did not come up" }));
+  assert.ok(![broken.primary, ...broken.secondary].some((a) => a?.kind === "pr" || a?.kind === "rerun"));
+});

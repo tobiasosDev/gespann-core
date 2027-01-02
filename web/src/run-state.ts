@@ -366,13 +366,31 @@ function fixAction(r: RunDetail, blocked: Check[]): Action | null {
   return { kind: "setup", label: "Fix the test copy", section: "environment" };
 }
 
+/** A quick check of a GitHub branch (docs/branch-check.md): there is no pull request to open, and only the agent asks for it again. */
+const isBranchCheck = (r: RunDetail) => !r.project.source && !!r.branch;
+
+/** The band's words for a pull request, said of a branch. */
+const ofBranch = (text: string) => text.replace(/\b(pull request|PR)\b/g, "branch");
+
 /** Everything the band says about one run. */
 export function bandOf(r: RunDetail): Band {
+  const band = bandOfRun(r);
+  if (!isBranchCheck(r)) return band;
+  const possible = (a: Action | null): a is Action => !!a && a.kind !== "rerun" && a.kind !== "pr";
+  band.kicker = ofBranch(band.kicker);
+  if (band.short) band.short = ofBranch(band.short);
+  band.primary = possible(band.primary) ? band.primary : null;
+  band.secondary = band.secondary.filter(possible);
+  band.notes = band.notes.filter((n) => n.kind !== "role" || !/rerun/.test(n.text));
+  return band;
+}
+
+function bandOfRun(r: RunDetail): Band {
   const key = bandKeyOf(r);
   const { form, word, outcome } = BANDS[key];
   const v = r.verdict?.verdict ?? null;
   const t = tally(v?.checks ?? [], v?.goals ?? [], v?.references ?? []);
-  const pr = !r.project.source;
+  const pr = !r.project.source && !r.branch;
   const open: Action[] = pr ? [{ kind: "pr", label: "Open pull request" }] : [];
   const rerun: Action = { kind: "rerun", label: "Rerun" };
   const problems = problemsOf(r.verdict?.problems ?? []);

@@ -171,8 +171,16 @@ const SIMULATOR = "the iOS Simulator with the simulator tools (look at the scree
  * the PR, with it on the change has to work. Candidates come from the diff; the tester confirms them.
  */
 function flagRules(t: TesterInput, site: string): string[] {
-  const found = t.flags ?? [];
   const f = t.recipe.flags;
+  if (t.branch) {
+    // Off and on would take a quick check's whole time, and the pull request's test compares both.
+    const keys = (t.flags ?? []).map((c) => c.key);
+    return [
+      `Feature flags: ${keys.length ? `the diff touches ${keys.join(", ")}` : "gespann listed none in the diff"}. When what the branch changes sits behind a flag, switch it on${f?.switch ? ` with \`gespann verify flag <key> on --work ${t.work}\`` : f?.admin ? ` on the page ${new URL(f.admin, site).toString()}` : " the way the app does it"} and test it on, nothing else. Say in the summary which flag was on and that off was not tested. Leave "flags" out of the verdict, and "flag" and "state" out of its checks.`,
+      "",
+    ];
+  }
+  const found = t.flags ?? [];
   const ways = [
     ...(f?.switch ? [`with \`gespann verify flag <key> off --work ${t.work}\` (\`on\` to switch it on), which returns once the copy runs in that state`] : []),
     ...(f?.admin ? [`on the page ${new URL(f.admin, site).toString()}`] : []),
@@ -844,7 +852,8 @@ export function promptFor(kind: PromptKind, input: Record<string, unknown>): str
       let contextPacket = rest.contextPacket;
       if (repoDir) {
         mkdirSync(rest.work, { recursive: true });
-        writeFileSync(join(rest.work, FLAG_CHANGES), `${JSON.stringify(flags, null, 2)}\n`);
+        // The judge asks for an off and an on result of every flag listed here; a quick check tests on alone (flagRules).
+        writeFileSync(join(rest.work, FLAG_CHANGES), `${JSON.stringify(rest.branch ? [] : flags, null, 2)}\n`);
         // What a flag exception has to quote; none when git could not read the diff, so no exception holds.
         writeFileSync(join(rest.work, DIFF_LINES), `${JSON.stringify(diff ? changedLines(diff) : null)}\n`);
         contextPacket ??= buildContextPacket(repoDir, rest.base, rest.head, rest.work, diff);

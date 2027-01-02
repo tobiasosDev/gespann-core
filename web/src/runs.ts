@@ -84,6 +84,17 @@ export function groupByPr<R extends RunLike>(runs: R[], closed: ClosedPr[] = [])
   });
 }
 
+/** What a list of changes holds, counted by kind: a run with a branch tests no pull request (lite, or a quick check). */
+export function changesIn(groups: { latest: { branch?: string | null } }[]): string {
+  const branches = groups.filter((g) => g.latest.branch).length;
+  const prs = groups.length - branches;
+  const said = [
+    ...(prs || !branches ? [`${prs.toLocaleString("en-US")} ${prs === 1 ? "pull request" : "pull requests"}`] : []),
+    ...(branches ? [`${branches.toLocaleString("en-US")} ${branches === 1 ? "branch" : "branches"}`] : []),
+  ];
+  return said.join(" and ");
+}
+
 const seconds = (r: RunLike) => (r.started && r.finished ? (Date.parse(r.finished) - Date.parse(r.started)) / 1000 : null);
 
 /** Median length of the passed runs, the yardstick for a running one. Null with fewer than three. */

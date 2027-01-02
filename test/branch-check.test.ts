@@ -152,4 +152,8 @@ test("the tester of a quick check gets the short rules; the prompt of a pull req
   assert.match(quick, /tester for branch feat\/pay of acme\/shop/);
   assert.match(quick, /QUICK CHECK of branch feat\/pay/);
   assert.doesNotMatch(quick.split("\n")[0]!, /merged onto|#7/);
+
+  const flagged = testerPrompt({ ...input, branch: "feat/pay", flags: [{ key: "new-checkout", kind: "added", files: ["cart.ts"] }] } as TesterInput);
+  assert.match(flagged, /the diff touches new-checkout\. .*test it on, nothing else/);
+  assert.doesNotMatch(flagged, /Test each confirmed flag on this copy twice/);
 });

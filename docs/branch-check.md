@@ -24,6 +24,7 @@ It is an early feature and off by default. The operator of an instance turns it 
 | A gap in the copy | reported as BLOCKED | repaired, then tested again |
 | Base branch | not tested | compared when a check failed or for a before picture |
 | Result | MCP and the run page, with screenshots | also a check, a comment and the merge gate on GitHub |
+| Feature flags | the change is tested with its flag on | tested off and on |
 | Video | none | yes |
 
 A quick check finds less, and it cannot see a conflict with newer commits of the base. It never replaces the test of the pull request: it posts nothing on GitHub and releases no merge gate. Statistics, the weekly report, mails and webhooks count pull requests only. Its use of sandbox time and tester tokens counts like any other run.
