@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -8,7 +9,7 @@ import { loadConfig } from "../src/server/config.ts";
 import { BRANCH_CHECK_PR, Db } from "../src/server/db.ts";
 import { type Github, GithubError } from "../src/server/github.ts";
 import { sweepMedia } from "../src/server/retention.ts";
-import { testerPrompt, type TesterInput } from "../src/verify/prompt.ts";
+import { promptFor, testerPrompt, type TesterInput } from "../src/verify/prompt.ts";
 import { parseRecipe } from "../src/verify/recipe.ts";
 
 const HEAD = "a".repeat(40), NEWER = "b".repeat(40), MAIN = "c".repeat(40), LEFT_AT = "d".repeat(40);
@@ -114,14 +115,14 @@ test("a finished quick check reaches nobody but the agent: no GitHub, no notice,
   db.updateProject(shop, { active: 1, gate: 1 });
   const id = (await call("check_branch", ask)).run.run_id as number;
   db.updateRun(id, { status: "running" });
-  db.updateRun(id, { status: "done", outcome: "FAIL", finished: "2027-01-02T10:00:00.000Z", verdict: JSON.stringify({ outcome: "FAIL", problems: [], verdict: { verdict: "FAIL", summary: "s", proof: [], checks: [{ expect: "e", observed: "o", result: "fail" }] } }) });
+  db.updateRun(id, { status: "done", outcome: "FAIL", finished: new Date(Date.now() + 1000).toISOString(), verdict: JSON.stringify({ outcome: "FAIL", problems: [], verdict: { verdict: "FAIL", summary: "s", proof: [], checks: [{ expect: "e", observed: "o", result: "fail" }] } }) });
   assert.equal(db.hasPendingRunPublication(id), false);
   db.recoverRunQueue();
   assert.equal(db.hasPendingRunPublication(id), false);
   assert.deepEqual(db.pendingRunNotices(10), []);
   assert.deepEqual(db.prsToSync(), []);
-  assert.deepEqual(db.endedRuns(shop, "2027-01-01", "2027-02-01"), []);
-  assert.deepEqual(db.runsOfPrsEndedIn([shop], "2027-01-01", "2027-02-01"), []);
+  assert.deepEqual(db.endedRuns(shop, "2000-01-01", "2100-01-01"), []);
+  assert.deepEqual(db.runsOfPrsEndedIn([shop], "2000-01-01", "2100-01-01"), []);
   assert.deepEqual(db.attentionRuns([shop]), []);
   assert.equal(db.runMinutes(shop).length, 0);
   assert.equal(db.runMinutes(shop, 20, true).length, 1);
@@ -156,4 +157,23 @@ test("the tester of a quick check gets the short rules; the prompt of a pull req
   const flagged = testerPrompt({ ...input, branch: "feat/pay", flags: [{ key: "new-checkout", kind: "added", files: ["cart.ts"] }] } as TesterInput);
   assert.match(flagged, /the diff touches new-checkout\. .*test it on, nothing else/);
   assert.doesNotMatch(flagged, /Test each confirmed flag on this copy twice/);
+});
+
+test("a flag in the branch's diff is named to the tester, and the judge asks for no off and on results", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gespann-branch-flag-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repoDir = join(dir, "repo"), work = join(dir, "work"), recipeFile = join(dir, "verify.yml");
+  mkdirSync(repoDir);
+  writeFileSync(recipeFile, "version: 1\ntrigger:\n  paths: ['**']\nenv:\n  up: ./up.sh\n  down: ./down.sh\n  url: http://127.0.0.1:3000\n");
+  const git = (...a: string[]) => execFileSync("git", ["-C", repoDir, "-c", "user.name=t", "-c", "user.email=t@example.test", ...a], { encoding: "utf8" }).trim();
+  const commit = (text: string) => { writeFileSync(join(repoDir, "cart.ts"), text); git("add", "."); git("commit", "-q", "-m", "c"); return git("rev-parse", "HEAD"); };
+  git("init", "-q");
+  const base = commit("show();\n"), head = commit('if (isFeatureEnabled("new-cart")) show();\n');
+  const listed = (branch?: string) => {
+    const prompt = promptFor("tester", { repo: "acme/shop", pr: 7, head, base, url: "http://127.0.0.1:3000", out: join(dir, "out"), work, criteria: "", recipeFile, repoDir, ...(branch ? { branch } : {}) });
+    assert.match(prompt, /new-cart/);
+    return (JSON.parse(readFileSync(join(work, "flag-changes.json"), "utf8")) as { key: string }[]).map((f) => f.key);
+  };
+  assert.deepEqual(listed(), ["new-cart"]);
+  assert.deepEqual(listed("feat/cart"), []);
 });

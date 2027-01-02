@@ -848,12 +848,13 @@ export function promptFor(kind: PromptKind, input: Record<string, unknown>): str
       if (typeof recipeFile !== "string" || !recipeFile) throw new Error("tester input needs recipeFile");
       // The checkout holds the PR merged onto its base: the flags it touches are read from there.
       const diff = repoDir ? prDiff(repoDir, rest.base, rest.head) : undefined;
-      const flags = rest.flags ?? (diff === undefined ? [] : diff === null ? null : flagChanges(diff));
+      const touched = rest.flags ?? (diff === undefined ? [] : diff === null ? null : flagChanges(diff));
+      // The judge asks for an off and an on result of every flag it is given; a quick check tests on alone (flagRules).
+      const flags = rest.branch ? [] : touched;
       let contextPacket = rest.contextPacket;
       if (repoDir) {
         mkdirSync(rest.work, { recursive: true });
-        // The judge asks for an off and an on result of every flag listed here; a quick check tests on alone (flagRules).
-        writeFileSync(join(rest.work, FLAG_CHANGES), `${JSON.stringify(rest.branch ? [] : flags, null, 2)}\n`);
+        writeFileSync(join(rest.work, FLAG_CHANGES), `${JSON.stringify(flags, null, 2)}\n`);
         // What a flag exception has to quote; none when git could not read the diff, so no exception holds.
         writeFileSync(join(rest.work, DIFF_LINES), `${JSON.stringify(diff ? changedLines(diff) : null)}\n`);
         contextPacket ??= buildContextPacket(repoDir, rest.base, rest.head, rest.work, diff);
@@ -867,7 +868,7 @@ export function promptFor(kind: PromptKind, input: Record<string, unknown>): str
       }
       return testerPrompt({
         ...rest,
-        flags,
+        flags: touched,
         ...(contextPacket ? { contextPacket } : {}),
         pdd,
         references: rest.references ?? referenceImages(rest.work),
