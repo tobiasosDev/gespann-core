@@ -115,6 +115,19 @@ export function compareDemo(base, head) {
   });
 }
 
+/** What GitHub's comparison says about two commits: where `head` left `base`, and its commits since. */
+export function forkPoint(base, head) {
+  if (!/^[a-f0-9]{40}$/.test(base) || !/^[a-f0-9]{40}$/.test(head)) throw new Error("Invalid commit");
+  const args = ["--git-dir", demo];
+  return { merge_base_commit: { sha: git([...args, "merge-base", base, head]) }, ahead_by: Number(git([...args, "rev-list", "--count", `${base}..${head}`])) };
+}
+
+/** The tip of a demo branch, null when there is none. */
+export function demoBranch(name) {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(name)) return null;
+  try { return git(["--git-dir", demo, "rev-parse", "--verify", "--quiet", `refs/heads/${name}`]); } catch { return null; }
+}
+
 export function demoFile(head, filename) {
   if (!/^[a-f0-9]{40}$/.test(head) || !/^[a-zA-Z0-9._/-]+$/.test(filename)) throw new Error("Invalid file");
   return git(["--git-dir", demo, "show", `${head}:${filename}`]);

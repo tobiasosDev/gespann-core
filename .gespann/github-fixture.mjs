@@ -95,8 +95,8 @@ const html = (title, content, status = 200) => new Response(
 const json = (value, status = 200) => Response.json(value, { status });
 const escape = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
-/** @param {string} origin @param {any} commits @param {string} stateFile @param {{ compareDemo?: (base: string, head: string) => unknown, demoFile?: Function }} demo Probes that never compare or read demo files pass `{}`. */
-export function createGithubFixture(origin, commits, stateFile, { compareDemo, demoFile }) {
+/** @param {string} origin @param {any} commits @param {string} stateFile @param {{ compareDemo?: (base: string, head: string) => unknown, demoFile?: Function, forkPoint?: (base: string, head: string) => object, demoBranch?: (name: string) => string | null }} demo Probes that never compare or read demo files pass `{}`. */
+export function createGithubFixture(origin, commits, stateFile, { compareDemo, demoFile, forkPoint, demoBranch }) {
   const saved = JSON.parse(readOptional(stateFile) ?? "{}");
   const repositories = seededRepositories.map((repo) => ({ ...repo }));
   const routing = process.env.ACCEPTANCE_ROUTING_PROFILE === "1" || process.env.ACCEPTANCE_MODULE_QUEUE === "1";
@@ -371,10 +371,16 @@ export function createGithubFixture(origin, commits, stateFile, { compareDemo, d
     }
     if (method === "GET" && path === `${apiRepo}/pulls/42`) return json(pr);
     if (method === "GET" && path === `${apiRepo}/pulls/42/files`) return json([{ filename: "index.html" }, ...(providerChanged ? [{ filename: "provider-client.mjs" }] : [])]);
+    // A quick check of a branch reads the branch's tip, no pull request.
+    const branch = path.slice(apiRepo.length).match(/^\/git\/ref\/heads\/([^/]+)$/);
+    if (method === "GET" && branch && pull === demoPull && demoBranch) {
+      const sha = demoBranch(decodeURIComponent(branch[1]));
+      return sha ? json({ ref: `refs/heads/${decodeURIComponent(branch[1])}`, object: { type: "commit", sha } }) : json({ message: "Not Found" }, 404);
+    }
     const compare = path.slice(apiRepo.length).match(/^\/compare\/([a-f0-9]{40})\.\.\.([a-f0-9]{40})$/);
     if (method === "GET" && compare) {
       if (scopedPull(pull) && process.env.GITHUB_COMPARE_TOKEN) return fetch(url.href, { headers: { Authorization: `Bearer ${process.env.GITHUB_COMPARE_TOKEN}`, Accept: "application/vnd.github+json" } });
-      try { return json({ files: compareDemo(compare[1], compare[2]) }); }
+      try { return json({ ...forkPoint?.(compare[1], compare[2]), files: compareDemo(compare[1], compare[2]) }); }
       catch { return json({ message: "Not Found" }, 404); }
     }
     const ciPath = path.slice(apiRepo.length).match(/^\/commits\/([^/]+)\/(status|statuses|check-runs)$/);

@@ -12,7 +12,7 @@ import { seal } from "/app/dist/server/openrouter.js";
 import { parseRecipe } from "/app/dist/verify/recipe.js";
 import { enableModelLog, modelLog } from "./fixture-codex-model.mjs";
 import { createGithubFixture, githubAppSettings, guest, legacyWriter, repoAccess, retentionPulls, user } from "./github-fixture.mjs";
-import { advanceDemoMain, compareDemo, createFixtureRepos, demoFile, demoMain, fixtureCoreRevision, pushDemoHead, pushScanHead } from "./fixture-git.mjs";
+import { advanceDemoMain, compareDemo, createFixtureRepos, demoBranch, demoFile, demoMain, fixtureCoreRevision, forkPoint, pushDemoHead, pushScanHead } from "./fixture-git.mjs";
 import { mediaFixture } from "./fixture-media.mjs";
 import { fixtureRecipe } from "./fixture-access.mjs";
 import { redisDemo } from "./fixture-setup.mjs";
@@ -104,6 +104,8 @@ const config = loadConfig({
   ADMIN_TOKEN: "gespann-fixture-admin",
   ALLOWED_USERS: process.env.ALLOWED_USERS,
   GESPANN_REF: fixtureCoreRevision(),
+  // Quick branch checks are on for the demo repository only; extra-demo shows what an agent sees without them.
+  BRANCH_CHECK_REPOS: "acceptance-fixture/gespann-demo",
   SANDBOX_PROVIDER: process.env.SANDBOX_PROVIDER,
   MAX_PARALLEL_JOBS: process.env.MAX_PARALLEL_JOBS,
 });
@@ -142,7 +144,7 @@ if (!db.setting("github_app")) {
 const appModule = await import("/app/dist/server/app.js");
 appModule.sealStoredGithubApp?.(config, db);
 linearFixture = createLinearFixture(origin.origin, join(config.dataDir, "fixture-linear.json"));
-const githubFixture = createGithubFixture(config.baseUrl, commits, join(config.dataDir, "fixture-github.json"), { compareDemo, demoFile });
+const githubFixture = createGithubFixture(config.baseUrl, commits, join(config.dataDir, "fixture-github.json"), { compareDemo, demoFile, forkPoint, demoBranch });
 const github = githubFixture.github(githubApp(config, db));
 let pool;
 let sandboxes;

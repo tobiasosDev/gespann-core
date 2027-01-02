@@ -2,6 +2,7 @@ Open /, choose Continue with GitHub, and sign in as acceptance-tester with gespa
 Open /projects/1/runs, enter 42, and click Test PR. Wait for PASS, confirm the passing heading check, and open its screenshot. On revisions with feature flag verdicts, also check the new-welcome off and on results and their screenshots.
 From that run, click Pull request and confirm gespann/verify shows success on the local PR #42.
 While signed in as acceptance-tester, reproduce the behavior described by the PR diff on the affected Projects (/projects), Setup (/projects/1/setup), Runs (/projects/1/runs), or Settings (/settings) page.
+If quick branch checks (check_branch) changed, follow Quick check of a branch in NOTES.md.
 For media retention, use local PRs #54 and #55 to exercise aged closure with unpublished media and closure from a replacement repository.
 If Setup or building blocks changed, follow the Building blocks and Prepare checks in NOTES.md.
 Use /fixture/restart in the external worker profile to fail PR #51's repair restore or fail one PR #42 job completion write and exercise recovery.
