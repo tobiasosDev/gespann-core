@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A coding agent can ask for a quick check of a pushed branch without a pull request (`check_branch` over MCP) and keep working while it runs. Early and off by default: the operator turns it on per repository with `BRANCH_CHECK_REPOS`. ([docs/branch-check.md](docs/branch-check.md))
 - The run page opens with what the PR is about: a headline in plain words, one video, and a line per change that says whether it works and plays the video from its moment. A change nobody tested says so. The checks, the test setup and the log are folded below.
 - The video of the change shows only the change: no empty browser tab, no desktop, no waiting. The result of each check stays on screen long enough to read, and a check the tester repeated out of sight is shown from the time it was visible.
 - Jumping in a run's video works the first time someone opens it. Behind a CDN and a compressing reverse proxy, every jump went back to the start.

@@ -1,3 +1,4 @@
+import { withoutPullRequest } from "./branch-check.ts";
 import { checkRunSnapshot, readRunSnapshot, retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { logTimings, publishPhase, recordPush, waitPhase } from "./timings.ts";
 import { createHash } from "node:crypto";
@@ -150,7 +151,7 @@ async function earlierCiFailures(d: ReportDeps, p: Project, run: Run): Promise<s
 export async function publishRun(d: ReportDeps, id: number, locked = false, log: (message: string) => void = () => undefined): Promise<void> {
   const run = d.db.run_(id);
   const p = run && d.db.project(run.project_id);
-  if (!run || !p) return;
+  if (!run || !p || withoutPullRequest(p, run)) return;
   const publish = async () => {
     const attempt = d.db.takeRunPublication(id);
     if (!attempt) return;
@@ -509,6 +510,7 @@ export const unreadCiSkip = (r: Run) => r.outcome === "SKIP" && r.ci_failed === 
 
 /** Marks the run's check as waiting or testing, unless a person approved its head: that check stays neutral. */
 export async function pendingCheck(d: ReportDeps, p: Project, run: Run, fields: { status: "queued" | "in_progress"; title: string; summary: string }, owns = () => true): Promise<void> {
+  if (withoutPullRequest(p, run)) return;
   // In the PR's lock, so an approval that lands at the same time is not undone.
   const reopened = await withPrLock(p, run.pr, async () => {
     if (!owns()) return null;

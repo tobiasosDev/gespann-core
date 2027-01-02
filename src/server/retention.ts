@@ -117,6 +117,13 @@ export function sweepSupersededMedia(db: Db, dataDir: string, projectId: number,
  */
 export async function sweepMedia(d: MediaSweepDeps): Promise<number[]> {
   const at = (d.now ?? Date.now)();
+  const cleared: number[] = [];
+  // No pull request ever closes a quick check of a branch: its media go the same number of days after it ended.
+  if (d.days !== null) {
+    for (const run of d.db.branchChecksWithMedia(new Date(at - d.days * DAY).toISOString())) {
+      if (clearRunMedia(d.db, d.dataDir, run, "closed")) cleared.push(run.id);
+    }
+  }
   const byPr = new Map<string, ReturnType<Db["runsForMediaSweep"]>>();
   for (const run of d.db.runsForMediaSweep()) {
     const dir = join(d.dataDir, "runs", String(run.id));
@@ -133,7 +140,6 @@ export async function sweepMedia(d: MediaSweepDeps): Promise<number[]> {
     if (group) group.push(run);
     else byPr.set(key, [run]);
   }
-  const cleared: number[] = [];
   for (const runs of byPr.values()) {
     const first = runs[0]!;
     const pr = await d

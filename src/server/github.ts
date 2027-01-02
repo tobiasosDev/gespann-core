@@ -418,6 +418,18 @@ export class Github {
     return r.private;
   }
 
+  /** The commit a branch points at now. */
+  async branchTip(installationId: number, repo: string, branch: string): Promise<string> {
+    const r = await this.asInstallation<{ object: { sha: string } }>(installationId, "GET", `/repos/${repo}/git/ref/heads/${encodeURIComponent(branch)}`);
+    return r.object.sha;
+  }
+
+  /** The commit `head` left `base` at, and how many commits it has since. */
+  async mergeBase(installationId: number, repo: string, base: string, head: string): Promise<{ base: string; ahead: number }> {
+    const r = await this.asInstallation<{ merge_base_commit: { sha: string }; ahead_by: number }>(installationId, "GET", `/repos/${repo}/compare/${base}...${head}?per_page=1`);
+    return { base: r.merge_base_commit.sha, ahead: r.ahead_by };
+  }
+
   /** The repository's branch names, at most 1000 (repositories with agent branches have many). */
   async branches(installationId: number, repo: string): Promise<string[]> {
     const out: string[] = [];

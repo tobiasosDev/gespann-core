@@ -4,6 +4,7 @@ import { managesAccess, savedAccess } from "./access-policy.ts";
 import { runSpans } from "./timings.ts";
 import { retryRunSnapshot, StaleRunSnapshot } from "./observations.ts";
 import { GrantCheckError, permits, roleNeeded } from "./roles.ts";
+import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { sizeOfFile } from "../verify/sizes.ts";
@@ -11,12 +12,13 @@ import { pddNote, proofStop } from "../verify/pdd.ts";
 import { preExisting, type Before, type Judged } from "../verify/verdict.ts";
 import { conflictOf, issuesOf } from "./issues.ts";
 import { CLIP, FORK_FAKES, RECIPE_PATCH } from "./comment.ts";
-import { type Db, type Project, type Run, SIGN_IN_AGENTS, TESTER_NAMES } from "./db.ts";
+import { BRANCH_CHECK_PR, type Db, type Project, type Run, SIGN_IN_AGENTS, TESTER_NAMES } from "./db.ts";
 import type { SignInLimits } from "./config.ts";
 import { runComment, withPrLock } from "./gate.ts";
 import type { PullRequest } from "./github.ts";
 import { SKILL_ENTRY, SKILL_MD, SKILL_RESOURCE, SKILL_URI } from "./skill.ts";
-import { LiteError, liteProject, queueLite, readTarget, rereadTarget } from "./local.ts";
+import { BranchCheckError, type BranchTarget, isBranchCheck, queueBranchCheck, withoutPullRequest } from "./branch-check.ts";
+import { LiteError, liteProject, queueLite, readTarget, rereadTarget, titleOf } from "./local.ts";
 import { NO_MACOS, orchestratorState, servesMacos } from "./internal.ts";
 
 /**
@@ -51,6 +53,11 @@ export interface McpDeps {
   signInLimits?: SignInLimits;
   /** gespann lite (docs/lite.md): local repositories, tested through verify. */
   lite?: LiteDeps;
+  /** Quick checks of a pushed branch without a pull request (branch-check.ts), for the repositories this instance allows. */
+  branchChecks?: {
+    repos: string[];
+    target: (p: Project, input: { branch?: unknown; base?: unknown }) => Promise<BranchTarget>;
+  };
 }
 
 export interface LiteDeps {
@@ -99,6 +106,8 @@ interface Tool {
   lite?: true;
   /** Needs the GitHub App (the setup tools): not offered by gespann lite, whose projects come from verify. */
   github?: true;
+  /** Offered only to someone who sees a repository with quick branch checks. */
+  branchCheck?: true;
   call: (args: Record<string, unknown>, v: Viewer, d: McpDeps) => ToolResult | Promise<ToolResult>;
 }
 
@@ -151,7 +160,7 @@ const filesOf = (run: Run): string[] => JSON.parse(run.files) as string[];
 const kindOf = (file: string) => (IMAGE_TYPES[extname(file).toLowerCase()] ? "image" : VIDEO_TYPES[extname(file).toLowerCase()] ? "video" : "data");
 
 function runRow(d: McpDeps, run: Run) {
-  return filterEvidence({ run_id: run.id, pr: run.pr, ...(run.branch ? { branch: run.branch } : {}), title: run.title, head: run.head, base_ref: run.base_ref, status: run.status, outcome: run.outcome, created: run.created, finished: run.finished, error: run.error, conflict: conflictOf(run), url: runUrl(d, run) }, d.db.evidence(run.id));
+  return filterEvidence({ run_id: run.id, ...(run.pr > BRANCH_CHECK_PR ? { quick_check: true } : { pr: run.pr }), ...(run.branch ? { branch: run.branch } : {}), title: run.title, head: run.head, base_ref: run.base_ref, status: run.status, outcome: run.outcome, created: run.created, finished: run.finished, error: run.error, conflict: conflictOf(run), url: runUrl(d, run) }, d.db.evidence(run.id));
 }
 
 const SHOW_SCREENSHOTS = 3;
@@ -189,7 +198,7 @@ function showUser(d: McpDeps, run: Run, judged: Judged | null, files: string[], 
 
 /** The merge gate for this run's PR, from gespann's own memory (no GitHub call). */
 function mergeGate(d: McpDeps, p: Project, run: Run) {
-  if (!p.gate || p.source) return { on: false };
+  if (!p.gate || withoutPullRequest(p, run)) return { on: false };
   const h = d.db.hold(p.id, run.pr);
   return { on: true, ...(p.gate === 2 ? { mode: "confirmed" } : {}), held_as_draft: h?.held === 1, approved_by: h?.approved_by ?? null, approved_head: h?.approved_head ?? null };
 }
@@ -431,7 +440,7 @@ const TOOLS: Tool[] = [
         ...(stop ? { proof_stop: stop } : {}),
         repo: project.repo,
         started: run.started,
-        ...(run.status === "queued" || run.status === "running" ? { wait: waitHint(d.db.runMinutes(project.id), run, Date.now(), d.lite ? `get_run with run_id ${run.id}` : "get_run", !d.lite) } : {}),
+        ...(run.status === "queued" || run.status === "running" ? { wait: waitOf(d, project, run) } : {}),
         spans,
         ...(shortCount ? { spans_under_1s: { count: shortCount, elapsed_ms: shortMs } } : {}),
         // Tokens the run's Codex steps used (tester, repair, base test); null before any reported.
@@ -469,7 +478,7 @@ const TOOLS: Tool[] = [
               media_deleted:
                 run.media_cleared_reason === "superseded"
                   ? `${run.media_cleared}: screenshots and recording were deleted after a newer run reported for this PR`
-                  : `${run.media_cleared}: screenshots and recording were deleted after the PR closed`,
+                  : `${run.media_cleared}: screenshots and recording were deleted ${isBranchCheck(project, run) ? "some days after the check" : "after the PR closed"}`,
             }
           : {}),
       };
@@ -487,7 +496,7 @@ const TOOLS: Tool[] = [
       if (run.status === "cancelled") return { content: [{ type: "text", text: `Run ${run.id} was cancelled (${d.db.evidence(run.id)(run.error ?? "superseded")}); it has no review.` }] };
       const review = runComment(d.baseUrl, run, judgedOf(run), filesOf(run), "", d.db.jobOfRun(run.id)?.log);
       // gespann comments only when there is something to read (not for an ungated SKIP), and a post can fail.
-      const note = run.comment_id || project.source ? "" : `Not posted on the pull request: gespann wrote no comment for run ${run.id} (outcome ${run.outcome ?? "none"}). This is the review as gespann renders it.\n\n`;
+      const note = run.comment_id || withoutPullRequest(project, run) ? "" : `Not posted on the pull request: gespann wrote no comment for run ${run.id} (outcome ${run.outcome ?? "none"}). This is the review as gespann renders it.\n\n`;
       return { content: [{ type: "text", text: d.db.evidence(run.id)(note + review) }] };
     },
   },
@@ -559,6 +568,7 @@ const TOOLS: Tool[] = [
       const { run, project } = runOf(d, v, a);
       await requireRole(d, v, project, "run");
       if (project.source) return rerunLite(d, project, run);
+      if (isBranchCheck(project, run)) throw new ToolError(`run ${run.id} is a quick check of branch ${run.branch}, not of a pull request: push a change and call check_branch again`);
       const { pull, queueRun } = d;
       if (!pull || !queueRun) throw new ToolError("this gespann instance cannot start runs: it has no GitHub App");
       if (project.setup !== "ready") throw new ToolError(`${project.repo} has no prepared environment yet (setup: ${project.setup}); prepare it on the project page first`);
@@ -762,6 +772,49 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "check_branch",
+    title: "Check a branch",
+    github: true,
+    branchCheck: true,
+    description:
+      "Quick independent check of a branch you pushed, without a pull request, while you keep working: a tester clicks through what the branch changes in a copy of the app and reports what is broken, with screenshots. It tests the pushed commit as it is now, alone, not merged with its base, so you may push more meanwhile. " +
+      "repo: owner/repo or project id. branch: the pushed branch. base: the branch yours started from, default the repository's default branch. summary: what changed and how a person would see it, like a PR description (first line = title). " +
+      `Answers run_id at once: go on working and read the result with get_run. A call for a commit that is already being checked joins that check; a newer commit replaces an older check of the branch. Stops after ${MAX_RUNS_PER_HEAD} checks of one commit. It posts nothing on GitHub and does not replace the full test of the pull request.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "owner/repo or project id" },
+        branch: { type: "string", description: "the branch on GitHub" },
+        base: { type: "string", description: "default: the repository's default branch" },
+        summary: { type: "string", description: "what changed and how to see it; the first line is the title" },
+      },
+      required: ["repo", "branch", "summary"],
+      additionalProperties: false,
+    },
+    writes: true,
+    call: async (a, v, d) => {
+      const p = projectOf(d, v, a.repo);
+      await requireRole(d, v, p, "run");
+      if (!d.branchChecks || !checksBranches(d, p)) throw new ToolError(`quick branch checks are not turned on for ${p.repo}: open a pull request, gespann tests it`);
+      const summary = typeof a.summary === "string" ? a.summary.trim().slice(0, 20_000) : "";
+      if (!summary) throw new ToolError("summary: say in a few lines what changed and how a person would see it");
+      if (p.setup !== "ready") throw new ToolError(`${p.repo} has no prepared environment yet (setup: ${p.setup}); prepare it on the project page first`);
+      if (!d.db.agentReady(p.owner_id)) throw new ToolError(`the project's owner (${d.db.user(p.owner_id)?.login ?? "unknown"}) has no tester agent connected`);
+      let t: BranchTarget;
+      try {
+        t = await d.branchChecks.target(p, a);
+      } catch (err) {
+        if (err instanceof BranchCheckError) throw new ToolError(err.message);
+        throw err;
+      }
+      const pr = d.db.prForBranch(p.id, t.branch);
+      // Capped unless this call joins a live check of the same commits (queueRun).
+      if (d.db.liveRunForHead(p.id, pr, t.head)?.base_ref !== t.baseRef) capRuns(d, p, pr, t.head, t.branch);
+      const { run, joined } = queueBranchCheck(d.db, p, t, titleOf(summary), summary, randomBytes(16).toString("hex"));
+      return json({ started: !joined, ...(joined ? { reason: `run ${run.id} already checks ${t.head.slice(0, 12)}` } : {}), run: runRow(d, run), next: `Keep working. ${nextSteps(d, p, run)}` });
+    },
+  },
+  {
     name: "verify",
     title: "Verify a branch",
     description:
@@ -823,6 +876,11 @@ function uncommittedNote(t: { uncommitted: number; checkedOut: string | null; br
   return `The work tree has ${t.uncommitted} uncommitted or untracked file(s)${where}. They are not tested: only commits are. Commit them and call verify again if they belong to the change.`;
 }
 
+function waitOf(d: McpDeps, p: Project, run: Run) {
+  const quick = isBranchCheck(p, run);
+  return waitHint(d.db.runMinutes(p.id, 20, quick), run, Date.now(), d.lite || quick ? `get_run with run_id ${run.id}` : "get_run", !withoutPullRequest(p, run));
+}
+
 /** A run whose project has no finished runs yet: what runs usually take, in minutes. */
 const USUAL_RANGE = "15 to 40";
 
@@ -848,7 +906,7 @@ export function waitHint(minutes: number[], run: Pick<Run, "status" | "created">
 function nextSteps(d: McpDeps, p: Project, run: Run): string {
   const first = p.setup !== "ready" ? " On a first run, gespann uses the committed recipe if present. Generating a missing recipe can take up to two hours." : "";
   const waiting = d.orchestratorUp && !d.orchestratorUp() ? " The orchestrator is not running right now: the run waits in the queue until it is (gespann lite status)." : "";
-  const wait = waitHint(d.db.runMinutes(p.id), run, Date.now(), `get_run with run_id ${run.id}`, !d.lite);
+  const wait = waitOf(d, p, run);
   return `${wait ? wait.how : `Call get_run with run_id ${run.id} to read the result.`} Act on its issues when status is done or failed.${first}${waiting} Run page: ${runUrl(d, run)}`;
 }
 
@@ -873,7 +931,8 @@ async function rerunLite(d: McpDeps, project: Project, run: Run): Promise<ToolRe
   return json({ started: !queued.joined, run: runRow(d, queued.run), next: nextSteps(d, project, queued.run) });
 }
 
-const offered = (d: McpDeps) => TOOLS.filter((t) => (d.lite ? !t.github : !t.lite));
+const checksBranches = (d: McpDeps, p: Project) => !p.source && !!d.branchChecks?.repos.includes(p.repo.toLowerCase());
+const offered = (d: McpDeps, v: Viewer) => TOOLS.filter((t) => (d.lite ? !t.github : !t.lite) && (!t.branchCheck || (!!d.branchChecks && visible(d, v).some((p) => checksBranches(d, p)))));
 
 interface RpcRequest {
   jsonrpc?: string;
@@ -904,7 +963,7 @@ async function handle(msg: RpcRequest, v: Viewer, d: McpDeps): Promise<unknown> 
       return reply(msg.id, {});
     case "tools/list":
       return reply(msg.id, {
-        tools: offered(d).filter((t) => canWrite || !t.writes).map((t) => ({ name: t.name, title: t.title, description: t.description, inputSchema: t.inputSchema, annotations: { title: t.title, readOnlyHint: !t.writes, destructiveHint: false, idempotentHint: !t.writes, openWorldHint: !!t.writes } })),
+        tools: offered(d, v).filter((t) => canWrite || !t.writes).map((t) => ({ name: t.name, title: t.title, description: t.description, inputSchema: t.inputSchema, annotations: { title: t.title, readOnlyHint: !t.writes, destructiveHint: false, idempotentHint: !t.writes, openWorldHint: !!t.writes } })),
       });
     // The agent skill, as the MCP skills extension serves it and as a plain resource for other clients.
     case "resources/list":
@@ -921,7 +980,7 @@ async function handle(msg: RpcRequest, v: Viewer, d: McpDeps): Promise<unknown> 
       if (d.lite || msg.params?.uri !== SKILL_URI) return fail(msg.id, -32602, `unknown skill ${JSON.stringify(msg.params?.uri)}`);
       return reply(msg.id, { resultType: "complete", skill: SKILL_ENTRY, ttlMs: 300_000, cacheScope: "public" });
     case "tools/call": {
-      const tool = offered(d).find((t) => t.name === msg.params?.name);
+      const tool = offered(d, v).find((t) => t.name === msg.params?.name);
       if (!tool) return fail(msg.id, -32602, `unknown tool ${JSON.stringify(msg.params?.name)}`);
       const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
       try {

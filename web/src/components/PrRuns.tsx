@@ -277,7 +277,7 @@ export function PrRuns({ projectId, runs: newest, counts: all, closed, header, b
               <thead className="text-left text-small whitespace-nowrap text-muted-foreground">
                 <tr className="border-b border-border">
                   <th className="w-28 px-4 py-2 font-medium">Latest</th>
-                  <th className="px-4 py-2 font-medium">{runs.some((r) => r.branch) ? "Branch" : "Pull request"}</th>
+                  <th className="px-4 py-2 font-medium">{runs.every((r) => r.branch) ? "Branch" : runs.some((r) => r.branch) ? "Pull request or branch" : "Pull request"}</th>
                   <th className="w-36 px-4 py-2 font-medium">Runs, oldest first</th>
                   <th className="hidden w-24 px-4 py-2 font-medium 2xl:table-cell">Commit</th>
                   <th className="hidden w-24 px-4 py-2 text-right font-medium md:table-cell">Took</th>

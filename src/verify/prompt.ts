@@ -72,6 +72,27 @@ export interface TesterInput {
   goal?: string | null;
   /** Advisory open assumptions from an opted-in PDD Kit report (pdd.ts). */
   pdd?: PddLoaded;
+  /** A quick check of this branch without a pull request (docs/branch-check.md); see quickRules. */
+  branch?: string;
+}
+
+/**
+ * A quick check answers a coding agent that is still working, so it trades breadth for time: what the branch
+ * changes and nothing around it, in one pass. The layout rule comes from bugs a screenshot alone did not show.
+ */
+function quickRules(t: TesterInput): string[] {
+  if (!t.branch) return [];
+  return [
+    `This is a QUICK CHECK of branch ${t.branch}, not a full test. Its author, a coding agent, keeps working meanwhile and waits for your answer: be done within two minutes. Where a rule here differs from the steps below, this one counts:`,
+    `- There is no pull request and nothing was merged: the copy runs the branch alone, as pushed. ${t.base} is the commit the branch started from. "The PR" below means this branch, and its text is the author's own summary.`,
+    "- At most 3 checks, all of what the branch changes, in ONE `gespann batch` call. No neighbouring flow, no smoke test and no second look at a check that gave a clear answer. Repeat a batch only for steps that failed on your own mistake, such as a wrong selector or an account that does not reach the page. Before you call a check blocked, try another account the project notes or the login note name.",
+    "- Judge from the diff below. Open another source file only when you cannot write a step without it.",
+    "- When layout, styles or texts change, add an `eval` step that measures what the eye misses: compare the changed elements' getBoundingClientRect and scrollWidth with their container and with document.documentElement.clientWidth, which leaves out the scrollbar. Text that is cut off is a failure. Content scrolled out of view in an area meant to scroll is not.",
+    "- Never use `compare` or `pre_existing`: nothing runs on the base. Report only what the branch itself causes, never taste.",
+    "- In `observed` of a failed check, name the values you measured and the file the cause is most likely in, so the author can fix it at once.",
+    "- Write verdict.json as soon as the result is clear, with a one-sentence summary. End there.",
+    "",
+  ];
 }
 
 /**
@@ -296,7 +317,7 @@ export function testerPrompt(t: TesterInput): string {
   const preReadInline = Boolean(t.contextPacket?.diffInline && !t.contextPacket.prTruncated && (!issues.length || !t.contextPacket.issuesTruncated));
   const parts: string[] = [];
   parts.push(
-    `You are the independent tester for pull request #${t.pr} of ${t.repo}, head ${t.head}, merged onto base ${t.base}. You did not write this change. You test it the way a careful human tester would, and you report what you saw.`,
+    `You are the independent tester for ${t.branch ? `branch ${t.branch} of ${t.repo}, commit ${t.head}, which started from ${t.base}` : `pull request #${t.pr} of ${t.repo}, head ${t.head}, merged onto base ${t.base}`}. You did not write this change. You test it the way a careful human tester would, and you report what you saw.`,
     "",
     ios
       ? `A production-near build of the app from this PR runs in the booted iOS Simulator on this Mac: ${t.url} (the app's bundle id after ios-simulator://). Use only that app and the backend the copy started for it. It is not production: data in it is disposable, and external providers are fakes or recordings.`
@@ -325,6 +346,7 @@ export function testerPrompt(t: TesterInput): string {
   }
   parts.push(
     "",
+    ...quickRules(t),
     "What the team wants checked on every PR:",
     t.criteria.trim() || DEFAULT_CHECKS,
     "",
